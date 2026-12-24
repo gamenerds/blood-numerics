@@ -1,0 +1,159 @@
+namespace spatial
+
+/// What can be wrong with the points of a spherical diagram: they lie in a plane or on a line, two of them are the same, or they are
+/// not on the sphere.
+pub enum SphereError { Flat, Twice, Radius }
+
+pub struct Sphere {
+    pub radius: f64 = 1.0
+    /// The origin when empty.
+    pub center: Vec<f64> = []
+    /// Points this near to each other count as one, as a share of the radius; the radius may be off by as much.
+    pub threshold: f64 = 1e-6
+}
+/// The parts of a sphere, or of a circle for points in the plane, that are nearest to each point.
+pub struct SphericalVoronoi {
+    pub points: nd.Array<f64>
+    pub radius: f64
+    pub center: nd.Array<f64>
+    /// The corners of the parts.
+    pub vertices: nd.Array<f64>
+    /// The corners of the part of each point; in order around the point after `sort_vertices_of_regions`.
+    pub regions: Vec<Vec<i64>>
+    priv corners: nd.Array<i64>
+}
+/// The corners are the normals of the facets of the hull, scaled to the sphere.
+pub fn SphericalVoronoi.new(points: nd.Array<f64>, o: Sphere = Sphere {}) -> SphericalVoronoi fails { SphereError, QhullError } requires points.shape.len() == 2 {
+    let n = points.shape[0]
+    let d = points.shape[1]
+    let center = if o.center.len() == 0 { nd.zeros([d]) } else { nd.list(o.center) }
+    assert center.shape[0] == d
+    assert n > 0
+    let slack = o.threshold * o.radius
+    let first = points.slice([.Span(0, 1)])
+    let s = linalg.svd(points.sub(first).data, n, d) catch { _ => fail SphereError.Flat }
+    let rank: u64 = 0
+    for x in s.values { if x > slack { rank += 1 } }
+    if rank < d { fail SphereError.Flat }
+    if KDTree.new(points).query_pairs(slack).shape[0] > 0 { fail SphereError.Twice }
+    let radii = nd.vector_norm(points.sub(center), 2.0, -1)
+    if !(radii.with(.Sub, o.radius).abs().max() < slack) { fail SphereError.Radius }
+    let h = ConvexHull.new(points)?
+    let corners = Vec.with_capacity<f64>(h.nsimplex * d)
+    let regions = Vec.new<Vec<i64>>()
+    for _ in 0..n { regions.push([]) }
+    for i in 0..h.nsimplex {
+        for k in 0..d {
+            corners.push(std.f64.fma(o.radius, h.equations.data[i * (d + 1) + k], center.data[k]))
+            regions[h.simplices.data[i * d + k].to_u64()].push(i.to_i64())
+        }
+    }
+    SphericalVoronoi { points: points.clone(), radius: o.radius, center, vertices: nd.of([h.nsimplex, d], corners), regions, corners: h.simplices }
+}
+/// Puts the corners of each part in order around its point. Only for points in space.
+pub fn SphericalVoronoi.sort_vertices_of_regions(mut s: SphericalVoronoi) requires s.points.shape[1] == 3 {
+    let t = s.corners.data.view_of()
+    for n in 0..s.regions.len() {
+        let left = s.regions[n].clone()
+        if left.len() == 0 { continue }
+        let at = left[0]
+        let hub = n.to_i64()
+        let corner: i64 = -1
+        for i in 0..3 {
+            corner = t[3 * at.to_u64() + i]
+            if corner != hub { break }
+        }
+        for k in 0..left.len() {
+            s.regions[n][k] = at
+            let here = at
+            for g in left { if g != here { for j in 0..3 { if t[3 * g.to_u64() + j] == corner { at = g } } } }
+            for i in 0..3 {
+                let c = t[3 * at.to_u64() + i]
+                if c != hub && c != corner {
+                    corner = c
+                    break
+                }
+            }
+        }
+    }
+}
+/// The area of the part of each point, or for points in the plane the length of its arc. Sorts the corners in space.
+pub fn SphericalVoronoi.calculate_areas(mut s: SphericalVoronoi) -> nd.Array<f64> requires s.points.shape[1] == 2 || s.points.shape[1] == 3 {
+    let d = s.points.shape[1]
+    let r = Vec.with_capacity<f64>(s.regions.len())
+    if d == 2 {
+        let arcs = s.arcs()
+        for g in s.regions {
+            let x: f64 = 0.0
+            for i in g { x += arcs[i.to_u64()] / 2.0 }
+            r.push(x)
+        }
+        return nd.list(r)
+    }
+    s.sort_vertices_of_regions()
+    let p = s.points.sub(s.center).with(.Div, s.radius)
+    let v = s.vertices.sub(s.center).with(.Div, s.radius)
+    for n in 0..s.regions.len() {
+        let g = s.regions[n].view_of()
+        let x: f64 = 0.0
+        for i in 0..g.len() {
+            let a = g[i].to_u64() * 3
+            let b = g[if i == 0 { g.len() - 1 } else { i - 1 }].to_u64() * 3
+            x += solid_angle(p.data[3 * n..3 * n + 3], v.data[a..a + 3], v.data[b..b + 3])
+        }
+        r.push(x * s.radius * s.radius)
+    }
+    nd.list(r)
+}
+/// The lengths of the arcs between neighbours on a circle.
+priv fn SphericalVoronoi.arcs(s: SphericalVoronoi) -> Vec<f64> {
+    let r = Vec.new<f64>()
+    for i in 0..s.corners.shape[0] {
+        let a = s.corners.data[2 * i].to_u64()
+        let b = s.corners.data[2 * i + 1].to_u64()
+        let d: f64 = 0.0
+        let side: f64 = 0.0
+        for k in 0..2 {
+            let e = s.points.data[2 * b + k] - s.points.data[2 * a + k]
+            d += e * e
+            side += (s.points.data[2 * a + k] - s.center.data[k]) * (s.vertices.data[2 * i + k] - s.center.data[k])
+        }
+        let x = s.radius * std.f64.acos(1.0 - d / (2.0 * s.radius * s.radius))
+        // the way round the back, when all points lie on one half
+        r.push(if side < 0.0 { 2.0 * std.f64.PI * s.radius - x } else { x })
+    }
+    r
+}
+/// Van Oosterom and Strackee, for three points of the unit sphere.
+priv fn solid_angle(a: [f64], b: [f64], c: [f64]) -> f64 {
+    let m = Vec.with_capacity<f64>(9)
+    for x in [a, b, c] { for v in x { m.push(v) } }
+    std.f64.abs(2.0 * std.f64.atan2(linalg.det(m, 3), 1.0 + (dot3(a, b) + dot3(b, c) + dot3(c, a))))
+}
+priv fn dot3(a: [f64], b: [f64]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// Points on the great circle from `start` to `end`, two points of a unit sphere in any dimension: `start` for t = 0 and `end` for t = 1,
+/// and further round for other t. One row for each t, or a single point for a t without axes. For opposite points the way is arbitrary.
+pub fn geometric_slerp(start: nd.Array<f64>, end: nd.Array<f64>, t: nd.Array<f64>) -> nd.Array<f64> requires start.shape.len() == 1 && t.shape.len() <= 1 {
+    assert start.shape == end.shape
+    assert start.shape[0] >= 2
+    let d = start.shape[0]
+    let n = t.data.len()
+    if start.data == end.data { return start.expand_dims(0).repeat(n, 0) }
+    assert std.f64.abs(std.f64.sqrt(start.mul(start).sum()) - 1.0) <= 1e-9
+    assert std.f64.abs(std.f64.sqrt(end.mul(end).sum()) - 1.0) <= 1e-9
+    let basis = Vec.with_capacity<f64>(2 * d)
+    for k in 0..d {
+        basis.push(start.data[k])
+        basis.push(end.data[k])
+    }
+    let f = linalg.qr(basis, d, 2, false)
+    let flip: [f64; 2] = [if f.r[0] >= 0.0 { 1.0 } else { -1.0 }, if f.r[3] >= 0.0 { 1.0 } else { -1.0 }]
+    let angle = std.f64.atan2(std.f64.abs(f.r[0] * f.r[3]), start.mul(end).sum())
+    let r = Vec.with_capacity<f64>(n * d)
+    for x in t.data {
+        let (s, c) = (std.f64.sin(x * angle), std.f64.cos(x * angle))
+        for k in 0..d { r.push(f.q[2 * k] * flip[0] * c + f.q[2 * k + 1] * flip[1] * s) }
+    }
+    if t.shape.len() == 0 { nd.list(r) } else { nd.of([n, d], r) }
+}
