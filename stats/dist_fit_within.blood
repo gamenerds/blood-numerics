@@ -1,0 +1,143 @@
+namespace stats
+
+pub enum FitCriterion {
+    /// The largest likelihood.
+    Mle
+    /// The largest product of the spacings between the cdf at neighbouring numbers, which is also there when a likelihood is not (B. Ranneby, The
+    /// maximum spacing method, Scandinavian Journal of Statistics 11, 1984).
+    Mse
+}
+/// The options of `fit`.
+pub struct FitWithin {
+    pub method: FitCriterion = .Mle
+    /// Where the search begins, in the order of the bounds; what is left out is the middle of its bounds.
+    pub guess: Vec<f64> = []
+    pub search: optimize.DifferentialEvolution = optimize.DifferentialEvolution {}
+}
+pub struct FitResult {
+    /// The shapes, loc and, of a continuous distribution, scale.
+    pub params: Vec<f64>
+    pub success: bool
+    pub message: str
+    /// The negative logarithm of the likelihood.
+    pub nllf: f64
+    /// What the search made small: the same, or the one of the spacings, where each number that cannot be costs 70978.
+    pub loss: f64
+}
+/// What `fit` can fit: the two kinds of families.
+pub trait Fittable {
+    fn bounds_of(f: Self) -> Vec<Domain>
+    /// The bounds that loc and scale have when none are given.
+    fn at_rest(f: Self) -> Vec<(f64, f64)>
+    fn loss(f: Self, p: [f64], x: [f64], method: FitCriterion) -> f64
+    fn nnlf_at(f: Self, p: [f64], x: [f64]) -> f64
+}
+/// The distribution with these shapes, loc and scale, all in one list.
+pub fn Family.at(f: Family, params: [f64]) -> Continuous requires params.len() == f.shapes() + 2 { f.with(params, Fit {}) }
+/// The distribution with these shapes and loc in one list.
+pub fn DiscreteFamily.at(f: DiscreteFamily, params: [f64]) -> Discrete requires params.len() == f.shapes() + 1 {
+    let n = f.shapes()
+    let d = Discrete { family: f, loc: params[n] }
+    for i in 0..n { d.shapes[i] = params[i] }
+    d
+}
+impl Fittable for Family {
+    fn bounds_of(f: Family) -> Vec<Domain> {
+        assert f != .Histogram
+        let out = f.domains()
+        out.push(REAL)
+        out.push(POSITIVE)
+        out
+    }
+    fn at_rest(f: Family) -> Vec<(f64, f64)> { [(0.0, 0.0), (1.0, 1.0)] }
+    fn loss(f: Family, p: [f64], x: [f64], method: FitCriterion) -> f64 {
+        let d = f.at(p)
+        if method is .Mle { return d.unlikely(CensoredData { uncensored: x.to_vec() }) }
+        if !d.good() { return std.f64.INFINITY }
+        let low = d.low()
+        let high = d.high()
+        spacing_loss(each(x, { v => (v - d.loc) / d.scale }), { z => d.inside(z, low, high) }, { z => d.held(.Cdf, z) })
+    }
+    fn nnlf_at(f: Family, p: [f64], x: [f64]) -> f64 { f.at(p).nnlf(x) }
+}
+impl Fittable for DiscreteFamily {
+    fn bounds_of(f: DiscreteFamily) -> Vec<Domain> {
+        assert !(f is .Sample | .PoissonBinom)
+        let out = f.domains()
+        out.push(WHOLE)
+        out
+    }
+    fn at_rest(f: DiscreteFamily) -> Vec<(f64, f64)> { [(0.0, 0.0)] }
+    fn loss(f: DiscreteFamily, p: [f64], x: [f64], method: FitCriterion) -> f64 {
+        let d = f.at(p)
+        if !d.good() { return std.f64.INFINITY }
+        let low = d.low()
+        let high = d.high()
+        let places = each(x, { v => v - d.loc })
+        if method is .Mse { return spacing_loss(places, { z => low <= z && z <= high }, { z => d.held(.Cdf, z) }) }
+        let logs = each(places, { z => if low <= z && z <= high { d.law(.Logpdf, z) } else { std.f64.NAN } })
+        without_the_lost(logs, 0)
+    }
+    fn nnlf_at(f: DiscreteFamily, p: [f64], x: [f64]) -> f64 { f.at(p).nnlf(x) }
+}
+/// The negative sum of the numbers that are finite; each of the others costs `LOST`, and so do `lost` more.
+fn without_the_lost(logs: [f64], lost: u64) -> f64 {
+    let kept: Vec<f64> = []
+    let gone = lost
+    for l in logs { if std.f64.is_finite(l) { kept.push(l) } else { gone += 1 } }
+    -nd.Num.total(kept) + gone.to_f64() * LOST
+}
+fn spacing_loss(x: [f64], inside: f64 -> bool from {}, cdf: f64 -> f64 from {}) -> f64 {
+    let y: Vec<f64> = []
+    for v in x { if inside(v) { y.push(v) } }
+    y.sort()
+    let logs: Vec<f64> = []
+    let before: f64 = 0.0
+    let i: u64 = 0
+    while i < y.len() {
+        let count: u64 = 1
+        while i + count < y.len() && y[i + count] == y[i] { count += 1 }
+        let at = cdf(y[i])
+        // Equal numbers share the spacing before them.
+        logs.push(count.to_f64() * std.f64.ln((at - before) / count.to_f64()))
+        before = at
+        i += count
+    }
+    if y.len() == 0 || before < 1.0 { logs.push(std.f64.ln(1.0 - before)) }
+    without_the_lost(logs, x.len() - y.len())
+}
+
+/// The parameters within bounds that suit the data best, looked for by differential evolution: `bounds` holds the least and the largest value of
+/// each shape, of loc and of scale. Without them loc is 0 and scale 1, and shapes may be all that they can, which has to be finite.
+///
+/// `let r = stats.fit(stats.DiscreteFamily.Nbinom, data, [(0.0, 30.0), (0.0, 1.0)], mut rng)`
+pub fn fit<F: Fittable>(family: F, data: [f64], bounds: [(f64, f64)], mut rng: nprand.Generator, o: FitWithin = FitWithin {}) -> FitResult fails { FitError } {
+    for x in data { if !std.f64.is_finite(x) { fail .NotFinite } }
+    let domains = family.bounds_of()
+    let rest = family.at_rest()
+    let shapes = domains.len() - rest.len()
+    assert bounds.len() <= domains.len() && o.guess.len() <= domains.len()
+    let limits: Vec<(f64, f64)> = []
+    let whole: Vec<bool> = []
+    let start: Vec<f64> = []
+    for i in 0..domains.len() {
+        let d = domains[i]
+        let (a, b) = if i < bounds.len() { bounds[i] } else if i < shapes { (d.low, d.high) } else { rest[i - shapes] }
+        assert a <= b
+        let low = std.f64.max(a, d.low)
+        let high = std.f64.min(b, d.high)
+        assert std.f64.is_finite(low) && std.f64.is_finite(high)
+        assert if d.whole { std.f64.ceil(low) <= std.f64.floor(high) } else { low <= high }
+        limits.push((low, high))
+        whole.push(d.whole)
+        let g = if i < o.guess.len() { o.guess[i] } else { (low + high) / 2.0 }
+        start.push(std.f64.max(low, std.f64.min(high, if d.whole { std.f64.round_ties_even(g) } else { g })))
+    }
+    let search = o.search.clone()
+    search.integrality = whole
+    if o.guess.len() > 0 { search.x0 = .Some(start) }
+    let r = optimize.differential_evolution({ p => family.loss(p, data, o.method) }, limits, mut rng, search)
+    let nllf = family.nnlf_at(r.x, data)
+    if r.success && !std.f64.is_finite(nllf) { return FitResult { params: r.x, success: false, message: "The best parameters found do not allow all of the data.", nllf, loss: r.fun } }
+    FitResult { params: r.x, success: r.success, message: r.message, nllf, loss: r.fun }
+}
