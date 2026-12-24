@@ -1,0 +1,516 @@
+namespace optimize
+
+// Branch and bound for programs in which some variables have to be whole numbers: a presolved program, cuts at the root, then dives
+// from the open node with the best bound, with pseudo costs that start from strong branching (Achterberg, Koch and Martin,
+// "Branching rules revisited", 2005), and smaller programs around good points (Danna, Rothberg and Le Pape, 2005; Berthold, 2014).
+
+@derive(Copy)
+struct MipRules {
+    lp: LpRules = LpRules {}
+    /// Largest share by which the value may miss the bound.
+    gap: f64 = 1e-4
+    nodes: u64 = LP_NONE
+    /// Only points with a value below are of interest.
+    below: f64 = std.f64.INFINITY
+    /// How many programs this one is inside of.
+    level: u64 = 0
+}
+struct MipAnswer {
+    end: LpEnd
+    /// Empty without a point.
+    x: Vec<f64> = []
+    value: f64 = std.f64.INFINITY
+    bound: f64 = std.f64.NEG_INFINITY
+    nodes: u64 = 0
+    iterations: u64 = 0
+}
+/// How close to a whole number a value has to be.
+const MIP_WHOLE: f64 = 1e-6
+
+/// A part of the search that waits: bounds that differ from those of the whole, and the basis it starts from.
+struct MipNode {
+    bound: f64
+    low: Vec<f64>
+    high: Vec<f64>
+    base: Vec<u64>
+    way: Vec<f64>
+    /// The branch that led here: the variable, how far its value was from the new bound, and the value before.
+    from: u64
+    up: bool
+    share: f64
+    depth: u64
+}
+struct Mip {
+    p: LpModel
+    whole: Vec<bool>
+    /// The rows of p, without cuts.
+    rows: LpMatrix
+    s: LpSimplex
+    rules: MipRules
+    x: Vec<f64> = []
+    value: f64 = std.f64.INFINITY
+    /// All values are whole multiples of this, or zero if that is not known.
+    unit: f64 = 0.0
+    /// Average gain for a whole step down and up, and the number of samples.
+    gain_down: Vec<f64>
+    gain_up: Vec<f64>
+    seen_down: Vec<u64>
+    seen_up: Vec<u64>
+    nodes: u64 = 0
+    iterations: u64 = 0
+    /// The bound of parts that could not be solved.
+    lost: f64 = std.f64.INFINITY
+    stopped: Option<LpEnd> = .None
+}
+
+fn lp_fraction(x: f64) -> f64 { std.f64.abs(x - std.f64.round(x)) }
+
+/// The best point of the program with whole values where `whole` says so.
+fn mip_solve(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
+    let q = p.clone()
+    for j in 0..p.a.cols {
+        if !whole[j] { continue }
+        q.low[j] = std.f64.ceil(p.low[j] - MIP_WHOLE)
+        q.high[j] = std.f64.floor(p.high[j] + MIP_WHOLE)
+    }
+    for j in 0..p.a.cols { if q.low[j] > q.high[j] || q.low[j] == std.f64.INFINITY || q.high[j] == -std.f64.INFINITY { return MipAnswer { end: .Infeasible } } }
+    for i in 0..p.a.rows { if p.row_low[i] > p.row_high[i] { return MipAnswer { end: .Infeasible } } }
+    if !rules.lp.presolve { return mip_search(q, whole, rules) }
+    let s = LpPresolve.new(q, whole)
+    s.run()
+    match s.found {
+        .Infeasible => MipAnswer { end: .Infeasible },
+        .NoDual => mip_search(q, whole, rules),
+        .Smaller => {
+            let small = s.small()
+            let marks = s.col_from.map { j => s.whole[j] }
+            let inner = rules
+            inner.below = rules.below - s.offset
+            // nothing may be left to search
+            let got = if small.a.cols > 0 { mip_search(small, marks, inner) } else if inner.below > 0.0 { MipAnswer { end: .Optimal, value: 0.0, bound: 0.0 } } else { MipAnswer { end: .Infeasible } }
+            got.value += s.offset
+            got.bound += s.offset
+            if got.x.len() > 0 || (small.a.cols == 0 && got.end == .Optimal) {
+                let x = s.whole_point(LpPoint { x: got.x, y: [], d: [] }).x
+                for j in 0..x.len() { if whole[j] { x[j] = std.f64.round(x[j]) } }
+                got.x = x
+            }
+            got
+        }
+    }
+}
+/// The largest number that divides all costs, if only whole variables have one.
+priv fn unit_of(p: LpModel, whole: [bool]) -> f64 {
+    let unit: f64 = 0.0
+    for j in 0..p.a.cols {
+        let c = std.f64.abs(p.cost[j])
+        if c == 0.0 || p.low[j] == p.high[j] { continue }
+        if !whole[j] { return 0.0 }
+        // Euclid, given up when it leaves the reach of rounding
+        let (a, b) = if c > unit { (c, unit) } else { (unit, c) }
+        while b > 1e-6 * a {
+            let r = a - std.f64.round(a / b) * b
+            a = b
+            b = std.f64.abs(r)
+        }
+        if b > 1e-10 * a || a < 1e-4 * c { return 0.0 }
+        unit = a
+    }
+    unit
+}
+priv fn mip_search(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
+    let n = p.a.cols
+    let s = LpSimplex.new(p.clone())
+    s.deadline = rules.lp.deadline
+    s.tol = std.f64.min(rules.lp.tol, 1e-7)
+    s.tol_dual = std.f64.min(rules.lp.tol_dual, 1e-7)
+    let t = Mip {
+        p: p.clone(), whole: whole.to_vec(), rows: p.a.turned(), s, rules, unit: unit_of(p, whole),
+        gain_down: std.Vec.filled(n, 0.0f64), gain_up: std.Vec.filled(n, 0.0f64), seen_down: std.Vec.filled(n, 0u64), seen_up: std.Vec.filled(n, 0u64),
+    }
+    if !t.propagate(mut t.s.low0, mut t.s.high0) { return MipAnswer { end: .Infeasible } }
+    let end = t.s.run()
+    t.iterations = t.s.iterations
+    if end == .Time || end == .Iterations || end == .Infeasible || end == .Unbounded || end == .Trouble { return MipAnswer { end, iterations: t.iterations } }
+    t.run()
+}
+/// Values from here on are of no use.
+fn Mip.cutoff(t: Mip) -> f64 {
+    let best = std.f64.min(t.value, t.rules.below)
+    if best == std.f64.INFINITY { return best }
+    if t.unit > 0.0 { return best - t.unit * (1.0 - 1e-5) }
+    best - std.f64.max(1e-6, 0.0) * std.f64.min(1.0, std.f64.max(1e-3, std.f64.abs(best)))
+}
+/// Whether the search may end with this bound for all that is open.
+fn Mip.close_enough(t: Mip, bound: f64) -> bool {
+    if t.x.len() == 0 { return false }
+    bound >= t.cutoff() || t.value - bound <= std.f64.max(1e-6, t.rules.gap * std.f64.abs(t.value))
+}
+fn Mip.over_limit(mut t: Mip) -> bool {
+    if t.stopped is .Some(_) { return true }
+    if t.nodes >= t.rules.nodes { t.stopped = .Some(.Iterations) }
+    if t.rules.lp.deadline != LP_NONE && std.perf.now_ns() > t.rules.lp.deadline { t.stopped = .Some(.Time) }
+    t.stopped is .Some(_)
+}
+fn Mip.fractional(t: Mip) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..t.p.a.cols { if t.whole[j] && lp_fraction(t.s.x_of(j)) > MIP_WHOLE { out.push(j) } }
+    out
+}
+fn Mip.point(t: Mip) -> Vec<f64> { Vec.from_fn(t.p.a.cols, { j => t.s.x_of(j) }) }
+/// Takes the point if it satisfies everything and is the best so far. Whole variables have to be near whole numbers.
+fn Mip.offer(mut t: Mip, move x: Vec<f64>) -> bool {
+    let value: f64 = 0.0
+    for j in 0..x.len() {
+        if t.whole[j] { x[j] = std.f64.round(x[j]) }
+        x[j] = std.f64.clamp(x[j], t.p.low[j], t.p.high[j])
+        value += t.p.cost[j] * x[j]
+    }
+    if value >= std.f64.min(t.value, t.rules.below) { return false }
+    let sums = t.p.a.times(x)
+    for i in 0..sums.len() {
+        let size = std.f64.max(1.0, std.f64.abs(sums[i]) * 1e-3)
+        if lp_outside(sums[i], t.p.row_low[i], t.p.row_high[i]) > 1e-6 * size { return false }
+    }
+    t.value = value
+    t.x = x
+    true
+}
+/// The best values of the others when the whole variables keep the values of this point.
+fn Mip.offer_fixed(mut t: Mip, x: [f64]) -> bool {
+    let q = t.p.clone()
+    let any = false
+    for j in 0..x.len() {
+        if t.whole[j] {
+            q.low[j] = std.f64.round(x[j])
+            q.high[j] = q.low[j]
+        } else { any = true }
+    }
+    if !any { return false }
+    let got = lp_solve(q, t.rules.lp)
+    t.iterations += got.iterations
+    if got.end != .Optimal { return false }
+    t.offer(got.x)
+}
+/// Rounds to the side that no row minds, where there is one.
+fn Mip.round_safely(mut t: Mip) -> bool {
+    let x = t.point()
+    for j in t.fractional() {
+        let (up, down) = (true, true)
+        for q in t.p.a.start[j]..t.p.a.start[j + 1] {
+            let i = t.p.a.index[q]
+            let rises = t.p.a.value[q] > 0.0
+            if t.p.row_high[i] < std.f64.INFINITY { if rises { up = false } else { down = false } }
+            if t.p.row_low[i] > -std.f64.INFINITY { if rises { down = false } else { up = false } }
+        }
+        if !up && !down { return false }
+        x[j] = if down { std.f64.floor(x[j]) } else { std.f64.ceil(x[j]) }
+    }
+    t.offer(x)
+}
+
+/// Narrows bounds by what the rows leave; false if nothing is left.
+fn Mip.propagate(t: Mip, mut low: Vec<f64>, mut high: Vec<f64>) -> bool {
+    let m = t.p.a.rows
+    let waits = std.Vec.filled(m, true)
+    let todo = Vec.from_fn(m, { i => i })
+    let work: u64 = 0
+    let at: u64 = 0
+    while at < todo.len() && work < 40 * t.rows.value.len() + 1000 {
+        let i = todo[at]
+        at += 1
+        waits[i] = false
+        let (from, to) = (t.rows.start[i], t.rows.start[i + 1])
+        work += to - from
+        let (least, least_open, most, most_open) = (0.0f64, 0u64, 0.0f64, 0u64)
+        for q in from..to {
+            let (a, j) = (t.rows.value[q], t.rows.index[q])
+            let (l, h) = if a > 0.0 { (a * low[j], a * high[j]) } else { (a * high[j], a * low[j]) }
+            if l == -std.f64.INFINITY { least_open += 1 } else { least += l }
+            if h == std.f64.INFINITY { most_open += 1 } else { most += h }
+        }
+        let (row_low, row_high) = (t.p.row_low[i], t.p.row_high[i])
+        let tol = 1e-6 * std.f64.max(1.0, std.f64.min(std.f64.abs(least), std.f64.abs(most)) * 1e-3)
+        if (least_open == 0 && least > row_high + tol) || (most_open == 0 && most < row_low - tol) { return false }
+        let from_high = row_high < std.f64.INFINITY && least_open <= 1 && (most_open > 0 || most > row_high)
+        let from_low = row_low > -std.f64.INFINITY && most_open <= 1 && (least_open > 0 || least < row_low)
+        if !from_high && !from_low { continue }
+        for q in from..to {
+            let (a, j) = (t.rows.value[q], t.rows.index[q])
+            if low[j] == high[j] { continue }
+            let (l, h) = if a > 0.0 { (a * low[j], a * high[j]) } else { (a * high[j], a * low[j]) }
+            // the most and the least that a x_j can be beside the others
+            let (upper, lower) = (std.f64.INFINITY, -std.f64.INFINITY)
+            if from_high && (least_open == 0 || l == -std.f64.INFINITY) { upper = row_high - if l == -std.f64.INFINITY { least } else { least - l } }
+            if from_low && (most_open == 0 || h == std.f64.INFINITY) { lower = row_low - if h == std.f64.INFINITY { most } else { most - h } }
+            let (new_low, new_high) = if a > 0.0 { (lower / a, upper / a) } else { (upper / a, lower / a) }
+            let moved = false
+            if t.whole[j] {
+                new_low = std.f64.ceil(new_low - 1e-5)
+                new_high = std.f64.floor(new_high + 1e-5)
+                if new_low > low[j] {
+                    low[j] = new_low
+                    moved = true
+                }
+                if new_high < high[j] {
+                    high[j] = new_high
+                    moved = true
+                }
+                if low[j] > high[j] { return false }
+            } else {
+                // small gains and huge numbers are not worth the rounding
+                let range = high[j] - low[j]
+                let step = if range < std.f64.INFINITY { 0.1 * range } else { 0.0 }
+                if new_low > low[j] + step + 1e-6 && std.f64.abs(new_low) < 1e7 {
+                    low[j] = new_low - 1e-7 * std.f64.max(1.0, std.f64.abs(new_low))
+                    moved = true
+                }
+                if new_high < high[j] - step - 1e-6 && std.f64.abs(new_high) < 1e7 {
+                    high[j] = new_high + 1e-7 * std.f64.max(1.0, std.f64.abs(new_high))
+                    moved = true
+                }
+                if low[j] > high[j] {
+                    if low[j] - high[j] > 1e-6 * std.f64.max(1.0, std.f64.abs(low[j])) { return false }
+                    low[j] = high[j]
+                }
+            }
+            if !moved { continue }
+            for r in t.p.a.start[j]..t.p.a.start[j + 1] {
+                let k = t.p.a.index[r]
+                if !waits[k] {
+                    waits[k] = true
+                    todo.push(k)
+                }
+            }
+            // the sums of this row are stale; it comes again
+            if !waits[i] {
+                waits[i] = true
+                todo.push(i)
+            }
+            break
+        }
+    }
+    true
+}
+
+/// Expected gain of a branch; without samples the average of all.
+priv fn Mip.expect(t: Mip, j: u64, up: bool, mean: f64) -> f64 { if up { if t.seen_up[j] > 0 { t.gain_up[j] } else { mean } } else { if t.seen_down[j] > 0 { t.gain_down[j] } else { mean } } }
+priv fn Mip.learn(mut t: Mip, j: u64, up: bool, share: f64, gain: f64) {
+    if share < 1e-9 { return }
+    let g = std.f64.max(gain, 0.0) / share
+    if up {
+        t.seen_up[j] += 1
+        t.gain_up[j] += (g - t.gain_up[j]) / t.seen_up[j].to_f64()
+    } else {
+        t.seen_down[j] += 1
+        t.gain_down[j] += (g - t.gain_down[j]) / t.seen_down[j].to_f64()
+    }
+}
+priv fn score(down: f64, up: f64) -> f64 { std.f64.max(down, 1e-6) * std.f64.max(up, 1e-6) }
+priv enum Choice { Branch(u64), Again, Dead }
+
+/// The variable to branch on. Those that are not known well are tried with a few steps of the dual method first.
+priv fn Mip.choose(mut t: Mip, open: [u64], value: f64, mut low: Vec<f64>, mut high: Vec<f64>) -> Choice {
+    let (sum, count) = (0.0f64, 0u64)
+    for j in 0..t.p.a.cols {
+        if t.seen_down[j] > 0 {
+            sum += t.gain_down[j]
+            count += 1
+        }
+        if t.seen_up[j] > 0 {
+            sum += t.gain_up[j]
+            count += 1
+        }
+    }
+    let mean = if count > 0 { sum / count.to_f64() } else { 1.0 }
+    let ranked: Vec<(f64, u64)> = []
+    for j in open {
+        let x = t.s.x_of(j)
+        let f = x - std.f64.floor(x)
+        ranked.push((score(f * t.expect(j, false, mean), (1.0 - f) * t.expect(j, true, mean)), j))
+    }
+    ranked.sort_unstable_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } })
+    let best = ranked[0].1
+    let most: f64 = -1.0
+    let (tried, idle) = (0u64, 0u64)
+    let base = t.s.base.clone()
+    let way = t.s.way.clone()
+    let point = t.point()
+    let budget = t.s.most_iterations
+    let changed = false
+    for (guess, j) in ranked {
+        if std.num.min(t.seen_down[j], t.seen_up[j]) >= 4 {
+            if guess > most {
+                most = guess
+                best = j
+            }
+            continue
+        }
+        if tried >= 30 || idle >= 8 || t.over_limit() { continue }
+        tried += 1
+        let x = point[j]
+        let gains: [f64; 2] = [0.0, 0.0]
+        for side in 0u64..2 {
+            let up = side == 1
+            let old = (low[j], high[j])
+            t.s.set_bounds(j, if up { std.f64.ceil(x) } else { old.0 }, if up { old.1 } else { std.f64.floor(x) })
+            let before = t.s.iterations
+            t.s.most_iterations = before + 60
+            t.s.cutoff = t.cutoff()
+            let end = t.s.run()
+            t.s.most_iterations = budget
+            t.iterations += t.s.iterations - before
+            let share = if up { std.f64.ceil(x) - x } else { x - std.f64.floor(x) }
+            let dead = end == .Infeasible || end == .Cutoff || (end == .Optimal && t.s.value() >= t.cutoff())
+            if end == .Optimal || end == .Iterations {
+                gains[side] = std.f64.max(0.0, t.s.value() - value)
+                if end == .Optimal { t.learn(j, up, share, gains[side]) }
+                if end == .Optimal && t.fractional().len() == 0 {
+                    let y = t.point()
+                    if !t.offer(y.clone()) { let _ = t.offer_fixed(y) }
+                }
+            }
+            t.s.set_basis(base, way)
+            if dead {
+                // the other side is all that is left
+                if up { high[j] = std.f64.floor(x) } else { low[j] = std.f64.ceil(x) }
+                t.s.set_bounds(j, low[j], high[j])
+                if low[j] > high[j] { return .Dead }
+                changed = true
+                break
+            }
+            t.s.set_bounds(j, old.0, old.1)
+        }
+        if changed { break }
+        let g = score(gains[0], gains[1])
+        if g > most {
+            most = g
+            best = j
+            idle = 0
+        } else { idle += 1 }
+    }
+    t.s.cutoff = std.f64.INFINITY
+    if changed { return if t.propagate(mut low, mut high) { .Again } else { .Dead } }
+    .Branch(best)
+}
+
+/// Puts these bounds on the variables of the simplex method.
+fn Mip.apply(mut t: Mip, low: [f64], high: [f64]) {
+    for j in 0..t.p.a.cols { if t.s.low0[j] != low[j] || t.s.high0[j] != high[j] { t.s.set_bounds(j, low[j], high[j]) } }
+}
+/// Bounds that the reduced costs leave to points better than the best.
+fn Mip.price_out(t: Mip, value: f64, mut low: Vec<f64>, mut high: Vec<f64>) {
+    let room = t.cutoff() - value
+    if !(room < std.f64.INFINITY) { return }
+    for j in 0..t.p.a.cols {
+        if !t.whole[j] || t.s.at[j] != LP_NONE || low[j] == high[j] { continue }
+        let d = t.s.d[j]
+        if std.f64.abs(d) < 1e-6 { continue }
+        let steps = std.f64.floor(room / std.f64.abs(d) + 1e-6)
+        if d > 0.0 && t.s.x[j] == low[j] { high[j] = std.f64.min(high[j], low[j] + steps) }
+        if d < 0.0 && t.s.x[j] == high[j] { low[j] = std.f64.max(low[j], high[j] - steps) }
+    }
+}
+priv fn Mip.finish(t: Mip, bound: f64) -> MipAnswer {
+    // between the best value and the bound there may be no value at all
+    let least = std.f64.min(bound, t.lost)
+    let low = if t.x.len() > 0 && least >= t.cutoff() { t.value } else { least }
+    let end: LpEnd = if t.stopped is .Some(e) { e } else if t.x.len() > 0 { .Optimal } else if t.lost < std.f64.INFINITY { .Trouble } else { .Infeasible }
+    MipAnswer { end, x: t.x.clone(), value: t.value, bound: if t.x.len() > 0 { std.f64.min(low, t.value) } else { low }, nodes: t.nodes, iterations: t.iterations }
+}
+/// The search, from a solved root.
+priv fn Mip.run(mut t: Mip) -> MipAnswer {
+    let low = t.s.low0[0..t.p.a.cols].to_vec()
+    let high = t.s.high0[0..t.p.a.cols].to_vec()
+    let root = t.root(mut low, mut high)
+    if root == std.f64.INFINITY || t.close_enough(root) {
+        t.nodes = std.num.max(t.nodes, 1)
+        return t.finish(root)
+    }
+    let open: Vec<MipNode> = [MipNode { bound: root, low, high, base: t.s.base.clone(), way: t.s.way.clone(), from: LP_NONE, up: false, share: 0.0, depth: 0 }]
+    let next = LP_NONE
+    let near_at: u64 = 100
+    loop {
+        // the bound of all that waits
+        let bound = std.f64.INFINITY
+        let best: u64 = 0
+        for k in 0..open.len() {
+            if open[k].bound < bound {
+                bound = open[k].bound
+                best = k
+            }
+        }
+        if open.len() == 0 || t.close_enough(bound) || t.over_limit() { return t.finish(bound) }
+        let pick = if next != LP_NONE { next } else { best }
+        next = LP_NONE
+        open.swap(pick, open.len() - 1)
+        let .Some(node) = open.try_pop() else { return t.finish(bound) }
+        if node.bound >= t.cutoff() { continue }
+        t.nodes += 1
+        if t.rules.level == 0 && t.nodes >= near_at {
+            near_at = t.nodes + 100 + t.nodes / 2
+            t.near_best(node)
+            if node.bound >= t.cutoff() { continue }
+        }
+        let children = t.explore(node)
+        if children.len() > 0 {
+            next = open.len()
+            for c in children { open.push(c.clone()) }
+        }
+    }
+}
+/// Solves a node; what is left of it are up to two, the one to dive into first.
+priv fn Mip.explore(mut t: Mip, move node: MipNode) -> Vec<MipNode> {
+    let none: Vec<MipNode> = []
+    if !t.propagate(mut node.low, mut node.high) { return none }
+    t.apply(node.low, node.high)
+    t.s.set_basis(node.base, node.way)
+    let first = true
+    for _ in 0..200 {
+        t.apply(node.low, node.high)
+        let before = t.s.iterations
+        t.s.cutoff = t.cutoff()
+        let end = t.s.run()
+        t.s.cutoff = std.f64.INFINITY
+        t.iterations += t.s.iterations - before
+        if end == .Infeasible || end == .Cutoff { return none }
+        if end == .Time || end == .Iterations {
+            t.stopped = .Some(end)
+            t.lost = std.f64.min(t.lost, node.bound)
+            return none
+        }
+        if end != .Optimal {
+            t.lost = std.f64.min(t.lost, node.bound)
+            return none
+        }
+        let value = t.s.value()
+        if first && node.from != LP_NONE { t.learn(node.from, node.up, node.share, value - node.bound) }
+        first = false
+        node.bound = std.f64.max(node.bound, value)
+        if value >= t.cutoff() { return none }
+        let open = t.fractional()
+        if open.len() == 0 {
+            let x = t.point()
+            if !t.offer(x.clone()) && !t.offer_fixed(x) { t.lost = std.f64.min(t.lost, value) }
+            return none
+        }
+        let _ = t.round_safely()
+        t.price_out(value, mut node.low, mut node.high)
+        match t.choose(open, value, mut node.low, mut node.high) {
+            .Dead => return none,
+            .Again => continue,
+            .Branch(j) => {
+                let x = t.s.x_of(j)
+                let f = x - std.f64.floor(x)
+                let down = MipNode { bound: value, low: node.low.clone(), high: node.high.clone(), base: t.s.base.clone(), way: t.s.way.clone(), from: j, up: false, share: f, depth: node.depth + 1 }
+                let up = down.clone()
+                up.up = true
+                up.share = 1.0 - f
+                down.high[j] = std.f64.floor(x)
+                up.low[j] = std.f64.ceil(x)
+                return if f > 0.5 { [up, down] } else { [down, up] }
+            }
+        }
+    }
+    [node]
+}

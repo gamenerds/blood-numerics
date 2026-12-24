@@ -1,0 +1,110 @@
+namespace optimize_lp_check
+
+/// A number for each of n places, given once or for each.
+fn spread(v: replay.Val, n: u64, other: f64) -> Vec<f64> fails { replay.Skip } {
+    if v is .None { return std.Vec.filled(n, other) }
+    let a = v.f()?
+    if a.data.len() == n { a.data.clone() } else { std.Vec.filled(n, a.data[0]) }
+}
+fn named_list(v: replay.Val, name: str) -> bool {
+    let .List(l) = v else { return false }
+    if l.len() == 0 { return false }
+    l[0] is .Text(t) && t == name
+}
+priv fn constraints(v: replay.Val) -> Vec<optimize.LpConstraint> fails { replay.Skip } {
+    let inf = std.f64.INFINITY
+    let .List(l) = v else { return [] }
+    if l.len() == 0 { return [] }
+    let (at, one) = if named_list(v, "linear") { (1u64, true) } else { (0u64, l.len() == 3 && !(l[1] is .List(_))) }
+    if one {
+        let a = matrix(l[at])?
+        let m = a.rows
+        return [optimize.LpConstraint { a, lb: spread(l[at + 1], m, -inf)?, ub: spread(l[at + 2], m, inf)? }]
+    }
+    let out: Vec<optimize.LpConstraint> = []
+    for x in l { for k in constraints(x)? { out.push(k.clone()) } }
+    out
+}
+fn whole_program(c: replay.Case) -> optimize.Milp fails { replay.Skip } {
+    let n = c.f("c")?.data.len()
+    let o = optimize.Milp { integrality: kinds(c)? }
+    if c.has("bounds") {
+        let v = c.get("bounds")?
+        if named_list(v, "bounds") {
+            if v is .List(l) {
+                let (low, high) = (spread(l[1], n, 0.0)?, spread(l[2], n, 0.0)?)
+                o.bounds = Vec.from_fn(n, { j => (low[j], high[j]) })
+            }
+        } else {
+            // here a pair is the bounds from below and those from above
+            let w = v.f()?.data
+            if w.len() == 2 { o.bounds = [(w[0], w[1])] } else { o.bounds = Vec.from_fn(n, { j => (w[j], w[n + j]) }) }
+        }
+    }
+    if c.has("constraints") { o.constraints = constraints(c.get("constraints")?)? }
+    if c.has("options") {
+        let given = c.get("options")?
+        if entry(given, "time_limit") is .Some(v) { o.time_limit = .Some(v.num()?) }
+        if entry(given, "node_limit") is .Some(v) { o.node_limit = .Some(v.num()?.to_u64()) }
+        if entry(given, "presolve") is .Some(v) { o.presolve = v.num()? != 0.0 }
+        if entry(given, "mip_rel_gap") is .Some(v) { o.mip_rel_gap = v.num()? }
+    }
+    o
+}
+/// The first way in which the point is not one of the program; empty if there is none.
+fn misplaced(o: optimize.Milp, x: [f64]) -> str {
+    let tol = 1e-6
+    for j in 0..x.len() {
+        let kind = if o.integrality.len() == 0 { optimize.Integrality.Continuous } else { o.integrality[if o.integrality.len() == 1 { 0 } else { j }] }
+        if (kind == .Integer || kind == .SemiInteger) && x[j] != std.f64.round(x[j]) { return "x of $j is ${x[j]}" }
+        if (kind == .SemiContinuous || kind == .SemiInteger) && x[j] == 0.0 { continue }
+        let (low, high) = if o.bounds.len() == 0 { (0.0f64, std.f64.INFINITY) } else { o.bounds[if o.bounds.len() == 1 { 0 } else { j }] }
+        if x[j] < low - tol || x[j] > high + tol { return "x of $j is out of its bounds: ${x[j]}" }
+    }
+    for k in o.constraints {
+        let sums = std.Vec.filled(k.a.rows, 0.0f64)
+        let size = std.Vec.filled(k.a.rows, 1.0f64)
+        for j in 0..x.len() {
+            for q in k.a.start[j]..k.a.start[j + 1] {
+                sums[k.a.index[q]] += k.a.value[q] * x[j]
+                size[k.a.index[q]] = std.f64.max(size[k.a.index[q]], 1e-3 * std.f64.abs(k.a.value[q] * x[j]))
+            }
+        }
+        for i in 0..k.a.rows { if sums[i] < k.lb[i] - tol * size[i] || sums[i] > k.ub[i] + tol * size[i] { return "row $i is broken: ${sums[i]}" } }
+    }
+    ""
+}
+/// How an answer with whole numbers breaks what every right answer has: the end, a point of the program, a value within the gap of
+/// SciPy's, and a bound below it that is as near as was asked for. Limits of time depend on the machine, so a proven answer may stand
+/// where SciPy ran out of time.
+fn judge_whole(c: replay.Case, o: optimize.Milp, got: optimize.MilpResult) -> replay.Verdict {
+    let status = (entry(c.want, "status") ?? replay.Val.None).int() ?? -1
+    let want = (entry(c.want, "fun") ?? replay.Val.None).num() ?? std.f64.NAN
+    let limited = o.time_limit.is_some() || o.node_limit.is_some()
+    if got.status != status && !(limited && status <= 1 && got.status <= 1) { return .Differs("status ${got.status} ${got.fun}", "status $status $want") }
+    if entry(c.want, "message") is .Some(m) {
+        if m is .Text(t) { if got.status == status && !t.starts_with("(") && lead(t) != got.message { return .Differs(got.message.clone(), t) } }
+    }
+    if got.x.data.len() == 0 { return if got.status != 0 && std.f64.is_nan(got.fun) { .Agrees } else { .Differs("no point", "a point") } }
+    let fault = misplaced(o, got.x.data)
+    if fault != "" { return .Differs(fault, "a point of the program") }
+    let near = 1e-6 + (o.mip_rel_gap + 1e-9) * std.f64.abs(got.fun)
+    if status == 0 && got.status == 0 && std.f64.abs(got.fun - want) > near { return .Differs("fun ${got.fun}, bound ${got.mip_dual_bound}", "fun $want") }
+    if got.status == 0 && o.integrality.len() > 0 && !(got.mip_dual_bound <= got.fun + near && got.fun - got.mip_dual_bound <= near) { return .Differs("fun ${got.fun}, bound ${got.mip_dual_bound}", "a bound within the gap") }
+    .Agrees
+}
+fn judge_milp(c: replay.Case) -> replay.Verdict {
+    let o = whole_program(c) ?? return .NotOffered
+    let costs = c.f("c") ?? return .NotOffered
+    judge_whole(c, o, optimize.milp(costs.data, o.clone()))
+}
+/// `linprog` with whole variables, judged as the same call of `milp`.
+fn judge_linprog_whole(c: replay.Case, o: optimize.Linprog, costs: [f64], got: optimize.LinprogResult) -> replay.Verdict {
+    let q = optimize.Milp { integrality: o.integrality.clone(), bounds: o.bounds.clone(), time_limit: o.time_limit, node_limit: o.mip_max_nodes, mip_rel_gap: o.mip_rel_gap }
+    if o.a_ub is .Some(a) { q.constraints.push(optimize.LpConstraint { a: a.clone(), lb: std.Vec.filled(a.rows, -std.f64.INFINITY), ub: o.b_ub.clone() }) }
+    if o.a_eq is .Some(a) { q.constraints.push(optimize.LpConstraint { a: a.clone(), lb: o.b_eq.clone(), ub: o.b_eq.clone() }) }
+    judge_whole(c, q, optimize.MilpResult {
+        x: got.x.clone(), fun: got.fun, status: got.status, success: got.success, message: got.message.clone(), mip_node_count: got.mip_node_count,
+        mip_dual_bound: got.mip_dual_bound, mip_gap: got.mip_gap,
+    })
+}

@@ -25,7 +25,9 @@ pub struct Linprog {
     pub presolve: bool = true
     pub primal_feasibility_tolerance: f64 = 1e-7
     pub dual_feasibility_tolerance: f64 = 1e-7
+    /// Share by which the value of a program with whole variables may miss the proven bound.
     pub mip_rel_gap: f64 = 1e-4
+    pub mip_max_nodes: Option<u64> = .None
 }
 /// The distance from a limit, and what the value gains when the limit grows by one.
 pub struct LpLimit { pub residual: nd.Array<f64>, pub marginals: nd.Array<f64> }
@@ -74,7 +76,7 @@ fn lp_deadline(limit: Option<f64>) -> u64 {
     if seconds > 1e9 { return LP_NONE }
     std.perf.now_ns() + (std.f64.max(seconds, 0.0) * 1e9).to_u64()
 }
-priv fn pair_bounds(bounds: [(f64, f64)], n: u64) -> (Vec<f64>, Vec<f64>) {
+fn pair_bounds(bounds: [(f64, f64)], n: u64) -> (Vec<f64>, Vec<f64>) {
     assert bounds.len() <= 1 || bounds.len() == n
     let low = std.Vec.filled(n, 0.0f64)
     let high = std.Vec.filled(n, std.f64.INFINITY)
@@ -111,7 +113,32 @@ pub fn linprog(c: [f64], move o: Linprog = Linprog {}) -> LinprogResult {
         tol: o.primal_feasibility_tolerance, tol_dual: o.dual_feasibility_tolerance, iterations: o.maxiter ?? LP_NONE,
         deadline: lp_deadline(o.time_limit), presolve: o.presolve,
     }
+    if has_whole(o.integrality) { return p.report_mip(mip_kinds(p, o.integrality, MipRules { lp: rules, gap: o.mip_rel_gap, nodes: o.mip_max_nodes ?? LP_NONE }), ub.rows) }
     p.report(lp_solve(p, rules), ub.rows)
+}
+fn has_whole(kinds: [Integrality]) -> bool {
+    for k in kinds { if k != .Continuous { return true } }
+    false
+}
+/// The same for a program with whole variables, which has no marginals. A limit may leave a point that is not proven the best.
+priv fn LpModel.report_mip(p: LpModel, got: MipAnswer, split: u64) -> LinprogResult {
+    let plain = LpAnswer { end: if got.x.len() > 0 { .Optimal } else { got.end }, x: got.x.clone(), iterations: got.iterations }
+    if got.x.len() > 0 {
+        plain.y = std.Vec.filled(p.a.rows, 0.0f64)
+        plain.d = std.Vec.filled(p.a.cols, 0.0f64)
+    }
+    let out = p.report(plain, split)
+    out.status = lp_status(got.end)
+    out.success = got.end == .Optimal
+    out.message = lp_message(out.status, got.end)
+    out.mip_node_count = got.nodes
+    out.mip_dual_bound = got.bound
+    out.mip_gap = mip_gap(out.fun, got.bound)
+    out
+}
+fn mip_gap(value: f64, bound: f64) -> f64 {
+    let far = std.f64.abs(value - bound)
+    if far == 0.0 { 0.0 } else if value == 0.0 || std.f64.is_nan(value) { std.f64.INFINITY } else { far / std.f64.abs(value) }
 }
 /// The answer in the terms of `linprog`: the first `split` rows are the inequalities.
 priv fn LpModel.report(p: LpModel, got: LpAnswer, split: u64) -> LinprogResult {
