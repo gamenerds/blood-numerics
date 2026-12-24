@@ -1,0 +1,385 @@
+namespace stats
+
+pub struct HaltonOptions {
+    /// Permutes the digits at random.
+    pub scramble: bool = true
+    pub optimization: Optimization = .None
+}
+/// Halton's points: van der Corput's sequence in the base of another prime for each column.
+pub struct Halton {
+    pub d: u64
+    pub num_generated: u64
+    priv draws: QmcDraws
+    priv base: Vec<u64>
+    /// For each base the places of each digit after it is permuted, one digit after the other; empty without scrambling.
+    priv permutations: Vec<Vec<u64>>
+}
+pub fn Halton.new(d: u64, move seed: nprand.SeedSequence, o: HaltonOptions = HaltonOptions {}) -> Halton {
+    let draws = QmcDraws.new(move seed, o.optimization)
+    let base = n_primes(d)
+    let permutations = Vec.new<Vec<u64>>()
+    if o.scramble {
+        for b in base {
+            // as many digits as 54 binary ones hold
+            let digits = std.f64.ceil(54.0 / std.f64.log2(b.to_f64())).to_u64() - 1
+            let all = Vec.with_capacity<u64>(digits * b)
+            for _ in 0..digits { for x in draws.rng.permutation(b) { all.push(x) } }
+            permutations.push(all)
+        }
+    }
+    Halton { d, num_generated: 0, draws, base, permutations }
+}
+impl QMCEngine for Halton {
+    fn random(mut e: Self, n: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+        let x = std.Vec.filled(n * e.d, 0.0f64)
+        for k in 0..e.d {
+            let b = e.base[k]
+            let part = 1.0 / b.to_f64()
+            for i in 0..n {
+                let left = e.num_generated + i
+                let size = part
+                let sum: f64 = 0.0
+                if e.permutations.len() > 0 {
+                    let all = e.permutations[k].view_of()
+                    let at: u64 = 0
+                    while at < all.len() {
+                        sum = std.f64.fma(all[at + left % b].to_f64(), size, sum)
+                        size /= b.to_f64()
+                        left /= b
+                        at += b
+                    }
+                } else {
+                    while left > 0 {
+                        sum = std.f64.fma((left % b).to_f64(), size, sum)
+                        size /= b.to_f64()
+                        left /= b
+                    }
+                }
+                x[i * e.d + k] = sum
+            }
+        }
+        let out = e.draws.finish(nd.of([n, e.d], x))?
+        e.num_generated += n
+        out
+    }
+    fn fast_forward(mut e: Self, n: u64) fails { spatial.QhullError } { let _ = e.random(n)? }
+    fn reset(mut e: Self) {
+        e.draws.reset()
+        e.num_generated = 0
+    }
+    fn dims(e: Self) -> u64 { e.d }
+}
+
+pub struct LatinHypercubeOptions {
+    /// Without it every point lies in the middle of its cell.
+    pub scramble: bool = true
+    /// 2 spreads the points evenly over each pair of columns too. Then the number of points is the square of a prime, and a point has one
+    /// number more than that prime at most.
+    pub strength: u64 = 1
+    pub optimization: Optimization = .None
+}
+/// Latin hypercubes: when every column is cut into as many slices as there are points, each slice holds one.
+pub struct LatinHypercube {
+    pub d: u64
+    pub num_generated: u64
+    priv draws: QmcDraws
+    priv scramble: bool
+    priv strength: u64
+}
+pub fn LatinHypercube.new(d: u64, move seed: nprand.SeedSequence, o: LatinHypercubeOptions = LatinHypercubeOptions {}) -> LatinHypercube requires o.strength == 1 || o.strength == 2 {
+    LatinHypercube { d, num_generated: 0, draws: QmcDraws.new(move seed, o.optimization), scramble: o.scramble, strength: o.strength }
+}
+priv fn latin(mut g: nprand.Generator, n: u64, d: u64, scramble: bool) -> Vec<f64> {
+    let x = std.Vec.filled(n * d, 0.5f64)
+    if scramble { for i in 0..x.len() { x[i] = g.random() } }
+    for k in 0..d {
+        let cells = g.permutation(n)
+        for i in 0..n { x[i * d + k] = ((cells[i] + 1).to_f64() - x[i * d + k]) / n.to_f64() }
+    }
+    x
+}
+/// From an orthogonal array of strength 2 (Tang, "Orthogonal Array-Based Latin Hypercubes", JASA 88, 1993).
+priv fn latin_pairs(mut draws: QmcDraws, n: u64, d: u64, scramble: bool) -> Vec<f64> {
+    let p = std.f64.sqrt(n.to_f64()).to_u64()
+    assert p * p == n && is_prime(p) && d <= p + 1
+    let cols = p + 1
+    let cells = std.Vec.filled(n * cols, 0u64)
+    for j in 0..cols {
+        let other = draws.rng.permutation(p)
+        for i in 0..n {
+            let (a, b) = (i % p, i / p)
+            cells[i * cols + j] = other[if j == 0 { a } else { if j == 1 { b } else { (a + (j - 1) * b) % p } }]
+        }
+    }
+    let inner = nprand.Generator.new(draws.seed.child())
+    let x = std.Vec.filled(n * d, 0.0f64)
+    for j in 0..cols {
+        for k in 0..p {
+            let run = latin(mut inner, p, 1, scramble)
+            let next: u64 = 0
+            for i in 0..n {
+                if cells[i * cols + j] != k { continue }
+                if j < d { x[i * d + j] = (run[next] + k.to_f64()) / p.to_f64() }
+                next += 1
+            }
+        }
+    }
+    x
+}
+impl QMCEngine for LatinHypercube {
+    fn random(mut e: Self, n: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+        let x = if e.strength == 1 { latin(mut e.draws.rng, n, e.d, e.scramble) } else { latin_pairs(mut e.draws, n, e.d, e.scramble) }
+        let out = e.draws.finish(nd.of([n, e.d], x))?
+        e.num_generated += n
+        out
+    }
+    fn fast_forward(mut e: Self, n: u64) fails { spatial.QhullError } { let _ = e.random(n)? }
+    fn reset(mut e: Self) {
+        e.draws.reset()
+        e.num_generated = 0
+    }
+    fn dims(e: Self) -> u64 { e.d }
+}
+
+/// Where the candidates around a point come from.
+@derive(Copy, Eq)
+pub enum Hypersphere {
+    /// the ball of twice the radius
+    Volume
+    /// the sphere of the radius, which packs the points tighter
+    Surface
+}
+pub struct PoissonDiskOptions {
+    /// The least distance between two points.
+    pub radius: f64 = 0.05
+    pub hypersphere: Hypersphere = .Volume
+    /// How many candidates are tried around a point.
+    pub ncandidates: u64 = 30
+    pub optimization: Optimization = .None
+    /// The box to fill, with one number for each column.
+    pub l_bounds: Option<Vec<f64>> = .None
+    pub u_bounds: Option<Vec<f64>> = .None
+}
+/// Points that keep a distance from each other, by Bridson's algorithm ("Fast Poisson Disk Sampling in Arbitrary Dimensions",
+/// SIGGRAPH 2007).
+pub struct PoissonDisk {
+    pub d: u64
+    pub num_generated: u64
+    priv draws: QmcDraws
+    priv o: PoissonDiskOptions
+    priv low: Vec<f64>
+    priv high: Vec<f64>
+    /// The side of a cell of the grid, in which there is room for one point.
+    priv cell: f64
+    priv sizes: Vec<u64>
+    /// The point in each cell in single precision, or NaN.
+    priv grid: Vec<f32>
+    /// Points around which there may be room.
+    priv pool: Vec<Vec<f64>>
+}
+pub fn PoissonDisk.new(d: u64, move seed: nprand.SeedSequence, move o: PoissonDiskOptions = PoissonDiskOptions {}) -> PoissonDisk requires o.radius > 0.0 {
+    let low = o.l_bounds.clone() ?? std.Vec.filled(d, 0.0)
+    let high = o.u_bounds.clone() ?? std.Vec.filled(d, 1.0)
+    check_bounds(low, high, d)
+    if low.len() < d { low = std.Vec.filled(d, low[0]) }
+    if high.len() < d { high = std.Vec.filled(d, high[0]) }
+    let cell = o.radius / std.f64.sqrt(d.to_f64())
+    let sizes = Vec.new<u64>()
+    for k in 0..d { sizes.push(std.f64.ceil((high[k] - low[k]) / cell).to_u64()) }
+    let e = PoissonDisk { d, num_generated: 0, draws: QmcDraws.new(move seed, o.optimization), o, low, high, cell, sizes, grid: [], pool: [] }
+    e.clear()
+    e
+}
+priv fn PoissonDisk.clear(mut e: PoissonDisk) {
+    e.grid = std.Vec.filled(nd.count(e.sizes) * e.d, std.f32.NAN)
+    e.pool = []
+}
+priv fn PoissonDisk.place(e: PoissonDisk, x: [f64], k: u64) -> u64 { std.num.min(((x[k] - e.low[k]) / e.cell).to_u64(), e.sizes[k] - 1) }
+priv fn PoissonDisk.add(mut e: PoissonDisk, move x: Vec<f64>) {
+    let at: u64 = 0
+    for k in 0..e.d { at = at * e.sizes[k] + e.place(x, k) }
+    for k in 0..e.d { e.grid[at * e.d + k] = x[k].to_f32() }
+    e.pool.push(x)
+}
+priv fn PoissonDisk.is_free(e: PoissonDisk, x: [f64]) -> bool {
+    let d = e.d
+    for k in 0..d { if x[k] > e.high[k] || x[k] < e.low[k] { return false } }
+    let from = Vec.with_capacity<u64>(d)
+    let to = Vec.with_capacity<u64>(d)
+    let own: u64 = 0
+    for k in 0..d {
+        let i = e.place(x, k)
+        own = own * e.sizes[k] + i
+        from.push(if i > 2 { i - 2 } else { 0 })
+        to.push(std.num.min(i + 3, e.sizes[k]))
+    }
+    if !std.f32.is_nan(e.grid[own * d]) { return false }
+    let square = e.o.radius * e.o.radius
+    let at = from.clone()
+    while true {
+        let cell: u64 = 0
+        for k in 0..d { cell = cell * e.sizes[k] + at[k] }
+        let sum: f64 = 0.0
+        for k in 0..d {
+            let s = x[k] - e.grid[cell * d + k].to_f64()
+            sum += s * s
+        }
+        if sum < square { return false }
+        let k = d
+        while k > 0 {
+            k -= 1
+            at[k] += 1
+            if at[k] < to[k] { break }
+            at[k] = from[k]
+            if k == 0 { return true }
+        }
+    }
+    true
+}
+/// The places to try around a point.
+priv fn PoissonDisk.candidates(mut e: PoissonDisk, center: [f64]) -> Vec<f64> {
+    let d = e.d
+    let x = Vec.with_capacity<f64>(d * e.o.ncandidates)
+    for _ in 0..d * e.o.ncandidates { x.push(e.draws.rng.standard_normal()) }
+    for i in 0..e.o.ncandidates {
+        let square: f64 = 0.0
+        for k in 0..d { square += x[i * d + k] * x[i * d + k] }
+        let by = if e.o.hypersphere == .Volume { 2.0 * e.o.radius * std.f64.pow(special.gammainc(d.to_f64() / 2.0, square / 2.0), 1.0 / d.to_f64()) / std.f64.sqrt(square) } else { 1.001 * e.o.radius / std.f64.sqrt(square) }
+        for k in 0..d { x[i * d + k] = center[k] + x[i * d + k] * by }
+    }
+    x
+}
+impl QMCEngine for PoissonDisk {
+    /// Fewer than `n` points when there is no room for more.
+    fn random(mut e: Self, n: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+        let d = e.d
+        if n == 0 || d == 0 { return nd.zeros([if d == 0 { n } else { 0 }, d]) }
+        let out = Vec.new<f64>()
+        let count: u64 = 0
+        if e.pool.len() == 0 {
+            let x = Vec.with_capacity<f64>(d)
+            for k in 0..d { x.push(e.draws.rng.uniform(e.low[k], e.high[k])) }
+            out.append_copy(x)
+            e.add(move x)
+            count = 1
+        }
+        while e.pool.len() > 0 && count < n {
+            let center = e.pool.remove(e.draws.rng.below(e.pool.len())) ?? break
+            let x = e.candidates(center)
+            for i in 0..e.o.ncandidates {
+                if !e.is_free(x[i * d..i * d + d]) { continue }
+                for k in 0..d { out.push(x[i * d + k]) }
+                e.add(x[i * d..i * d + d].to_vec())
+                count += 1
+                if count >= n { break }
+            }
+        }
+        e.num_generated += count
+        e.draws.finish(nd.of([count, d], out))?
+    }
+    fn fast_forward(mut e: Self, n: u64) fails { spatial.QhullError } { let _ = e.random(n)? }
+    fn reset(mut e: Self) {
+        e.draws.reset()
+        e.num_generated = 0
+        e.clear()
+    }
+    fn dims(e: Self) -> u64 { e.d }
+}
+/// As many points as there is room for.
+pub fn PoissonDisk.fill_space(mut e: PoissonDisk) -> nd.Array<f64> fails { spatial.QhullError } { e.random(0xffff_ffff_ffff_ffff)? }
+
+/// Draws of the multinomial distribution from an engine of one dimension.
+pub struct MultinomialQMC<E> {
+    pub pvals: Vec<f64>
+    pub n_trials: u64
+    priv engine: E
+}
+pub fn MultinomialQMC.new<E: QMCEngine>(pvals: [f64], n_trials: u64, move engine: E) -> MultinomialQMC<E> requires engine.dims() == 1 {
+    let sum: f64 = 0.0
+    for p in pvals {
+        assert p >= 0.0
+        sum += p
+    }
+    assert std.f64.abs(sum - 1.0) <= 1.001e-5
+    MultinomialQMC { pvals: pvals.to_vec(), n_trials, engine }
+}
+/// `n` draws, each the counts of `n_trials` trials.
+pub fn MultinomialQMC.random<E: QMCEngine>(mut e: MultinomialQMC<E>, n: u64 = 1) -> nd.Array<i64> fails { spatial.QhullError } {
+    let k = e.pvals.len()
+    let out = nd.full([n, k], 0i64)
+    // sums and draws are compared in single precision
+    let upto = Vec.with_capacity<f64>(k)
+    let sum: f32 = 0.0
+    for p in e.pvals {
+        sum = (sum.to_f64() + p).to_f32()
+        upto.push(sum.to_f64())
+    }
+    for i in 0..n {
+        for x in e.engine.random(e.n_trials)?.data {
+            let low: u64 = 0
+            let high = k - 1
+            while high > low {
+                let middle = (low + high) / 2
+                if x.to_f32().to_f64() > upto[middle] { low = middle + 1 } else { high = middle }
+            }
+            out.data[i * k + high] += 1
+        }
+    }
+    out
+}
+
+/// How a MultivariateNormalQMC is spread.
+pub enum Spread {
+    /// Independent numbers of variance 1.
+    Unit
+    Cov(nd.Array<f64>)
+    /// A matrix whose transpose times itself is the covariance.
+    CovRoot(nd.Array<f64>)
+}
+/// Draws of the normal distribution from an engine.
+pub struct MultivariateNormalQMC<E> {
+    priv mean: Vec<f64>
+    priv root: Option<nd.Array<f64>>
+    priv inv_transform: bool
+    priv engine: E
+}
+/// Without `inv_transform` two numbers of the engine give two normal ones by the method of Box and Muller; then the engine has one
+/// dimension more when that of the mean is odd. Fails for a covariance that has a negative eigenvalue.
+pub fn MultivariateNormalQMC.new<E: QMCEngine>(mean: [f64], spread: Spread, move engine: E, inv_transform: bool = true) -> MultivariateNormalQMC<E> fails { linalg.Error } {
+    let d = mean.len()
+    assert engine.dims() == (if inv_transform { d } else { 2 * ((d + 1) / 2) })
+    let root: Option<nd.Array<f64>> = match spread {
+        .Unit => .None,
+        .Cov(c) => .Some(upper_root(c)?),
+        .CovRoot(r) => .Some(r.atleast_2d()),
+    }
+    if root is .Some(r) { assert r.shape[0] == d }
+    MultivariateNormalQMC { mean: mean.to_vec(), root, inv_transform, engine }
+}
+/// U with U^T U = c, also for a matrix that is only semidefinite.
+priv fn upper_root(c: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let c = c.atleast_2d()
+    assert nd.all_close(c, c.t())
+    if try { nd.cholesky(c)? } is .Ok(l) { return l.t() }
+    let (values, vectors) = nd.eigh(c)?
+    if values.min() < -1e-8 { fail .NotPositiveDefinite }
+    vectors.mul(values.map { x => std.f64.sqrt(std.f64.max(x, 0.0)) }).t()
+}
+/// `n` draws, one a row.
+pub fn MultivariateNormalQMC.random<E: QMCEngine>(mut e: MultivariateNormalQMC<E>, n: u64 = 1) -> nd.Array<f64> fails { spatial.QhullError } {
+    let d = e.mean.len()
+    let x = e.engine.random(n)?
+    let z = nd.zeros([n, d])
+    let cols = x.shape[1]
+    for i in 0..n {
+        for k in 0..d {
+            z.data[i * d + k] = if e.inv_transform { special.ndtri(0.5 + (1.0 - 1e-10) * (x.data[i * cols + k] - 0.5)) } else {
+                let r = std.f64.sqrt(-2.0 * std.f64.ln(x.data[i * cols + k - k % 2]))
+                let turn = 2.0 * std.f64.PI * x.data[i * cols + k - k % 2 + 1]
+                r * (if k % 2 == 0 { std.f64.cos(turn) } else { std.f64.sin(turn) })
+            }
+        }
+    }
+    let y = if e.root is .Some(r) { nd.matmul(z, r) } else { z }
+    y.add(nd.list(e.mean))
+}
