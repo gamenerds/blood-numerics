@@ -1,0 +1,163 @@
+namespace special
+
+// The scaled complex error function w(z) = e^(-z^2) erfc(-iz), after S. G. Johnson's Faddeeva package: a continued fraction far from 0
+// (W. Gautschi, 1970; G. Poppe and C. Wijers, 1990) and M. Zaghloul's and A. Ali's sums (Algorithm 916, 2011) near it.
+
+priv const INV_ROOT_PI: f64 = 0.5641895835477563
+/// pi / sqrt(-log(eps / 2)), the step of the sums
+priv const STEP: f64 = 0.51832148043008593
+
+priv fn row(y: f64, table: [f64], width: u64) -> f64 {
+    let i = y.to_u64()
+    let t = 2.0 * y - (2 * i + 1).to_f64()
+    poly_up(t, table[width * i..width * (i + 1)])
+}
+/// The first terms of the continued fraction for a large x: erfcx with a sign of 1, the Dawson function with -1.
+priv fn far_fraction(x: f64, sign: f64) -> f64 {
+    if std.f64.abs(x) > 5e7 { return INV_ROOT_PI / x }
+    let q = x * x
+    INV_ROOT_PI * (q * (q + sign * 4.5) + 2.0) / (x * (q * (q + sign * 5.0) + 3.75))
+}
+/// e^(x^2) erfc(x)
+pub fn erfcx(x: f64) -> f64 {
+    if x < 0.0 { return if x < -26.7 { INF } else if x < -6.1 { 2.0 * std.f64.exp(x * x) } else { 2.0 * std.f64.exp(x * x) - erfcx(-x) } }
+    if x > 50.0 { return far_fraction(x, 1.0) }
+    if std.f64.is_nan(x) { return x }
+    let y = 400.0 / (4.0 + x)
+    if y >= 100.0 { 1.0 } else { row(y, ERFCX, 7) }
+}
+/// The imaginary part of w(x), which is 2/sqrt(pi) of the Dawson function.
+priv fn w_im(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if std.f64.is_nan(x) { return x }
+    if a > 45.0 { return far_fraction(x, -1.0) }
+    let y = 100.0 / (1.0 + a)
+    if y < 99.0 { return std.f64.copysign(row(y, W_IM, 9), x) }
+    let q = x * x
+    x * (1.1283791670955126 - q * (0.7522527780636751 - q * (0.30090111122547 - q * 0.08597174606442)))
+}
+/// By the continued fraction, for an imaginary part ya >= 0.
+priv fn w_far(xs: f64, ya: f64) -> fourier.Complex {
+    let x = std.f64.abs(xs)
+    if x + ya > 1e7 {
+        if x > ya {
+            let r = ya / xs
+            let d = INV_ROOT_PI / (xs + r * ya)
+            return c_of(d * r, d)
+        }
+        if std.f64.is_infinite(ya) { return if std.f64.is_nan(x) { c_nan() } else { c_of(0.0, 0.0) } }
+        let r = xs / ya
+        let d = INV_ROOT_PI / (r * xs + ya)
+        return c_of(d, d * r)
+    }
+    if x + ya > 4000.0 {
+        let a = xs * xs - ya * ya - 0.5
+        let b = 2.0 * xs * ya
+        let d = INV_ROOT_PI / (a * a + b * b)
+        return c_of(d * (xs * b - ya * a), d * (xs * a + ya * b))
+    }
+    let nu = 0.5 * (std.f64.floor(3.9 + 11.398 / (0.08254 * x + 0.1421 * ya + 0.2023)) - 1.0)
+    let re = xs
+    let im = ya
+    while nu > 0.4 {
+        let d = nu / (re * re + im * im)
+        re = xs - re * d
+        im = ya + im * d
+        nu -= 0.5
+    }
+    let d = INV_ROOT_PI / (re * re + im * im)
+    c_of(d * im, d * re)
+}
+/// sin(x) / x
+priv fn sin_by(x: f64, sin: f64) -> f64 { if std.f64.abs(x) < 1e-4 { 1.0 - x * x / 6.0 } else { sin / x } }
+/// For |x| < 10.
+priv fn w_near(x: f64, y: f64) -> fourier.Complex {
+    let a = std.f64.abs(x)
+    let ex = std.f64.exp(-x * x)
+    let up = std.f64.exp(2.0 * STEP * a)
+    let down = 1.0 / up
+    let small = a < 5e-4
+    let p: f64 = 1.0
+    let q: f64 = 1.0
+    let plain: f64 = 0.0
+    let even: f64 = 0.0
+    let odd: f64 = 0.0
+    for i in 0..E_STEPS.len() {
+        let n = STEP * (i + 1).to_f64()
+        let c = E_STEPS[i] * ex / (n * n + y * y)
+        p *= up
+        q *= down
+        plain += c
+        even += c * (p + q)
+        // e^(2na) - e^(-2na), which cancel where a is small
+        let t = 2.0 * n * a
+        odd += c * n * (if small { 2.0 * t * (1.0 + t * t * (1.0 / 6.0 + t * t / 120.0)) } else { p - q })
+        if c * p * n < EPS * odd && c * p < EPS * even { break }
+    }
+    let c = 2.0 / std.f64.PI * STEP
+    let e = (if y > -6.0 { ex * erfcx(y) } else { 2.0 * std.f64.exp(y * y - x * x) }) - c * y * plain
+    let s = std.f64.sin(x * y)
+    let s2 = std.f64.sin(2.0 * x * y)
+    let k = c * x * ex
+    c_of(
+        e * std.f64.cos(2.0 * x * y) + k * s * sin_by(x * y, s) + 0.5 * c * y * even,
+        k * sin_by(2.0 * x * y, s2) - e * s2 + 0.5 * c * std.f64.copysign(odd, x),
+    )
+}
+/// For 10 <= |x| <= 28 and |y| < 0.1: only the terms next to x count.
+priv fn w_beside(x: f64, y: f64) -> fourier.Complex {
+    let a = std.f64.abs(x)
+    let n0 = std.f64.floor(a / STEP + 0.5)
+    let dx = STEP * n0 - a
+    let even: f64 = 0.0
+    let odd: f64 = 0.0
+    let k: f64 = 0.0
+    while true {
+        let more: f64 = 0.0
+        for side in [1.0f64, -1.0] {
+            let n = n0 + side * k
+            if n <= 0.0 || (k == 0.0 && side < 0.0) { continue }
+            let t = std.f64.exp(-sq(STEP * side * k + dx)) / (sq(STEP * n) + y * y)
+            even += t
+            more += STEP * n * t
+        }
+        odd += more
+        if more < EPS * odd { break }
+        k += 1.0
+    }
+    let c = STEP / std.f64.PI
+    c_of(std.f64.exp(-x * x) + c * y * even, c * std.f64.copysign(odd, x))
+}
+/// The Faddeeva function e^(-z^2) erfc(-iz).
+pub fn wofz(z: fourier.Complex) -> fourier.Complex {
+    if z.re == 0.0 { return c_of(erfcx(z.im), z.re) }
+    if z.im == 0.0 { return c_of(std.f64.exp(-z.re * z.re), w_im(z.re)) }
+    let x = std.f64.abs(z.re)
+    let ya = std.f64.abs(z.im)
+    // near the real axis the fraction is not exact enough for the real part
+    if ya > 7.0 || (x > 6.0 && (ya > 0.1 || (x > 8.0 && ya > 1e-10) || x > 28.0)) {
+        if z.im >= 0.0 { return w_far(z.re, ya) }
+        if z.im == -INF { return c_nan() }
+        return c_exp(c_of((ya - x) * (x + ya), 2.0 * z.re * ya)).scale(2.0).sub(w_far(-z.re, ya))
+    }
+    if c_is_nan(z) { return c_nan() }
+    if x < 10.0 { w_near(z.re, z.im) } else { w_beside(z.re, z.im) }
+}
+/// The Dawson function: e^(-x^2) times the integral of e^(t^2) from 0 to x.
+pub fn dawsn(x: f64) -> f64 { 0.5 * ROOT_PI * w_im(x) }
+/// The imaginary error function -i erf(ix).
+pub fn erfi(x: f64) -> f64 { if x * x > 720.0 { std.f64.copysign(INF, x) } else { std.f64.exp(x * x) * w_im(x) } }
+/// The convolution of a normal density of width sigma and a Cauchy density of width gamma.
+pub fn voigt_profile(x: f64, sigma: f64, gamma: f64) -> f64 {
+    if sigma == 0.0 {
+        if gamma == 0.0 { return if std.f64.is_nan(x) { x } else if x == 0.0 { INF } else { 0.0 } }
+        return gamma / std.f64.PI / (x * x + gamma * gamma)
+    }
+    if gamma == 0.0 { return 1.0 / ROOT_2PI / sigma * std.f64.exp(-sq(x / sigma) / 2.0) }
+    wofz(c_of(x / sigma * ROOT_HALF, gamma / sigma * ROOT_HALF)).re / sigma / ROOT_2PI
+}
+/// The logarithm of the chance that a normal number is below x.
+pub fn log_ndtr(x: f64) -> f64 {
+    let t = x * ROOT_HALF
+    if x < -1.0 { std.f64.ln(erfcx(-t) / 2.0) - t * t } else { std.f64.log1p(-erfc(t) / 2.0) }
+}
