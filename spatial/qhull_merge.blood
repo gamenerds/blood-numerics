@@ -1,0 +1,598 @@
+namespace spatial
+
+// Which facets have to be merged, and in what order. A facet is merged with a neighbour if the centrum of one lies above or in the plane
+// of the other.
+
+/// More vertices than this and the distance of the centrum picks the neighbour.
+const MANY: u64 = 20
+/// Facets with this many vertices above a simplex try the neighbours across ridges that are not convex first.
+const RAGGED: u64 = 15
+
+/// Takes the last merge out of a set.
+fn take_last(mut s: Vec<Merge>) -> Option<Merge> {
+    if s.len() == 0 { return .None }
+    let m = s[s.len() - 1]
+    s.truncate(s.len() - 1)
+    .Some(m)
+}
+fn drop_merge(mut s: Vec<Merge>, i: u64) {
+    s[i] = s[s.len() - 1]
+    s.truncate(s.len() - 1)
+}
+
+/// Notes that f is to merge into g.
+fn Hull.append_merge(mut h: Hull, f: u64, g: u64, kind: Kind, distance: f64, angle: f64) fails { QhullError } {
+    if (h.facets[f].redundant && kind != .Mirror) || h.facets[g].redundant { return }
+    if h.facets[f].degenerate && kind == .Degen { return }
+    if h.facets[g].flipped && !h.facets[f].flipped && kind != .Dupridge { fail .Broken }
+    let m = Merge { kind, facet1: f, facet2: g, distance, angle }
+    if kind < .Degen {
+        h.facet_mergeset.push(m)
+        return
+    }
+    let n = h.degen_mergeset.len()
+    h.degen_mergeset.push(m)
+    if kind == .Degen {
+        h.facets[f].degenerate = true
+        // redundant facets go first, and the set is emptied from its end
+        if n > 0 && h.degen_mergeset[n - 1].kind != .Degen {
+            for i in 0..n { h.degen_mergeset[n - i] = h.degen_mergeset[n - i - 1] }
+            h.degen_mergeset[0] = m
+        }
+    } else if kind == .Redundant { h.facets[f].redundant = true } else {
+        if h.facets[f].redundant || h.facets[g].redundant || !same_set(h.facets[f].vertices, h.facets[g].vertices) { fail .Broken }
+        h.facets[f].redundant = true
+        h.facets[g].redundant = true
+    }
+}
+fn same_set(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+priv fn Hull.sort_merges(mut h: Hull) {
+    let order = Vec.with_capacity<u64>(h.facet_mergeset.len())
+    for i in 0..h.facet_mergeset.len() { order.push(i) }
+    let set = std.mem.take(mut h.facet_mergeset)
+    let by_angle = h.o.angle_merge
+    sort_places(mut order, { i, j =>
+        let a = set[i]
+        let b = set[j]
+        if a.kind != b.kind { a.kind < b.kind } else if by_angle || a.kind == .AngleCoplanar { a.angle > b.angle } else { a.distance < b.distance }
+    })
+    for i in order { h.facet_mergeset.push(set[i]) }
+}
+
+/// Is every new facet, or every facet of the hull, clearly convex to its neighbours, which are all simplices? Then no centrum is needed.
+fn Hull.check_zero(mut h: Hull, all: bool) -> bool {
+    let f = h.newfacet_list
+    if all { f = h.facet_list } else {
+        while h.facets[f].next != 0 {
+            if !h.facets[h.facets[f].neighbors[0]].simplicial || h.facets[f].flipped || h.facets[f].dupridge || !h.facets[f].has_plane {
+                h.zero_all_ok = false
+                return false
+            }
+            f = h.facets[f].next
+        }
+        if h.exact && h.zero_all_ok { return true }
+        f = h.newfacet_list
+    }
+    while h.facets[f].next != 0 {
+        h.vertex_visit += 1
+        let from: u64 = if all { 0 } else { 1 }
+        for i in from..h.facets[f].neighbors.len() {
+            let v = h.facets[f].vertices[i]
+            h.vertices[v].visit = h.vertex_visit
+            let x = h.vertex_distance(v, h.facets[f].neighbors[i])
+            if x >= -2.0 * h.dist_round {
+                h.zero_all_ok = false
+                if !h.exact || all || x > h.dist_round { return false }
+            }
+        }
+        if !all {
+            let horizon = h.facets[f].neighbors[0]
+            for i in 0..h.facets[horizon].vertices.len() {
+                let v = h.facets[horizon].vertices[i]
+                if h.vertices[v].visit == h.vertex_visit { continue }
+                let x = h.vertex_distance(v, f)
+                if x >= -2.0 * h.dist_round {
+                    h.zero_all_ok = false
+                    if !h.exact || x > h.dist_round { return false }
+                }
+                break
+            }
+        }
+        f = h.facets[f].next
+    }
+    true
+}
+
+/// Merges what the new cone needs merged before the next point is added.
+fn Hull.pre_merge(mut h: Hull, centrum: f64, cos: f64) fails { QhullError } {
+    if h.zero_centrum && h.check_zero(false) { return }
+    h.centrum_radius = centrum
+    h.cos_max = cos
+    let merged = false
+    if h.dim >= 3 {
+        h.mark_dupridges(true)?
+        merged = h.merge_cycles()?
+        if h.forced_merges()? { merged = true }
+    } else { merged = h.merge_cycles()? }
+    if h.flipped_merges(h.newfacet_list)? { merged = true }
+    if !h.exact || h.num_merges > 0 {
+        h.post_merging = false
+        h.first_mergeset()?
+        h.all_merges(merged, false)?
+    }
+}
+/// Merges all facets of the hull that are not convex by these measures.
+fn Hull.post_merge(mut h: Hull, centrum: f64, cos: f64, neighbors: bool) fails { QhullError } {
+    h.centrum_radius = centrum
+    h.cos_max = cos
+    h.post_merging = true
+    if h.visible_list != h.facet_list {
+        h.new_facets = true
+        h.visible_list = h.facet_list
+        h.newfacet_list = h.facet_list
+        let f = h.facet_list
+        while h.facets[f].next != 0 {
+            h.facets[f].newfacet = true
+            if !h.facets[f].simplicial { h.facets[f].newmerge = true }
+            f = h.facets[f].next
+        }
+        h.newvertex_list = h.vertex_list
+        let v = h.vertex_list
+        while h.vertices[v].next != 0 {
+            h.vertices[v].newfacet = true
+            v = h.vertices[v].next
+        }
+        if h.vertex_neighbors && h.exact && h.dim <= 5 { let _ = h.reduce_vertices()? }
+        if !h.premerge && !h.exact { let _ = h.flipped_merges(h.newfacet_list)? }
+    }
+    h.first_mergeset()?
+    h.all_merges(false, neighbors)?
+    h.end_newmerge()
+}
+priv fn Hull.end_newmerge(mut h: Hull) {
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        h.facets[f].newmerge = false
+        f = h.facets[f].next
+    }
+}
+/// Works through the merge sets until no merge is left.
+fn Hull.all_merges(mut h: Hull, others: bool, neighbors: bool) fails { QhullError } {
+    let other = others
+    let merged = false
+    let new: u64 = 0
+    loop {
+        merged = false
+        while h.facet_mergeset.len() > 0 || h.degen_mergeset.len() > 0 {
+            if h.degen_mergeset.len() > 0 {
+                let _ = h.merge_degenerate()?
+                merged = true
+            }
+            while take_last(mut h.facet_mergeset) is .Some(m) {
+                let f = m.facet1
+                let g = m.facet2
+                if h.facets[f].visible || h.facets[g].visible { continue }
+                if (m.kind == .Coplanar || m.kind == .AngleCoplanar) && h.o.independent && ((!h.facets[f].tested && h.facets[f].newfacet) || (!h.facets[g].tested && h.facets[g].newfacet)) { continue }
+                if m.kind == .Twisted { h.merge_twisted(f, g)? } else { h.merge_nonconvex(f, g, m.kind)? }
+                new += 1
+                let _ = h.merge_degenerate()?
+                merged = true
+            }
+            if h.post_merging && h.dim <= 5 && new > 2 {
+                new = 0
+                merged = false
+                other = false
+                let _ = h.reduce_vertices()?
+            }
+            h.next_mergeset()?
+        }
+        if h.vertex_neighbors {
+            let reduce = if h.post_merging && h.dim >= 4 { true } else { (h.post_merging || !h.exact) && (merged || other) && h.dim > 2 && h.dim <= 5 }
+            if reduce {
+                merged = false
+                other = false
+                if h.reduce_vertices()? {
+                    h.next_mergeset()?
+                    continue
+                }
+            }
+        }
+        if !(neighbors && h.test_vertex_neighbors()?) { break }
+    }
+    if merged || other { h.end_newmerge() }
+}
+/// Merges vertices that are too close, and what follows from that. Gives the facet that stands for f afterwards.
+fn Hull.all_vertex_merges(mut h: Hull, f: u64) -> u64 fails { QhullError } {
+    let retry = f
+    while h.vertex_mergeset.len() > 0 {
+        h.merge_pinched()?
+        h.update_vertex_neighbors()
+        h.next_mergeset()?
+        h.all_merges(true, false)?
+        h.partition_visible()?
+        retry = h.replacement(retry)
+        h.delete_visible()?
+        h.reset_lists(true)
+    }
+    retry
+}
+
+/// Tests the ridges that changed since the last time.
+fn Hull.next_mergeset(mut h: Hull) fails { QhullError } {
+    h.visit_id += 1
+    let mark = h.visit_id
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        if !h.facets[f].tested {
+            h.facets[f].visit = mark
+            for i in 0..h.facets[f].neighbors.len() { h.facets[h.facets[f].neighbors[i]].seen = false }
+            for i in 0..h.facets[f].ridges.len() {
+                let r = h.facets[f].ridges[i]
+                if h.ridges[r].tested && !h.ridges[r].nonconvex { continue }
+                let g = h.other(r, f)
+                if h.facets[g].seen {
+                    h.ridges[r].tested = true
+                    h.ridges[r].nonconvex = false
+                } else if h.facets[g].visit != mark {
+                    h.facets[g].seen = true
+                    h.ridges[r].nonconvex = false
+                    let simple = h.ridges[r].simplicialbot && h.ridges[r].simplicialtop
+                    if h.test_merge(f, g, simple)? { h.ridges[r].nonconvex = true }
+                    h.ridges[r].tested = true
+                }
+            }
+            h.facets[f].tested = true
+        }
+        f = h.facets[f].next
+    }
+    h.sort_merges()
+}
+/// Tests all new facets.
+priv fn Hull.first_mergeset(mut h: Hull) fails { QhullError } {
+    h.visit_id += 1
+    let mark = h.visit_id
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        h.facets[f].visit = mark
+        for i in 0..h.facets[f].neighbors.len() {
+            let g = h.facets[f].neighbors[i]
+            if h.facets[g].visit == mark { continue }
+            if !h.test_merge(f, g, h.facets[f].simplicial && h.facets[g].simplicial)? { continue }
+            for r in h.facets[g].ridges {
+                if h.other(r, g) == f {
+                    h.ridges[r].nonconvex = true
+                    break
+                }
+            }
+        }
+        h.facets[f].tested = true
+        for r in h.facets[f].ridges { h.ridges[r].tested = true }
+        f = h.facets[f].next
+    }
+    h.sort_merges()
+}
+/// Notes a merge if f and g are coplanar or not convex.
+priv fn Hull.test_merge(mut h: Hull, f: u64, g: u64, simple: bool) -> bool fails { QhullError } {
+    if h.o.skip_convex && !h.post_merging { return false }
+    let angle: Option<f64> = .None
+    if h.cos_max < std.f64.MAX / 2.0 && (!h.exact || h.post_merging) {
+        let x = h.angle(f, g)
+        if x > h.cos_max {
+            h.append_merge(f, g, .AngleCoplanar, 0.0, x)?
+            return true
+        }
+        angle = .Some(x)
+    }
+    if simple || h.dim <= 3 { h.test_centrums(f, g, angle)? } else { h.test_corners(f, g, angle)? }
+}
+/// The angle between two facets if merges are ordered by it.
+priv fn Hull.order_angle(h: Hull, f: u64, g: u64, angle: Option<f64>) -> f64 {
+    match angle {
+        .Some(x) => x,
+        .None => if h.o.angle_merge { h.angle(f, g) } else { -std.f64.MAX },
+    }
+}
+priv fn Hull.test_centrums(mut h: Hull, f: u64, g: u64, angle: Option<f64>) -> bool fails { QhullError } {
+    let r = h.centrum_radius
+    let x = h.center_distance(h.need_centrum(f), g)
+    let y = h.center_distance(h.need_centrum(g), f)
+    let concave = x > r || y > r
+    let coplanar = (x <= r && x >= -r) || (y <= r && y >= -r)
+    if !concave && (!coplanar || (h.exact && !h.post_merging)) { return false }
+    let a = h.order_angle(f, g, angle)
+    if concave && coplanar {
+        if x > y { h.append_merge(f, g, .ConcaveCoplanar, x, a)? } else { h.append_merge(g, f, .ConcaveCoplanar, y, a)? }
+    } else if concave { h.append_merge(f, g, .Concave, std.f64.max(x, y), a)? } else { h.append_merge(f, g, .Coplanar, std.f64.min(std.f64.abs(x), std.f64.abs(y)), a)? }
+    true
+}
+/// Facets that are no simplices are also tested by their corners, as a merged facet need not be flat.
+priv fn Hull.test_corners(mut h: Hull, f: u64, g: u64, angle: Option<f64>) -> bool fails { QhullError } {
+    let wide = std.f64.max(std.f64.max(h.facets[g].maxoutside, h.one_merge + h.dist_round), h.facets[f].maxoutside)
+    let clearly_concave = 20.0 * wide
+    let clearly_convex = 10.0 * std.f64.max(-h.min_vertex, h.max_coplanar)
+    let near = h.centrum_radius
+    let above = if h.exact && !h.post_merging && (h.facets[f].merges > 10 || h.facets[g].merges > 10) { wide } else { near }
+    let concave = false
+    let coplanar = false
+    let convex = false
+    let x = h.center_distance(h.need_centrum(f), g)
+    if x > above { concave = true } else if x >= -near { coplanar = true } else if x < -clearly_convex { convex = true }
+    let y = h.center_distance(h.need_centrum(g), f)
+    if y > above { concave = true } else if y >= -near { coplanar = true } else if y < -clearly_convex {
+        if convex { return false }
+        convex = true
+    }
+    if concave {
+        let a = h.order_angle(f, g, angle)
+        h.append_merge(f, g, .Concave, std.f64.max(x, y), a)?
+        return true
+    }
+    // the largest and smallest distances of the corners of f over g, and of g over f
+    let (most, least, most2, least2) = (x, x, y, y)
+    if !convex || y < -clearly_convex {
+        let (v, a, b) = h.farthest_vertex(f, g)
+        if v == 0 {
+            h.append_merge(f, g, .Redundant, a, 2.0)?
+            return true
+        }
+        most = a
+        least = b
+    }
+    if !convex || x < -clearly_convex {
+        let (v, a, b) = h.farthest_vertex(g, f)
+        if v == 0 {
+            h.append_merge(g, f, .Redundant, a, 2.0)?
+            return true
+        }
+        most2 = a
+        least2 = b
+        if !convex && (least < -clearly_convex || least2 < -clearly_convex) { convex = true }
+    }
+    if most > clearly_concave || most2 > clearly_concave || (convex && (most > wide || most2 > wide)) { concave = true }
+    if !concave && h.exact && !h.post_merging { return false }
+    if concave && !coplanar {
+        if most < wide && (h.max_coplanar != 0.0 || (most2 < wide && least2 >= 0.0)) { coplanar = true }
+    } else if !coplanar && (least >= -h.max_coplanar || least2 >= -h.max_coplanar) { coplanar = true }
+    if !concave && !coplanar { return false }
+    let a = h.order_angle(f, g, angle)
+    if concave && (convex || coplanar) {
+        let kind: Kind = if convex { .Twisted } else { .ConcaveCoplanar }
+        if most > most2 { h.append_merge(f, g, kind, most, a)? } else { h.append_merge(g, f, kind, most2, a)? }
+    } else if concave { h.append_merge(f, g, .Concave, std.f64.max(most, most2), a)? } else { h.append_merge(f, g, .Coplanar, std.f64.max(std.f64.max(most, most2), std.f64.max(-least, -least2)), a)? }
+    true
+}
+/// Tests the facets that share only a vertex.
+priv fn Hull.test_vertex_neighbors(mut h: Hull) -> bool fails { QhullError } {
+    if !h.vertex_neighbors { h.find_vertex_neighbors() }
+    let found = false
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        h.facets[f].seen = false
+        f = h.facets[f].next
+    }
+    f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        h.facets[f].seen = true
+        h.visit_id += 1
+        h.facets[f].visit = h.visit_id
+        for i in 0..h.facets[f].vertices.len() {
+            let v = h.facets[f].vertices[i]
+            for k in 0..h.vertices[v].neighbors.len() {
+                let g = h.vertices[v].neighbors[k]
+                if h.facets[g].seen || h.facets[g].visit == h.visit_id { continue }
+                if h.test_merge(f, g, false)? { found = true }
+            }
+        }
+        f = h.facets[f].next
+    }
+    found
+}
+
+/// Notes that f is to go if a neighbour has all its corners, or if it has too few neighbours.
+fn Hull.test_redundant(mut h: Hull, f: u64) fails { QhullError } {
+    if h.facets[f].flipped { return }
+    for i in 0..h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        if h.facets[g].flipped { continue }
+        if h.facets[g].visible { fail .Broken }
+        h.mark_vertices(g)
+        if h.all_marked(f) {
+            h.append_merge(f, g, .Redundant, 0.0, 1.0)?
+            return
+        }
+    }
+    if h.facets[f].neighbors.len() < h.dim { h.append_merge(f, f, .Degen, 0.0, 1.0)? }
+}
+priv fn Hull.mark_vertices(mut h: Hull, f: u64) {
+    h.vertex_visit += 1
+    for i in 0..h.facets[f].vertices.len() { h.vertices[h.facets[f].vertices[i]].visit = h.vertex_visit }
+}
+priv fn Hull.all_marked(h: Hull, f: u64) -> bool {
+    for v in h.facets[f].vertices { if h.vertices[v].visit != h.vertex_visit { return false } }
+    true
+}
+/// Notes the neighbours of f that have no corners of their own.
+fn Hull.test_redundant_neighbors(mut h: Hull, f: u64) fails { QhullError } {
+    if h.facets[f].neighbors.len() < h.dim {
+        h.append_merge(f, f, .Degen, 0.0, 1.0)?
+        return
+    }
+    h.mark_vertices(f)
+    for i in 0..h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        if h.facets[g].visible { fail .Broken }
+        if h.facets[g].degenerate || h.facets[g].redundant || h.facets[g].dupridge || (h.facets[f].flipped && !h.facets[g].flipped) { continue }
+        if h.all_marked(g) { h.append_merge(g, f, .Redundant, 0.0, 1.0)? }
+    }
+}
+/// Notes the neighbours of f that have too few neighbours.
+fn Hull.test_degenerate_neighbors(mut h: Hull, f: u64) fails { QhullError } {
+    for i in 0..h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        if h.facets[g].visible { fail .Broken }
+        if h.facets[g].degenerate || h.facets[g].redundant || h.facets[g].dupridge { continue }
+        if h.facets[g].neighbors.len() < h.dim { h.append_merge(g, g, .Degen, 0.0, 1.0)? }
+    }
+}
+
+/// The neighbour that f fits best, with the size, the smallest and the largest of the distances of the corners it adds.
+fn Hull.best_neighbor(mut h: Hull, f: u64) -> (u64, f64, f64, f64) fails { QhullError } {
+    if h.voronoi_centers { fail .Broken }
+    let size = h.facets[f].vertices.len()
+    let by_centrum = size > 2 * h.dim + MANY
+    if by_centrum { let _ = h.need_centrum(f) }
+    let best = (0, std.f64.MAX, 0.0, 0.0)
+    if size > h.dim + RAGGED {
+        for i in 0..h.facets[f].ridges.len() {
+            let r = h.facets[f].ridges[i]
+            if h.ridges[r].nonconvex { h.try_neighbor(by_centrum, f, h.other(r, f), mut best) }
+        }
+    }
+    if best.0 == 0 { for i in 0..h.facets[f].neighbors.len() { h.try_neighbor(by_centrum, f, h.facets[f].neighbors[i], mut best) } }
+    if best.0 == 0 { fail .Broken }
+    if by_centrum {
+        let (_, least, most) = h.spread(f, best.0)
+        best.2 = least
+        best.3 = most
+    }
+    best
+}
+priv fn Hull.try_neighbor(mut h: Hull, by_centrum: bool, f: u64, g: u64, mut best: (u64, f64, f64, f64)) {
+    if h.facets[f].flipped && h.facets[g].flipped && best.0 != 0 && !h.facets[best.0].flipped { return }
+    let x: f64 = 0.0
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    if by_centrum {
+        x = h.center_distance(h.facets[f].center, g) * h.dim.to_f64()
+        if x < 0.0 {
+            least = x
+            x = -x
+        } else { most = x }
+    } else {
+        let (a, b, c) = h.spread(f, g)
+        x = a
+        least = b
+        most = c
+    }
+    if x < best.1 { best = (g, x, least, most) }
+}
+
+/// Merges every facet that looks inwards.
+fn Hull.flipped_merges(mut h: Hull, first: u64) -> bool fails { QhullError } {
+    let f = first
+    while h.facets[f].next != 0 {
+        if h.facets[f].flipped && !h.facets[f].visible { h.append_merge(f, f, .Flip, 0.0, 1.0)? }
+        f = h.facets[f].next
+    }
+    let set = std.mem.take(mut h.facet_mergeset)
+    let merged = false
+    for m in set {
+        if m.kind != .Flip || h.facets[m.facet1].visible { continue }
+        let (g, _, least, most) = h.best_neighbor(m.facet1)?
+        h.merge_facet(m.facet1, g, .Flip, .Some((least, most)), false)?
+        merged = true
+    }
+    for m in set { if !h.facets[m.facet1].visible && !h.facets[m.facet2].visible { h.facet_mergeset.push(m) } }
+    let _ = h.merge_degenerate()?
+    merged
+}
+/// Merges facets that claim the same ridge.
+priv fn Hull.forced_merges(mut h: Hull) -> bool fails { QhullError } {
+    let set = std.mem.take(mut h.facet_mergeset)
+    let merged = false
+    let any = false
+    for m in set {
+        if m.kind != .Dupridge { continue }
+        any = true
+        let f = h.replacement(m.facet1)
+        let g = h.replacement(m.facet2)
+        if f == g { continue }
+        if !is_in(h.facets[g].neighbors, f) { fail .Broken }
+        let (x, least, most) = h.spread(f, g)
+        let (y, least2, most2) = h.spread(g, f)
+        h.check_dupridge(x, y)?
+        // a flipped facet goes first unless it is much farther away
+        let narrow = 50.0 * (h.one_merge + h.dist_round)
+        let first = if x < y { !(h.facets[g].flipped && !h.facets[f].flipped && y < narrow) } else { h.facets[f].flipped && !h.facets[g].flipped && x < narrow }
+        if first { h.merge_facet(f, g, .Dupridge, .Some((least, most)), false)? } else { h.merge_facet(g, f, .Dupridge, .Some((least2, most2)), false)? }
+        let _ = h.merge_degenerate()?
+        merged = true
+    }
+    for m in set { if m.kind != .Dupridge { h.facet_mergeset.push(m) } }
+    if any {
+        let f = h.newfacet_list
+        while h.facets[f].next != 0 {
+            if h.facets[f].dupridge {
+                h.facets[f].dupridge = false
+                h.facets[f].mergeridge = false
+                h.facets[f].mergeridge2 = false
+                if h.facets[f].neighbors.len() < h.dim { h.append_merge(f, f, .Degen, 0.0, 1.0)? }
+            }
+            f = h.facets[f].next
+        }
+        let _ = h.merge_degenerate()?
+    }
+    merged
+}
+/// Fails for a merge that is much wider than rounding explains.
+priv fn Hull.check_dupridge(h: Hull, x: f64, y: f64) fails { QhullError } {
+    let extra = if h.o.joggled { h.joggle * std.f64.sqrt(h.dim.to_f64()) } else { 0.0 }
+    let outer = std.f64.max(h.max_outside, h.dist_round) + h.dist_round + extra
+    let inner = h.min_vertex - h.dist_round - extra
+    let usual = std.f64.max(std.f64.max(outer, inner), std.f64.max(h.one_merge, h.min_outside) + h.dist_round)
+    if std.f64.min(x, y) / usual <= 100.0 || h.o.allow_wide { return }
+    fail .Wide
+}
+/// Merges facets that have too few neighbours or no corners of their own.
+fn Hull.merge_degenerate(mut h: Hull) -> bool fails { QhullError } {
+    let merged = false
+    while take_last(mut h.degen_mergeset) is .Some(m) {
+        let f = m.facet1
+        if h.facets[f].visible { continue }
+        h.facets[f].degenerate = false
+        h.facets[f].redundant = false
+        if m.kind == .Redundant {
+            let g = h.replacement(m.facet2)
+            if g == 0 { fail .Broken }
+            if f == g { continue }
+            h.merge_facet(f, g, .Redundant, .None, false)?
+            merged = true
+        } else if h.facets[f].neighbors.len() == 0 {
+            h.will_delete(f, 0)?
+            for i in 0..h.facets[f].vertices.len() {
+                let v = h.facets[f].vertices[i]
+                drop_one(mut h.vertices[v].neighbors, f)
+                if h.vertices[v].neighbors.len() == 0 { h.lose_vertex(v) }
+            }
+            merged = true
+        } else if h.facets[f].neighbors.len() < h.dim {
+            let (g, _, least, most) = h.best_neighbor(f)?
+            h.merge_facet(f, g, m.kind, .Some((least, most)), false)?
+            merged = true
+        }
+    }
+    merged
+}
+/// The vertex is no corner of the hull any more.
+fn Hull.lose_vertex(mut h: Hull, v: u64) {
+    h.vertices[v].deleted = true
+    h.del_vertices.push(v)
+}
+priv fn Hull.merge_nonconvex(mut h: Hull, first: u64, second: u64, kind: Kind) fails { QhullError } {
+    if kind > .ConcaveCoplanar { fail .Broken }
+    let (f, g) = if h.facets[first].newfacet { (first, second) } else { (second, first) }
+    let (a, x, least, most) = h.best_neighbor(f)?
+    let (b, y, least2, most2) = h.best_neighbor(g)?
+    if x < y || (h.o.avoid_old && !h.facets[g].newfacet && ((least >= -h.max_coplanar && most <= h.max_outside) || x * 1.5 < y)) { h.merge_facet(f, a, kind, .Some((least, most)), false)? } else { h.merge_facet(g, b, kind, .Some((least2, most2)), false)? }
+}
+priv fn Hull.merge_twisted(mut h: Hull, f: u64, g: u64) fails { QhullError } {
+    let (a, x, least, most) = h.best_neighbor(f)?
+    let (b, y, least2, most2) = h.best_neighbor(g)?
+    let wide = std.f64.max(std.f64.max(20.0 * h.one_merge, h.facets[f].maxoutside), h.facets[g].maxoutside)
+    if x > wide && y > wide { fail .Wide }
+    if x < y { h.merge_facet(f, a, .Twisted, .Some((least, most)), false)? } else { h.merge_facet(g, b, .Twisted, .Some((least2, most2)), false)? }
+}

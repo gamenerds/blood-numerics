@@ -1,0 +1,141 @@
+namespace spatial_check
+
+/// The metric of a recorded call. "test_x" and "fn:x" are scipy's functions of two lists, called for each pair.
+fn metric_of(c: replay.Case, name: str) -> spatial.Metric fails { replay.Skip } {
+    match name {
+        "braycurtis" => .Braycurtis,
+        "canberra" => .Canberra,
+        "chebyshev" | "cheby" | "chebychev" | "cheb" | "ch" => .Chebyshev,
+        "cityblock" | "cblock" | "cb" | "c" => .Cityblock,
+        "correlation" | "co" => .Correlation,
+        "cosine" | "cos" => .Cosine,
+        "dice" => .Dice,
+        "euclidean" | "euclid" | "eu" | "e" => .Euclidean,
+        "hamming" | "matching" | "hamm" | "ha" | "h" => .Hamming,
+        "jaccard" | "jacc" | "ja" | "j" => .Jaccard,
+        "jensenshannon" | "js" => .Jensenshannon,
+        "mahalanobis" | "mahal" | "mah" => {
+            if c.has("VI") { return .Mahalanobis(c.f("VI")?) }
+            let parts: Vec<nd.Array<f64>> = if c.has("X") { [c.f("X")?] } else { [c.f("XA")?, c.f("XB")?] }
+            let vi = spatial.inverse_covariance(parts) catch { _ => fail .Skip }
+            .Mahalanobis(vi)
+        }
+        "minkowski" | "mi" | "m" | "pnorm" => .Minkowski(c.num("p", 2.0)?),
+        "rogerstanimoto" => .Rogerstanimoto,
+        "russellrao" => .Russellrao,
+        "seuclidean" | "se" | "s" => .Seuclidean(if c.has("V") { c.f("V")?.data.clone() } else { [] }),
+        "sokalsneath" => .Sokalsneath,
+        "sqeuclidean" | "sqe" | "sqeuclid" => .Sqeuclidean,
+        "yule" => .Yule,
+        _ => fail .Skip,
+    }
+}
+fn plain(name: str) -> str {
+    for start in ["test_", "fn:"] { if name.starts_with(start) { return name[std.text.len(start)..std.text.len(name)].clone() } }
+    name.clone()
+}
+/// One of the functions of two lists, by its name.
+fn between(name: str, u: [f64], v: [f64], w: [f64], p: f64, more: nd.Array<f64>) -> f64 fails { replay.Skip } {
+    let w = w.to_vec()
+    match name {
+        "braycurtis" => spatial.braycurtis(u, v, w),
+        "canberra" => spatial.canberra(u, v, w),
+        "chebyshev" => spatial.chebyshev(u, v, w),
+        "cityblock" => spatial.cityblock(u, v, w),
+        "correlation" => spatial.correlation(u, v, w),
+        "cosine" => spatial.cosine(u, v, w),
+        "dice" => spatial.dice(u, v, w),
+        "euclidean" => spatial.euclidean(u, v, w),
+        "hamming" => spatial.hamming(u, v, w),
+        "jaccard" => spatial.jaccard(u, v, w),
+        "jensenshannon" => spatial.jensenshannon(u, v),
+        "mahalanobis" => spatial.mahalanobis(u, v, more),
+        "minkowski" => spatial.minkowski(u, v, p, w),
+        "rogerstanimoto" => spatial.rogerstanimoto(u, v, w),
+        "russellrao" => spatial.russellrao(u, v, w),
+        "seuclidean" => spatial.seuclidean(u, v, more.data),
+        "sokalsneath" => spatial.sokalsneath(u, v, w),
+        "sqeuclidean" => spatial.sqeuclidean(u, v, w),
+        "yule" => spatial.yule(u, v, w),
+        _ => fail .Skip,
+    }
+}
+fn weights(c: replay.Case) -> Vec<f64> fails { replay.Skip } { if c.has("w") { c.f("w")?.data.clone() } else { [] } }
+fn table(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.text("metric", "euclidean")?
+    if name == "fn:_my_metric" {
+        // a function of scipy's test file, the same for all pairs
+        let x = c.num("arg", 0.0)? + 1.0 + c.num("kwarg2", 0.0)?
+        return if c.name == "pdist" { replay.vf(spatial.pdist_by(c.f("X")?) { _, _ => x }) } else { replay.vf(spatial.cdist_by(c.f("XA")?, c.f("XB")?) { _, _ => x }) }
+    }
+    c.only(["X", "XA", "XB", "metric", "p", "w", "V", "VI", "out"])?
+    let short = plain(name)
+    let w = weights(c)?
+    if short == name {
+        let m = metric_of(c, name)?
+        return if c.name == "pdist" { replay.vf(spatial.pdist(c.f("X")?, m, w)) } else { replay.vf(spatial.cdist(c.f("XA")?, c.f("XB")?, m, w)) }
+    }
+    let more = nd.zeros([0])
+    match metric_of(c, short)? {
+        .Mahalanobis(vi) => { more = vi.clone() }
+        .Seuclidean(v) => {
+            let parts: Vec<nd.Array<f64>> = if c.has("X") { [c.f("X")?] } else { [c.f("XA")?, c.f("XB")?] }
+            more = if v.len() > 0 { nd.list(v) } else { nd.concat(parts, 0).var_axis(0, 1) }
+        }
+        _ => {}
+    }
+    let p = c.num("p", 2.0)?
+    if c.name == "pdist" { return replay.vf(spatial.pdist_by(c.f("X")?) { u, v => between(short, u, v, w, p, more) ?? std.f64.NAN }) }
+    replay.vf(spatial.cdist_by(c.f("XA")?, c.f("XB")?) { u, v => between(short, u, v, w, p, more) ?? std.f64.NAN })
+}
+fn hausdorff(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let u = c.f("u")?
+    let v = c.f("v")?
+    let h = spatial.directed_hausdorff(u, v)
+    let name = if c.has("rng") { "rng" } else { "seed" }
+    if c.has(name) {
+        let old = false
+        let g = match c.get(name)? {
+            .Text(t) => generator(t)?,
+            x => {
+                old = name == "seed"
+                // more than one number, which only numpy's old generator takes
+                if x.ints()?.data.len() != 1 { fail .Skip }
+                nprand.default_rng(x.int()?.to_u64())
+            }
+        }
+        h = if old { spatial.directed_hausdorff(u, v, c.int(name, 0)?.to_u32()) } else { spatial.directed_hausdorff_with(u, v, mut g) }
+    }
+    .List([.Num(h.distance), .Int(h.index_1.to_i64()), .Int(h.index_2.to_i64())])
+}
+fn distance(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "pdist" | "cdist" => table(c)?,
+        "directed_hausdorff" => hausdorff(c)?,
+        "is_valid_dm" => .Flag(spatial.is_valid_dm(c.f("D")?, c.num("tol", 0.0)?)),
+        "is_valid_y" => .Flag(spatial.is_valid_y(c.f("y")?)),
+        "num_obs_dm" => .Int(spatial.num_obs_dm(c.f("d")?).to_i64()),
+        "num_obs_y" => .Int(spatial.num_obs_y(c.f("Y")?).to_i64()),
+        "squareform" => {
+            c.only(["X", "force", "checks"])?
+            replay.vf(spatial.squareform(c.f("X")?, 0.0))
+        }
+        "minkowski_distance" => replay.vf(spatial.minkowski_distance(c.f("x")?, c.f("y")?, c.num("p", 2.0)?)),
+        "minkowski_distance_p" => replay.vf(spatial.minkowski_distance_p(c.f("x")?, c.f("y")?, c.num("p", 2.0)?)),
+        "distance_matrix" => replay.vf(spatial.distance_matrix(c.f("x")?, c.f("y")?, c.num("p", 2.0)?)),
+        "jensenshannon" => replay.vf(spatial.jensenshannon_axis(c.f("p")?, c.f("q")?, c.int("axis", 0)?, c.num("base", std.f64.E)?, c.flag("keepdims", false)?)),
+        "correlation" => {
+            c.only(["u", "v", "w", "centered"])?
+            replay.vf(nd.scalar(spatial.correlation(c.f("u")?.data, c.f("v")?.data, weights(c)?, c.flag("centered", true)?)))
+        }
+        _ => {
+            c.only(["u", "v", "w", "p", "V", "VI"])?
+            let u = c.f("u")?
+            let more = if c.has("V") { c.f("V")? } else if c.has("VI") { c.f("VI")? } else { nd.zeros([0]) }
+            let w = weights(c)?
+            let p = c.num("p", 2.0)?
+            between(c.name, [], [], [], p, nd.zeros([0, 0]))?
+            replay.vf(spatial.distance_along(u, c.f("v")?) { x, y => between(c.name, x, y, w, p, more) ?? std.f64.NAN })
+        }
+    }
+}
