@@ -1,0 +1,414 @@
+namespace interpolate
+
+/// `s` is how far the squares of what is left may add up; with 0 the curve goes through all points. `w` are the weights of the
+/// points, `xb` and `xe` the ends of the curve, `t` its knots when they are known, and `nest` the most knots there may be.
+pub struct Fit {
+    pub w: Vec<f64> = []
+    pub xb: Option<f64> = .None
+    pub xe: Option<f64> = .None
+    pub k: u64 = 3
+    pub s: f64 = 0.0
+    pub t: Vec<f64> = []
+    pub nest: Option<u64> = .None
+    /// The curve goes on from its end to its start.
+    pub periodic: bool = false
+}
+/// `u` are the places of the points along the curve. When the search did not converge the squares do not add up to `s`.
+pub struct Fitted { pub spline: BSpline<f64>, pub u: Vec<f64>, pub converged: bool }
+
+/// The points of a fit, checked, with the ends of the curve.
+fn fit_data(x: [f64], y: nd.Array<f64>, o: Fit) -> (Data, f64, f64) fails { Error } {
+    let n = x.len()
+    assert (y.shape.len() == 1 || y.shape.len() == 2) && y.shape[0] == n && n > 0 && o.s >= 0.0
+    let w = or_ones(o.w, n)
+    let some = false
+    for v in w {
+        assert v >= 0.0
+        some = some || v > 0.0
+    }
+    assert some
+    if !in_order(x) { fail .Order }
+    let d = if y.shape.len() == 2 { y.shape[1] } else { 1 }
+    if o.periodic && !ends_meet(y.data, d) { fail .Open }
+    let (low, high) = (x[0], x[n - 1])
+    (Data { x: x.to_vec(), y: y.data.clone(), w, d }, o.xb ?? low, o.xe ?? high)
+}
+/// The place of a new knot: in the middle of the span with the most left over, among those that hold points (fpknot of FITPACK).
+/// Of spans that leave the same but for rounding the first is taken.
+fn new_knot(x: [f64], t: [f64], k: u64, left: [f64]) -> f64 fails { Error } {
+    let own = t.len() - k - 1
+    let span = k + 1
+    let parts = Vec.new<f64>()
+    let marks: Vec<u64> = [0]
+    let part: f64 = 0.0
+    for i in 0..x.len() {
+        part += left[i]
+        if x[i] >= t[span] && span < own {
+            // a point on a knot counts half for either side
+            parts.push(part - left[i] / 2.0)
+            part = left[i] / 2.0
+            span += 1
+            marks.push(i)
+        }
+    }
+    marks.push(x.len() - 1)
+    parts.push(part)
+    let best: Option<u64> = .None
+    let most: f64 = -1.0
+    for i in 0..parts.len() { if marks[i + 1] - marks[i] > 1 && parts[i] > most * (1.0 + 1e-12) {
+        best = .Some(i)
+        most = parts[i]
+    } }
+    let i = best ?? fail .NotConverged
+    x[(marks[i] + marks[i + 1] + 1) / 2]
+}
+fn with_new_knot(t: [f64], v: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(t.len() + 1)
+    let done = false
+    for u in t {
+        if !done && u >= v {
+            out.push(v)
+            done = true
+        }
+        out.push(u)
+    }
+    if !done { out.push(v) }
+    out
+}
+/// The knots of a closed curve that is the same everywhere.
+fn constant_knots(x: [f64], k: u64, period: f64) -> Vec<f64> {
+    let t = Vec.with_capacity<f64>(2 * k + 2)
+    for i in 0..k + 1 { t.push(x[0] - (k - i).to_f64() * period) }
+    for i in 0..k + 1 { t.push(x[x.len() - 1] + i.to_f64() * period) }
+    t
+}
+fn most_knots(m: u64, k: u64, closed: bool) -> u64 { std.num.max(if closed { m + 2 * k } else { m + k + 1 }, 2 * k + 3) }
+
+/// Sets of knots, each larger than the one before, until a curve on them comes near enough to the points. `y` may have several
+/// numbers for each place, along a second dimension.
+pub fn generate_knots(x: [f64], y: nd.Array<f64>, o: Fit = Fit {}) -> Vec<Vec<f64>> fails { Error } {
+    assert o.t.len() == 0
+    if o.s == 0.0 {
+        assert o.w.len() == 0 && o.nest is .None
+        return [if o.periodic && o.k > 1 { periodic_knots(x, o.k) } else { not_a_knot(x, o.k) }]
+    }
+    let (p, xb, xe) = fit_data(x, y, o)?
+    knot_sets(p, xb, xe, o)?
+}
+fn knot_sets(p: Data, xb: f64, xe: f64, o: Fit) -> Vec<Vec<f64>> fails { Error } {
+    let k = o.k
+    let m = p.x.len()
+    let close = o.s * 0.001
+    let fewest = 2 * (k + 1)
+    let nest = o.nest ?? most_knots(m, k, o.periodic)
+    assert nest >= fewest
+    let most = if o.periodic { m + 2 * k } else { m + k + 1 }
+    let period = xe - xb
+    let sets = Vec.new<Vec<f64>>()
+    let fp: f64 = 0.0
+    let t = Vec.new<f64>()
+    if o.periodic {
+        t = constant_knots(p.x, k, period)
+        fp = nearest(p, t, k, true)?.2
+        if fp - o.s < close || most == fewest { return [t] }
+        t = std.Vec.filled(2 * k + 3, 0.0f64)
+        t[k + 1] = p.x[(m + 1) / 2 - 1]
+    } else {
+        t = std.Vec.filled(k + 1, xb)
+        for _ in 0..k + 1 { t.push(xe) }
+    }
+    let plus: u64 = 1
+    for _ in 0..m {
+        let n = t.len()
+        if o.periodic { close_knots(mut t, k, xb, xe) }
+        sets.push(t.clone())
+        let before = fp
+        let (_, left, sum) = nearest(p, t, k, o.periodic)?
+        if left.is_empty() || total(left) != total(left) { fail .Singular }
+        fp = sum
+        let over = fp - o.s
+        if std.f64.abs(over) < close || over < 0.0 { return sets }
+        plus = more_knots(n == fewest, plus, over, before - fp, close)
+        for j in 0..plus {
+            t = with_new_knot(t, new_knot(p.x, t, k, left)?)
+            if t.len() >= most {
+                sets.push(if o.periodic { periodic_knots(p.x, k) } else { not_a_knot(p.x, k) })
+                return sets
+            }
+            if t.len() >= nest {
+                sets.push(t)
+                return sets
+            }
+            if j + 1 < plus { left = nearest(p, t, k, o.periodic)?.1 }
+        }
+    }
+    sets
+}
+/// How many knots to add, from how much the last ones have helped.
+fn more_knots(first: bool, plus: u64, over: f64, gain: f64, close: f64) -> u64 {
+    if first { return 1 }
+    let wanted = if gain > close { std.f64.min(plus.to_f64() * over / gain, 1e15).to_u64() } else { plus * 2 }
+    std.num.min(plus * 2, std.num.max(std.num.max(wanted, plus / 2), 1))
+}
+/// The knots outside of a closed curve repeat those inside.
+fn close_knots(mut t: [f64], k: u64, xb: f64, xe: f64) {
+    let n = t.len()
+    let period = xe - xb
+    t[k] = xb
+    t[n - k - 1] = xe
+    for j in 1..k + 1 {
+        t[k - j] = t[n - k - j - 1] - period
+        t[n - k + j - 1] = t[k + j] + period
+    }
+}
+/// The jumps of the kth derivative of the B-splines at the knots inside, k + 2 for each knot.
+fn jumps(t: [f64], k: u64) -> Vec<f64> {
+    let n = t.len()
+    let spans = n - 2 * k - 1
+    let mean = std.f64.pow((t[n - k - 1] - t[k]) / spans.to_f64(), k.to_f64())
+    let out = Vec.with_capacity<f64>((spans - 1) * (k + 2))
+    for j in 0..spans - 1 { for i in 0..k + 2 {
+        let product: f64 = 1.0
+        for l in 0..k + 2 { if i + l != k + 1 { product *= t[j + k + 1] - t[j + i + l] } }
+        out.push((t[j + i + k + 1] - t[j + i]) / product * mean)
+    } }
+    out
+}
+/// The curve for a weight `p` of the points against its smoothness.
+enum Smoother { Open(Rows, Vec<f64>), Loop(Closed) }
+
+fn Smoother.new(p: Data, t: [f64], k: u64, closed: bool) -> (Smoother, f64) fails { Error } {
+    if !closed {
+        let m = observed(p.x, p.w, t, k)?
+        let y = weighted(p)
+        let cols = t.len() - k - 1
+        into_triangle(mut m, cols, mut y, p.d, 0)
+        let sum: f64 = 0.0
+        for i in 0..cols { sum += m.a[i * (k + 1)] }
+        // one place more in each row, and only the triangle
+        let a = Vec.with_capacity<f64>(cols * (k + 2))
+        for i in 0..cols {
+            for j in 0..k + 1 { a.push(m.a[i * (k + 1) + j]) }
+            a.push(0.0)
+        }
+        let from = Vec.with_capacity<u64>(cols)
+        for i in 0..cols { from.push(i) }
+        return (.Open(Rows { a, from, wide: k + 2 }, y[0..cols * p.d].to_vec()), cols.to_f64() / sum)
+    }
+    let m = closed_triangle(p, t, k)?
+    let n = m.n
+    let sum: f64 = 0.0
+    for i in 0..std.num.min(k, n) { sum += m.b[(n - 1 - i) * k + k - 1 - i] }
+    for i in 0..n.saturating_sub(k) { sum += m.a[i * (k + 1)] }
+    // one more of the columns is a full one
+    let a = std.Vec.filled(n * (k + 2), 0.0f64)
+    let b = std.Vec.filled(n * (k + 1), 0.0f64)
+    for i in 0..n {
+        for j in 0..k + 1 { a[i * (k + 2) + j] = m.a[i * (k + 1) + j] }
+        for j in 0..k { b[i * (k + 1) + j + 1] = m.b[i * k + j] }
+    }
+    for j in 0..k + 1 { if n >= k + 1 + j { b[(n - k - 1 - j) * (k + 1)] = m.a[(n - k - 1 - j) * (k + 1) + j] } }
+    (.Loop(Closed { a, b, z: m.z, far: k + 1, n, d: p.d, left: 0.0 }), n.to_f64() / sum)
+}
+fn Smoother.curve(f: Smoother, b: [f64], p: f64, k: u64) -> Vec<f64> {
+    let wide = k + 2
+    let count = b.len() / wide
+    match f {
+        .Open(r, y0) => {
+            let m = Rows { a: r.a.clone(), from: r.from.clone(), wide }
+            let cols = r.from.len()
+            let y = y0.clone()
+            let d = y.len() / cols
+            for v in b { m.a.push(v / p) }
+            for i in 0..count { m.from.push(i) }
+            for _ in 0..count * d { y.push(0.0) }
+            into_triangle(mut m, cols, mut y, d, cols)
+            from_triangle(m, cols, y, d)
+        }
+        .Loop(g) => {
+            let m = Closed { a: g.a.clone(), b: g.b.clone(), z: g.z.clone(), far: g.far, n: g.n, d: g.d, left: 0.0 }
+            let near = std.Vec.filled(wide, 0.0f64)
+            let far = std.Vec.filled(k + 1, 0.0f64)
+            let y = std.Vec.filled(g.d, 0.0f64)
+            let own = std.Vec.filled(wide, 0.0f64)
+            for i in 0..count {
+                for j in 0..wide { own[j] = b[i * wide + j] / p }
+                for q in 0..g.d { y[q] = 0.0 }
+                if i + k + 1 < g.n {
+                    let free = g.n - k - 1
+                    for j in 0..wide { near[j] = if i + j < free { own[j] } else { 0.0 } }
+                    for j in 0..k + 1 { far[j] = if free + j >= i && free + j - i < wide { own[free + j - i] } else { 0.0 } }
+                    m.add_row(i, mut near, mut far, mut y)
+                } else {
+                    spread(own, i, g.n, k + 1, mut near, mut far)
+                    m.add_row(0, mut near, mut far, mut y)
+                }
+            }
+            m.solved(k)
+        }
+    }
+}
+/// The state of the search for the p at which the squares add up to s: r(p) = (u p + v) / (p + w) goes through the last three.
+struct Search { p: f64, p1: f64, f1: f64, p3: f64, f3: f64, low: bool, high: bool, close: f64 }
+enum Step { Found, Again, Lost }
+fn Search.step(mut q: Search, f2: f64) -> Step {
+    let p2 = q.p
+    if std.f64.abs(f2) < q.close { return .Found }
+    if !q.high {
+        if f2 - q.f3 <= q.close {
+            // p was too large
+            q.p3 = p2
+            q.f3 = f2
+            q.p = p2 * 0.04
+            if q.p <= q.p1 { q.p = q.p1 * 0.9 + p2 * 0.1 }
+            return .Again
+        }
+        if f2 < 0.0 { q.high = true }
+    }
+    if !q.low {
+        if q.f1 - f2 <= q.close {
+            // p was too small
+            q.p1 = p2
+            q.f1 = f2
+            q.p = p2 / 0.04
+            if q.p3 != std.f64.INFINITY && q.p >= q.p3 { q.p = p2 * 0.1 + q.p3 * 0.9 }
+            return .Again
+        }
+        if f2 > 0.0 { q.low = true }
+    }
+    if q.f1 <= f2 || f2 <= q.f3 { return .Lost }
+    let h1 = q.f1 * (f2 - q.f3)
+    let h2 = f2 * (q.f3 - q.f1)
+    let h3 = q.f3 * (q.f1 - f2)
+    q.p = if q.p3 == std.f64.INFINITY { -(p2 * h1 + q.p1 * h2) / h3 } else { -(q.p1 * p2 * h3 + p2 * q.p3 * h1 + q.p1 * q.p3 * h2) / (q.p1 * h1 + p2 * h2 + q.p3 * h3) }
+    if f2 < 0.0 {
+        q.p3 = p2
+        q.f3 = f2
+    } else {
+        q.p1 = p2
+        q.f1 = f2
+    }
+    .Again
+}
+/// The smoothest curve on the knots t whose squares add up to s. `f0` and `f3` are the sums, less s, of the curve without
+/// knots inside and of the nearest one.
+fn smoothest(p: Data, t: [f64], k: u64, closed: bool, s: f64, f0: f64, f3: f64) -> (Vec<f64>, f64, Step) fails { Error } {
+    let (f, start) = Smoother.new(p, t, k, closed)?
+    let b = jumps(t, k)
+    let q = Search { p: start, p1: 0.0, f1: f0, p3: std.f64.INFINITY, f3, low: false, high: false, close: 0.001 * s }
+    let c = Vec.new<f64>()
+    let fp: f64 = 0.0
+    // the place where a closed curve starts again counts once
+    let count = if closed { p.x.len() - 1 } else { p.x.len() }
+    for _ in 0..20 {
+        c = f.curve(b, q.p, k)
+        fp = total(squares(p, t, c, k)[0..count])
+        match q.step(fp - s) {
+            .Found => return (c, fp, .Found),
+            .Lost => return (c, fp, .Lost),
+            .Again => {}
+        }
+    }
+    (c, fp, .Again)
+}
+/// Whether the knots fit the places: enough of them, in order, and a place of its own for each B-spline (Schoenberg and Whitney).
+fn knots_fit(x: [f64], t: [f64], k: u64, closed: bool) -> bool {
+    let m = x.len()
+    let n = t.len()
+    if n < 2 * k + 2 || n - k - 1 > (if closed { m + k - 1 } else { m }) { return false }
+    let own = n - k - 1
+    for i in 0..k + 1 { if t[i] > t[i + 1] || t[own + i] < t[own + i - 1] { return false } }
+    for i in k + 1..n - k { if t[i] <= t[i - 1] { return false } }
+    if x[0] < t[k] || x[m - 1] > t[own] { return false }
+    if closed {
+        let period = t[own] - t[k]
+        for shift in 1..m {
+            let all = true
+            for j in k..own {
+                let found = false
+                for i in shift..shift + m {
+                    let v = if i < m { x[i] } else { x[i - m] + period }
+                    if t[j] < v && v < t[j + k + 1] {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    all = false
+                    break
+                }
+            }
+            if all { return true }
+        }
+        return false
+    }
+    if x[0] >= t[k + 1] || x[m - 1] <= t[own - 1] { return false }
+    for j in 1..own.saturating_sub(1) {
+        let i: u64 = 0
+        while i < m && x[i] <= t[j] { i += 1 }
+        if i + 1 >= m || x[i] >= t[j + k + 1] { return false }
+    }
+    true
+}
+fn fitted(p: Data, xb: f64, xe: f64, o: Fit) -> (Vec<f64>, Vec<f64>, bool) fails { Error } {
+    let k = o.k
+    assert o.t.len() == 0 || o.nest is .None
+    let t = o.t.clone()
+    if t.len() == 0 {
+        let sets = knot_sets(p, xb, xe, o)?
+        t = sets[sets.len() - 1].clone()
+    } else if !knots_fit(p.x, t, k, o.periodic) { fail .Singular }
+    if t.len() == 2 * (k + 1) { return (t, nearest(p, t, k, o.periodic)?.0, true) }
+    let f3 = nearest(p, t, k, o.periodic)?.2 - o.s
+    let plain = std.Vec.filled(k + 1, xb)
+    for _ in 0..k + 1 { plain.push(xe) }
+    if o.periodic { plain = constant_knots(p.x, k, xe - xb) }
+    let f0 = nearest(p, plain, k, o.periodic)?.2 - o.s
+    let (c, _, how) = smoothest(p, t, k, o.periodic, o.s, f0, f3)?
+    (t, c, how is .Found)
+}
+/// The smoothest curve that lies near enough to the points.
+pub fn make_splrep(x: [f64], y: nd.Array<f64>, o: Fit = Fit {}) -> Fitted fails { Error } {
+    assert y.shape.len() == 1
+    if o.s == 0.0 { return Fitted { spline: through(x, y, o)?, u: x.to_vec(), converged: true } }
+    let (p, xb, xe) = fit_data(x, y, o)?
+    let (t, c, converged) = fitted(p, xb, xe, o)?
+    Fitted { spline: BSpline { t, c: nd.list(c), k: o.k, extrapolate: if o.periodic { .Periodic } else { .Yes } }, u: x.to_vec(), converged }
+}
+fn through(x: [f64], y: nd.Array<f64>, o: Fit) -> BSpline<f64> fails { Error } {
+    assert o.t.len() == 0 && o.w.len() == 0 && o.nest is .None
+    make_interp_spline(x, y, k: o.k, bc_start: if o.periodic { .Periodic } else { .NotAKnot }, bc_end: if o.periodic { .Periodic } else { .NotAKnot })?
+}
+/// The smoothest curve in space near the points. `x` has one row for each dimension. `u` are the places of the points along
+/// the curve; without them the distances between the points are taken.
+pub fn make_splprep(x: nd.Array<f64>, u: Vec<f64> = [], o: Fit = Fit {}) -> Fitted fails { Error } {
+    assert x.shape.len() == 2
+    let (d, m) = (x.shape[0], x.shape[1])
+    let points = x.transpose([1, 0])
+    let places = if u.len() > 0 { u.clone() } else { along(points.data, d) }
+    assert places.len() == m
+    let (t, c, converged) = if o.s == 0.0 {
+        let b = through(places, points, o)?
+        (b.t.clone(), b.c.data.clone(), true)
+    } else {
+        let (p, xb, xe) = fit_data(places, points, o)?
+        fitted(p, xb, xe, o)?
+    }
+    Fitted { spline: BSpline { t, c: nd.of([c.len() / d, d], c), k: o.k, extrapolate: if o.periodic { .Periodic } else { .Yes }, axis: 1 }, u: places, converged }
+}
+/// How far along the way through all points each one lies, from 0 to 1.
+fn along(points: [f64], d: u64) -> Vec<f64> {
+    let m = points.len() / d
+    let out: Vec<f64> = [0.0]
+    for i in 1..m {
+        let sum: f64 = 0.0
+        for q in 0..d {
+            let e = points[i * d + q] - points[(i - 1) * d + q]
+            sum += e * e
+        }
+        out.push(out[i - 1] + std.f64.sqrt(sum))
+    }
+    let whole = out[m - 1]
+    for i in 1..m { out[i] /= whole }
+    out
+}

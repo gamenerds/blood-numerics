@@ -41,7 +41,11 @@ fn how(v: replay.Val) -> interpolate.Extrapolate fails { replay.Skip } {
         _ => if v.flags()?.data[0] { .Yes } else { .No },
     }
 }
-fn how_of(c: replay.Case, name: str) -> Option<interpolate.Extrapolate> fails { replay.Skip } { if c.has(name) { .Some(how(c.get(name)?)?) } else { .None } }
+fn how_of(c: replay.Case, name: str) -> Option<interpolate.Extrapolate> fails { replay.Skip } {
+    if !c.has(name) { return .None }
+    let v = c.get(name)?
+    if v is .None { .None } else { .Some(how(v)?) }
+}
 fn how_text(e: interpolate.Extrapolate) -> replay.Val {
     match e {
         .Yes => .Flag(true),
@@ -52,10 +56,13 @@ fn how_text(e: interpolate.Extrapolate) -> replay.Val {
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
     let name = c.name
+    if name == "PPoly.from_spline" { return splines(c)? }
     if name.starts_with("PPoly") || name.starts_with("BPoly") || name.starts_with("NdPPoly") { return pieces(c)? }
     match name.split(".")[0] {
         "CubicSpline" | "CubicHermiteSpline" | "PchipInterpolator" | "Akima1DInterpolator" | "pchip_interpolate" => cubics(c)?,
         "KroghInterpolator" | "BarycentricInterpolator" | "krogh_interpolate" | "barycentric_interpolate" | "pade" | "lagrange" | "approximate_taylor_polynomial" => polynomials(c)?,
+        "make_splrep" | "make_splprep" | "make_smoothing_spline" | "generate_knots" => fits(c)?,
+        "BSpline" | "make_interp_spline" | "make_lsq_spline" => splines(c)?,
         _ => fail .Skip,
     }
 }
@@ -70,13 +77,33 @@ fn method_of(c: replay.Case) -> str {
     let words = c.name.split(".")
     if words.len() > 1 { words[1].clone() } else { "" }
 }
-/// The values of a curve lose what the size of its numbers takes from them, however small they are themselves.
+fn largest(v: replay.Val) -> f64 {
+    let size: f64 = 0.0
+    if v is .List(l) { for x in l { size = std.f64.max(size, largest(x)) } }
+    for z in (v.c() ?? nd.of([0], Vec.new<fourier.Complex>())).data { size = std.f64.max(size, nd.c_abs(z)) }
+    size
+}
+/// The mean distance of knots that differ.
+fn mean_span(t: [f64]) -> f64 {
+    let n: f64 = 0.0
+    for i in 1..t.len() { if t[i] != t[i - 1] { n += 1.0 } }
+    (t[t.len() - 1] - t[0]) / std.f64.max(n, 1.0)
+}
+/// The values of a curve lose what the size of its numbers takes from them, however small they are themselves. A derivative of a
+/// spline loses as much again by dividing by the distance of its knots.
 fn loose(c: replay.Case) -> replay.Loose {
+    // the search for lam ends where the validation, which is flat there, is least but for rounding: with the last digit of the points
+    // changed SciPy's own coefficients move as much
+    if c.name == "make_smoothing_spline" && !c.has("lam") { return replay.Loose { rel: 1e-5, scale: 1e-5 } }
+    // coefficients that would be 0 are what rounding the points leaves
+    if c.name == "make_splrep" || c.name == "make_splprep" { return replay.Loose { abs: 1e-14 * largest(c.get("y") ?? c.get("x") ?? replay.Val.None) } }
     if !c.name.ends_with(".__call__") { return replay.Loose {} }
     let size: f64 = 0.0
-    for a in c.args {
-        if a.name != "self.y" && a.name != "self.yi" { continue }
-        for z in (a.val.c() ?? nd.of([0], Vec.new<fourier.Complex>())).data { size = std.f64.max(size, nd.c_abs(z)) }
+    for a in c.args { if a.name == "self.y" || a.name == "self.yi" || c.name == "BSpline.__call__" && a.name == "state.c" { size = std.f64.max(size, largest(a.val)) } }
+    if c.name == "BSpline.__call__" {
+        let nu = c.int("nu", 0) ?? 0
+        let t = (c.f("state.t") ?? nd.list([0.0, 1.0])).data
+        size *= std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(t)), nu.to_f64())
     }
     replay.Loose { abs: 1e-14 * size }
 }

@@ -1,0 +1,210 @@
+namespace interpolate
+
+/// `lam` is the weight of the bends against the distances from the points. Without it the one is taken that would foretell a left
+/// out point best (generalized cross-validation). `w` are the weights of the points.
+pub struct Smoothing { pub w: Vec<f64> = [], pub lam: Option<f64> = .None, pub axis: i64 = 0 }
+
+/// Five numbers for each column j: number r belongs to the row j + r - 2.
+struct Five { a: Vec<f64>, n: u64 }
+@inline(always)
+fn Five.put(mut m: Five, r: u64, col: u64, v: f64) { m.a[col * 5 + r] = v }
+/// X + lam E
+fn Five.plus(x: Five, e: Five, lam: f64) -> Banded {
+    let m = Banded.new(x.n, 2, 2)
+    for j in 0..x.n { for r in 0..5 { if j + r >= 2 && j + r - 2 < x.n { m.set(j + r - 2, j, x.a[j * 5 + r] + lam * e.a[j * 5 + r]) } } }
+    m
+}
+/// The upper half of X' W Y, four numbers for each row, the first of them on the diagonal.
+fn upper_product(x: Five, w: [f64], y: Five) -> Vec<f64> {
+    let n = x.n
+    let out = std.Vec.filled(n * 4, 0.0f64)
+    for i in 0..n { for j in 0..std.num.min(n - i, 4) {
+        let sum: f64 = 0.0
+        for r in j..5 {
+            if i + r < 2 || i + r - 2 >= n { continue }
+            sum += x.a[i * 5 + r] * w[i + r - 2] * y.a[(i + j) * 5 + r - j]
+        }
+        out[i * 4 + j] = sum
+    } }
+    out
+}
+/// The numbers near the diagonal of the inverse of a band (Hutchinson and de Hoog 1985). Only the upper half is taken and given.
+fn inverse_band(a: [f64], n: u64) -> Vec<f64> fails { Error } {
+    // the lower half, by rows
+    let u = std.Vec.filled(n * 4, 0.0f64)
+    for i in 0..n { for j in 0..std.num.min(4, i + 1) { u[i * 4 + j] = a[(i - j) * 4 + j] } }
+    cholesky_band(mut u, n, 4)?
+    let b = std.Vec.filled(n * 4, 0.0f64)
+    for back in 1..n + 1 {
+        let i = n - back
+        let near = std.num.min(3, back - 1)
+        for down in 0..near + 1 {
+            let j = near - down
+            let sum: f64 = 0.0
+            for k in 1..near + 1 {
+                let at = if k > j { k - j } else { j - k }
+                sum -= u[(i + k) * 4 + k] / u[i * 4] * b[(i + std.num.min(k, j)) * 4 + at]
+            }
+            b[i * 4 + j] = if j == 0 { sum + 1.0 / (u[i * 4] * u[i * 4]) } else { sum }
+        }
+    }
+    b
+}
+/// What a left out point would miss the curve by, as a function of lam.
+struct Validation { x: Five, e: Five, xx: Vec<f64>, xe: Vec<f64>, y: Vec<f64> }
+fn Validation.at(v: Validation, lam: f64) -> f64 fails { Error } {
+    let n = v.x.n
+    let c = v.y.clone()
+    v.x.plus(v.e, lam).solve(mut c, 1)?
+    let miss = std.Vec.filled(n, 0.0f64)
+    for j in 0..n { for r in 0..5 { if j + r >= 2 && j + r - 2 < n { miss[j + r - 2] += v.e.a[j * 5 + r] * c[j] } } }
+    let sum: f64 = 0.0
+    for m in miss { sum += lam * m * (lam * m) }
+    let a = v.xx.clone()
+    for i in 0..a.len() { a[i] += lam * v.xe[i] }
+    let b = inverse_band(a, n)?
+    let trace: f64 = 0.0
+    for i in 0..n { for j in 0..3 { trace += b[i * 4 + j] * v.xx[i * 4 + j] * (if j == 0 { 1.0 } else { 2.0 }) } }
+    let share = 1.0 - trace / n.to_f64()
+    sum / n.to_f64() / (share * share)
+}
+/// The place between two others where the validation is least, by parabolas and golden sections (Brent 1973, fminbound).
+fn Validation.least(v: Validation, from: f64, to: f64) -> f64 fails { Error } {
+    let (a, b) = (from, to)
+    let golden = 0.5 * (3.0 - std.f64.sqrt(5.0))
+    let near = std.f64.sqrt(2.2e-16)
+    // the best place, the second best, and the one that was second before it
+    let x = a + golden * (b - a)
+    let (second, third) = (x, x)
+    let fx = v.at(x)?
+    let (f2, f3) = (fx, fx)
+    let step: f64 = 0.0
+    let older: f64 = 0.0
+    for _ in 1..500 {
+        let mid = 0.5 * (a + b)
+        let small = near * std.f64.abs(x) + 1e-5 / 3.0
+        if std.f64.abs(x - mid) <= 2.0 * small - 0.5 * (b - a) {
+            if fx != fx { fail .NotConverged }
+            return x
+        }
+        let cut = true
+        if std.f64.abs(older) > small {
+            let r = (x - second) * (fx - f3)
+            let q = (x - third) * (fx - f2)
+            let p = (x - third) * q - (x - second) * r
+            q = 2.0 * (q - r)
+            if q > 0.0 { p = -p }
+            q = std.f64.abs(q)
+            r = older
+            older = step
+            if std.f64.abs(p) < std.f64.abs(0.5 * q * r) && p > q * (a - x) && p < q * (b - x) {
+                cut = false
+                step = p / q
+                let u = x + step
+                if u - a < 2.0 * small || b - u < 2.0 * small { step = if mid >= x { small } else { -small } }
+            }
+        }
+        if cut {
+            older = if x >= mid { a - x } else { b - x }
+            step = golden * older
+        }
+        let u = x + (if step >= 0.0 { 1.0 } else { -1.0 }) * std.f64.max(std.f64.abs(step), small)
+        let fu = v.at(u)?
+        if fu <= fx {
+            if u >= x { a = x } else { b = x }
+            third = second
+            f3 = f2
+            second = x
+            f2 = fx
+            x = u
+            fx = fu
+        } else {
+            if u < x { a = u } else { b = u }
+            if fu <= f2 || second == x {
+                third = second
+                f3 = f2
+                second = u
+                f2 = fu
+            } else if fu <= f3 || third == x || third == second {
+                third = u
+                f3 = fu
+            }
+        }
+    }
+    fail .NotConverged
+}
+/// The weights with which values at the places make up their divided difference.
+fn divided(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() {
+        let product: f64 = 1.0
+        for j in 0..x.len() { if j != i { product *= x[i] - x[j] } }
+        out.push(1.0 / product)
+    }
+    out
+}
+/// The cubic curve with straight ends that weighs its distances from the points against its bends (Woltring 1986).
+pub fn make_smoothing_spline(x: [f64], y: nd.Array<f64>, o: Smoothing = Smoothing {}) -> BSpline<f64> fails { Error } {
+    let n = x.len()
+    let axis = nd.axis_of(o.axis, y.shape.len())
+    assert n >= 5 && y.shape[axis] == n
+    for i in 1..n { if !(x[i] > x[i - 1]) { fail .Order } }
+    let w = or_ones(o.w, n)
+    for v in w { assert v > 0.0 }
+    let y = if axis == 0 { y.clone() } else { y.moveaxis(axis.to_i64(), 0) }
+    let r = nd.count(y.shape[1..y.shape.len()])
+    let t = with_ends(x, 3)
+    let (m, e) = natural_basis(x, t, w)?
+    let c = y.data.clone()
+    if o.lam is .Some(lam) {
+        assert lam >= 0.0
+        m.plus(e, lam).solve(mut c, r)?
+    } else {
+        let v = Validation { xx: upper_product(m, w, m), xe: upper_product(m, w, e), x: m, e, y: Vec.new<f64>() }
+        for q in 0..r {
+            let one = Vec.with_capacity<f64>(n)
+            for i in 0..n { one.push(y.data[i * r + q]) }
+            v.y = one.clone()
+            v.x.plus(v.e, v.least(0.0, n.to_f64())?).solve(mut one, 1)?
+            for i in 0..n { c[i * r + q] = one[i] }
+        }
+    }
+    let out = Vec.with_capacity<f64>((n + 2) * r)
+    let last = (n - 1) * r
+    for q in 0..r { out.push(c[q] * (x[2] + x[1] - 2.0 * x[0]) + c[r + q]) }
+    for q in 0..r { out.push(c[q] * (x[2] - x[0]) + c[r + q]) }
+    for i in r..last { out.push(c[i]) }
+    for q in 0..r { out.push(c[last + q] * (x[n - 1] - x[n - 3]) + c[last - r + q]) }
+    for q in 0..r { out.push(c[last + q] * (2.0 * x[n - 1] - x[n - 2] - x[n - 3]) + c[last - r + q]) }
+    let shape = y.shape.clone()
+    shape[0] = n + 2
+    BSpline { t, c: nd.of(shape, out), k: 3, axis }
+}
+/// The values at the points of the cubics that go on straight at both ends, and the measure of their bends over the weights.
+fn natural_basis(x: [f64], t: [f64], w: [f64]) -> (Five, Five) fails { Error } {
+    let n = x.len()
+    let b = observed(x, std.Vec.filled(n, 1.0f64), t, 3)?
+    let m = Five { a: std.Vec.filled(5 * n, 0.0f64), n }
+    let long = 2.0 * x[n - 1] - x[n - 2] - x[n - 3]
+    for r in 1..4 { for j in 2..n - 2 { m.put(r, j, b.cell(r + j - 2, j + 1)) } }
+    m.put(1, 1, b.cell(0, 0))
+    m.put(2, 0, (x[2] + x[1] - 2.0 * x[0]) * b.cell(0, 0))
+    m.put(2, 1, b.cell(1, 1) + b.cell(1, 2))
+    m.put(3, 0, (x[2] - x[0]) * b.cell(1, 1))
+    m.put(3, 1, b.cell(2, 2))
+    m.put(1, n - 2, b.cell(n - 3, n - 1))
+    m.put(1, n - 1, (x[n - 1] - x[n - 3]) * b.cell(n - 2, n))
+    m.put(2, n - 2, b.cell(n - 2, n - 1) + b.cell(n - 2, n))
+    m.put(2, n - 1, long * b.cell(n - 1, n + 1))
+    m.put(3, n - 2, b.cell(n - 1, n + 1))
+    let e = Five { a: std.Vec.filled(5 * n, 0.0f64), n }
+    for j in 0..n {
+        let from = j.saturating_sub(2)
+        let to = std.num.min(j + 3, n)
+        let d = divided(x[from..to])
+        let by = if j < 2 { 6.0 } else if j == n - 2 { -6.0 } else if j == n - 1 { 6.0 } else { 6.0 * (x[j + 2] - x[j - 2]) }
+        for i in from..to { e.put(i + 2 - j, j, by * d[i - from] / w[i]) }
+    }
+    (m, e)
+}
+fn Rows.cell(b: Rows, i: u64, j: u64) -> f64 { if j >= b.from[i] && j < b.from[i] + b.wide { b.a[i * b.wide + j - b.from[i]] } else { 0.0 } }
