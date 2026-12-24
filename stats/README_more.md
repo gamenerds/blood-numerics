@@ -24,7 +24,7 @@ let table = stats.NumericalInversePolynomial.new({ x => std.f64.exp(-x * x * x *
 let draws = table.rvs(1000, mut g)
 ```
 
-Here `both` is 0.6697, `middle` is near 0.12, `mean` is 0.5871, `early` is 0.3551 and `gap` is 7.7e-7.
+Here `both` is 0.6697, `middle` is 0.1302, `mean` is 0.5871, `early` is 0.3551 and `gap` is 7.7e-7.
 
 ## What differs
 
@@ -54,6 +54,13 @@ Distributions as values:
 - The functions of two places are `cdf2`, `ccdf2`, `logcdf2` and `logccdf2`. The kurtosis of a normal is 3.
 - A distribution of your own implements the trait `Distribution`: a support and one formula are enough for all methods. Such a type cannot be transformed or mixed. A discrete one of the old distributions is made with `make_discrete_distribution`.
 - `sample` takes a `Generator`. For even points give them to `icdf`.
+
+What to know:
+
+- A wrong argument ends the program: points outside the unit cube, `order_statistic` of a place that is not whole, weights of a `Mixture` that do not add up to 1, a named way that a distribution does not have. A nan among the parameters gives nan.
+- `rvs` of `SimpleRatioUniforms` and `RatioUniforms` fails when 50,000 attempts bring nothing; scipy's `SimpleRatioUniforms` goes on for ever.
+- Some answers of scipy are wrong for extreme parameters, and the port has the same: `vonmises_fisher` in hundreds of dimensions with a small `kappa` has an infinite density, `multivariate_normal.cdf` in two dimensions is 0 below about 1e-17, and `truncate` far out in a tail and `exp` of a wide normal lose their digits.
+- The entropy of a `Mixture` whose parts lie apart is right to about three digits only.
 
 ## Not here
 
@@ -90,7 +97,7 @@ These functions are compared with a wider tolerance than 1e-9:
 | `lmoment` of a truncated variable | 5e-9 | cancellation far in a tail, in both |
 | moments that are 0 by symmetry | 1e-13 to 1e-9 of the size of the sum | cancellation |
 | `Mixture.icdf` | 1e-12, absolute | cancellation |
-| `FastGeneratorInversion.qrvs`, and draws of two peaked densities by `NumericalInversePolynomial` | 1e-8, absolute | the table's own accuracy |
+| `FastGeneratorInversion.qrvs`, and draws of three densities by `NumericalInversePolynomial` | 1e-8, absolute | the table's own accuracy |
 | `ppf` of a sampler near 0 and 1; of `1 / cosh(x)` | 1e-5; 5e-9 | the density is small there |
 | `ppf_hat` | 5e-11, absolute | cancellation |
 | draws of `SimpleRatioUniforms` without a mode | 1e-6, absolute | the mode is searched for |

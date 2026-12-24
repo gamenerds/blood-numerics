@@ -23,6 +23,13 @@ Here `t.pvalue.data[0]` is 0.0241, `range` goes from 0.78 to 9.24 and `u.pvalue.
 - `barnard_exact` and `boschloo_exact` search a grid and refine its best places. `dunnett` integrates and draws no random numbers.
 - To bin again with the same bins, give the edges of the first result.
 
+## What to know
+
+- A wrong argument ends the program: samples of different length where their numbers belong together, two samples for `friedmanchisquare`, a confidence level above 1. Numbers that do not allow an answer give nan or a `DataError`.
+- `fisher_exact` of a table larger than 2 × 2 is an estimate from 9,999 random tables, as in scipy. Its p-value is never below 0.0001.
+- `cramervonmises_2samp` with `.Exact` takes half a gigabyte for two samples of 100 numbers. When it would take more than two, it ends the program.
+- Numbers of extreme size give the answers of scipy, which can be wrong: from about 1e77 the fourth powers in `kurtosis`, `normaltest` and `jarque_bera` overflow, and from about 1e154 the squares in the t-tests, `f_oneway`, `zscore` and others. Scale such numbers first.
+
 ## Not here
 
 - `float32`, `longdouble`, object and complex numbers, masked arrays (`mstats`), array API backends, deprecated names and plotting.
@@ -41,7 +48,23 @@ scipy's answer is wrong for `weightedtau` of nothing but nans (32), `spearmanr` 
 
 About 250 of the calls that are not offered are `float32`. Most others are complex numbers, or functions that the recorder could not name.
 
-The usual tolerance is wider for a few functions, because scipy has fewer digits there: `dunnett` (5e-4, its points are random), `ansari` (3e-7) and `fisher_exact` (1e-8). The powers of Box-Cox and Yeo-Johnson agree to 1e-6, as far as a search for the top of a flat curve can tell. 1,767 calls are kept as a test in [`stats_test_check`](../stats_test_check).
+In a few places the port is right where scipy is not, beyond what its tests ask for. The exact `wilcoxon` keeps its small chances above 53 numbers, where scipy gives 0. `kstat` keeps its digits for numbers far from 0.
+
+These functions are compared with a wider tolerance than 1e-9:
+
+| | Tolerance | Why |
+| --- | --- | --- |
+| `dunnett`, its interval | 5e-4, 5e-3, absolute | scipy integrates with random points |
+| `fisher_exact` of a larger table | 0.025, absolute | random tables without a seed |
+| `fisher_exact` of a 2 × 2 table | 1e-8 | scipy's chances for counts of millions; exact sums agree with the port |
+| `ansari` | 3e-7 | scipy counts in numbers of 32 bits |
+| powers of `boxcox`, `yeojohnson` and their kin | 1e-6 | the top of a flat curve |
+| `boxcox_llf`, `yeojohnson_llf` for a power below 1e-7 | 3e-6 | cancellation in scipy |
+| `circstd`; the errors of `linregress` for a perfect fit | 3e-8, absolute | the root of a rounding error |
+| `skew`, `cramervonmises`, `wasserstein_distance_nd` | 1e-14, absolute | what cancellation leaves |
+| p-values of `pearsonr` and `kendalltau` | 1e-200, 1e-300, absolute | below that scipy gives 0 or noise |
+
+1,767 calls are kept as a test in [`stats_test_check`](../stats_test_check).
 
 ## Speed
 

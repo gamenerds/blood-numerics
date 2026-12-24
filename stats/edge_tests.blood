@@ -1,0 +1,80 @@
+namespace stats
+
+priv fn near(got: f64, want: f64, off: f64 = 1e-12) -> bool { got == want || std.f64.abs(got - want) <= off * std.f64.abs(want) }
+priv fn is_nan(x: f64) -> bool { x != x }
+priv fn steps(n: u64, by: f64 = 1.0, off: f64 = 0.0) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push((i + 1).to_f64() * by + off) }
+    nd.list(out)
+}
+
+// exact by fractions
+test "a median line far from 0" {
+    let (y, x) = (nd.list([0.001f64, 0.003, 0.002, 0.007, 0.005]), nd.list([0.002f64, 0.001, 0.004, 0.006, 0.009]))
+    for (far, want) in [(1e3f64, 464.28564287251f64), (1e6, 464285.7311), (1e9, 464303048.5)] {
+        let r = siegelslopes(y.map { v => v + far }, SiegelSlopes { x: .Some(x.map { v => v + far }), separate: true })
+        assert near(r.intercept.data[0], want, 1e-9)
+    }
+}
+
+// all differences positive: 2 / 2^n
+test "signed ranks far in the tail" {
+    for n in [10u64, 50, 54, 60, 80, 200, 300] {
+        let chance = std.f64.pow(0.5, n.to_f64())
+        assert near(wilcoxon(steps(n), Wilcoxon { method: .Exact }).pvalue.data[0], 2.0 * chance)
+        assert near(wilcoxon(steps(n), Wilcoxon { method: .Exact, alternative: .Greater }).pvalue.data[0], chance)
+        assert near(wilcoxon(steps(n, -1.0), Wilcoxon { method: .Exact, alternative: .Less }).pvalue.data[0], chance)
+        assert wilcoxon(steps(n), Wilcoxon { method: .Exact, alternative: .Less }).pvalue.data[0] == 1.0
+    }
+}
+
+// counted in whole numbers
+test "the exact test of Mann and Whitney for large samples" {
+    let o = MannWhitneyU { method: .Exact }
+    assert near(mannwhitneyu(steps(400), steps(400, 1.0, 30.5), o).pvalue.data[0], 0.0003213848525397857)
+    assert near(mannwhitneyu(steps(300), steps(500, 1.0, 120.5), o).pvalue.data[0], 3.5568497848880717e-93)
+}
+
+test "equal numbers" {
+    let l = lmoment(nd.full([7], 0.1), [1, 2, 3, 4])
+    assert near(l.data[0], 0.1) && l.data[1] == 0.0 && is_nan(l.data[2]) && is_nan(l.data[3])
+    assert (try { boxcox_normmax([2.0, 2.0, 2.0])? }) is .Err(.Constant)
+    assert tukey_hsd([[1.0, 1.0], [2.0, 2.0]]).pvalue.data[1] == 0.0
+}
+
+test "a cumulant of numbers far from 0" {
+    let x = nd.list([1.0f64, 2.0, 4.0, 8.0, 16.0])
+    for n in [2u64, 3, 4] { assert near(kstat(x.map { v => v + 1e9 }, n).data[0], kstat(x, n).data[0]) }
+}
+
+test "nan among the numbers" {
+    let (nan, g) = (std.f64.NAN, nprand.default_rng(1))
+    assert cumfreq(nd.list([1.0, 2.0, nan, 4.0]), Freq { numbins: 3, limits: .Some((0.0, 5.0)) }).cumcount.data == [1.0, 2.0, 3.0]
+    assert cumfreq(nd.list([1.0, 2.0, nan, 4.0]), Freq { numbins: 3 }).cumcount.data == [0.0, 0.0, 0.0]
+    assert near(somersd([1.0, 2.0, 3.0, nan], [1.0, 3.0, 2.0, 4.0]).statistic, 2.0 / 3.0)
+    assert is_nan(somersd([nan, nan], [nan, nan]).statistic)
+    assert is_nan(dirichlet([nan, 1.0]).logpdf(nd.list([0.2, 0.8])).data[0]) && is_nan(dirichlet([2.0, 1.0]).logpdf(nd.list([nan, 0.8])).data[0])
+    assert is_nan(vonmises_fisher([1.0, 0.0], nan).logpdf(nd.list([1.0, 0.0])).data[0])
+    let one: nd.Array<f64> = nd.of([2, 2], [1.0, 0.0, 0.0, 1.0])
+    assert is_nan(matrix_t(nd.zeros([2, 2]), one, one, nan)?.logpdf(nd.zeros([2, 2]))?.data[0])
+    let points: nd.Array<f64> = nd.of([2, 2], [0.1f64, nan, 0.2, 0.3])
+    for m in [Discrepancy.Centered, .WrapAround, .Mixture, .L2Star] { assert is_nan(discrepancy(points, m)) }
+    assert is_nan(geometric_discrepancy(points))
+}
+
+test "samples of one number" {
+    assert is_nan(anderson([1.0])?.statistic)
+    assert near(anderson([1.0], .Expon)?.statistic, 0.4586751453870819)
+    assert is_nan(ks_2samp(nd.list([1.0]), nd.list([2.0]), KsTest { method: .Asymp }).pvalue.data[0])
+    assert sem(nd.list([3.0]), Ddof { ddof: 0.0 }).data[0] == 0.0 && is_nan(sem(nd.list([3.0])).data[0])
+    let b = bootstrap([nd.list([1.0, 2.0, 3.0])], { x => nd.mean_of(x[0]) }, Bootstrap { confidence_level: 0.0, n_resamples: 99 }).confidence_interval
+    assert b.low.data[0] == b.high.data[0]
+}
+
+test "a density that takes no draw" {
+    let g = nprand.default_rng(1)
+    let s = SimpleRatioUniforms.new({ x => if x == 0.0 { 1.0 } else { 0.0 } }, SimpleRatio { mode: .Some(0.0) })?
+    assert (try { s.rvs(1, mut g, { x => if x == 0.0 { 1.0 } else { 0.0 } })? }) is .Err(.NothingAccepted)
+    let wide = SimpleRatioUniforms.new({ x => std.f64.exp(-x * x) }, SimpleRatio { mode: .Some(0.0), pdf_area: 1e300 })?
+    assert (try { wide.rvs(1, mut g, { x => std.f64.exp(-x * x) })? }) is .Err(.NothingAccepted)
+}
