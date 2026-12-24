@@ -35,9 +35,54 @@ The method is a value with its own options, `method: .Some(.LbfgsB(optimize.Lbfg
 - `lsq_linear` leaves out a column of rounding noise in `unbounded_sol`, and keeps the place where a step of `trf` was cut back.
 - The messages of `leastsq` carry no numbers.
 
-@CHECK@
+## How it was checked
 
-@SPEED@
+SciPy 1.18.1's own tests ran with a recorder, and 29,125 cases of our own were given to SciPy: the problems of Moré, Garbow and Hillstrom, of Hock and Schittkowski, fits of NIST's set, and random ones. The functions are written down as lists of steps, so both sides work with the same numbers. Compared are the point, the value, the derivatives, the numbers of rounds and calls, the status and the message.
+
+| | Calls | Same | SciPy is wrong or leaves it open | Different |
+| --- | --- | --- | --- | --- |
+| SciPy's tests | 3,370 | 3,360 | 8 | 2 |
+| `minimize` | 15,488 | 15,205 | 259 | 24 |
+| Other cases | 13,637 | 13,630 | 0 | 7 |
+
+A search repeats every rounding error, so the tolerance comes from SciPy itself: each case ran there 3 to 40 more times with functions that differ in their last digits, and an answer may be as far off as 100 times what those runs moved. A count that they change is not compared. 102 calls needed more room, and count as the same:
+
+- TNC, COBYLA, COBYQA, SLSQP and trust-constr (75). They end at the same value and are as far from the limits, to 10⁻⁶, and at the same point to 10⁻³, after another number of steps.
+- `least_squares` and `leastsq` where columns of the Jacobian say the same (24). Many points are equally good and rounding picks one; the residuals agree to 10⁻⁶.
+- `root` with Krylov and one fit (3) fail here, and in SciPy for some of the changed functions.
+
+The 267 calls where SciPy is wrong or leaves it open: `return_all` of Newton-CG, the value after `ABNORMAL` in L-BFGS-B, two faults of trust-krylov, a violation that COBYQA takes at another point, and counts that the bracketing methods never write.
+
+The 31 different ones of our own cases are 17 of BFGS and L-BFGS-B, 3 of SLSQP, 2 of TNC, 2 of the trust regions, 4 of `least_squares`, and one each of `lsq_linear`, `fsolve` and `curve_fit`. Most stop a few steps earlier or later. In one a fit from a start with two equal parts stays in the saddle between two solutions, which SciPy leaves by rounding. The two of SciPy's tests are fits with another `ier`, 3 for 1.
+
+1,025 of the calls are kept as tests in [`optimize_check`](../optimize_check).
+
+## Speed
+
+Milliseconds, the best of several runs, one core, Apple Silicon, both taking turns on a busy machine.
+
+| | Blood | SciPy |
+| --- | --- | --- |
+| `brentq` | 0.0004 | 0.0038 |
+| Nelder-Mead, 10 variables | 0.29 | 24 |
+| BFGS, 20 | 0.083 | 7.6 |
+| BFGS, 200 | 23 | 551 |
+| L-BFGS-B, 200 | 9.2 | 34 |
+| L-BFGS-B, 10,000 | 5,294 | 7,354 |
+| trust-exact, 200 | 225 | 264 |
+| COBYLA, 12 | 5.5 | 512 |
+| COBYQA, 12 | 197 | 915 |
+| SLSQP, 100 with bounds | 156 | 156 |
+| trust-constr, 100 with bounds | 227 | 90 |
+| `root`, `Hybr`, 300 equations | 15 | 39 |
+| `least_squares`, `Trf`, 300 | 20 | 29 |
+| `curve_fit`, 1,000 points | 0.21 | 0.21 |
+| `nnls`, 300 | 29 | 27 |
+| `lsq_linear`, `Trf`, 300 | 60 | 37 |
+| `lsq_linear`, `Bvls`, 300 | 80 | 46 |
+| `isotonic_regression`, 10,000 | 0.055 | 0.033 |
+
+In small problems SciPy's time is mostly that of calling Python. Nothing measured took three times as long as in SciPy.
 
 ## What is not here
 
