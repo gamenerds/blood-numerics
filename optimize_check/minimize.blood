@@ -23,8 +23,47 @@ fn method(c: replay.Case) -> Option<optimize.Method> fails { replay.Skip } {
         "BFGS" => .Bfgs(optimize.Bfgs { gtol, norm, eps, maxiter, finite_diff_rel_step: rel, xrtol: c.num("opt.xrtol", 0.0)?, c1, c2: c.num("opt.c2", 0.9)?, hess_inv0: array(c, "opt.hess_inv0")?, return_all: all }),
         "Newton-CG" => .NewtonCg(optimize.NewtonCg { xtol: c.num("opt.xtol", 1e-5)?, eps: eps[0], maxiter, c1, c2: c.num("opt.c2", 0.9)?, return_all: all }),
         "L-BFGS-B" => .LbfgsB(optimize.LbfgsB { maxcor: count(c, "opt.maxcor", 10)?, ftol: c.num("opt.ftol", 2.2204460492503131e-9)?, gtol, eps: if c.has("opt.eps") { eps } else { std.Vec.filled(1, 1e-8f64) }, maxfun: count(c, "opt.maxfun", 15000)?, maxiter: count(c, "opt.maxiter", 15000)?, maxls: count(c, "opt.maxls", 20)?, finite_diff_rel_step: rel }),
+        "SLSQP" => .Slsqp(optimize.Slsqp { maxiter: count(c, "opt.maxiter", 100)?, ftol: c.num("opt.ftol", 1e-6)?, eps, finite_diff_rel_step: rel }),
+        "dogleg" => .Dogleg(trust(c)?),
+        "trust-ncg" => .TrustNcg(trust(c)?),
+        "trust-exact" => .TrustExact(trust(c)?),
+        "trust-krylov" => .TrustKrylov(trust(c)?),
         _ => fail .Skip,
     })
+}
+fn trust(c: replay.Case) -> optimize.TrustRegion fails { replay.Skip } {
+    optimize.TrustRegion { initial_trust_radius: c.num("opt.initial_trust_radius", 1.0)?, max_trust_radius: c.num("opt.max_trust_radius", 1000.0)?, eta: c.num("opt.eta", 0.15)?, gtol: c.num("opt.gtol", 1e-4)?, maxiter: limit(c, "opt.maxiter")?, return_all: c.flag("opt.return_all", false)?, subproblem_maxiter: count(c, "opt.subproblem_maxiter", 25)?, inexact: c.flag("opt.inexact", true)? }
+}
+/// The constraints c0, c1, ... with the functions that answer for them: a function or a matrix `cN`, its limits `cN.lb` and
+/// `cN.ub`, and `cN.jac`, `cN.hess`, `cN.keep`, `cN.rel` where there are any.
+struct Kept { cons: Vec<optimize.Constraint>, f: Vec<Tape>, g: Vec<Tape>, h: Vec<Tape> }
+fn kept(c: replay.Case) -> Kept fails { replay.Skip } {
+    let out = Kept { cons: Vec.new<optimize.Constraint>(), f: Vec.new<Tape>(), g: Vec.new<Tape>(), h: Vec.new<Tape>() }
+    let nothing = Tape { steps: Vec.new<Step>(), outs: Vec.new<u64>() }
+    for i in 0..9 {
+        let name = "c${i}"
+        if !c.has(name) { break }
+        let con = optimize.Constraint { lb: numbers(c, "${name}.lb")?, ub: numbers(c, "${name}.ub")?, jac: source(c, "${name}.jac", .TwoPoint)?, finite_diff_rel_step: numbers(c, "${name}.rel")? }
+        if c.has("${name}.keep") { con.keep_feasible = std.Vec.filled(1, c.flag("${name}.keep", false)?) }
+        if is_fn(c, name) { out.f.push(tape(c, name)?) } else {
+            con.matrix = .Some(c.f(name)?)
+            out.f.push(nothing.clone())
+        }
+        match source(c, "${name}.hess", .Absolute)? {
+            .Given => {
+                con.hess = .Given
+                out.h.push(tape(c, "${name}.hess")?)
+            }
+            other => {
+                if other == .TwoPoint { con.hess = .TwoPoint }
+                if other == .ThreePoint { con.hess = .ThreePoint }
+                out.h.push(nothing.clone())
+            }
+        }
+        out.g.push(if con.jac == .Given { tape(c, "${name}.jac")? } else { nothing.clone() })
+        out.cons.push(con)
+    }
+    out
 }
 /// A count; none where there is none in the answer to compare with.
 fn counted(want: replay.Val, n: u64) -> replay.Val { if want is .None { .None } else { vn(n) } }
@@ -45,7 +84,10 @@ fn told_result(c: replay.Case, r: optimize.OptimizeResult) -> replay.Val fails {
     if r.direc is .Some(d) { more.push(replay.vf(d)) }
     if c.text("method", "")? == "BFGS" { if r.hess_inv is .Some(h) { more.push(replay.vf(h)) } }
     if c.text("method", "")? == "L-BFGS-B" { if r.lbfgs is .Some(h) { more.push(replay.vf(h.dense())) } }
-    let all: Vec<replay.Val> = [replay.vl(r.x), .Num(r.fun), if r.jac.len() == 0 { .None } else { replay.vl(r.jac) }, counted(want[3], r.nit), counted(want[4], r.nfev), counted(want[5], r.njev), counted(want[6], r.nhev), if want[7] is .None { .None } else { .Int(r.status) }, .Flag(r.success), .Text(r.message.clone())]
+    if (c.text("method", "")? == "SLSQP" || c.has("c0") && !c.has("method")) && r.nfev > 1 { more.push(replay.vl(r.multipliers)) }
+    // the original counts the working out of a Hessian it was not given
+    let phantom: u64 = if c.has("hessp") && c.text("method", "")?.starts_with("trust-") { 1 } else { 0 }
+    let all: Vec<replay.Val> = [replay.vl(r.x), .Num(r.fun), if r.jac.len() == 0 { .None } else { replay.vl(r.jac) }, counted(want[3], r.nit), counted(want[4], r.nfev), counted(want[5], r.njev), counted(want[6], r.nhev + phantom), if want[7] is .None { .None } else { .Int(r.status) }, .Flag(r.success), .Text(r.message.clone())]
     for v in more { all.push(v.clone()) }
     .List(all)
 }
@@ -71,6 +113,8 @@ fn minimize(c: replay.Case) -> replay.Val fails { replay.Skip } {
     }
     let g = if o.jac == .Given { tape(c, "jac")? } else { f.clone() }
     let h = if c.has("hessp") { tape(c, "hessp")? } else if is_fn(c, "hess") { tape(c, "hess")? } else { f.clone() }
+    let k = kept(c)?
+    o.constraints = k.cons.clone()
     let r = optimize.minimize_ask(x0, { (ask: optimize.Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
         match ask {
             .Value => return f.one(x),
@@ -81,7 +125,13 @@ fn minimize(c: replay.Case) -> replay.Val fails { replay.Skip } {
                 for v in out { both.push(v) }
                 out = h.all(both)
             }
-            _ => {}
+            .Con(i) => { out = k.f[i].all(x) }
+            .ConJac(i) => { out = k.g[i].all(x) }
+            .ConHess(i) => {
+                let both = x.to_vec()
+                for v in out { both.push(v) }
+                out = k.h[i].all(both)
+            }
         }
         0.0
     }, o)

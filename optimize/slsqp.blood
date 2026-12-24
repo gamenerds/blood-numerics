@@ -1,0 +1,470 @@
+namespace optimize
+
+// Sequential least squares programming: D. Kraft, "A software package for sequential quadratic programming" (1988). Every
+// step solves a least squares problem with linear constraints made of the gradient and an L D L' of the second derivatives;
+// those problems by Lawson and Hanson, "Solving Least Squares Problems" (1974), chapter 23.
+
+pub struct Slsqp {
+    pub maxiter: u64 = 100
+    /// What the value and the constraints may still be off by.
+    pub ftol: f64 = 1e-6
+    /// The step of the differences, also for the constraints; one number for all variables or one for each.
+    pub eps: Vec<f64> = [1.4901161193847656e-8f64]
+    pub finite_diff_rel_step: Vec<f64> = []
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+/// Why a subproblem has no answer, by SciPy's number for the end.
+priv enum Trouble { TooManyEqualities, NnlsLimit, Incompatible, SingularE, SingularC, Rank }
+priv fn Trouble.status(t: Trouble) -> i64 {
+    match t {
+        .TooManyEqualities => 2,
+        .NnlsLimit => 3,
+        .Incompatible => 4,
+        .SingularE => 5,
+        .SingularC => 6,
+        .Rank => 7,
+    }
+}
+priv fn slsqp_message(status: i64) -> str {
+    match status {
+        0 => "Optimization terminated successfully",
+        2 => "More equality constraints than independent variables",
+        3 => "More than 3*n iterations in LSQ subproblem",
+        4 => "Inequality constraints incompatible",
+        5 => "Singular matrix E in LSQ subproblem",
+        6 => "Singular matrix C in LSQ subproblem",
+        7 => "Rank-deficient equality constraint subproblem HFTI",
+        8 => "Positive directional derivative for linesearch",
+        _ => "Iteration limit reached",
+    }
+}
+/// The step of a subproblem and what each of its constraints costs.
+priv struct Step { x: Vec<f64>, costs: Vec<f64> }
+
+/// The least |x| with g x >= h; g has a row for each of the m limits. Also the multipliers.
+@overflow(wrap)
+priv fn least_distance(g: [f64], h: [f64], m: u64, n: u64) -> Step fails { Trouble } {
+    let a = Vec.with_capacity<f64>(m * (n + 1))
+    for j in 0..m {
+        for i in 0..n { a.push(g[j * n + i]) }
+        a.push(h[j])
+    }
+    let b = zeros(n + 1)
+    b[n] = 1.0
+    let r = try { solve_nnls(a, b, n + 1, m, 3 * m)? }
+    let y = if r is .Ok(y) { y.clone() } else { fail .NnlsLimit }
+    if y.rnorm <= 0.0 { fail .Incompatible }
+    let fac = 1.0 - dot(h, y.x)
+    if !(1.0 + fac - 1.0 > 0.0) { fail .Incompatible }
+    let x = zeros(n)
+    for j in 0..m {
+        let t = y.x[j] / fac
+        if t != 0.0 { for i in 0..n { x[i] += t * g[j * n + i] } }
+    }
+    Step { x, costs: scaled(y.x, 1.0 / fac) }
+}
+/// The mirror that sends `v` to a multiple of its entry `at`, over the entries 0..len: v becomes its vector with 1 at `at`,
+/// and (the multiple, tau) is given.
+@overflow(wrap)
+priv fn mirror_on(mut v: [f64], at: u64, from: u64, to: u64) -> (f64, f64) {
+    let rest: f64 = 0.0
+    for i in from..to { if i != at { rest = std.f64.hypot(rest, v[i]) } }
+    let alpha = v[at]
+    v[at] = 1.0
+    if rest == 0.0 { return (alpha, 0.0) }
+    let beta = if alpha >= 0.0 { -std.f64.hypot(alpha, rest) } else { std.f64.hypot(alpha, rest) }
+    for i in from..to { if i != at { v[i] /= alpha - beta } }
+    (beta, (beta - alpha) / beta)
+}
+@inline @overflow(wrap)
+priv fn turned_by(v: [f64], tau: f64, from: u64, to: u64, mut x: [f64], off: u64) {
+    let sum: f64 = 0.0
+    for i in from..to { sum += v[i] * x[off + i] }
+    sum *= tau
+    if sum != 0.0 { for i in from..to { x[off + i] -= sum * v[i] } }
+}
+/// The least |a x - b| with g x >= h. All matrices row after row; there are at least as many rows in `a` as columns.
+@overflow(wrap)
+priv fn with_limits(a: [f64], move b: Vec<f64>, move g: Vec<f64>, move h: Vec<f64>, ma: u64, mg: u64, n: u64) -> Step fails { Trouble } {
+    let r = linalg.transposed(a, ma, n)
+    let diag = zeros(n)
+    for j in 0..n {
+        let col = r[j * ma..(j + 1) * ma].to_vec()
+        let (beta, tau) = mirror_on(mut col, j, j, ma)
+        diag[j] = beta
+        for k in j + 1..n { turned_by(col, tau, j, ma, mut r, k * ma) }
+        turned_by(col, tau, j, ma, mut b, 0)
+    }
+    for d in diag { if !(std.f64.abs(d) >= EPS) { fail .SingularE } }
+    // to the variables z = r x - b
+    for i in 0..mg {
+        for j in 0..n {
+            let t = g[i * n + j]
+            for k in 0..j { t -= g[i * n + k] * r[k + j * ma] }
+            g[i * n + j] = t / diag[j]
+        }
+        let sum: f64 = 0.0
+        for j in 0..n { sum += g[i * n + j] * b[j] }
+        h[i] -= sum
+    }
+    let out = least_distance(g, h, mg, n)?
+    let i = n
+    while i > 0 {
+        i -= 1
+        let t = out.x[i] + b[i]
+        for k in i + 1..n { t -= r[i + k * ma] * out.x[k] }
+        out.x[i] = t / diag[i]
+    }
+    out
+}
+/// The least |a x - b| with e x = f and g x >= h. The costs are those of f, then those of h.
+@overflow(wrap)
+priv fn constrained_squares(move a: Vec<f64>, b: [f64], move e: Vec<f64>, f: [f64], move g: Vec<f64>, h: [f64], n: u64) -> Step fails { Trouble } {
+    let ma = b.len()
+    let me = f.len()
+    let mg = h.len()
+    if me > n { fail .TooManyEqualities }
+    // e = (0 r) q, by mirrors from the last row on
+    let free = n - me
+    let taus = zeros(me)
+    let diag = zeros(me)
+    let i = me
+    while i > 0 {
+        i -= 1
+        let at = free + i
+        let v = e[i * n..(i + 1) * n].to_vec()
+        let (beta, tau) = mirror_on(mut v, at, 0, at + 1)
+        diag[i] = beta
+        taus[i] = tau
+        for k in 0..i { turned_by(v, tau, 0, at + 1, mut e, k * n) }
+        for k in 0..ma { turned_by(v, tau, 0, at + 1, mut a, k * n) }
+        for k in 0..mg { turned_by(v, tau, 0, at + 1, mut g, k * n) }
+        for k in 0..at + 1 { e[i * n + k] = v[k] }
+    }
+    for d in diag { if !(std.f64.abs(d) >= EPS) { fail .SingularC } }
+    let x = zeros(n)
+    let i = me
+    while i > 0 {
+        i -= 1
+        let t = f[i]
+        for k in i + 1..me { t -= e[i * n + free + k] * x[free + k] }
+        x[free + i] = t / diag[i]
+    }
+    let costs = zeros(me + mg)
+    if free > 0 {
+        let rest = b.to_vec()
+        let left = Vec.with_capacity<f64>(ma * free)
+        for k in 0..ma {
+            for j in 0..free { left.push(a[k * n + j]) }
+            for j in free..n { rest[k] -= a[k * n + j] * x[j] }
+        }
+        if mg == 0 {
+            let r = try { linalg.lstsq(left, rest, ma, free, 1, 1.4901161193847656e-8)? }
+            let s = if r is .Ok(s) { s.clone() } else { fail .Rank }
+            if s.rank < free { fail .Rank }
+            for j in 0..free { x[j] = s.x[j] }
+        } else {
+            let less = h.to_vec()
+            let own = Vec.with_capacity<f64>(mg * free)
+            for k in 0..mg {
+                for j in 0..free { own.push(g[k * n + j]) }
+                for j in free..n { less[k] -= g[k * n + j] * x[j] }
+            }
+            let s = with_limits(left, rest, own, less, ma, mg, free)?
+            for j in 0..free { x[j] = s.x[j] }
+            for k in 0..mg { costs[me + k] = s.costs[k] }
+        }
+    }
+    if me == 0 { return Step { x, costs } }
+    let left = minus(linalg.matvec(a, x, ma, n), b)
+    for i in 0..me {
+        let t: f64 = 0.0
+        for k in 0..ma { t += a[k * n + free + i] * left[k] }
+        for k in 0..mg { t -= g[k * n + free + i] * costs[me + k] }
+        for k in 0..i { t -= e[k * n + free + i] * costs[k] }
+        costs[i] = t / diag[i]
+    }
+    for i in 0..me {
+        let v = e[i * n..(i + 1) * n].to_vec()
+        turned_by(v, taus[i], 0, free + i + 1, mut x, 0)
+    }
+    Step { x, costs }
+}
+
+/// L with ones on the diagonal and D in their place, column after column, as one list.
+@inline @overflow(wrap)
+priv fn packed(i: u64, j: u64, n: u64) -> u64 { j * (2 * n - j - 1) / 2 + i }
+priv struct Quadratic { n: u64, l: Vec<f64> }
+priv fn Quadratic.one(n: u64) -> Quadratic {
+    let l = zeros(n * (n + 1) / 2)
+    for i in 0..n { l[packed(i, i, n)] = 1.0 }
+    Quadratic { n, l }
+}
+/// L D L' s
+@overflow(wrap)
+priv fn Quadratic.dot(q: Quadratic, s: [f64]) -> Vec<f64> {
+    let n = q.n
+    let out = zeros(n)
+    for j in 0..n {
+        let base = packed(0, j, n)
+        let t = s[j]
+        for i in j + 1..n { t += q.l[base + i] * s[i] }
+        t *= q.l[base + j]
+        out[j] += t
+        for i in j + 1..n { out[i] += q.l[base + i] * t }
+    }
+    out
+}
+/// Adds sigma z z'. R. Fletcher and M. J. D. Powell, "On the modification of LDL' factorizations" (1974).
+@overflow(wrap)
+priv fn Quadratic.add(mut q: Quadratic, move z: Vec<f64>, sigma: f64) {
+    if sigma == 0.0 { return }
+    let n = q.n
+    let t = 1.0 / sigma
+    let w = Vec.new<f64>()
+    if sigma < 0.0 {
+        w = z.clone()
+        for i in 0..n {
+            let v = w[i]
+            let base = packed(0, i, n)
+            t += v * v / q.l[base + i]
+            for j in i + 1..n { w[j] -= v * q.l[base + j] }
+        }
+        if t >= 0.0 { t = EPS / sigma }
+        let j = n
+        while j > 0 {
+            j -= 1
+            let u = w[j]
+            w[j] = t
+            t -= u * u / q.l[packed(j, j, n)]
+        }
+    }
+    for i in 0..n {
+        let base = packed(0, i, n)
+        let v = z[i]
+        let delta = v / q.l[base + i]
+        let next = if sigma < 0.0 { w[i] } else { t + delta * v }
+        let alpha = next / t
+        q.l[base + i] *= alpha
+        let beta = delta / next
+        let gamma = t / next
+        for j in i + 1..n {
+            let u = q.l[base + j]
+            if alpha <= 4.0 {
+                z[j] -= v * u
+                q.l[base + j] = u + beta * z[j]
+            } else {
+                q.l[base + j] = gamma * u + beta * z[j]
+                z[j] -= v * u
+            }
+        }
+        t = next
+    }
+}
+
+priv struct Sqp {
+    q: Quadratic
+    /// the values of the rows and their derivatives, row after row
+    d: Vec<f64>
+    c: Vec<f64>
+    equalities: u64
+    costs: Vec<f64>
+}
+/// The step that the quadratic model asks for within its linear limits; `low` and `high` are the bounds as seen from x. A
+/// `weight` lets one more variable loosen the constraints when they contradict each other; it is the last one of the step.
+@overflow(wrap)
+priv fn Sqp.step(s: Sqp, g: [f64], low: [f64], high: [f64], weight: f64) -> Step fails { Trouble } {
+    let n0 = g.len()
+    let looser = weight > 0.0
+    let n = if looser { n0 + 1 } else { n0 }
+    let l = s.q.l.items
+    let a = zeros(n * n)
+    let b = zeros(n)
+    for j in 0..n0 { b[j] = g[j] }
+    for j in 0..n0 {
+        let base = packed(0, j, n0)
+        let root = std.f64.sqrt(l[base + j])
+        a[j * n + j] = root
+        for i in j + 1..n0 {
+            a[j * n + i] = l[base + i] * root
+            b[i] -= l[base + i] * b[j]
+        }
+        b[j] /= -root
+    }
+    if looser { a[n * n - 1] = weight }
+    let m = s.d.len()
+    let e = Vec.with_capacity<f64>(s.equalities * n)
+    let limits = Vec.new<f64>()
+    let more = Vec.with_capacity<f64>((m - s.equalities + 2 * n) * n)
+    for i in 0..s.equalities {
+        for j in 0..n0 { e.push(s.c[i * n0 + j]) }
+        if looser { e.push(-s.d[i]) }
+    }
+    for i in s.equalities..m {
+        for j in 0..n0 { more.push(s.c[i * n0 + j]) }
+        if looser { more.push(std.f64.max(-s.d[i], 0.0)) }
+        limits.push(-s.d[i])
+    }
+    let lows = low.to_vec()
+    let highs = high.to_vec()
+    if looser {
+        lows.push(0.0)
+        highs.push(1.0)
+    }
+    for i in 0..n {
+        if !std.f64.is_finite(lows[i]) { continue }
+        for j in 0..n { more.push(if i == j { 1.0 } else { 0.0 }) }
+        limits.push(lows[i])
+    }
+    for i in 0..n {
+        if !std.f64.is_finite(highs[i]) { continue }
+        for j in 0..n { more.push(if i == j { -1.0 } else { 0.0 }) }
+        limits.push(-highs[i])
+    }
+    let out = constrained_squares(a, b, e, std.Vec.from_fn(s.equalities, { i => -s.d[i] }), more, limits, n)?
+    for i in 0..n {
+        if std.f64.is_finite(lows[i]) && out.x[i] < lows[i] { out.x[i] = lows[i] } else if std.f64.is_finite(highs[i]) && out.x[i] > highs[i] { out.x[i] = highs[i] }
+    }
+    out
+}
+/// The gradient less what the constraints make up for.
+priv fn Sqp.lagrangian(s: Sqp, g: [f64]) -> Vec<f64> {
+    let n = g.len()
+    let out = g.to_vec()
+    for i in 0..s.d.len() { for j in 0..n { out[j] -= s.costs[i] * s.c[i * n + j] } }
+    out
+}
+/// The sum of what the constraints are off by, each by its weight.
+priv fn Sqp.off(s: Sqp, weights: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..s.d.len() {
+        let by = if weights.len() == 0 { 1.0 } else { weights[i] }
+        out += by * std.f64.max(-s.d[i], if i < s.equalities { s.d[i] } else { 0.0 })
+    }
+    out
+}
+
+fn slsqp(x0: [f64], jac: Jac, cons: [Constraint], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Slsqp) -> OptimizeResult {
+    let n = x0.len()
+    let acc = std.f64.abs(o.ftol)
+    let x = x0.to_vec()
+    let bounded = o.lb.len() > 0
+    if bounded { clip_to(mut x, o.lb, o.ub) }
+    let y = all_values(cons, x, tell)
+    let rows = rows_of(cons, std.Vec.from_fn(cons.len(), { i => y[i].len() }))
+    let way = differences(jac, o.eps, o.finite_diff_rel_step, o.lb, o.ub)
+    let f = Fun.new(x, jac, way.clone(), .Unknown, tell)
+    let m = rows.rows.len()
+    let s = Sqp { q: Quadratic.one(n), d: rows.values(y), c: rows.slopes(cons, x, way, tell), equalities: rows.equalities, costs: zeros(m) }
+    let mu = zeros(m)
+    let fx = f.f
+    let g = f.g.clone()
+    let step = zeros(n)
+    let f0: f64 = 0.0
+    let iter: u64 = 0
+    let resets: u64 = 0
+    let loosened = false
+    let status: Option<i64> = .None
+    while status.is_none() {
+        resets += 1
+        if resets > 5 {
+            let near = std.f64.abs(fx - f0) < 10.0 * acc || norm2(step) < 10.0 * acc
+            status = .Some(if near && s.off([]) < 10.0 * acc && !loosened && fx == fx { 0 } else { 8 })
+            break
+        }
+        s.q = Quadratic.one(n)
+        loop {
+            if iter >= o.maxiter {
+                status = .Some(9)
+                break
+            }
+            iter += 1
+            let low = if bounded { minus(o.lb, x) } else { std.Vec.filled(n, std.f64.NEG_INFINITY) }
+            let high = if bounded { minus(o.ub, x) } else { std.Vec.filled(n, std.f64.INFINITY) }
+            let share: f64 = 1.0
+            loosened = false
+            let r = try { s.step(g, low, high, 0.0)? }
+            let failed = match r {
+                .Err(t) => t.status(),
+                .Ok(_) => 0,
+            }
+            if failed == 4 || failed == 6 && n == s.equalities {
+                loosened = true
+                let weight: f64 = 100.0
+                for _ in 0..6 {
+                    r = try { s.step(g, low, high, weight)? }
+                    failed = match r {
+                        .Err(t) => t.status(),
+                        .Ok(_) => 0,
+                    }
+                    if failed != 4 { break }
+                    weight *= 10.0
+                }
+            }
+            if r is .Ok(p) {
+                s.costs = p.costs[0..m].to_vec()
+                step = p.x[0..n].to_vec()
+                if loosened { share = 1.0 - p.x[n] }
+            } else {
+                status = .Some(failed)
+                break
+            }
+            let before = s.lagrangian(g)
+            f0 = fx
+            let start = x.clone()
+            let gs = dot(g, step)
+            let h1 = std.f64.abs(gs)
+            for j in 0..m {
+                let t = std.f64.abs(s.costs[j])
+                mu[j] = std.f64.max(t, (mu[j] + t) / 2.0)
+                h1 += t * std.f64.abs(s.d[j])
+            }
+            if h1 < acc && s.off([]) < acc && !loosened && fx == fx {
+                status = .Some(0)
+                break
+            }
+            let off = s.off(mu)
+            let t0 = fx + off
+            let slope = gs - off * share
+            if slope >= 0.0 { break }
+            let line: u64 = 0
+            let alpha: f64 = 1.0
+            loop {
+                line += 1
+                slope *= alpha
+                step = scaled(step, alpha)
+                x = plus(start, step)
+                fx = f.value(x, tell)
+                s.d = rows.values(all_values(cons, x, tell))
+                let gain = fx + s.off(mu) - t0
+                if gain <= slope / 10.0 || line > 10 { break }
+                alpha = std.f64.max(slope / (2.0 * (slope - gain)), 0.1)
+            }
+            if (std.f64.abs(fx - f0) < acc || norm2(step) < acc) && s.off([]) < acc && !loosened && fx == fx {
+                status = .Some(0)
+                break
+            }
+            f.grad(x, tell)
+            g = f.g.clone()
+            s.c = rows.slopes(cons, x, way, tell)
+            let u = minus(s.lagrangian(g), before)
+            let v = s.q.dot(step)
+            let h1 = dot(step, u)
+            let h2 = dot(step, v)
+            // Powell's way to keep the model convex
+            if h1 < 0.2 * h2 {
+                let t = 0.8 * h2 / (h2 - h1)
+                h1 = 0.2 * h2
+                u = std.Vec.from_fn(n, { i => t * u[i] + (1.0 - t) * v[i] })
+            }
+            if h1 == 0.0 || h2 == 0.0 { break }
+            s.q.add(u, 1.0 / h1)
+            s.q.add(v, -1.0 / h2)
+        }
+    }
+    let end = status ?? 8
+    let worst: f64 = 0.0
+    for i in 0..m { worst = std.f64.maximum(worst, if i < s.equalities { std.f64.abs(s.d[i]) } else { -s.d[i] }) }
+    OptimizeResult { x, fun: fx, jac: g, nit: iter, nfev: f.nfev, njev: f.ngev, status: end, message: slsqp_message(end), success: end == 0, multipliers: s.costs.clone(), maxcv: worst }
+}

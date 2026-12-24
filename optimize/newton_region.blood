@@ -1,0 +1,338 @@
+namespace optimize
+
+// Newton's method within a sphere of trust around each place: Nocedal and Wright, "Numerical Optimization", chapter 4, with four ways to
+// find the step.
+
+/// The options of `Dogleg`, `TrustNcg`, `TrustExact` and `TrustKrylov`.
+pub struct TrustRegion {
+    pub initial_trust_radius: f64 = 1.0
+    pub max_trust_radius: f64 = 1000.0
+    /// A step is taken when the function falls by more than this share of what the quadratic says; below 0.25.
+    pub eta: f64 = 0.15
+    /// For the length of the gradient.
+    pub gtol: f64 = 1e-4
+    pub maxiter: Option<u64> = .None
+    pub return_all: bool = false
+    /// Of `TrustExact`: the most tries for a multiplier.
+    pub subproblem_maxiter: u64 = 25
+    /// Of `TrustKrylov`: whether the steps far from the minimum may be rough.
+    pub inexact: bool = true
+}
+/// The way to find the step.
+@derive(Copy, Eq)
+enum StepIn { Dogleg, Ncg, Exact, Krylov }
+
+/// The quadratic around x.
+struct Around {
+    x: Vec<f64>
+    f: f64
+    g: Vec<f64>
+    size: f64
+    /// the Hessian, when there is one to have
+    h: Vec<f64>
+    newton: Vec<f64>
+    krylov: KrylovModel
+    /// the radius and the lower bound of the multiplier of the last try
+    tried: f64 = -1.0
+    lam_low: f64 = 0.0
+}
+priv fn Around.know_g(mut m: Around, mut fun: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if m.g.len() > 0 { return }
+    fun.grad(m.x, tell)
+    m.g = fun.g.clone()
+    m.size = norm2(m.g)
+}
+priv fn Around.know_h(mut m: Around, mut fun: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if m.h.len() > 0 { return }
+    fun.hessian(m.x, tell)
+    m.h = fun.h.clone()
+}
+priv fn Around.new(x: [f64], how: StepIn, mut fun: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Around {
+    let m = Around { x: x.to_vec(), f: 0.0, g: Vec.new<f64>(), size: 0.0, h: Vec.new<f64>(), newton: Vec.new<f64>(), krylov: KrylovModel.new() }
+    if how == .Krylov { m.know_g(mut fun, tell) }
+    if how == .Exact { m.know_h(mut fun, tell) }
+    m.f = fun.value(x, tell)
+    m
+}
+/// The Hessian times p; `calls` counts the products that are asked for.
+priv fn Around.times(mut m: Around, mut fun: Fun, mut calls: u64, p: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    if fun.hess == .Given {
+        m.know_h(mut fun, tell)
+        return linalg.matvec(m.h, p, p.len(), p.len())
+    }
+    calls += 1
+    if fun.hess == .Product {
+        let out = p.to_vec()
+        tell(.HessProd, m.x, mut out)
+        assert out.len() == p.len()
+        return out
+    }
+    fun.hessian(m.x, tell)
+    fun.product(p, tell)
+}
+priv fn Around.guess(mut m: Around, mut fun: Fun, mut calls: u64, p: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> f64 {
+    let hp = m.times(mut fun, mut calls, p, tell)
+    m.f + dot(m.g, p) + 0.5 * dot(p, hp)
+}
+/// Where z + t d meets the sphere, the smaller t first.
+priv fn crossings(z: [f64], d: [f64], radius: f64) -> (f64, f64) {
+    let a = dot(d, d)
+    let b = 2.0 * dot(z, d)
+    let c = dot(z, z) - radius * radius
+    let aux = b + std.f64.copysign(std.f64.sqrt(b * b - 4.0 * a * c), b)
+    let ta = -aux / (2.0 * a)
+    let tb = -2.0 * c / aux
+    (smaller(ta, tb), larger(ta, tb))
+}
+
+/// L of A = L L', row after row. When the block of the first k rows is the first that is not positive definite, the first k - 1 rows of L
+/// and the numbers of row k before its diagonal hold, and k is the second part of the answer; else that is 0.
+priv fn lower_factor(a: [f64], n: u64, shift: f64) -> (Vec<f64>, u64) {
+    let l = zeros(n * n)
+    for i in 0..n {
+        for j in 0..i { l[i * n + j] = (a[i * n + j] - dot(l[i * n..i * n + j], l[j * n..j * n + j])) / l[j * n + j] }
+        let d = a[i * n + i] + shift - dot(l[i * n..i * n + i], l[i * n..i * n + i])
+        if !(d > 0.0) { return (l, i + 1) }
+        l[i * n + i] = std.f64.sqrt(d)
+    }
+    (l, 0)
+}
+/// Solves L y = b for the first k rows.
+priv fn forward(l: [f64], n: u64, b: [f64], k: u64) -> Vec<f64> {
+    let y = b[0..k].to_vec()
+    for i in 0..k { y[i] = (y[i] - dot(l[i * n..i * n + i], y[0..i])) / l[i * n + i] }
+    y
+}
+/// Solves L' x = b for the first k rows.
+priv fn backward(l: [f64], n: u64, b: [f64], k: u64) -> Vec<f64> {
+    let x = b[0..k].to_vec()
+    let i = k
+    while i > 0 {
+        i -= 1
+        x[i] /= l[i * n + i]
+        for j in 0..i { x[j] -= x[i] * l[i * n + j] }
+    }
+    x
+}
+
+/// Powell's path: down the gradient to the least value that way, then towards Newton's step.
+priv fn Around.dogleg(mut m: Around, mut fun: Fun, radius: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Option<(Vec<f64>, bool)> {
+    let n = m.x.len()
+    if m.newton.len() == 0 {
+        m.know_h(mut fun, tell)
+        let f = lower_factor(m.h, n, 0.0)
+        if f.1 != 0 { return .None }
+        m.newton = scaled(backward(f.0, n, forward(f.0, n, m.g, n), n), -1.0)
+    }
+    if norm2(m.newton) < radius { return .Some((m.newton.clone(), false)) }
+    let bent = dot(m.g, linalg.matvec(m.h, m.g, n, n))
+    let u = scaled(m.g, -(dot(m.g, m.g) / bent))
+    let size = norm2(u)
+    if size >= radius { return .Some((scaled(u, radius / size), true)) }
+    let d = minus(m.newton, u)
+    .Some((along(u, crossings(u, d, radius).1, d), true))
+}
+/// Steihaug's conjugate gradients.
+priv fn Around.steihaug(mut m: Around, mut fun: Fun, mut calls: u64, radius: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> (Vec<f64>, bool) {
+    let enough = smaller(0.5, std.f64.sqrt(m.size)) * m.size
+    let z = zeros(m.x.len())
+    if m.size < enough { return (z, false) }
+    let r = m.g.clone()
+    let d = scaled(r, -1.0)
+    loop {
+        let hd = m.times(mut fun, mut calls, d, tell)
+        let bent = dot(d, hd)
+        if bent <= 0.0 {
+            let (ta, tb) = crossings(z, d, radius)
+            let a = along(z, ta, d)
+            let b = along(z, tb, d)
+            let fa = m.guess(mut fun, mut calls, a, tell)
+            let fb = m.guess(mut fun, mut calls, b, tell)
+            return (if fa < fb { a } else { b }, true)
+        }
+        let rr = dot(r, r)
+        let alpha = rr / bent
+        let next = along(z, alpha, d)
+        if !(norm2(next) < radius) { return (along(z, crossings(z, d, radius).1, d), true) }
+        add_times(mut r, alpha, hd)
+        let left = dot(r, r)
+        if std.f64.sqrt(left) < enough { return (next, false) }
+        for i in 0..d.len() { d[i] = -r[i] + left / rr * d[i] }
+        z = next
+    }
+}
+/// A lower guess of the least singular value of L and a vector near its own: Cline, Moler, Stewart and Wilkinson (1979).
+priv fn least_singular(l: [f64], n: u64) -> (f64, Vec<f64>) {
+    let p = zeros(n)
+    let w = zeros(n)
+    for k in 0..n {
+        let up = (1.0 - p[k]) / l[k * n + k]
+        let down = (-1.0 - p[k]) / l[k * n + k]
+        let a = std.f64.abs(up)
+        let b = std.f64.abs(down)
+        for j in k + 1..n {
+            a += std.f64.abs(p[j] + l[j * n + k] * up)
+            b += std.f64.abs(p[j] + l[j * n + k] * down)
+        }
+        w[k] = if a >= b { up } else { down }
+        for j in k + 1..n { p[j] += l[j * n + k] * w[k] }
+    }
+    let v = backward(l, n, w, n)
+    let size = norm2(v)
+    (norm2(w) / size, scaled(v, 1.0 / size))
+}
+/// Moré and Sorensen's search for the multiplier, as in Conn, Gould and Toint, "Trust Region Methods", algorithm 7.3.6.
+priv fn Around.exact(mut m: Around, radius: f64, maxiter: u64) -> (Vec<f64>, bool) {
+    let n = m.x.len()
+    let low_edge = std.f64.INFINITY
+    let high_edge = std.f64.NEG_INFINITY
+    let size_inf: f64 = 0.0
+    let least = std.f64.INFINITY
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for j in 0..n { sum += std.f64.abs(m.h[i * n + j]) }
+        let d = m.h[i * n + i]
+        low_edge = std.f64.min(low_edge, d + std.f64.abs(d) - sum)
+        high_edge = std.f64.max(high_edge, d - std.f64.abs(d) + sum)
+        size_inf = std.f64.max(size_inf, sum)
+        least = std.f64.min(least, d)
+    }
+    let size_fro = norm2(m.h)
+    let nothing = n.to_f64() * EPS * size_inf
+    let high = larger(0.0, m.size / radius + smaller(smaller(-low_edge, size_fro), size_inf))
+    let low = larger(larger(0.0, -least), m.size / radius - smaller(smaller(high_edge, size_fro), size_inf))
+    if radius < m.tried { low = larger(m.lam_low, low) }
+    let lam = if low == 0.0 { 0.0 } else { larger(std.f64.sqrt(low * high), low + 0.01 * (high - low)) }
+    let p = zeros(n)
+    let on = true
+    let f = lower_factor(m.h, n, lam)
+    for turn in 0..maxiter {
+        if turn > 0 && f.1 == NO_LIMIT { f = lower_factor(m.h, n, lam) }
+        let l = f.0.clone()
+        let bad = f.1
+        f.1 = NO_LIMIT
+        if bad == 0 && m.size > nothing {
+            p = scaled(backward(l, n, forward(l, n, m.g, n), n), -1.0)
+            let size = norm2(p)
+            if size <= radius && lam == 0.0 {
+                on = false
+                break
+            }
+            let ratio = size / norm2(forward(l, n, p, n))
+            let next = lam + ratio * ratio * (size - radius) / radius
+            if size < radius {
+                let (s, z) = least_singular(l, n)
+                let (ta, tb) = crossings(p, z, radius)
+                let t = if std.f64.abs(tb) < std.f64.abs(ta) { tb } else { ta }
+                let bent = dot(p, linalg.matvec(m.h, p, n, n)) + lam * dot(p, p)
+                if t * t * (s * s) / (bent + lam * (radius * radius)) <= 0.2 {
+                    add_times(mut p, t, z)
+                    break
+                }
+                high = lam
+                low = larger(low, lam - s * s)
+                f = lower_factor(m.h, n, next)
+                if f.1 == 0 { lam = next } else {
+                    f.1 = NO_LIMIT
+                    low = larger(low, next)
+                    lam = larger(std.f64.sqrt(std.f64.abs(low * high)), low + 0.01 * (high - low))
+                }
+            } else {
+                if std.f64.abs(size - radius) / radius <= 0.1 { break }
+                low = lam
+                lam = next
+            }
+        } else if bad == 0 {
+            if lam == 0.0 {
+                p = zeros(n)
+                on = false
+                break
+            }
+            let (s, z) = least_singular(l, n)
+            p = scaled(z, radius)
+            if radius * radius * (s * s) <= 0.2 * lam * (radius * radius) { break }
+            high = lam
+            low = larger(low, lam - s * s)
+            lam = larger(std.f64.sqrt(low * high), low + 0.01 * (high - low))
+        } else {
+            // the first block that is not positive definite says by how much the multiplier must grow at least
+            let k = bad - 1
+            let row = l[k * n..k * n + k].to_vec()
+            let v = backward(l, n, row, k)
+            let delta = dot(row, row) - (m.h[k * n + k] + lam)
+            low = larger(low, lam + delta / (1.0 + dot(v, v)))
+            lam = larger(std.f64.sqrt(std.f64.abs(low * high)), low + 0.01 * (high - low))
+        }
+    }
+    m.lam_low = low
+    m.tried = radius
+    (p, on)
+}
+
+fn trust_minimize(x0: [f64], how: StepIn, hess: Hess, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: TrustRegion) -> OptimizeResult {
+    assert o.eta >= 0.0 && o.eta < 0.25 && 0.0 < o.initial_trust_radius && o.initial_trust_radius < o.max_trust_radius
+    let fun = Fun.new(x0, .Given, Difference {}, hess, tell)
+    assert fun.hess == .Given || (how != .Dogleg && how != .Exact && fun.hess != .Unknown)
+    let calls: u64 = 0
+    let radius = o.initial_trust_radius
+    let m = Around.new(x0, how, mut fun, tell)
+    let all = Vec.new<Vec<f64>>()
+    if o.return_all { all.push(x0.to_vec()) }
+    let k: u64 = 0
+    let status: i64 = 0
+    let most = o.maxiter ?? x0.len() * 200
+    loop {
+        m.know_g(mut fun, tell)
+        if m.size < o.gtol { break }
+        if k > 0 && k >= most {
+            status = 1
+            break
+        }
+        let found: Option<(Vec<f64>, bool)> = match how {
+            .Dogleg => m.dogleg(mut fun, radius, tell),
+            .Ncg => .Some(m.steihaug(mut fun, mut calls, radius, tell)),
+            .Exact => .Some(m.exact(radius, o.subproblem_maxiter)),
+            .Krylov => {
+                let g = m.g.clone()
+                let own = m.krylov.clone()
+                let r = own.solve(g, radius, o.inexact, { p => m.times(mut fun, mut calls, p, tell) })
+                m.krylov = own
+                .Some(r)
+            }
+        }
+        let (p, on) = found ?? {
+            status = 3
+            break
+        }
+        let guess = m.guess(mut fun, mut calls, p, tell)
+        let next = Around.new(plus(m.x, p), how, mut fun, tell)
+        let gain = m.f - next.f
+        let hoped = m.f - guess
+        if !(hoped > 0.0) {
+            status = 2
+            break
+        }
+        let rho = gain / hoped
+        if rho < 0.25 { radius *= 0.25 } else if rho > 0.75 && on { radius = smaller(2.0 * radius, o.max_trust_radius) }
+        if rho > o.eta { m = next }
+        if o.return_all { all.push(m.x.clone()) }
+        k += 1
+    }
+    let n = x0.len()
+    let nhev = fun.nhev
+    if fun.hess != .Given { nhev = calls }
+    let hess: Option<nd.Array<f64>> = .None
+    if fun.hess == .Given {
+        m.know_h(mut fun, tell)
+        hess = .Some(nd.of([n, n], m.h.clone()))
+    }
+    OptimizeResult {
+        x: m.x.clone(), fun: m.f, jac: m.g.clone(), hess, nit: k, nfev: fun.nfev, njev: fun.ngev, nhev, success: status == 0, status, allvecs: all,
+        message: match status {
+            0 => DONE.clone(),
+            1 => MAXITER.clone(),
+            2 => "A bad approximation caused failure to predict improvement.",
+            _ => "A linalg error occurred, such as a non-psd Hessian.",
+        },
+    }
+}

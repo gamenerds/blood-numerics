@@ -1,0 +1,117 @@
+namespace optimize
+
+/// What x must keep to: lb <= c(x) <= ub for each value of c, an equality where both are the same. Either a matrix, when
+/// c(x) = matrix x, or a function that the closure of `minimize_ask` answers by the constraint's place in the list. The
+/// limits hold one number for all values or one for each.
+pub struct Constraint {
+    pub lb: Vec<f64> = [0.0]
+    pub ub: Vec<f64> = [std.f64.INFINITY]
+    pub matrix: Option<nd.Array<f64>> = .None
+    /// `Given`, or the differences to take. SLSQP takes those it takes for the function.
+    pub jac: Jac = .TwoPoint
+    /// The second derivatives, which only trust-constr has a use for.
+    pub hess: Hess = .Update(HessianUpdate {})
+    /// Which values must never break their limits on the way; only trust-constr keeps to that. Empty is none.
+    pub keep_feasible: Vec<bool> = []
+    pub finite_diff_rel_step: Vec<f64> = []
+}
+/// lb <= a x <= ub
+pub fn linear_constraint(a: nd.Array<f64>, lb: Vec<f64> = [std.f64.NEG_INFINITY], ub: Vec<f64> = [std.f64.INFINITY]) -> Constraint {
+    assert a.shape.len() == 2
+    Constraint { matrix: .Some(a.clone()), lb: lb.clone(), ub: ub.clone() }
+}
+/// c(x) = 0
+pub fn equality(jac: Jac = .TwoPoint) -> Constraint { Constraint { ub: [0.0], jac } }
+/// c(x) >= 0
+pub fn inequality(jac: Jac = .TwoPoint) -> Constraint { Constraint { jac } }
+
+/// The values of constraint `i` at x.
+fn Constraint.values(c: Constraint, i: u64, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    if c.matrix is .Some(a) { return linalg.matvec(a.data, x, a.shape[0], a.shape[1]) }
+    let out = Vec.new<f64>()
+    tell(.Con(i), x, mut out)
+    out
+}
+/// Its derivatives, a row for each value; by the differences `d` when they are not given.
+fn Constraint.slopes(c: Constraint, i: u64, x: [f64], d: Difference, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    if c.matrix is .Some(a) { return a.data.clone() }
+    if c.jac == .Given {
+        let out = Vec.new<f64>()
+        tell(.ConJac(i), x, mut out)
+        assert out.len() % x.len() == 0
+        return out
+    }
+    let at = x.to_vec()
+    if d.lb.len() > 0 { clip_to(mut at, d.lb, d.ub) }
+    approx_derivative(at, { p =>
+        let out = Vec.new<f64>()
+        tell(.Con(i), p, mut out)
+        out
+    }, d).data
+}
+
+/// One limit on one value: sign * (value - limit) is 0, or not negative.
+@derive(Copy)
+struct Row { con: u64, value: u64, limit: f64, sign: f64 }
+/// All limits, equalities first.
+struct Rows { rows: Vec<Row>, equalities: u64 }
+/// The rows for constraints with as many values as `sizes` tells. An element with both kinds has its inequalities at the end.
+fn rows_of(cons: [Constraint], sizes: [u64]) -> Rows {
+    let same = Vec.new<Row>()
+    let more = Vec.new<Row>()
+    let late = Vec.new<Row>()
+    for con in 0..cons.len() {
+        let c = cons[con]
+        let before = same.len()
+        for value in 0..sizes[con] {
+            let lb = each_or_one(c.lb, value)
+            if lb == each_or_one(c.ub, value) { same.push(Row { con, value, limit: lb, sign: 1.0 }) }
+        }
+        let own = Vec.new<Row>()
+        for value in 0..sizes[con] {
+            let lb = each_or_one(c.lb, value)
+            if lb != each_or_one(c.ub, value) && lb != std.f64.NEG_INFINITY { own.push(Row { con, value, limit: lb, sign: 1.0 }) }
+        }
+        for value in 0..sizes[con] {
+            let ub = each_or_one(c.ub, value)
+            if ub != each_or_one(c.lb, value) && ub != std.f64.INFINITY { own.push(Row { con, value, limit: ub, sign: -1.0 }) }
+        }
+        for r in own { if same.len() > before { late.push(r) } else { more.push(r) } }
+    }
+    let equalities = same.len()
+    for r in more { same.push(r) }
+    for r in late { same.push(r) }
+    Rows { rows: same, equalities }
+}
+fn all_values(cons: [Constraint], x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<Vec<f64>> {
+    let out = Vec.new<Vec<f64>>()
+    for i in 0..cons.len() { out.push(cons[i].values(i, x, tell)) }
+    out
+}
+fn Rows.values(s: Rows, y: [Vec<f64>]) -> Vec<f64> {
+    std.Vec.from_fn(s.rows.len(), { i =>
+        let r = s.rows[i]
+        r.sign * (y[r.con][r.value] - r.limit)
+    })
+}
+/// The derivatives of the rows, one after the other.
+fn Rows.slopes(s: Rows, cons: [Constraint], x: [f64], d: Difference, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let n = x.len()
+    let all = Vec.new<Vec<f64>>()
+    for i in 0..cons.len() { all.push(cons[i].slopes(i, x, d, tell)) }
+    let out = Vec.with_capacity<f64>(s.rows.len() * n)
+    for r in s.rows { for j in 0..n { out.push(r.sign * all[r.con][r.value * n + j]) } }
+    out
+}
+/// How far the worst value is outside its limits.
+fn worst_violation(cons: [Constraint], y: [Vec<f64>]) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..cons.len() {
+        for k in 0..y[i].len() {
+            let below = std.f64.maximum(each_or_one(cons[i].lb, k) - y[i][k], 0.0)
+            let above = std.f64.maximum(y[i][k] - each_or_one(cons[i].ub, k), 0.0)
+            out = std.f64.maximum(out, below + above)
+        }
+    }
+    out
+}
