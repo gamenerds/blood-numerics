@@ -1,0 +1,347 @@
+namespace interpolate
+
+/// One direction of a surface: the places of the points, the ends, the degree, the knots and the most knots there may be.
+struct Side { x: Vec<f64>, low: f64, high: f64, k: u64, t: Vec<f64>, most: u64 }
+fn Side.set_ends(mut a: Side) {
+    let n = a.t.len()
+    for i in 0..a.k + 1 {
+        a.t[i] = a.low
+        a.t[n - 1 - i] = a.high
+    }
+}
+fn Side.own(a: Side) -> u64 { a.t.len() - a.k - 1 }
+fn Side.spans(a: Side) -> u64 { a.t.len() - 2 * a.k - 1 }
+fn plain_knots(low: f64, high: f64, k: u64) -> Vec<f64> {
+    let t = std.Vec.filled(k + 1, low)
+    for _ in 0..k + 1 { t.push(high) }
+    t
+}
+/// The span and the B-splines that are not 0 at each place.
+fn Side.seen(a: Side) -> (Vec<u64>, Vec<f64>) fails { Error } {
+    let span = Vec.with_capacity<u64>(a.x.len())
+    let h = std.Vec.filled(2 * a.k + 2, 0.0f64)
+    let all = Vec.with_capacity<f64>(a.x.len() * (a.k + 1))
+    for v in a.x {
+        let l = find_span(a.t, a.k, v, a.k, false) ?? fail .Outside
+        basis(a.t, v, a.k, l, 0, mut h)
+        span.push(l - a.k)
+        for j in 0..a.k + 1 { all.push(h[j]) }
+    }
+    (span, all)
+}
+
+/// A triangle of `n` rows of `wide` numbers, each beginning at its diagonal, with the right side `f` of its equations.
+struct Triangle { a: Vec<f64>, f: Vec<f64>, n: u64, wide: u64 }
+/// Turns a row that begins in the column `from` into the triangle; what is left of its right side `v` is the answer.
+@overflow(wrap)
+fn Triangle.turn_in(mut m: Triangle, mut h: [f64], from: u64, v0: f64) -> f64 {
+    let v = v0
+    for i in from..m.n {
+        let count = std.num.min(m.wide - 1, m.n - 1 - i)
+        let row = i * m.wide
+        if h[0] == 0.0 { for l in 0..count { h[l] = h[l + 1] } } else {
+            let (c, s, r) = givens(m.a[row], h[0])
+            m.a[row] = r
+            let was = m.f[i]
+            m.f[i] = c * was + s * v
+            v = c * v - s * was
+            for l in 1..count + 1 {
+                let (p, q) = (m.a[row + l], h[l])
+                m.a[row + l] = c * p + s * q
+                h[l - 1] = c * q - s * p
+            }
+        }
+        if count == 0 { break }
+        h[count] = 0.0
+    }
+    v
+}
+/// The same for a row that may begin with zeros.
+fn Triangle.turn_sparse(mut m: Triangle, mut h: [f64], from: u64, v: f64) -> f64 {
+    let skip: u64 = 0
+    while skip < h.len() && h[skip] == 0.0 { skip += 1 }
+    if skip == h.len() { return v }
+    if skip > 0 { for i in 0..h.len() { h[i] = if i + skip < h.len() { h[i + skip] } else { 0.0 } } }
+    m.turn_in(mut h, from + skip, v)
+}
+fn Triangle.largest(m: Triangle) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..m.n { most = std.f64.max(most, m.a[i * m.wide]) }
+    most
+}
+/// The solution, what leaving out equations adds to the squares, and how many equations count: those with a diagonal above
+/// `eps` times the largest. Where some do not, the solution is the shortest one (fprank of FITPACK).
+fn Triangle.solved(m: Triangle, eps: f64) -> (Vec<f64>, f64, u64) {
+    let least = eps * m.largest()
+    for i in 0..m.n { if m.a[i * m.wide] <= least { return m.shortest(least) } }
+    let c = m.f.clone()
+    for back in 1..m.n + 1 {
+        let i = m.n - back
+        let v = c[i]
+        for j in 1..std.num.min(m.wide, back) { v -= c[i + j] * m.a[i * m.wide + j] }
+        c[i] = v / m.a[i * m.wide]
+    }
+    (c, 0.0, m.n)
+}
+fn Triangle.shortest(m: Triangle, least: f64) -> (Vec<f64>, f64, u64) {
+    let (n, wide) = (m.n, m.wide)
+    let t = Triangle { a: m.a.clone(), f: m.f.clone(), n, wide }
+    let sq: f64 = 0.0
+    let h = std.Vec.filled(wide + 1, 0.0f64)
+    // a row with a small diagonal is taken out and turned into the rows below
+    for i in 0..n {
+        if t.a[i * wide] > least || i + 1 == n { continue }
+        for j in 0..wide { h[j] = if j + 1 < wide { t.a[i * wide + j + 1] } else { 0.0 } }
+        let v = t.turn_in(mut h, i + 1, t.f[i])
+        sq += v * v
+    }
+    let kept = Vec.new<u64>()
+    // the number of its row among those kept, for each row
+    let number = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        number.push(kept.len())
+        if t.a[i * wide] > least { kept.push(i) }
+    }
+    let rank = kept.len()
+    if rank == 0 { return (std.Vec.filled(n, 0.0f64), sq, 0) }
+    let b = Triangle { a: std.Vec.filled(rank * wide, 0.0f64), f: Vec.with_capacity<f64>(rank), n: rank, wide }
+    for r in 0..rank {
+        let i = kept[r]
+        b.f.push(t.f[i])
+        for back in 0..std.num.min(i + 1, wide) {
+            let j = i - back
+            if t.a[j * wide] > least { b.a[number[j] * wide + r - number[j]] = t.a[j * wide + back] }
+        }
+    }
+    // the columns left out are turned in from the right
+    for i in 0..n {
+        let above = number[i]
+        if t.a[i * wide] > least || above == 0 { continue }
+        for j in 0..wide + 1 { h[j] = 0.0 }
+        let next: u64 = 0
+        for back in 1..std.num.min(i, wide - 1) + 1 {
+            if t.a[(i - back) * wide] <= least { continue }
+            h[next] = t.a[(i - back) * wide + back]
+            next += 1
+        }
+        for up in 0..above {
+            let r = above - 1 - up
+            let count = std.num.min(r, wide - 1)
+            let (c, s, d) = givens(b.a[r * wide], h[0])
+            b.a[r * wide] = d
+            for j in 1..count + 1 {
+                let at = (r - j) * wide + j
+                let (p, q) = (b.a[at], h[j])
+                b.a[at] = c * p + s * q
+                h[j - 1] = c * q - s * p
+            }
+            h[count] = 0.0
+        }
+    }
+    let g = b.f.clone()
+    for back in 1..rank + 1 {
+        let i = rank - back
+        for j in 1..std.num.min(wide, back) { g[i] -= g[i + j] * b.a[i * wide + j] }
+        g[i] /= b.a[i * wide]
+    }
+    for i in 0..rank {
+        for j in 1..std.num.min(wide, i + 1) { g[i] -= g[i - j] * b.a[(i - j) * wide + j] }
+        g[i] /= b.a[i * wide]
+    }
+    let c = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let v: f64 = 0.0
+        for back in 0..std.num.min(i + 1, wide) { if t.a[(i - back) * wide] > least { v += t.a[(i - back) * wide + back] * g[number[i - back]] } }
+        c.push(v)
+    }
+    for i in 0..n {
+        let d = t.a[i * wide]
+        if d > least { continue }
+        let v = t.f[i]
+        for j in 1..std.num.min(wide, n - i) { v -= c[i + j] * t.a[i * wide + j] }
+        sq += d * c[i] * (d * c[i] - 2.0 * v)
+    }
+    (c, sq, rank)
+}
+
+/// Points of a surface that lie anywhere.
+struct Cloud { a: Side, b: Side, z: Vec<f64>, w: Vec<f64>, swapped: bool }
+struct Sheet { tx: Vec<f64>, ty: Vec<f64>, c: Vec<f64>, fp: f64, ier: i64 }
+
+fn Cloud.swap(mut p: Cloud) {
+    let a = p.a.clone()
+    p.a = p.b.clone()
+    p.b = a
+    p.swapped = !p.swapped
+}
+/// The points in the order of the panels between knots, those of a panel last one first.
+fn ordered(first: [u64], second: [u64], spans: u64) -> Vec<u64> {
+    let keys = Vec.with_capacity<i64>(first.len())
+    for i in 0..first.len() { keys.push((first[i] * spans + second[i]).to_i64()) }
+    let n = first.len()
+    let down = Vec.with_capacity<i64>(n)
+    for i in 0..n { down.push((n - i).to_i64()) }
+    let out = Vec.with_capacity<u64>(n)
+    for i in nd.lexsort([nd.list(down), nd.list(keys)]).data { out.push(i.to_u64()) }
+    out
+}
+/// The squares of what the surface leaves of each point.
+fn Cloud.squares(p: Cloud, sx: [u64], hx: [f64], sy: [u64], hy: [f64], c: [f64]) -> Vec<f64> {
+    let (kx1, ky1, ny) = (p.a.k + 1, p.b.k + 1, p.b.own())
+    let out = Vec.with_capacity<f64>(p.z.len())
+    for q in 0..p.z.len() {
+        let v: f64 = 0.0
+        for i in 0..kx1 { for j in 0..ky1 { v += hx[q * kx1 + i] * hy[q * ky1 + j] * c[(sx[q] + i) * ny + sy[q] + j] } }
+        let e = p.w[q] * (p.z[q] - v)
+        out.push(e * e)
+    }
+    out
+}
+fn Cloud.done(p: Cloud, move c: Vec<f64>, fp: f64, ier: i64) -> Sheet {
+    if !p.swapped { return Sheet { tx: p.a.t.clone(), ty: p.b.t.clone(), c, fp, ier } }
+    let turned = nd.of([p.a.own(), p.b.own()], c).transpose([1, 0]).data.clone()
+    Sheet { tx: p.b.t.clone(), ty: p.a.t.clone(), c: turned, fp, ier }
+}
+/// What is left over in each span of the first and then of the second direction, and its mean place there times itself.
+fn Cloud.left_by_span(p: Cloud, sx: [u64], sy: [u64], left: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let nx = p.a.spans()
+    let over = std.Vec.filled(nx + p.b.spans(), 0.0f64)
+    let place = std.Vec.filled(over.len(), 0.0f64)
+    for q in 0..left.len() {
+        over[sx[q]] += left[q]
+        place[sx[q]] += left[q] * p.a.x[q]
+        over[nx + sy[q]] += left[q]
+        place[nx + sy[q]] += left[q] * p.b.x[q]
+    }
+    (over, place)
+}
+/// The span with the most left over, if any has some.
+fn fullest(over: [f64], from: u64, to: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: f64 = 0.0
+    for i in from..to { if over[i] > most {
+        best = .Some(i)
+        most = over[i]
+    } }
+    best
+}
+/// Whether `v` lies too near to a knot to be one: ten times as near as to the next.
+fn crowds(t: [f64], at: u64, v: f64) -> bool { t[at] - v > 10.0 * (v - t[at - 1]) || v - t[at - 1] > 10.0 * (t[at] - v) }
+fn put_in(t: [f64], at: u64, v: f64) -> Vec<f64> {
+    let longer = t[0..at].to_vec()
+    longer.push(v)
+    for u in t[at..t.len()] { longer.push(u) }
+    longer
+}
+/// A new knot in the direction and span with the most left over, at the mean place of what is left there. Otherwise the
+/// number that says why not: 1 when there are as many as there may be, 5 when it would fall on an old one.
+fn Cloud.add_knot(mut p: Cloud, sx: [u64], sy: [u64], left: [f64]) -> i64 {
+    let nx = p.a.spans()
+    let (over, place) = p.left_by_span(sx, sy, left)
+    let from = if p.a.t.len() == p.a.most { nx } else { 0 }
+    let to = if p.b.t.len() == p.b.most { nx } else { over.len() }
+    if from >= to { return 1 }
+    loop {
+        let .Some(i) = fullest(over, from, to) else { return 5 }
+        let v = place[i] / over[i]
+        over[i] = 0.0
+        if i < nx {
+            if crowds(p.a.t, i + p.a.k + 1, v) { continue }
+            p.a.t = put_in(p.a.t, i + p.a.k + 1, v)
+        } else {
+            if crowds(p.b.t, i - nx + p.b.k + 1, v) { continue }
+            p.b.t = put_in(p.b.t, i - nx + p.b.k + 1, v)
+        }
+        return 0
+    }
+}
+/// The smoothest surface of B-splines near points that lie anywhere (fpsurf of FITPACK); `given` says that the knots stay.
+fn Cloud.fitted(mut p: Cloud, s: f64, eta: f64, given: bool) -> Sheet fails { Error } {
+    let m = p.z.len()
+    let close = 0.001 * s
+    let eps = std.f64.sqrt(eta)
+    let f0: f64 = 0.0
+    let ier: i64 = if given { 0 } else { -2 }
+    let over: f64 = 0.0
+    let tri = Triangle { a: [], f: [], n: 0, wide: 1 }
+    for _ in 0..m {
+        p.a.set_ends()
+        p.b.set_ends()
+        // the narrower band is taken
+        let band = p.a.k * p.b.own() + p.b.k
+        let other = p.b.k * p.a.own() + p.a.k
+        if band > other {
+            p.swap()
+            band = other
+        }
+        let (sx, hx) = p.a.seen()?
+        let (sy, hy) = p.b.seen()?
+        let (kx1, ky1, ny) = (p.a.k + 1, p.b.k + 1, p.b.own())
+        let n = p.a.own() * ny
+        tri = Triangle { a: std.Vec.filled(n * (band + 1), 0.0f64), f: std.Vec.filled(n, 0.0f64), n, wide: band + 1 }
+        let h = std.Vec.filled(band + 1, 0.0f64)
+        let fp: f64 = 0.0
+        for q in ordered(sx, sy, p.b.spans()) {
+            for i in 0..band + 1 { h[i] = 0.0 }
+            for i in 0..kx1 { for j in 0..ky1 { h[i * ny + j] = hx[q * kx1 + i] * hy[q * ky1 + j] * p.w[q] } }
+            let v = tri.turn_in(mut h, sx[q] * ny + sy[q], p.z[q] * p.w[q])
+            fp += v * v
+        }
+        let (c, more, rank) = tri.solved(eps)
+        fp += more
+        if ier == -2 { f0 = fp }
+        let low: i64 = if rank < n { -rank.to_i64() } else { ier }
+        if given { return p.done(c, fp, low) }
+        over = fp - s
+        if std.f64.abs(over) <= close { return if fp <= 0.0 { p.done(c, 0.0, if rank < n { low } else { -1 }) } else { p.done(c, fp, low) } }
+        if over < 0.0 {
+            if ier == -2 { return p.done(c, fp, ier) }
+            break
+        }
+        if n > m { return p.done(c, fp, 4) }
+        ier = 0
+        let why = p.add_knot(sx, sy, p.squares(sx, hx, sy, hy, c))
+        if why > 0 { return p.done(c, fp, why) }
+    }
+    p.smoothest(tri, s, f0 - s, over, eps)?
+}
+/// The surface on the knots whose squares add up to s, by the weight of the jumps of its highest derivatives at the knots.
+fn Cloud.smoothest(p: Cloud, tri: Triangle, s: f64, f0: f64, f3: f64, eps: f64) -> Sheet fails { Error } {
+    let (kx1, ky1, nx, ny) = (p.a.k + 1, p.b.k + 1, p.a.own(), p.b.own())
+    let n = nx * ny
+    let bx = if nx > kx1 { jumps(p.a.t, p.a.k) } else { Vec.new<f64>() }
+    let by = if ny > ky1 { jumps(p.b.t, p.b.k) } else { Vec.new<f64>() }
+    let (sx, hx) = p.a.seen()?
+    let (sy, hy) = p.b.seen()?
+    let sum: f64 = 0.0
+    for i in 0..n { sum += tri.a[i * tri.wide] }
+    let wide = kx1 * ny + 1
+    let q = Search { p: n.to_f64() / sum, p1: 0.0, f1: f0, p3: std.f64.INFINITY, f3, low: false, high: false, close: 0.001 * s }
+    let h = std.Vec.filled(wide, 0.0f64)
+    let c = Vec.new<f64>()
+    let fp: f64 = 0.0
+    for _ in 0..20 {
+        // the rows for the second direction keep to the narrow band
+        let narrow = Triangle { a: tri.a.clone(), f: tri.f.clone(), n, wide: tri.wide }
+        for i in 0..by.len() / (ky1 + 1) { for j in 0..nx {
+            for l in 0..tri.wide { h[l] = if l < ky1 + 1 { by[i * (ky1 + 1) + l] / q.p } else { 0.0 } }
+            narrow.turn_in(mut h, j * ny + i, 0.0)
+        } }
+        let all = Triangle { a: std.Vec.filled(n * wide, 0.0f64), f: narrow.f.clone(), n, wide }
+        for i in 0..n { for l in 0..tri.wide { all.a[i * wide + l] = narrow.a[i * tri.wide + l] } }
+        for i in 0..bx.len() / (kx1 + 1) { for j in 0..ny {
+            for l in 0..wide { h[l] = 0.0 }
+            for l in 0..kx1 + 1 { h[l * ny] = bx[i * (kx1 + 1) + l] / q.p }
+            all.turn_in(mut h, i * ny + j, 0.0)
+        } }
+        let (c2, _, rank) = all.solved(eps)
+        c = c2
+        fp = total(p.squares(sx, hx, sy, hy, c))
+        match q.step(fp - s) {
+            .Found => return p.done(c, fp, if rank < n { -rank.to_i64() } else { 0 }),
+            .Lost => return p.done(c, fp, 2),
+            .Again => {}
+        }
+    }
+    p.done(c, fp, 3)
+}

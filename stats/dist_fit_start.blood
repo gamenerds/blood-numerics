@@ -1,0 +1,202 @@
+namespace stats
+
+// Where a search begins: shapes, loc and scale out of the data.
+
+fn Family.start(f: Family, data: CensoredData, o: Fit) -> Vec<f64> fails { FitError } {
+    let x = data.guessed()
+    let least = nd.Num.peak(x, false)
+    let most = nd.Num.peak(x, true)
+    match f {
+        .Beta => {
+            let shapes = beta_of_shape(skew_of(x), kurtosis_of(x))
+            f.start_with(x, shapes)
+        }
+        .Cauchy | .Landau => middle_half(x),
+        .Skewcauchy => {
+            let m = middle_half(x)
+            [0.0, m[0], m[1]]
+        }
+        .TruncweibullMin => f.start_with(x, [1.0, 0.0, 1.0]),
+        .Genextreme => f.start_with(x, [if skew_of(x) < 0.0 { 0.5 } else { -0.5 }]),
+        .Gamma => f.start_with(x, [4.0 / (1e-8 + sq(skew_of(x)))]),
+        .Erlang => f.start_with(x, [std.f64.trunc(4.0 / (1e-8 + sq(skew_of(x))))]),
+        .Genhyperbolic => f.start_with(x, [1.0, 1.0, 0.5]),
+        .Norminvgauss => f.start_with(x, [1.0, 0.5]),
+        .Invweibull => f.start_with(x, [2.0]),
+        .Nakagami => [1.0, least, std.f64.sqrt(mean_of(x, { v => sq(v - least) }))],
+        .Loguniform | .Truncnorm => f.start_with(x, [least, most]),
+        .Trapezoid => f.start_with(x, [0.33, 0.66]),
+        .Truncpareto => {
+            let d = Family.Pareto.fit(x)?
+            [d.shapes[0], (most - d.loc) / d.scale, d.loc, d.scale]
+        }
+        .Wrapcauchy => [0.5, least, (most - least) / (2.0 * std.f64.PI)],
+        .Crystalball => f.start_with(x, [1.0, 1.5]),
+        .StudentizedRange => f.start_with(x, [2.0, 1.0]),
+        .LevyStable => start_stable(x, o.parameterization),
+        _ => f.start_with(x, std.Vec.filled(f.shapes(), 1.0f64)),
+    }
+}
+/// The median and half the distance between the quartiles.
+fn middle_half(x: [f64]) -> Vec<f64> { [nd.quantile_of(x, 0.5, .Linear), (nd.quantile_of(x, 0.75, .Linear) - nd.quantile_of(x, 0.25, .Linear)) / 2.0] }
+fn skew_of(x: [f64]) -> f64 {
+    let m = mean_of(x, { v => v })
+    mean_of(x, { v => std.f64.pow(v - m, 3.0) }) / std.f64.pow(mean_of(x, { v => sq(v - m) }), 1.5)
+}
+fn kurtosis_of(x: [f64]) -> f64 {
+    let m = mean_of(x, { v => v })
+    mean_of(x, { v => std.f64.pow(v - m, 4.0) }) / sq(mean_of(x, { v => sq(v - m) })) - 3.0
+}
+fn variance_of(x: [f64]) -> f64 {
+    let m = mean_of(x, { v => v })
+    mean_of(x, { v => sq(v - m) })
+}
+/// The parameters of beta for a skewness and a kurtosis.
+fn beta_of_shape(skew: f64, kurtosis: f64) -> Vec<f64> {
+    optimize.fsolve([1.0f64, 1.0], { (p: [f64]) -> Vec<f64> =>
+        let a = p[0]
+        let b = p[1]
+        let sk = 2.0 * (b - a) * std.f64.sqrt(a + b + 1.0) / (a + b + 2.0) / std.f64.sqrt(a * b)
+        let ku = std.f64.pow(a, 3.0) - a * a * (2.0 * b - 1.0) + b * b * (b + 1.0) - 2.0 * a * b * (b + 2.0)
+        [sk - skew, ku / (a * b * (a + b + 2.0) * (a + b + 3.0)) * 6.0 - kurtosis]
+    }).x
+}
+/// The loc and scale that give the distribution with these shapes the mean and the variance of x.
+pub fn Continuous.fit_loc_scale(d: Continuous, x: [f64]) -> (f64, f64) {
+    let s = d.scaled(0.0, 1.0)
+    let scale = std.f64.sqrt(variance_of(x) / s.var())
+    let loc = mean_of(x, { v => v }) - scale * s.mean()
+    (if std.f64.is_finite(loc) { loc } else { 0.0 }, if std.f64.is_finite(scale) && scale > 0.0 { scale } else { 1.0 })
+}
+/// These shapes, with loc and scale by mean and variance; or, where some of x would lie outside then, so that all of it lies inside.
+fn Family.start_with(f: Family, x: [f64], shapes: [f64]) -> Vec<f64> {
+    let d = Continuous { family: f }
+    for i in 0..shapes.len() { d.shapes[i] = shapes[i] }
+    let (loc, scale) = d.fit_loc_scale(x)
+    let a = d.low()
+    let b = d.high()
+    let least = nd.Num.peak(x, false)
+    let most = nd.Num.peak(x, true)
+    if !(b - a <= 0.0) && !(loc + a * scale < least && most < loc + b * scale) {
+        let margin = (most - least) * 0.1
+        scale = 1.0
+        if b - a < std.f64.INFINITY { scale = (most - least + 2.0 * margin) / (b - a) }
+        loc = if a > -std.f64.INFINITY { least - a - margin } else { most - b + margin }
+    }
+    let out = shapes.to_vec()
+    out.push(loc)
+    out.push(scale)
+    out
+}
+
+// J. H. McCulloch, Simple consistent estimators of stable distribution parameters, Communications in Statistics 15 (1986): tables III, IV, V and VII.
+
+const TAILS: [f64; 15] = [2.439, 2.5, 2.6, 2.7, 2.8, 3.0, 3.2, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 25.0]
+const LEANS: [f64; 7] = [0.0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0]
+/// A row for each of `TAILS`, a column for each of `LEANS`.
+const ALPHA_OF: [f64; 105] = [
+    2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0,
+    1.916, 1.924, 1.924, 1.924, 1.924, 1.924, 1.924,
+    1.808, 1.813, 1.829, 1.829, 1.829, 1.829, 1.829,
+    1.729, 1.73, 1.737, 1.745, 1.745, 1.745, 1.745,
+    1.664, 1.663, 1.663, 1.668, 1.676, 1.676, 1.676,
+    1.563, 1.56, 1.553, 1.548, 1.547, 1.547, 1.547,
+    1.484, 1.48, 1.471, 1.46, 1.448, 1.438, 1.438,
+    1.391, 1.386, 1.378, 1.364, 1.337, 1.318, 1.318,
+    1.279, 1.273, 1.266, 1.25, 1.21, 1.184, 1.15,
+    1.128, 1.121, 1.114, 1.101, 1.067, 1.027, 0.973,
+    1.029, 1.021, 1.014, 1.004, 0.974, 0.935, 0.874,
+    0.896, 0.892, 0.884, 0.883, 0.855, 0.823, 0.769,
+    0.818, 0.812, 0.806, 0.801, 0.78, 0.756, 0.691,
+    0.698, 0.695, 0.692, 0.689, 0.676, 0.656, 0.597,
+    0.593, 0.59, 0.588, 0.586, 0.579, 0.563, 0.513,]
+const BETA_OF: [f64; 105] = [
+    0.0, 2.16, 1.0, 1.0, 1.0, 1.0, 1.0,
+    0.0, 1.592, 3.39, 1.0, 1.0, 1.0, 1.0,
+    0.0, 0.759, 1.8, 1.0, 1.0, 1.0, 1.0,
+    0.0, 0.482, 1.048, 1.694, 1.0, 1.0, 1.0,
+    0.0, 0.36, 0.76, 1.232, 2.229, 1.0, 1.0,
+    0.0, 0.253, 0.518, 0.823, 1.575, 1.0, 1.0,
+    0.0, 0.203, 0.41, 0.632, 1.244, 1.906, 1.0,
+    0.0, 0.165, 0.332, 0.499, 0.943, 1.56, 1.0,
+    0.0, 0.136, 0.271, 0.404, 0.689, 1.23, 2.195,
+    0.0, 0.109, 0.216, 0.323, 0.539, 0.827, 1.917,
+    0.0, 0.096, 0.19, 0.284, 0.472, 0.693, 1.759,
+    0.0, 0.082, 0.163, 0.243, 0.412, 0.601, 1.596,
+    0.0, 0.074, 0.147, 0.22, 0.377, 0.546, 1.482,
+    0.0, 0.064, 0.128, 0.191, 0.33, 0.478, 1.362,
+    0.0, 0.056, 0.112, 0.167, 0.285, 0.428, 1.274,]
+const ALPHAS: [f64; 16] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0]
+const BETAS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+/// A row for each of `ALPHAS`, a column for each of `BETAS`.
+const WIDTH_OF: [f64; 80] = [
+    2.588, 3.073, 4.534, 6.636, 9.144,
+    2.337, 2.634, 3.542, 4.808, 6.247,
+    2.189, 2.392, 3.004, 3.844, 4.775,
+    2.098, 2.244, 2.676, 3.265, 3.912,
+    2.04, 2.149, 2.461, 2.886, 3.356,
+    2.0, 2.085, 2.311, 2.624, 2.973,
+    1.98, 2.04, 2.205, 2.435, 2.696,
+    1.965, 2.007, 2.125, 2.294, 2.491,
+    1.955, 1.984, 2.067, 2.188, 2.333,
+    1.946, 1.967, 2.022, 2.106, 2.211,
+    1.939, 1.952, 1.988, 2.045, 2.116,
+    1.933, 1.94, 1.962, 1.997, 2.043,
+    1.927, 1.93, 1.943, 1.961, 1.987,
+    1.921, 1.922, 1.927, 1.936, 1.947,
+    1.914, 1.915, 1.916, 1.918, 1.921,
+    1.908, 1.908, 1.908, 1.908, 1.908,]
+const SHIFT_OF: [f64; 80] = [
+    0.0, -0.061, -0.279, -0.659, -1.198,
+    0.0, -0.078, -0.272, -0.581, -0.997,
+    0.0, -0.089, -0.262, -0.52, -0.853,
+    0.0, -0.096, -0.25, -0.469, -0.742,
+    0.0, -0.099, -0.237, -0.424, -0.652,
+    0.0, -0.098, -0.223, -0.38, -0.576,
+    0.0, -0.095, -0.208, -0.346, -0.508,
+    0.0, -0.09, -0.192, -0.31, -0.447,
+    0.0, -0.084, -0.173, -0.276, -0.39,
+    0.0, -0.075, -0.154, -0.241, -0.335,
+    0.0, -0.066, -0.134, -0.206, -0.283,
+    0.0, -0.056, -0.111, -0.17, -0.232,
+    0.0, -0.043, -0.088, -0.132, -0.179,
+    0.0, -0.03, -0.061, -0.092, -0.123,
+    0.0, -0.017, -0.032, -0.049, -0.064,
+    0.0, 0.0, 0.0, 0.0, 0.0,]
+/// Where x lies among the places of a table, and how far on the way to the next one; past the ends it is at the end.
+fn place_in(at: [f64], x: f64) -> (u64, f64) {
+    let v = std.f64.min(std.f64.max(x, at[0]), at[at.len() - 1])
+    let i: u64 = 0
+    while i + 2 < at.len() && v >= at[i + 1] { i += 1 }
+    (i, (v - at[i]) / (at[i + 1] - at[i]))
+}
+/// Between the four numbers around a place, by the shares of the way.
+fn read_table(t: [f64], rows: [f64], columns: [f64], row: f64, column: f64) -> f64 {
+    let (i, u) = place_in(rows, row)
+    let (j, v) = place_in(columns, column)
+    let at = i * columns.len() + j
+    let next = at + columns.len()
+    (1.0 - u) * ((1.0 - v) * t[at] + v * t[at + 1]) + u * ((1.0 - v) * t[next] + v * t[next + 1])
+}
+fn start_stable(x: [f64], as_given: Parameterization) -> Vec<f64> {
+    let p05 = nd.quantile_of(x, 0.05, .Linear)
+    let p25 = nd.quantile_of(x, 0.25, .Linear)
+    let p50 = nd.quantile_of(x, 0.5, .Linear)
+    let p75 = nd.quantile_of(x, 0.75, .Linear)
+    let p95 = nd.quantile_of(x, 0.95, .Linear)
+    let tail = (p95 - p05) / (p75 - p25)
+    let lean = (p95 + p05 - 2.0 * p50) / (p95 - p05)
+    let side = if lean > 0.0 { 1.0 } else { -1.0 }
+    let alpha: f64 = 2.0
+    let beta = if lean == 0.0 { 0.0 } else { side }
+    if tail >= 2.439 {
+        alpha = std.f64.min(read_table(ALPHA_OF, TAILS, LEANS, tail, std.f64.abs(lean)), 2.0)
+        beta = side * std.f64.min(read_table(BETA_OF, TAILS, LEANS, tail, std.f64.abs(lean)), 1.0)
+    }
+    let scale = (p75 - p25) / read_table(WIDTH_OF, ALPHAS, BETAS, alpha, std.f64.abs(beta))
+    let middle = p50 + scale * (if beta > 0.0 { 1.0 } else { -1.0 }) * read_table(SHIFT_OF, ALPHAS, BETAS, alpha, std.f64.abs(beta))
+    let turn = beta * scale * std.f64.tan(std.f64.PI / 2.0 * alpha)
+    let loc = if alpha == 1.0 { middle } else { middle - turn }
+    if as_given is .S0 { loc = if alpha == 1.0 { loc + 2.0 * beta * scale * std.f64.ln(scale) / std.f64.PI } else { loc + turn } }
+    [alpha, beta, loc, scale]
+}

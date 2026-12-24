@@ -1,0 +1,268 @@
+namespace spatial
+
+/// Turns from one rotation to the next at an even speed.
+pub struct Slerp { pub times: nd.Array<f64>, pub rotations: Rotation, priv turns: nd.Array<f64> }
+
+/// The rotations at rising times; at least two.
+pub fn Slerp.new(times: nd.Array<f64>, rotations: Rotation) -> Slerp {
+    Slerp { times: times.clone(), rotations: rotations.clone(), turns: turns_between(times, rotations) }
+}
+/// The turn from each rotation to the next, as rotation vectors in the frame of the first.
+priv fn turns_between(times: nd.Array<f64>, rotations: Rotation) -> nd.Array<f64> {
+    assert rotations.quat.shape.len() == 2 && times.shape.len() == 1
+    let n = rotations.len()
+    assert n > 1 && times.data.len() == n
+    for i in 1..n { assert times.data[i] > times.data[i - 1] }
+    rotations.slice([.To(-1)]).inv().mul(rotations.slice([.From(1)])).as_rotvec()
+}
+/// The rotations at `times`, a number or a list, none before the first time or after the last.
+pub fn Slerp.at(s: Slerp, times: nd.Array<f64>) -> Rotation {
+    assert times.shape.len() < 2
+    let n = s.times.data.len()
+    let which = nd.searchsorted(s.times, times, false)
+    let turns = Vec.with_capacity<f64>(3 * times.data.len())
+    for t in 0..times.data.len() {
+        let x = times.data[t]
+        assert x >= s.times.data[0] && x <= s.times.data[n - 1]
+        let i = if which.data[t] == 0 { 0 } else { which.data[t].to_u64() - 1 }
+        which.data[t] = i.to_i64()
+        let share = (x - s.times.data[i]) / (s.times.data[i + 1] - s.times.data[i])
+        for k in 0..3 { turns.push(s.turns.data[3 * i + k] * share) }
+    }
+    let base = s.rotations.quat.take(which.data, 0).reshape(shape_of(times, 4))
+    Rotation { quat: base }.mul(Rotation.from_rotvec(nd.of([times.data.len(), 3], turns).reshape(shape_of(times, 3))))
+}
+/// The shape of `last` numbers for each time.
+priv fn shape_of(times: nd.Array<f64>, last: i64) -> Vec<i64> { if times.shape.len() == 0 { [last] } else { [times.data.len().to_i64(), last] } }
+
+/// Goes through rotations so that the angular rate and the angular acceleration have no jumps: between two times the rotation vector is a
+/// cubic of the time.
+/// N. Mayorov, "Smooth Attitude Interpolation" (2019).
+pub struct RotationSpline {
+    pub times: nd.Array<f64>
+    pub rotations: Rotation
+    /// Whether the search for the angular rates settled in its ten steps. With large turns in uneven times it may not, and the way
+    /// between the rotations is then of no use.
+    pub settled: bool
+    /// For each stretch the vectors that go with the third, second and first power of the time since its start.
+    priv cubic: Vec<f64>
+}
+/// The rotations at rising times; at least two. Fails where large turns in uneven times drive the search for the rates off to infinity.
+pub fn RotationSpline.new(times: nd.Array<f64>, rotations: Rotation) -> RotationSpline fails { RotationError } {
+    let turns = turns_between(times, rotations).data
+    let n = times.data.len() - 1
+    let dt = Vec.with_capacity<f64>(n)
+    for i in 0..n { dt.push(times.data[i + 1] - times.data[i]) }
+    let rates = Vec.with_capacity<f64>(3 * n)
+    for i in 0..3 * n { rates.push(turns[i] / dt[i / 3]) }
+    let slopes = rates.clone()
+    let settled = n == 1 || solve_rates(dt, turns, mut rates, mut slopes)
+    for x in rates { if !std.f64.is_finite(x) { fail .NotFinite } }
+    let c = std.Vec.filled(9 * n, 0.0f64)
+    for i in 0..n {
+        let h = dt[i]
+        for k in 0..3 {
+            let v = turns[3 * i + k]
+            c[9 * i + k] = (h * rates[3 * i + k] - 2.0 * v + h * slopes[3 * i + k]) / (h * h * h)
+            c[9 * i + 3 + k] = (3.0 * v - 2.0 * h * rates[3 * i + k] - h * slopes[3 * i + k]) / (h * h)
+            c[9 * i + 6 + k] = rates[3 * i + k]
+        }
+    }
+    RotationSpline { times: times.clone(), rotations: rotations.clone(), settled, cubic: c }
+}
+/// The matrix I + a [v] + b [v]^2, where [v] w is the cross product of v and w.
+fn cross_matrix(v: [f64], a: f64, b: f64) -> Vec<f64> {
+    let s = b * dot3(v, v)
+    let r = Vec.with_capacity<f64>(9)
+    for i in 0..3 { for j in 0..3 { r.push(b * v[i] * v[j] + if i == j { 1.0 - s } else { 0.0 }) } }
+    r[1] -= a * v[2]
+    r[2] += a * v[1]
+    r[3] += a * v[2]
+    r[5] -= a * v[0]
+    r[6] -= a * v[1]
+    r[7] += a * v[0]
+    r
+}
+/// The matrix from the angular rate to the change of the rotation vector.
+fn rate_to_slope(v: [f64]) -> Vec<f64> {
+    let x = norm3(v)
+    cross_matrix(v, 0.5, if x > 1e-4 { (1.0 - 0.5 * x / std.f64.tan(0.5 * x)) / (x * x) } else { 1.0 / 12.0 + x * x / 720.0 })
+}
+/// Its inverse.
+fn slope_to_rate(v: [f64]) -> Vec<f64> {
+    let x = norm3(v)
+    if x > 1e-4 { cross_matrix(v, -(1.0 - std.f64.cos(x)) / (x * x), (x - std.f64.sin(x)) / (x * x * x)) } else { cross_matrix(v, x * x / 24.0 - 0.5, 1.0 / 6.0 - x * x / 120.0) }
+}
+fn times3(m: [f64], v: [f64]) -> Vec<f64> { [dot3(m[0..3], v), dot3(m[3..6], v), dot3(m[6..9], v)] }
+/// The part of the angular acceleration that comes from the change `d` of the rotation vector `v` and not from its second derivative.
+priv fn bent(v: [f64], d: [f64]) -> Vec<f64> {
+    let x = norm3(v)
+    let x2 = x * x
+    let dp = dot3(v, d)
+    let cp = cross3(v, d)
+    let ccp = cross3(v, cp)
+    let dccp = cross3(d, cp)
+    let k1 = 1.0 / 12.0 - x2 / 180.0
+    let k2 = x2 / 1260.0 - 1.0 / 60.0
+    let k3 = 1.0 / 6.0 - x2 / 120.0
+    if x > 1e-4 {
+        let s = std.f64.sin(x)
+        let c = std.f64.cos(x)
+        k1 = (-x * s - 2.0 * (c - 1.0)) / (x2 * x2)
+        k2 = (3.0 * s - 2.0 * x - x * c) / (x2 * x2 * x)
+        k3 = (x - s) / (x2 * x)
+    }
+    let r = Vec.with_capacity<f64>(3)
+    for k in 0..3 { r.push(dp * (k1 * cp[k] + k2 * ccp[k]) + k3 * dccp[k]) }
+    r
+}
+/// Finds the angular rates that give no jump in the acceleration: a linear system for the rates, solved again and again with the bent part
+/// of the last answer. `rates` has the rate at the start of each stretch afterwards and `slopes` the change of the rotation vector at its
+/// end. Says whether the answers settled.
+priv fn solve_rates(dt: [f64], turns: [f64], mut rates: Vec<f64>, mut slopes: Vec<f64>) -> bool {
+    let n = dt.len()
+    let m = n - 1
+    let first = rates[0..3].to_vec()
+    let there = Vec.new<Vec<f64>>()
+    let back = Vec.new<Vec<f64>>()
+    for i in 0..n {
+        there.push(rate_to_slope(turns[3 * i..3 * i + 3]))
+        back.push(slope_to_rate(turns[3 * i..3 * i + 3]))
+    }
+    // row i of the system is about the end of stretch i; w places a side of the middle
+    let system = std.Vec.filled(3 * m * WIDE, 0.0f64)
+    let fixed = std.Vec.filled(3 * m, 0.0f64)
+    for i in 0..m {
+        for a in 0..3 {
+            let row = 3 * i + a
+            system[row * WIDE + REACH] = 4.0 * (1.0 / dt[i] + 1.0 / dt[i + 1])
+            for b in 0..3 {
+                if i > 0 { system[row * WIDE + REACH + b - a - 3] = 2.0 * back[i][3 * a + b] / dt[i] }
+                if i + 1 < m { system[row * WIDE + REACH + b + 3 - a] = 2.0 * there[i + 1][3 * a + b] / dt[i + 1] }
+            }
+            fixed[row] = 6.0 * (turns[3 * i + a] / (dt[i] * dt[i]) + turns[3 * i + 3 + a] / (dt[i + 1] * dt[i + 1]))
+        }
+    }
+    let start = times3(back[0], first)
+    let end = times3(there[n - 1], rates[3 * m..3 * n])
+    for a in 0..3 {
+        fixed[a] -= 2.0 / dt[0] * start[a]
+        fixed[3 * m - 3 + a] -= 2.0 / dt[n - 1] * end[a]
+    }
+    // here `rates` has the rate at the end of each stretch
+    let still = false
+    for _ in 0..10 {
+        let b = fixed.clone()
+        for i in 0..m {
+            let t = turns[3 * i..3 * i + 3]
+            let less = bent(t, times3(there[i], rates[3 * i..3 * i + 3]))
+            for a in 0..3 { b[3 * i + a] -= less[a] }
+        }
+        solve_band(system.clone(), mut b)
+        still = true
+        for i in 0..3 * m {
+            still = still && std.f64.abs(b[i] - rates[i]) < 1e-9 * (1.0 + std.f64.abs(b[i]))
+            rates[i] = b[i]
+        }
+        if still { break }
+    }
+    for i in 0..n {
+        let s = times3(there[i], rates[3 * i..3 * i + 3])
+        for a in 0..3 { slopes[3 * i + a] = s[a] }
+    }
+    for back in 0..3 * m { rates[3 * n - 1 - back] = rates[3 * m - 1 - back] }
+    for a in 0..3 { rates[a] = first[a] }
+    still
+}
+priv const REACH: u64 = 5
+/// Room for the places a row gets when rows change places.
+priv const WIDE: u64 = 16
+/// Solves a system whose row i has its numbers at the columns i - 5 to i + 5, by elimination with the largest of a column first.
+priv fn solve_band(move m: Vec<f64>, mut b: Vec<f64>) {
+    let n = b.len()
+    for c in 0..n {
+        let last = std.num.min(n - 1, c + REACH)
+        let p = c
+        for r in c + 1..last + 1 { if std.f64.abs(m[r * WIDE + c + REACH - r]) > std.f64.abs(m[p * WIDE + c + REACH - p]) { p = r } }
+        let far = std.num.min(n - 1, c + 2 * REACH)
+        if p != c {
+            for k in c..far + 1 {
+                let kept = m[c * WIDE + k + REACH - c]
+                m[c * WIDE + k + REACH - c] = m[p * WIDE + k + REACH - p]
+                m[p * WIDE + k + REACH - p] = kept
+            }
+            b.swap(c, p)
+        }
+        for r in c + 1..last + 1 {
+            let f = m[r * WIDE + c + REACH - r] / m[c * WIDE + REACH]
+            if f == 0.0 { continue }
+            for k in c + 1..far + 1 { m[r * WIDE + k + REACH - r] -= f * m[c * WIDE + k + REACH - c] }
+            b[r] -= f * b[c]
+        }
+    }
+    for back in 0..n {
+        let r = n - 1 - back
+        for k in r + 1..std.num.min(n, r + 2 * REACH + 1) { b[r] -= m[r * WIDE + k + REACH - r] * b[k] }
+        b[r] /= m[r * WIDE + REACH]
+    }
+}
+/// The stretch a time belongs to; the first and the last go on outside.
+priv fn RotationSpline.stretch(s: RotationSpline, t: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.times.data.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t >= s.times.data[mid] { lo = mid } else { hi = mid }
+    }
+    lo
+}
+/// The rotation vector within the stretch `i` at the time `t`, and its first and second derivative.
+priv fn RotationSpline.vectors(s: RotationSpline, i: u64, t: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let x = t - s.times.data[i]
+    let c = s.cubic[9 * i..9 * i + 9]
+    let v = Vec.with_capacity<f64>(3)
+    let d = Vec.with_capacity<f64>(3)
+    let e = Vec.with_capacity<f64>(3)
+    for k in 0..3 {
+        v.push(((c[k] * x + c[3 + k]) * x + c[6 + k]) * x)
+        d.push((3.0 * c[k] * x + 2.0 * c[3 + k]) * x + c[6 + k])
+        e.push(6.0 * c[k] * x + 2.0 * c[3 + k])
+    }
+    (v, d, e)
+}
+/// The rotations at `times`, a number or a list. Outside the given times the first and the last cubic go on.
+pub fn RotationSpline.at(s: RotationSpline, times: nd.Array<f64>) -> Rotation {
+    assert times.shape.len() < 2
+    let base = Vec.with_capacity<f64>(4 * times.data.len())
+    let turns = Vec.with_capacity<f64>(3 * times.data.len())
+    for t in times.data {
+        let i = s.stretch(t)
+        let (v, _, _) = s.vectors(i, t)
+        for k in 0..4 { base.push(s.rotations.quat.data[4 * i + k]) }
+        for k in 0..3 { turns.push(v[k]) }
+    }
+    let q = nd.of([times.data.len(), 4], base).reshape(shape_of(times, 4))
+    Rotation { quat: q }.mul(Rotation.from_rotvec(nd.of([times.data.len(), 3], turns).reshape(shape_of(times, 3))))
+}
+/// The angular rates at `times`, in radians per unit of time.
+pub fn RotationSpline.rate(s: RotationSpline, times: nd.Array<f64>) -> nd.Array<f64> {
+    assert times.shape.len() < 2
+    let r = Vec.with_capacity<f64>(3 * times.data.len())
+    for t in times.data {
+        let (v, d, _) = s.vectors(s.stretch(t), t)
+        for x in times3(slope_to_rate(v), d) { r.push(x) }
+    }
+    nd.of([times.data.len(), 3], r).reshape(shape_of(times, 3))
+}
+/// The angular accelerations at `times`.
+pub fn RotationSpline.acceleration(s: RotationSpline, times: nd.Array<f64>) -> nd.Array<f64> {
+    assert times.shape.len() < 2
+    let r = Vec.with_capacity<f64>(3 * times.data.len())
+    for t in times.data {
+        let (v, d, e) = s.vectors(s.stretch(t), t)
+        let straight = times3(slope_to_rate(v), e)
+        let more = bent(v, d)
+        for k in 0..3 { r.push(straight[k] + more[k]) }
+    }
+    nd.of([times.data.len(), 3], r).reshape(shape_of(times, 3))
+}

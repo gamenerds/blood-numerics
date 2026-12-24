@@ -1,0 +1,205 @@
+namespace optimize
+
+/// The quadratic of one place, and what its Krylov space has shown: conjugate gradients as long as they go down inside the sphere,
+/// then the least value on the sphere over the space, which grows by conjugate gradients or, where those break down, by Lanczos's steps.
+struct KrylovModel {
+    step: Vec<f64>
+    /// the orthogonal directions
+    q: Vec<Vec<f64>>
+    /// the tridiagonal matrix in those directions, and what stands against it
+    delta: Vec<f64>
+    gamma: Vec<f64>
+    b: Vec<f64>
+    h: Vec<f64>
+    lam: Option<f64> = .None
+    raymax: f64 = 0.0
+    raymin: f64 = 0.0
+    begun: bool = false
+}
+fn KrylovModel.new() -> KrylovModel { KrylovModel { step: Vec.new<f64>(), q: Vec.new<Vec<f64>>(), delta: Vec.new<f64>(), gamma: Vec.new<f64>(), b: Vec.new<f64>(), h: Vec.new<f64>() } }
+
+/// Solves over the space of the first k directions.
+priv fn KrylovModel.settle(mut s: KrylovModel, k: u64, radius: f64) -> TriMin {
+    let r = tri_min(s.delta[0..k], s.gamma, s.b[0..k], radius, s.lam, 100 + 3 * (k - 1))
+    if r.end != .Failed { s.lam = .Some(r.lam) }
+    s.h = r.h.clone()
+    r
+}
+priv fn KrylovModel.back(mut s: KrylovModel) {
+    s.step = zeros(s.q[0].len())
+    for i in 0..s.h.len() { add_times(mut s.step, s.h[i], s.q[i]) }
+}
+/// Adds to the diagonal until the matrix is positive definite by far.
+priv fn away_from_zero(diag: [f64], off: [f64]) -> Vec<f64> {
+    let out = diag.to_vec()
+    if out[0] <= 1e-12 { out[0] += 1e-11 }
+    let pivot = out[0]
+    for i in 1..diag.len() {
+        let sub = off[i - 1] * off[i - 1] / pivot
+        if diag[i] - sub <= 1e-12 * pivot { out[i] += 10.0 * std.f64.abs(sub - diag[i]) }
+        pivot = out[i] - sub
+    }
+    out
+}
+/// A matrix with eigenvalues just below 0 and a large multiplier: when the value of the step is not what the space says, the step of a
+/// matrix made positive definite is taken.
+priv fn KrylovModel.convexify(mut s: KrylovModel, r: TriMin, g: [f64], radius: f64, product: [f64] -> Vec<f64> from {}) {
+    if r.end == .Failed || !(r.lam > 1e-2 * std.f64.max(1.0, s.raymax) && s.raymin < 0.0 && std.f64.abs(s.raymin) < 1e-8 * s.raymax) { return }
+    let real = 0.5 * dot(s.step, product(s.step)) + dot(s.step, g)
+    if std.f64.abs(r.obj - real) <= std.f64.max(1e-6, 0.1 * std.f64.abs(real)) && real <= 0.0 { return }
+    let k = s.h.len()
+    let r = tri_min(away_from_zero(s.delta[0..k], s.gamma), s.gamma, s.b[0..k], radius, .None, 100 + 3 * (k - 1))
+    s.lam = .Some(r.lam)
+    s.h = r.h.clone()
+    s.back()
+}
+/// Whether the errors of the last ten steps only went down, and by little.
+priv fn stalls(errors: [f64]) -> bool {
+    let n = errors.len()
+    if n < 12 || !(errors[n - 11] > 0.1 * errors[n - 1]) { return false }
+    for i in n - 11..n - 1 { if errors[i + 1] > errors[i] { return false } }
+    true
+}
+/// The step from the gradient g, and whether it ends on the sphere. A second call takes the space of the first.
+fn KrylovModel.solve(mut s: KrylovModel, g0: [f64], radius: f64, inexact: bool, product: [f64] -> Vec<f64> from {}) -> (Vec<f64>, bool) {
+    if s.begun {
+        if s.delta.len() == 0 { s.downhill(g0, radius) } else {
+            let r = s.settle(s.delta.len(), radius)
+            s.back()
+            s.convexify(r, g0, radius, product)
+        }
+    } else {
+        s.begun = true
+        s.grow(g0, radius, inexact, product)
+    }
+    (s.step.clone(), (s.lam ?? 0.0) > 0.0)
+}
+priv fn KrylovModel.grow(mut s: KrylovModel, g0: [f64], radius: f64, inexact: bool, product: [f64] -> Vec<f64> from {}) {
+    let n = g0.len()
+    let most = 2 * n
+    s.step = zeros(n)
+    let g = g0.to_vec()
+    let p = scaled(g, -1.0)
+    let hp = product(p)
+    let php = dot(p, hp)
+    let vg = dot(g, g)
+    let first = std.f64.sqrt(vg)
+    let stop_i = first * (if inexact { std.f64.min(0.5, first) } else { 1e-8 })
+    let stop_b = first * (if inexact { std.f64.max(1e-6, std.f64.min(0.5, std.f64.sqrt(first))) } else { 1e-6 })
+    stop_i = stop_i * stop_i
+    let sigma: f64 = 1.0
+    let inside = true
+    let down = true
+    let pmp = vg
+    let smp: f64 = 0.0
+    let sms: f64 = 0.0
+    let alpha: f64 = 0.0
+    let beta: f64 = 0.0
+    s.raymax = php / pmp
+    s.raymin = s.raymax
+    s.b.push(-first)
+    // what the last steps leave of the matrix's next number
+    let carried: f64 = 0.0
+    let errors = Vec.new<f64>()
+    let r = TriMin { h: Vec.new<f64>(), lam: 0.0, obj: 0.0, end: .Inside }
+    for i in 0..most {
+        if std.f64.abs(php) <= 2e-16 {
+            if i > 0 { sigma = -std.f64.copysign(1.0, alpha) * sigma }
+            s.lanczos(i, inside, scaled(g, sigma / std.f64.sqrt(vg)), stop_b, stop_i, radius, g0, errors, product)
+            return
+        }
+        s.delta.push(carried + php / vg)
+        if i > 0 { sigma = -std.f64.copysign(1.0, alpha) * sigma }
+        s.q.push(scaled(g, sigma / std.f64.sqrt(vg)))
+        if i > 0 {
+            smp = beta * (smp + alpha * pmp)
+            pmp = vg + beta * beta * pmp
+            s.b.push(0.0)
+        }
+        alpha = vg / php
+        down = down && alpha > 0.0
+        s.raymax = std.f64.max(s.raymax, php / pmp)
+        s.raymin = std.f64.min(s.raymin, php / pmp)
+        let next = sms + alpha * (2.0 * smp + alpha * pmp)
+        inside = inside && down && next < radius * radius
+        if inside {
+            sms = next
+            add_times(mut s.step, alpha, p)
+        } else {
+            r = s.settle(i + 1, radius)
+            if r.end == .Failed || (r.end == .Inside && down) {
+                s.back()
+                return
+            }
+        }
+        add_times(mut g, alpha, hp)
+        let now = dot(g, g)
+        let bad = std.f64.is_nan(now) || now <= 2e-16
+        if bad {
+            if !inside {
+                s.back()
+                if now <= 2e-16 { s.convexify(r, g0, radius, product) }
+            }
+            return
+        }
+        beta = now / vg
+        carried = now * php / (vg * vg)
+        s.gamma.push(std.f64.abs(std.f64.sqrt(now) * php / (std.f64.sqrt(vg) * vg)))
+        vg = now
+        let rest = if inside { 0.0 } else { s.gamma[i] * std.f64.abs(s.h[i]) }
+        errors.push(if inside { std.f64.sqrt(vg) / stop_i } else { rest / stop_b })
+        if (inside && vg <= stop_i) || (!inside && (rest <= stop_b || stalls(errors) || std.f64.is_nan(r.obj) || r.obj < -1e20)) {
+            if !inside {
+                s.back()
+                s.convexify(r, g0, radius, product)
+            }
+            return
+        }
+        for j in 0..n { p[j] = -g[j] + beta * p[j] }
+        hp = product(p)
+        php = dot(p, hp)
+    }
+    if !inside { s.back() }
+}
+/// Goes on where a conjugate direction has no curvature.
+priv fn KrylovModel.lanczos(mut s: KrylovModel, start: u64, inside: bool, first: [f64], stop_b: f64, stop_i: f64, radius: f64, g0: [f64], errors_before: [f64], product: [f64] -> Vec<f64> from {}) {
+    let errors = errors_before.to_vec()
+    let p = first.to_vec()
+    let i = start
+    while i < 2 * p.len() && i < start + 100 {
+        let next = product(p)
+        let php = dot(p, next)
+        if std.f64.abs(php) <= 2e-16 { break }
+        s.delta.push(php)
+        s.q.push(p.clone())
+        if i > 0 { s.b.push(0.0) }
+        s.raymax = std.f64.max(s.raymax, php)
+        s.raymin = std.f64.min(s.raymin, php)
+        let r = s.settle(i + 1, radius)
+        if r.end == .Failed || r.end == .Hard {
+            s.back()
+            s.convexify(r, g0, radius, product)
+            return
+        }
+        add_times(mut next, -php, p)
+        if i > 0 { add_times(mut next, -s.gamma[i - 1], s.q[i - 1]) }
+        let size = norm2(next)
+        s.gamma.push(size)
+        let rest = size * std.f64.abs(s.h[i])
+        rest = rest * rest
+        errors.push(rest / std.f64.sqrt(stop_b))
+        if size * size <= 2e-16 || std.f64.is_nan(size) || rest <= std.f64.sqrt(if r.end == .Inside { stop_i } else { stop_b }) || (!inside && stalls(errors)) || std.f64.is_nan(r.obj) || r.obj < -1e20 {
+            s.back()
+            s.convexify(r, g0, radius, product)
+            return
+        }
+        p = scaled(next, 1.0 / size)
+        i += 1
+    }
+    if s.h.len() > 0 { s.back() } else if s.delta.len() == 0 { s.downhill(g0, radius) }
+}
+/// Without any curvature the step goes down the gradient as far as it can.
+priv fn KrylovModel.downhill(mut s: KrylovModel, g: [f64], radius: f64) {
+    s.step = scaled(g, -radius / norm2(g))
+    s.lam = .Some(norm2(g) / radius)
+}

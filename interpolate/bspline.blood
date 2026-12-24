@@ -1,0 +1,311 @@
+namespace interpolate
+
+/// A curve that is a sum of B-splines of degree `k` on the knots `t`. `c` has one row for each B-spline (more rows are
+/// ignored) and any number of curves in its other dimensions. `axis` is where the dimension of the places goes among those
+/// of the answer.
+pub struct BSpline<T> {
+    pub t: Vec<f64>
+    pub c: nd.Array<T>
+    pub k: u64
+    pub extrapolate: Extrapolate = .Yes
+    pub axis: u64 = 0
+}
+/// A matrix by rows, without most of its zeros: row i has the numbers data[indptr[i]..indptr[i + 1]] in the columns
+/// indices[indptr[i]..indptr[i + 1]].
+pub struct Csr { pub data: Vec<f64>, pub indices: Vec<u64>, pub indptr: Vec<u64>, pub rows: u64, pub cols: u64 }
+
+/// The knot span that `x` lies in, looked for from the last one on.
+@inline
+@overflow(wrap)
+fn find_span(t: [f64], k: u64, x: f64, last: u64, extrapolate: bool) -> Option<u64> {
+    let n = t.len() - k - 1
+    if x != x || (!extrapolate && (x < t[k] || x > t[n])) { return .None }
+    let l = if k < last && last < n { last } else { k }
+    while l != k && x < t[l] { l -= 1 }
+    l += 1
+    while l != n && x >= t[l] { l += 1 }
+    .Some(l - 1)
+}
+/// The `m`th derivatives at `x`, in the span `l`, of the k + 1 B-splines that are not 0 there (de Boor's recurrence).
+/// `h` has room for 2 k + 2 numbers.
+@inline
+@overflow(wrap)
+fn basis(t: [f64], x: f64, k: u64, l: u64, m: u64, mut h: [f64]) {
+    let old = k + 1
+    h[0] = 1.0
+    for j in 1..k + 1 {
+        for i in 0..j { h[old + i] = h[i] }
+        h[0] = 0.0
+        let slope = j + m > k
+        for n in 1..j + 1 {
+            let xb = t[l + n]
+            let xa = t[l + n - j]
+            if xb == xa {
+                h[n] = 0.0
+                continue
+            }
+            if slope {
+                let w = j.to_f64() * h[old + n - 1] / (xb - xa)
+                h[n - 1] -= w
+                h[n] = w
+            } else {
+                let w = h[old + n - 1] / (xb - xa)
+                h[n - 1] += w * (xb - x)
+                h[n] = w * (x - xa)
+            }
+        }
+    }
+}
+fn in_order(x: [f64]) -> bool {
+    for i in 1..x.len() { if !(x[i] >= x[i - 1]) { return false } }
+    true
+}
+/// The checks that every set of knots has to pass.
+fn check_knots(t: [f64], k: u64) fails { Error } {
+    assert t.len() >= 2 * k + 2
+    if !all_finite(t) { fail .NotFinite }
+    if !in_order(t) { fail .Order }
+    if t[k] == t[t.len() - k - 1] { fail .Singular }
+}
+
+pub fn BSpline.new<T: nd.Num + nd.Field + Copy>(t: [f64], c: nd.Array<T>, k: u64, o: Along = Along {}) -> BSpline<T> fails { Error } {
+    check_knots(t, k)?
+    let axis = nd.axis_of(o.axis, c.shape.len())
+    let c = if axis == 0 { c.clone() } else { c.moveaxis(axis.to_i64(), 0) }
+    assert c.shape[0] >= t.len() - k - 1
+    BSpline { t: t.to_vec(), c, k, extrapolate: o.extrapolate, axis }
+}
+/// The B-spline on the knots `t`, whose number sets its degree.
+pub fn BSpline.basis_element(t: [f64], o: Beyond = Beyond {}) -> BSpline<f64> {
+    assert t.len() >= 2
+    let k = t.len() - 2
+    let knots = std.Vec.filled(k, t[0] - 1.0)
+    for v in t { knots.push(v) }
+    for _ in 0..k { knots.push(t[k + 1] + 1.0) }
+    let c = std.Vec.filled(knots.len(), 0.0f64)
+    c[k] = 1.0
+    BSpline { t: knots, c: nd.list(c), k, extrapolate: o.extrapolate ?? Extrapolate.Yes }
+}
+/// The values of the B-splines at `x`, one row for each place.
+pub fn BSpline.design_matrix(x: [f64], t: [f64], k: u64, o: Beyond = Beyond {}) -> Csr fails { Error } {
+    assert t.len() >= 2 * k + 2
+    if !all_finite(x) || !all_finite(t) { fail .NotFinite }
+    if !in_order(t) { fail .Order }
+    let how = o.extrapolate ?? Extrapolate.No
+    let n = t.len() - k - 1
+    let places = if how == .Periodic { wrapped(x, t[k], t[n]) } else { x.to_vec() }
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let data = Vec.with_capacity<f64>(x.len() * (k + 1))
+    let indices = Vec.with_capacity<u64>(x.len() * (k + 1))
+    let indptr: Vec<u64> = [0]
+    let l = k
+    for v in places {
+        l = find_span(t, k, v, l, how == .Yes) ?? fail .Outside
+        basis(t, v, k, l, 0, mut h)
+        for j in 0..k + 1 {
+            data.push(h[j])
+            indices.push(l - k + j)
+        }
+        indptr.push(data.len())
+    }
+    Csr { data, indices, indptr, rows: x.len(), cols: n }
+}
+/// The values of all curves at the places, one row for each; nan outside unless `extrapolate`.
+fn spline_values<T: nd.Num + nd.Field + Copy>(t: [f64], c: [T], r: u64, k: u64, x: [f64], nu: u64, extrapolate: bool) -> Vec<T> {
+    if nu > k { return std.Vec.filled(x.len() * r, nd.Num.zero<T>()) }
+    let out = Vec.with_capacity<T>(x.len() * r)
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let last = k
+    for v in x {
+        let .Some(l) = find_span(t, k, v, last, extrapolate) else {
+            for _ in 0..r { out.push(neither()) }
+            continue
+        }
+        last = l
+        basis(t, v, k, l, nu, mut h)
+        add_basis(c, (l - k) * r, r, h, k, mut out)
+    }
+    out
+}
+@inline
+@overflow(wrap)
+fn add_basis<T: nd.Num + nd.Field + Copy>(c: [T], from: u64, r: u64, h: [f64], k: u64, mut out: Vec<T>) {
+    for q in 0..r {
+        let sum = nd.Num.zero<T>()
+        for a in 0..k + 1 { sum = more(sum, c[from + a * r + q], h[a]) }
+        out.push(sum)
+    }
+}
+fn BSpline.curves<T>(b: BSpline<T>) -> u64 { nd.count(b.c.shape[1..b.c.shape.len()]) }
+fn BSpline.ends<T>(b: BSpline<T>) -> (f64, f64) { (b.t[b.k], b.t[b.t.len() - b.k - 1]) }
+
+/// The values at `at`, whose dimensions stand in the answer where those of the points stood.
+pub fn BSpline.at<T: nd.Num + nd.Field + Copy>(b: BSpline<T>, at: nd.Array<f64>, o: Eval = Eval {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? b.extrapolate
+    let (from, to) = b.ends()
+    let places = if how == .Periodic { wrapped(at.data, from, to) } else { at.data.clone() }
+    laid(spline_values(b.t, b.c.data, b.curves(), b.k, places, o.nu, how == .Yes), at.shape, b.c.shape[1..b.c.shape.len()], b.axis)
+}
+/// The coefficients with as many rows as there are knots, the new ones 0.
+fn filled_up<T: nd.Num + nd.Field + Copy>(c: [T], n: u64) -> Vec<T> {
+    let out = c.to_vec()
+    while out.len() < n { out.push(nd.Num.zero()) }
+    out
+}
+/// The knots and coefficients of the `nu`th derivative, with as many rows as knots (Schumaker, Spline Functions, chapter 5).
+fn lowered_spline<T: nd.Num + nd.Field + Copy>(knots: [f64], coefs: [T], r: u64, degree: u64, nu: u64) -> (Vec<f64>, Vec<T>) fails { Error } {
+    assert nu <= degree
+    let t = knots.to_vec()
+    let c = coefs.to_vec()
+    for down in 0..nu {
+        let k = degree - down
+        let m = t.len() - k - 2
+        let out = Vec.with_capacity<T>((t.len() - 2) * r)
+        for i in 0..m {
+            let dt = t[k + 1 + i] - t[1 + i]
+            if dt == 0.0 { fail .Singular }
+            for q in 0..r { out.push(nd.Field.shared(nd.Field.grown(less(c[(i + 1) * r + q], c[i * r + q]), k.to_f64()), dt)) }
+        }
+        for _ in 0..k * r { out.push(nd.Num.zero()) }
+        c = out
+        t = t[1..t.len() - 1].to_vec()
+    }
+    (t, c)
+}
+/// The knots and coefficients of the curve whose `nu`th derivative this is.
+fn lifted_spline<T: nd.Num + nd.Field + Copy>(knots: [f64], coefs: [T], r: u64, degree: u64, nu: u64) -> (Vec<f64>, Vec<T>) {
+    let t = knots.to_vec()
+    let c = coefs.to_vec()
+    for up in 0..nu {
+        let k = degree + up
+        let m = t.len() - k - 1
+        let out = Vec.with_capacity<T>((t.len() + 2) * r)
+        let sum = std.Vec.filled(r, nd.Num.zero<T>())
+        for _ in 0..r { out.push(nd.Num.zero()) }
+        for i in 0..m {
+            for q in 0..r {
+                sum[q] = more(sum[q], c[i * r + q], t[i + k + 1] - t[i])
+                out.push(nd.Field.shared(sum[q].clone(), (k + 1).to_f64()))
+            }
+        }
+        for _ in 0..k + 2 { for q in 0..r { out.push(nd.Field.shared(sum[q].clone(), (k + 1).to_f64())) } }
+        c = out
+        let longer: Vec<f64> = [t[0]]
+        for v in t { longer.push(v) }
+        longer.push(t[t.len() - 1])
+        t = longer
+    }
+    (t, c)
+}
+fn with_rows<T: Copy>(shape: [u64], move c: Vec<T>, r: u64, rows: u64) -> nd.Array<T> {
+    let out = shape.to_vec()
+    out[0] = if r == 0 { rows } else { c.len() / r }
+    nd.of(out, c)
+}
+/// The curve of the `nu`th derivatives; `nu` is at most the degree. Fails where knots inside repeat too often for it.
+pub fn BSpline.derivative<T: nd.Num + nd.Field + Copy>(b: BSpline<T>, nu: u64) -> BSpline<T> fails { Error } {
+    let r = b.curves()
+    let (t, c) = lowered_spline(b.t, filled_up(b.c.data, b.t.len() * r), r, b.k, nu)?
+    let rows = t.len()
+    BSpline { t, c: with_rows(b.c.shape, c, r, rows), k: b.k - nu, extrapolate: b.extrapolate, axis: b.axis }
+}
+/// The curve whose `nu`th derivative this one is. It starts at 0.
+pub fn BSpline.antiderivative<T: nd.Num + nd.Field + Copy>(b: BSpline<T>, nu: u64) -> BSpline<T> {
+    let r = b.curves()
+    let (t, c) = lifted_spline(b.t, filled_up(b.c.data, b.t.len() * r), r, b.k, nu)
+    let rows = t.len()
+    BSpline { t, c: with_rows(b.c.shape, c, r, rows), k: b.k + nu, extrapolate: if b.extrapolate == .Periodic { .No } else { b.extrapolate }, axis: b.axis }
+}
+/// The integral of each curve from a to b. Without `extrapolate` the curve is 0 outside of its knots.
+pub fn BSpline.integrate<T: nd.Num + nd.Field + Copy>(b: BSpline<T>, from: f64, to: f64, o: Beyond = Beyond {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? b.extrapolate
+    let (low, high) = if to < from { (to, from) } else { (from, to) }
+    let (start, end) = b.ends()
+    let r = b.curves()
+    let whole = b.antiderivative(1)
+    let sum = std.Vec.filled(r, nd.Num.zero<T>())
+    let parts = Vec.new<(f64, f64, f64)>()
+    match how {
+        .Yes => parts.push((low, high, 1.0)),
+        .No => {
+            low = std.f64.max(low, start)
+            high = std.f64.min(high, end)
+            if low < high { parts.push((low, high, 1.0)) }
+        }
+        .Periodic => {
+            let period = end - start
+            let turns = std.f64.floor((high - low) / period)
+            let left = nd.modulo(high - low, period)
+            if turns > 0.0 { parts.push((start, end, turns)) }
+            low = start + nd.modulo(low - start, period)
+            if low + left <= end { parts.push((low, low + left, 1.0)) } else {
+                parts.push((low, end, 1.0))
+                parts.push((start, start + low + left - end, 1.0))
+            }
+        }
+    }
+    let sign = if to < from { -1.0 } else { 1.0 }
+    for (p, q, times) in parts {
+        let v = spline_values(whole.t, whole.c.data, r, whole.k, [p, q], 0, how == .Yes)
+        for i in 0..r { sum[i] = more(sum[i], less(v[r + i], v[i]), times * sign) }
+    }
+    nd.of(b.c.shape[1..b.c.shape.len()], sum)
+}
+pub struct Times { pub m: u64 = 1 }
+/// The same curve with `m` more knots at `x`.
+pub fn BSpline.insert_knot<T: nd.Num + nd.Field + Copy>(b: BSpline<T>, x: f64, o: Times = Times {}) -> BSpline<T> fails { Error } {
+    assert o.m > 0
+    let r = b.curves()
+    let t = b.t.clone()
+    let c = b.c.data.clone()
+    for _ in 0..o.m {
+        let (t2, c2) = with_knot(x, t, c, r, b.k, b.extrapolate == .Periodic)?
+        t = t2
+        c = c2
+    }
+    let rows = b.c.shape[0] + o.m
+    BSpline { t, c: with_rows(b.c.shape, c, r, rows), k: b.k, extrapolate: b.extrapolate, axis: b.axis }
+}
+/// One more knot at `x`. The ends of a closed curve keep repeating each other.
+fn with_knot<T: nd.Num + nd.Field + Copy>(x: f64, t: [f64], c: [T], r: u64, k: u64, closed: bool) -> (Vec<f64>, Vec<T>) fails { Error } {
+    let l = find_span(t, k, x, k, false) ?? fail .Outside
+    if t[l] == t[l + k + 1] { l -= 1 }
+    if closed && l + 1 <= 2 * k && l + 1 + 2 * k >= t.len() { fail .Singular }
+    let tt = t[0..l + 1].to_vec()
+    tt.push(x)
+    for v in t[l + 1..t.len()] { tt.push(v) }
+    let cc = Vec.with_capacity<T>(c.len() + r)
+    for i in 0..c.len() + r { cc.push(if i < (l + 1) * r { c[i].clone() } else { c[i - r].clone() }) }
+    for back in 0..k {
+        let i = l - back
+        let by = (x - tt[i]) / (tt[i + k + 1] - tt[i])
+        for q in 0..r { cc[i * r + q] = more(nd.Field.grown(c[i * r + q].clone(), by), c[(i - 1) * r + q], 1.0 - by) }
+    }
+    if closed {
+        let n = tt.len()
+        let m = n - 2 * k - 1
+        let period = tt[n - k - 1] - tt[k]
+        if l >= m {
+            for i in 0..k { tt[i] = tt[m + i] - period }
+            for i in 0..k * r { cc[i] = cc[m * r + i].clone() }
+        }
+        if l + 1 <= 2 * k {
+            for i in 0..k { tt[n - k + i] = tt[k + 1 + i] + period }
+            for i in 0..k * r { cc[m * r + i] = cc[i].clone() }
+        }
+    }
+    (tt, cc)
+}
+/// The pieces of the curve as polynomials in powers.
+pub fn PPoly.from_spline<T: nd.Num + nd.Field + Copy>(b: BSpline<T>) -> PPoly<T> {
+    let r = b.curves()
+    let m = b.t.len() - 1
+    let shape: Vec<u64> = [b.k + 1, m]
+    for s in b.c.shape[1..b.c.shape.len()] { shape.push(s) }
+    let c = Vec.with_capacity<T>(nd.count(shape))
+    for a in 0..b.k + 1 {
+        let nu = b.k - a
+        for v in spline_values(b.t, b.c.data, r, b.k, b.t[0..m], nu, true) { c.push(nd.Field.shared(v.clone(), factorial(nu))) }
+    }
+    PPoly { c: nd.of(shape, c), x: b.t.clone(), extrapolate: b.extrapolate, axis: b.axis }
+}

@@ -1,0 +1,237 @@
+namespace signal
+
+// Analog low-pass filters whose band ends at 1 rad/s.
+
+priv fn no_zeros() -> Vec<fourier.Complex> { Vec.new<fourier.Complex>() }
+priv fn product(x: [fourier.Complex]) -> fourier.Complex {
+    let out = c(1.0, 0.0)
+    for z in x { out = out.mul(z) }
+    out
+}
+priv fn negative(x: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for z in x { out.push(c(-z.re, -z.im)) }
+    out
+}
+/// 10^x - 1
+priv fn pow10m1(x: f64) -> f64 { std.f64.expm1(std.f64.ln(10.0) * x) }
+priv fn asinh(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    std.f64.copysign(std.f64.log1p(a + a * a / (1.0 + std.f64.sqrt(1.0 + a * a))), x)
+}
+priv fn acosh(x: f64) -> f64 {
+    let t = x - 1.0
+    std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+}
+/// The angles pi m / (2 n) for m = -n + 1, -n + 3, ..., n - 1.
+priv fn angles(n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(std.f64.PI * (2.0 * i.to_f64() + 1.0 - n.to_f64()) / (2.0 * n.to_f64())) }
+    out
+}
+
+/// Butterworth: as flat as can be.
+pub fn buttap(n: u64) -> Zpk {
+    let p = Vec.with_capacity<fourier.Complex>(n)
+    for t in angles(n) { p.push(c(-std.f64.cos(t), -std.f64.sin(t))) }
+    Zpk { z: no_zeros(), p, k: 1.0, analog: true }
+}
+/// Chebyshev of the first kind: ripples of `rp` decibels in the passband.
+pub fn cheb1ap(n: u64, rp: f64) -> Zpk {
+    if n == 0 { return Zpk { z: no_zeros(), p: no_zeros(), k: std.f64.pow(10.0, -rp / 20.0), analog: true } }
+    let eps = std.f64.sqrt(std.f64.pow(10.0, 0.1 * rp) - 1.0)
+    let mu = asinh(1.0 / eps) / n.to_f64()
+    let p = Vec.with_capacity<fourier.Complex>(n)
+    for t in angles(n) { p.push(c(-std.f64.sinh(mu) * std.f64.cos(t), -std.f64.cosh(mu) * std.f64.sin(t))) }
+    let k = product(negative(p)).re
+    if n % 2 == 0 { k = k / std.f64.sqrt(1.0 + eps * eps) }
+    Zpk { z: no_zeros(), p, k, analog: true }
+}
+/// Chebyshev of the second kind: ripples `rs` decibels down in the stopband.
+pub fn cheb2ap(n: u64, rs: f64) -> Zpk {
+    if n == 0 { return Zpk { z: no_zeros(), p: no_zeros(), k: 1.0, analog: true } }
+    let de = 1.0 / std.f64.sqrt(std.f64.pow(10.0, 0.1 * rs) - 1.0)
+    let mu = asinh(1.0 / de) / n.to_f64()
+    let z = Vec.new<fourier.Complex>()
+    let p = Vec.with_capacity<fourier.Complex>(n)
+    let all = angles(n)
+    for i in 0..n {
+        let t = all[i]
+        // the middle one of an odd count is at infinity
+        if 2 * i + 1 != n { z.push(c(0.0, 1.0 / std.f64.sin(t))) }
+        p.push(nd.c_div(c(-1.0, 0.0), c(std.f64.sinh(mu) * std.f64.cos(t), std.f64.cosh(mu) * std.f64.sin(t))))
+    }
+    let k = nd.c_div(product(negative(p)), product(negative(z))).re
+    Zpk { z, p, k, analog: true }
+}
+
+/// The parameter m with n K(1 - m) / K(m) = K(1 - m1) / K(m1), by nomes (S. J. Orfanidis, "Lecture Notes on Elliptic Filter Design").
+priv fn ellipdeg(n: u64, m1: f64) -> f64 {
+    let q = std.f64.pow(std.f64.exp(-std.f64.PI * special.ellipkm1(m1) / special.ellipk(m1)), 1.0 / n.to_f64())
+    let num: f64 = 0.0
+    let den: f64 = 1.0
+    for i in 0..8 {
+        let x = i.to_f64()
+        num += std.f64.pow(q, x * (x + 1.0))
+        den += 2.0 * std.f64.pow(q, (x + 1.0) * (x + 1.0))
+    }
+    16.0 * q * std.f64.pow(num / den, 4.0)
+}
+/// The u with sn(i u) / i = w for the parameter m, by the same steps upwards.
+priv fn arc_jac_sc1(w: f64, m: f64) -> f64 {
+    let k = std.f64.sqrt(m)
+    let most: f64 = 1.0
+    let at = w
+    while k != 0.0 {
+        let kp = std.f64.sqrt((1.0 - k) * (1.0 + k))
+        let next = (1.0 - kp) / (1.0 + kp)
+        // of an imaginary argument the square changes its sign
+        at = 2.0 * at / ((1.0 + next) * (1.0 + std.f64.sqrt(1.0 + k * at * k * at)))
+        most *= 1.0 + next
+        k = next
+    }
+    most * asinh(at)
+}
+/// Elliptic, of Cauer: ripples of `rp` decibels in the passband, and `rs` decibels down in the stopband. Fails when both together are out of reach of f64.
+pub fn ellipap(n: u64, rp: f64, rs: f64) -> Zpk fails { linalg.Error } {
+    if n == 0 { return Zpk { z: no_zeros(), p: no_zeros(), k: std.f64.pow(10.0, -rp / 20.0), analog: true } }
+    let eps2 = pow10m1(0.1 * rp)
+    if n == 1 {
+        let k = std.f64.sqrt(1.0 / eps2)
+        return Zpk { z: no_zeros(), p: [c(-k, 0.0)], k, analog: true }
+    }
+    let ck = eps2 / pow10m1(0.1 * rs)
+    if ck == 0.0 { fail .NotConverged }
+    let m = ellipdeg(n, ck)
+    let capk = special.ellipk(m)
+    let v0 = capk * arc_jac_sc1(1.0 / std.f64.sqrt(eps2), ck) / (n.to_f64() * special.ellipk(ck))
+    let v = special.ellipj(v0, 1.0 - m)
+    let z = Vec.new<fourier.Complex>()
+    let p = Vec.new<fourier.Complex>()
+    let j = 1 - n % 2
+    while j < n {
+        let u = special.ellipj(j.to_f64() * capk / n.to_f64(), m)
+        if std.f64.abs(u.sn) > 2e-16 { z.push(c(0.0, 1.0 / (std.f64.sqrt(m) * u.sn))) }
+        let low = 1.0 - u.dn * v.sn * (u.dn * v.sn)
+        p.push(c(-(u.cn * u.dn * v.sn * v.cn) / low, -(u.sn * v.dn) / low))
+        j += 2
+    }
+    let half = z.len()
+    for i in 0..half { z.push(conj(z[i])) }
+    let size: f64 = 0.0
+    for x in p { size += x.re * x.re + x.im * x.im }
+    let some = p.len()
+    for i in 0..some { if n % 2 == 0 || std.f64.abs(p[i].im) > 2e-16 * std.f64.sqrt(size) { p.push(conj(p[i])) } }
+    let k = nd.c_div(product(negative(p)), product(negative(z))).re
+    if n % 2 == 0 { k = k / std.f64.sqrt(1.0 + eps2) }
+    Zpk { z, p, k, analog: true }
+}
+
+/// What a Bessel filter is measured by.
+@derive(Copy, Eq) pub enum BesselNorm {
+    /// The phase is half way at 1 rad/s.
+    Phase
+    /// The delay in the passband is 1 s.
+    Delay
+    /// 3 decibels down at 1 rad/s.
+    Mag
+}
+/// Bessel, of Thomson: a delay as steady as can be.
+pub fn besselap(n: u64, norm: BesselNorm = .Phase) -> Zpk fails { linalg.Error } {
+    if n == 0 { return Zpk { z: no_zeros(), p: no_zeros(), k: 1.0, analog: true } }
+    let p = Vec.with_capacity<fourier.Complex>(n)
+    for x in bessel_zeros(n)? { p.push(nd.c_div(c(1.0, 0.0), x)) }
+    // (2n)! / (n! 2^n), whole as long as f64 can hold it
+    let last: f64 = 1.0
+    for i in 1..n + 1 { last *= 2.0 * i.to_f64() - 1.0 }
+    let k = last
+    if norm == BesselNorm.Phase {
+        let by = std.f64.pow(10.0, -std.f64.log10(last) / n.to_f64())
+        for i in 0..n { p[i] = p[i].scale(by) }
+        k = 1.0
+    }
+    if norm == BesselNorm.Mag {
+        let edge = half_power(p, last)?
+        for i in 0..n { p[i] = p[i].scale(1.0 / edge) }
+        k = std.f64.pow(edge, -n.to_f64()) * last
+    }
+    Zpk { z: no_zeros(), p, k, analog: true }
+}
+priv fn gain_at(w: f64, p: [fourier.Complex], k: f64) -> f64 {
+    let g = k
+    for z in p { g = g / std.f64.hypot(z.re, w - z.im) }
+    g
+}
+/// Where the gain has fallen to 1 / sqrt(2): it only falls, so halving the interval finds the place to the last bit.
+priv fn half_power(p: [fourier.Complex], k: f64) -> f64 fails { linalg.Error } {
+    let level = 1.0 / std.f64.sqrt(2.0)
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    while gain_at(high, p, k) > level {
+        low = high
+        high *= 2.0
+        if high > 1e300 { fail .NotConverged }
+    }
+    for _ in 0..200 {
+        let middle = 0.5 * (low + high)
+        if middle <= low || middle >= high { break }
+        if gain_at(middle, p, k) > level { low = middle } else { high = middle }
+    }
+    0.5 * (low + high)
+}
+/// The step of Newton at x for the zeros of the Bessel polynomial y_n(x), which is a factor times K_(n + 1/2)(1 / x).
+priv fn bessel_step(n: f64, x: fourier.Complex) -> fourier.Complex {
+    let at = nd.c_div(c(1.0, 0.0), x)
+    let y = special.kve_complex(n + 0.5, at)
+    // the slope without its factor 1 / x^2
+    let slope = special.kve_complex(n - 0.5, at).add(special.kve_complex(n + 1.5, at)).scale(0.5).sub(y)
+    nd.c_div(y.mul(x).mul(x), slope).scale(-1.0)
+}
+priv fn rising(p: [f64], x: f64) -> f64 {
+    let y: f64 = 0.0
+    for i in 0..p.len() { y = y * x + p[p.len() - 1 - i] }
+    y
+}
+/// The zeros of the Bessel polynomial: started where L. G. Campos and F. Calogero (2011) say they are for large n, then improved all together (Aberth 1973).
+priv fn bessel_zeros(n: u64) -> Vec<fourier.Complex> fails { linalg.Error } {
+    if n == 1 { return [c(-1.0, 0.0)] }
+    let f = n.to_f64()
+    let s = rising([0.0, 0.0, 2.0, 0.0, -3.0, 1.0], f)
+    let b3 = rising([16.0, -8.0], f) / s
+    let b2 = rising([-24.0, -12.0, 12.0], f) / s
+    let b1 = rising([8.0, 24.0, -12.0, -2.0], f) / s
+    let b0 = rising([0.0, -6.0, 0.0, 5.0, -1.0], f) / s
+    let r = rising([0.0, 0.0, 2.0, 1.0], f)
+    let a1 = rising([-6.0, -6.0], f) / r
+    let a2 = 6.0 / r
+    let x = Vec.with_capacity<fourier.Complex>(n)
+    for i in 1..n + 1 {
+        let k = i.to_f64()
+        x.push(c(k * (a1 + k * a2), b0 + k * (b1 + k * (b2 + k * b3))))
+    }
+    let done = false
+    for _ in 0..60 {
+        let steps = Vec.with_capacity<fourier.Complex>(n)
+        done = true
+        for k in 0..n {
+            let alpha = bessel_step(f, x[k])
+            let beta = c(0.0, 0.0)
+            for j in 0..n { if j != k { beta = beta.add(nd.c_div(c(1.0, 0.0), x[k].sub(x[j]))) } }
+            if nd.c_abs(alpha) > 1e-15 { done = false }
+            steps.push(nd.c_div(alpha, c(1.0, 0.0).add(alpha.mul(beta))))
+        }
+        for k in 0..n {
+            x[k] = x[k].add(steps[k])
+            if !std.f64.is_finite(x[k].re) || !std.f64.is_finite(x[k].im) { fail .NotConverged }
+        }
+        if done { break }
+    }
+    for z in mut x { for _ in 0..3 { z = z.add(bessel_step(f, z)) } }
+    // they lie in pairs
+    let out = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n { out.push(x[i].add(conj(x[n - 1 - i])).scale(0.5)) }
+    let sum: f64 = 1.0
+    for z in out { sum += z.re }
+    if std.f64.abs(sum) > 1e-12 { fail .NotConverged }
+    out
+}

@@ -1,0 +1,185 @@
+namespace stats
+
+pub enum FitMethod {
+    /// The largest likelihood.
+    Mle
+    /// The moments of the data.
+    Mm
+}
+/// What looks for the least value where there is no formula.
+@derive(Copy, Eq)
+pub enum FitOptimizer { Fmin, Powell, Cg, Bfgs }
+/// The options of `fit`.
+pub struct Fit {
+    /// Parameters that stay as they are: the shapes by their place in SciPy's order, then loc and scale.
+    pub f0: Option<f64> = .None
+    pub f1: Option<f64> = .None
+    pub f2: Option<f64> = .None
+    pub f3: Option<f64> = .None
+    pub floc: Option<f64> = .None
+    pub fscale: Option<f64> = .None
+    /// Where the search begins: the first shapes or all of them, loc and scale. The others are guessed from the data.
+    pub shapes: Vec<f64> = []
+    pub loc: Option<f64> = .None
+    pub scale: Option<f64> = .None
+    pub method: FitMethod = .Mle
+    pub optimizer: FitOptimizer = .Fmin
+    /// Searches even where the distribution has a way of its own.
+    pub superfit: bool = false
+    /// Of levy_stable.
+    pub parameterization: Parameterization = .S1
+}
+@derive(Copy, Eq, Show)
+pub enum FitError {
+    /// a number is nan or infinite
+    NotFinite
+    /// a number lies where the distribution, with the parameters that are fixed, has none
+    Outside
+    /// the equations of the likelihood were not solved
+    NotSolved
+    /// the search ended at parameters that are not allowed
+    NotAllowed
+    /// the distribution, or the data, has no such moment
+    NoMoment
+}
+
+/// The distribution of this family, with loc and scale, that gives the data the largest likelihood; or, by `method: .Mm`, the one whose first moments,
+/// as many as there are free parameters, are those of the data.
+pub fn Family.fit(f: Family, data: [f64], o: Fit = Fit {}) -> Continuous fails { FitError } {
+    for x in data { if !std.f64.is_finite(x) { fail .NotFinite } }
+    if o.free(f) > 0 && !o.superfit && f.special(data, o)? is .Some(d) { return d }
+    f.search(CensoredData { uncensored: data.to_vec() }, o)?
+}
+pub fn Family.fit_censored(f: Family, data: CensoredData, o: Fit = Fit {}) -> Continuous fails { FitError } {
+    if data.num_censored() == 0 { return f.fit(data.uncensored, o)? }
+    assert o.method is .Mle
+    f.search(data.clone(), o)?
+}
+/// How many parameters are not fixed.
+fn Fit.free(o: Fit, f: Family) -> u64 {
+    let n: u64 = 0
+    for p in o.fixed(f) { if p.is_none() { n += 1 } }
+    assert n > 0
+    n
+}
+/// What is fixed of the shapes, loc and scale.
+fn Fit.fixed(o: Fit, f: Family) -> Vec<Option<f64>> {
+    let given = [o.f0, o.f1, o.f2, o.f3]
+    let out: Vec<Option<f64>> = []
+    for i in 0..4u64 { if i < f.shapes() { out.push(given[i]) } else { assert given[i].is_none() } }
+    out.push(o.floc)
+    // A log-uniform distribution of one scale is one of every scale.
+    out.push(if f == .Loguniform { .Some(o.fscale ?? 1.0) } else { o.fscale })
+    out
+}
+/// The distribution with shapes, loc and scale out of one list.
+fn Family.with(f: Family, p: [f64], o: Fit) -> Continuous {
+    let n = f.shapes()
+    let d = Continuous { family: f, loc: p[n], scale: p[n + 1] }
+    for i in 0..n { d.shapes[i] = p[i] }
+    if f == .LevyStable && o.parameterization is .S0 { d.shapes[2] = 1.0 }
+    d
+}
+
+/// What is searched for: the distribution with the parameters `p`, but for those that are free.
+struct Goal {
+    family: Family
+    o: Fit
+    p: Vec<f64>
+    free: Vec<u64>
+    data: CensoredData
+    /// Those of the data, for the method of moments.
+    moments: Vec<f64> = []
+}
+fn Goal.at(g: Goal, x: [f64]) -> Continuous {
+    let p = g.p.clone()
+    for i in 0..x.len() { p[g.free[i]] = x[i] }
+    g.family.with(p, g.o)
+}
+fn Goal.value(g: Goal, x: [f64]) -> f64 {
+    let d = g.at(x)
+    if g.o.method is .Mm { d.moment_error(g.moments) } else { d.unlikely(g.data) }
+}
+fn Family.search(f: Family, move data: CensoredData, o: Fit) -> Continuous fails { FitError } {
+    let n = f.shapes()
+    assert o.shapes.len() <= n && data.len() > 0
+    let p = if o.shapes.len() == n && o.loc.is_some() && o.scale.is_some() { std.Vec.filled(n + 2, 0.0f64) } else { f.start(data, o)? }
+    for i in 0..o.shapes.len() { p[i] = o.shapes[i] }
+    if o.loc is .Some(x) { p[n] = x }
+    if o.scale is .Some(x) { p[n + 1] = x }
+    let fixed = o.fixed(f)
+    let free: Vec<u64> = []
+    let x0: Vec<f64> = []
+    for i in 0..n + 2 {
+        if fixed[i] is .Some(x) { p[i] = x } else {
+            free.push(i)
+            x0.push(p[i])
+        }
+    }
+    let moments: Vec<f64> = []
+    if o.method is .Mm { for k in 1..x0.len() + 1 { moments.push(mean_of(data.uncensored, { x => std.f64.pow(x, k.to_f64()) })) } }
+    let goal = Goal { family: f, o: o.clone(), p, free, data, moments }
+    let lost = false
+    let x = least(x0, o.optimizer) { x =>
+        let v = goal.value(x)
+        if std.f64.is_nan(v) { lost = true }
+        v
+    }
+    if lost { fail .NoMoment }
+    let d = goal.at(x)
+    if !d.good() { fail .NotAllowed }
+    if o.method is .Mm && !std.f64.is_finite(goal.value(x)) { fail .NoMoment }
+    d
+}
+fn least(x0: [f64], how: FitOptimizer, f: [f64] -> f64 from {}) -> Vec<f64> {
+    match how {
+        .Fmin => optimize.nelder_mead(x0, f).x,
+        .Powell => optimize.powell(x0, f).x,
+        .Cg => optimize.minimize(x0, f, optimize.Minimize { method: .Some(.Cg(optimize.Cg {})) }).x,
+        .Bfgs => optimize.minimize(x0, f, optimize.Minimize { method: .Some(.Bfgs(optimize.Bfgs {})) }).x,
+    }
+}
+fn each(x: [f64], f: f64 -> f64 from {}) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { out.push(f(v)) }
+    out
+}
+fn total_of(x: [f64], f: f64 -> f64 from {}) -> f64 { nd.Num.total(each(x, f)) }
+fn mean_of(x: [f64], f: f64 -> f64 from {}) -> f64 { total_of(x, f) / x.len().to_f64() }
+
+/// What a number without a likelihood costs in a search.
+const LOST: f64 = 709.782712893384 * 100.0
+/// The negative logarithm of the likelihood, where a number that the distribution cannot give costs `LOST`.
+fn Continuous.unlikely(d: Continuous, data: CensoredData) -> f64 {
+    if !d.good() { return std.f64.INFINITY }
+    let low = d.low()
+    let high = d.high()
+    let from = d.origin()
+    let lost: u64 = 0
+    let terms: Vec<f64> = []
+    let whole = data.num_censored() == 0
+    for x in data.uncensored {
+        let z = (x - from) / d.scale
+        let v = if d.inside(z, low, high) && (whole || (low < z && z < high)) { d.law(.Logpdf, z) } else { std.f64.NAN }
+        if std.f64.is_finite(v) { terms.push(v) } else { lost += 1 }
+    }
+    let sum = nd.Num.total(terms)
+    let parts: Vec<f64> = []
+    for x in data.left { parts.push(d.logcdf(x)) }
+    for x in data.right { parts.push(d.logsf(x)) }
+    for (a, b) in data.interval { parts.push(std.f64.ln(d.between(a, b))) }
+    for v in parts { if std.f64.is_finite(v) { sum += v } else { lost += 1 } }
+    -sum + lost.to_f64() * LOST + data.uncensored.len().to_f64() * std.f64.ln(d.scale)
+}
+/// How far the first moments are from `want`, each by its size.
+fn Continuous.moment_error(d: Continuous, want: [f64]) -> f64 {
+    if !d.good() { return std.f64.INFINITY }
+    let sum: f64 = 0.0
+    for i in 0..want.len() { sum += sq((want[i] - d.moment(i + 1)) / std.f64.max(std.f64.abs(want[i]), 1e-8)) }
+    sum
+}
+/// The chance of a value between a and b, by the tail that holds less.
+fn Continuous.between(d: Continuous, a: f64, b: f64) -> f64 {
+    let below = d.cdf(a)
+    if below > 0.5 { d.sf(a) - d.sf(b) } else { d.cdf(b) - below }
+}

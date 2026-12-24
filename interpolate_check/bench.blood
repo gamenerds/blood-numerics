@@ -1,0 +1,167 @@
+namespace interpolate_check
+
+/// Milliseconds of the best of several runs, at least 3 and for 0.3 s.
+struct Clock { name: str, size: u64, best: f64 = std.f64.INFINITY, runs: u64 = 0, start: u64, lap: u64 }
+fn clock(name: str, size: u64) -> Clock { Clock { name: name.clone(), size, start: std.perf.now_ns(), lap: 0 } }
+/// Ends one run and tells whether to go on with another.
+fn Clock.again(mut c: Clock) -> bool needs { std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if c.runs > 0 { c.best = std.f64.min(c.best, (now - c.lap).to_f64() / 1e6) }
+    if c.runs >= 3 && (now - c.start > 300000000 || c.runs > 2000) {
+        std.sys.Stdio.eprintln("${c.name}\t${c.size}\t${c.best}")
+        return false
+    }
+    c.runs += 1
+    c.lap = std.perf.now_ns()
+    true
+}
+/// The part behind the point of i times a number: spread evenly, in no order.
+fn scatter(n: u64, by: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let v = (i + 1).to_f64() * by
+        out.push(v - std.f64.floor(v))
+    }
+    out
+}
+fn uneven(n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(i.to_f64() + 0.3 * std.f64.sin(i.to_f64())) }
+    out
+}
+fn waves(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { out.push(std.f64.sin(v * 0.21) + 0.1 * std.f64.cos(v * 7.0)) }
+    out
+}
+fn grown(x: [f64], by: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { out.push(v * by) }
+    out
+}
+fn first(a: Option<nd.Array<f64>>) -> f64 { if a is .Some(v) { v.data.len().to_f64() } else { -1.0 } }
+fn pairs(a: [f64], b: [f64]) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(2 * a.len())
+    for i in 0..a.len() {
+        out.push(a[i])
+        out.push(b[i])
+    }
+    nd.of([a.len(), 2], out)
+}
+fn heights(a: [f64], b: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.len())
+    for i in 0..a.len() { out.push(std.f64.sin(6.0 * a[i]) * std.f64.cos(5.0 * b[i])) }
+    out
+}
+fn sizes(on: bool, n: Vec<u64>) -> Vec<u64> { if on { n } else { [] } }
+/// Times the main functions, one of four parts at a time; `interpolate_check/bench.py` does the same with SciPy.
+fn bench(part: str) needs { std.sys.Stdio } {
+    for n in sizes(part == "1", [100, 10000, 1000000]) {
+        let x = uneven(n)
+        let y = waves(x)
+        let table = nd.list(y)
+        let c = clock("CubicSpline", n)
+        while c.again() { ((interpolate.CubicSpline(x, table) ?? return).c.data[0]).black_box() }
+        let c = clock("PchipInterpolator", n)
+        while c.again() { ((interpolate.PchipInterpolator(x, table) ?? return).c.data[0]).black_box() }
+        let c = clock("Akima1DInterpolator", n)
+        while c.again() { ((interpolate.Akima1DInterpolator(x, table) ?? return).c.data[0]).black_box() }
+        let c = clock("make_interp_spline", n)
+        while c.again() { ((interpolate.make_interp_spline(x, table) ?? return).t[0]).black_box() }
+        let knots = uneven(1000)
+        let own = nd.list(waves(knots))
+        let at = nd.list(grown(scatter(n, 0.754877666), 998.0))
+        let p = interpolate.CubicSpline(knots, own) ?? return
+        let c = clock("PPoly at 1000 knots", n)
+        while c.again() { (p.at(at).data[0]).black_box() }
+        let b = interpolate.make_interp_spline(knots, own) ?? return
+        let c = clock("BSpline at 1000 knots", n)
+        while c.again() { (b.at(at).data[0]).black_box() }
+        let l = interpolate.interp1d(knots, own) ?? return
+        let c = clock("interp1d linear at 1000 points", n)
+        while c.again() { ((l.at(at) ?? return).data[0]).black_box() }
+        let k = interpolate.KroghInterpolator.new(uneven(15), nd.list(waves(uneven(15)))) ?? return
+        let small = nd.list(grown(scatter(n, 0.754877666), 14.0))
+        let c = clock("KroghInterpolator at 15 points", n)
+        while c.again() { (k.at(small).data[0]).black_box() }
+        let w = interpolate.BarycentricInterpolator.new(uneven(15), nd.list(waves(uneven(15)))) ?? return
+        let c = clock("BarycentricInterpolator at 15 points", n)
+        while c.again() { (w.at(small).data[0]).black_box() }
+        let places = pairs(grown(scatter(n, 0.754877666), 99.0), grown(scatter(n, 0.569840291), 99.0))
+        let side = Vec.new<f64>()
+        for i in 0..100u64 { side.push(i.to_f64()) }
+        let z = nd.of([100, 100], waves(uneven(10000)))
+        let g = interpolate.RegularGridInterpolator.new([side.clone(), side.clone()], z) ?? return
+        let c = clock("RegularGridInterpolator linear, 100 x 100", n)
+        while c.again() { ((g.at(places) ?? return).data[0]).black_box() }
+        let r = interpolate.RectBivariateSpline(side, side, z) ?? return
+        let (a1, b1) = (nd.list(grown(scatter(n, 0.754877666), 99.0)), nd.list(grown(scatter(n, 0.569840291), 99.0)))
+        let c = clock("RectBivariateSpline.ev, 100 x 100", n)
+        while c.again() { (r.ev(a1, b1).data[0]).black_box() }
+    }
+    for n in sizes(part == "2", [100, 1000, 10000]) {
+        let x = uneven(n)
+        let y = waves(x)
+        let table = nd.list(y)
+        let c = clock("make_smoothing_spline", n)
+        while c.again() { ((interpolate.make_smoothing_spline(x, table) ?? return).t[0]).black_box() }
+        // the largest takes SciPy a quarter of a minute
+        if n < 10000 {
+            let c = clock("make_splrep, s = n / 100", n)
+            while c.again() { ((interpolate.make_splrep(x, table, s: n.to_f64() * 0.01) ?? return).spline.t[0]).black_box() }
+        }
+        let c = clock("splrep, s = n / 100", n)
+        while c.again() { ((interpolate.splrep(x, y, s: .Some(n.to_f64() * 0.01)) ?? return).fp).black_box() }
+        let c = clock("splrep, s = 0", n)
+        while c.again() { ((interpolate.splrep(x, y) ?? return).fp).black_box() }
+        let t = std.Vec.filled(4, x[0])
+        let i: u64 = 5
+        while i < n - 5 {
+            t.push(x[i] + 0.1)
+            i += 5
+        }
+        for _ in 0..4 { t.push(x[n - 1]) }
+        let c = clock("make_lsq_spline", n)
+        while c.again() { ((interpolate.make_lsq_spline(x, table, t) ?? return).t[0]).black_box() }
+        let circle = grown(scatter(n, 0.754877666), 2.0)
+        let v = Vec.with_capacity<f64>(n)
+        for u in circle { v.push(std.f64.tanh(5.0 * (u - 1.0))) }
+        let c = clock("AAA", n)
+        while c.again() { ((interpolate.AAA(circle, v) ?? return).errors[0]).black_box() }
+        let (a, b) = (scatter(n, 0.754877666), scatter(n, 0.569840291))
+        let h = heights(a, b)
+        let points = pairs(a, b)
+        let at = pairs(scatter(n, 0.618033989), scatter(n, 0.414213562))
+        let c = clock("griddata nearest", n)
+        while c.again() { (first(try { interpolate.griddata(points, nd.list(h), at, method: .Nearest)? }.ok())).black_box() }
+        let c = clock("griddata linear", n)
+        while c.again() { (first(try { interpolate.griddata(points, nd.list(h), at, method: .Linear)? }.ok())).black_box() }
+        let c = clock("griddata cubic", n)
+        while c.again() { (first(try { interpolate.griddata(points, nd.list(h), at, method: .Cubic)? }.ok())).black_box() }
+        let c = clock("RBFInterpolator, 20 neighbours", n)
+        while c.again() { (first(try { (interpolate.RBFInterpolator.new(points, nd.list(h), neighbors: .Some(20))?).at(at)? }.ok())).black_box() }
+    }
+    for n in sizes(part == "3", [100, 500, 2000]) {
+        let (a, b) = (scatter(n, 0.754877666), scatter(n, 0.569840291))
+        let h = heights(a, b)
+        let points = pairs(a, b)
+        let at = pairs(scatter(n, 0.618033989), scatter(n, 0.414213562))
+        let c = clock("RBFInterpolator", n)
+        while c.again() { (first(try { (interpolate.RBFInterpolator.new(points, nd.list(h))?).at(at)? }.ok())).black_box() }
+        let c = clock("Rbf", n)
+        while c.again() { ((interpolate.Rbf.new(points, nd.list(h)) ?? return).at(at).data[0]).black_box() }
+        let c = clock("SmoothBivariateSpline, s = n / 100", n)
+        while c.again() { ((interpolate.SmoothBivariateSpline(a, b, h, s: .Some(n.to_f64() * 0.01)) ?? return).tck.c[0]).black_box() }
+    }
+    for n in sizes(part == "4", [20, 100, 500]) {
+        let x = uneven(n)
+        let z = nd.of([n, n], waves(uneven(n * n)))
+        let c = clock("RectBivariateSpline, n x n", n)
+        while c.again() { ((interpolate.RectBivariateSpline(x, x, z) ?? return).tck.c[0]).black_box() }
+        let c = clock("RectBivariateSpline, n x n, s = n", n)
+        while c.again() { ((interpolate.RectBivariateSpline(x, x, z, s: n.to_f64()) ?? return).tck.c[0]).black_box() }
+        let at = pairs(grown(scatter(1000, 0.754877666), n.to_f64() - 1.5), grown(scatter(1000, 0.569840291), n.to_f64() - 1.5))
+        let c = clock("RegularGridInterpolator cubic, n x n", n)
+        while c.again() { (((interpolate.RegularGridInterpolator.new([x.clone(), x.clone()], z, method: .Cubic) ?? return).at(at) ?? return).data[0]).black_box() }
+    }
+}

@@ -1,0 +1,106 @@
+namespace interpolate
+
+/// Polynomials in several unknowns, one in each box between the places x[0], x[1], ... of the dimensions. `c` has the powers
+/// along its first dimensions, one for each of x, the highest first; the boxes along the next; and any number of surfaces in the others.
+pub struct NdPPoly<T> {
+    pub c: nd.Array<T>
+    pub x: Vec<Vec<f64>>
+    pub extrapolate: bool = true
+}
+pub struct Within { pub extrapolate: bool = true }
+/// `nu` has the number of the derivative along each dimension; none is taken when it is empty.
+pub struct EvalNd { pub nu: Vec<u64> = [], pub extrapolate: Option<bool> = .None }
+pub struct BeyondNd { pub extrapolate: Option<bool> = .None }
+
+pub fn NdPPoly.new<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, x: [Vec<f64>], o: Within = Within {}) -> NdPPoly<T> {
+    let d = x.len()
+    assert c.shape.len() >= 2 * d
+    for i in 0..d {
+        assert x[i].len() >= 2 && c.shape[d + i] == x[i].len() - 1
+        for j in 1..x[i].len() { assert !(x[i][j] < x[i][j - 1]) }
+    }
+    let own = Vec.new<Vec<f64>>()
+    for v in x { own.push(v.clone()) }
+    NdPPoly { c: c.clone(), x: own, extrapolate: o.extrapolate }
+}
+/// The values at the points that lie along the last dimension of `at`.
+pub fn NdPPoly.at<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, at: nd.Array<f64>, o: EvalNd = EvalNd {}) -> nd.Array<T> {
+    let d = p.x.len()
+    assert at.shape.len() > 0 && at.shape[at.shape.len() - 1] == d && (o.nu.len() == 0 || o.nu.len() == d)
+    let beyond = o.extrapolate ?? p.extrapolate
+    let rest = p.c.shape[2 * d..p.c.shape.len()].to_vec()
+    let r = nd.count(rest)
+    let powers = nd.count(p.c.shape[0..d])
+    let boxes = nd.count(p.c.shape[d..2 * d])
+    let c: [T] = p.c.data
+    let points = nd.count(at.shape[0..at.shape.len() - 1])
+    let out = std.Vec.filled(points * r, no_number<T>())
+    let last = std.Vec.filled(d, 0u64)
+    let work = std.Vec.filled(powers, nd.Num.zero<T>())
+    for i in 0..points {
+        let which: u64 = 0
+        let inside = true
+        for j in 0..d {
+            if find_interval(p.x[j], at.data[i * d + j], last[j], beyond, true) is .Some(q) { last[j] = q } else {
+                inside = false
+                break
+            }
+            which = which * (p.x[j].len() - 1) + last[j]
+        }
+        if !inside { continue }
+        for q in 0..r {
+            for a in 0..powers { work[a] = c[(a * boxes + which) * r + q].clone() }
+            // one unknown after the other is put in, the last one first
+            let many = powers
+            for back in 1..d + 1 {
+                let j = d - back
+                let k = p.c.shape[j]
+                many = many / k
+                let s = at.data[i * d + j] - p.x[j][last[j]]
+                let nu: i64 = if o.nu.len() > 0 { o.nu[j].to_i64() } else { 0 }
+                for a in 0..many { work[a] = poly1(s, work, a * k, 1, k, nu) }
+            }
+            out[i * r + q] = work[0].clone()
+        }
+    }
+    let shape = at.shape[0..at.shape.len() - 1].to_vec()
+    for s in rest { shape.push(s) }
+    nd.of(shape, out)
+}
+/// The numbers of dimension `axis` as those of a PPoly: its powers, its pieces, all the rest.
+fn NdPPoly.along<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, axis: u64, extrapolate: bool) -> PPoly<T> {
+    let d = p.x.len()
+    let c = p.c.moveaxis((d + axis).to_i64(), 0).moveaxis(axis.to_i64() + 1, 0)
+    PPoly { c, x: p.x[axis].clone(), extrapolate: if extrapolate { .Yes } else { .No }, axis: 0 }
+}
+fn NdPPoly.back<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, axis: u64, line: PPoly<T>) -> NdPPoly<T> {
+    let d = p.x.len()
+    NdPPoly { c: line.c.moveaxis(0, axis.to_i64() + 1).moveaxis(0, (d + axis).to_i64()), x: p.x.clone(), extrapolate: p.extrapolate }
+}
+/// The polynomials of the derivatives, the `nu[i]`th along dimension i.
+pub fn NdPPoly.derivative<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, nu: [u64]) -> NdPPoly<T> {
+    let now = p.clone()
+    for i in 0..nu.len() { if nu[i] > 0 { now = now.back(i, now.along(i, p.extrapolate).derivative(nu[i])) } }
+    now
+}
+/// The polynomials whose `nu[i]`th derivatives along each dimension i these are.
+pub fn NdPPoly.antiderivative<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, nu: [u64]) -> NdPPoly<T> {
+    let now = p.clone()
+    for i in 0..nu.len() { if nu[i] > 0 { now = now.back(i, now.along(i, p.extrapolate).antiderivative(nu[i])) } }
+    now
+}
+/// The integral along one dimension, a polynomial in the others; without others its only number is all that is left in `c`.
+pub fn NdPPoly.integrate_1d<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, a: f64, b: f64, axis: i64, o: BeyondNd = BeyondNd {}) -> NdPPoly<T> {
+    let i = nd.axis_of(axis, p.x.len())
+    let beyond = o.extrapolate ?? p.extrapolate
+    let x = Vec.new<Vec<f64>>()
+    for j in 0..p.x.len() { if j != i { x.push(p.x[j].clone()) } }
+    NdPPoly { c: p.along(i, beyond).integrate(a, b), x, extrapolate: beyond }
+}
+/// The integral over the box of these ranges, one for each dimension.
+pub fn NdPPoly.integrate<T: nd.Num + nd.Field + Copy>(p: NdPPoly<T>, ranges: [(f64, f64)], o: BeyondNd = BeyondNd {}) -> nd.Array<T> {
+    assert ranges.len() == p.x.len()
+    let now = p.clone()
+    for r in ranges { now = now.integrate_1d(r.0, r.1, 0, extrapolate: o.extrapolate) }
+    now.c
+}

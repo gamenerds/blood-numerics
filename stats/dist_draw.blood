@@ -1,0 +1,307 @@
+namespace stats
+
+/// Random values: `n` of them, the same ones as SciPy's `rvs(size=n, random_state=g)` with the same generator in the same state. A generator is
+/// `nprand.default_rng(seed)` or, for SciPy's `random_state=seed`, `nprand.RandomState.new(seed)`.
+pub fn Continuous.rvs<R: nprand.Random>(d: Continuous, n: u64, mut g: R) -> Vec<f64> {
+    assert d.good()
+    let out = d.draw(n, mut g)
+    let from = d.origin()
+    for i in 0..n { out[i] = out[i] * d.scale + from }
+    match d.family {
+        .Vonmises | .VonmisesLine => for i in 0..n { out[i] = round_from(out[i] + std.f64.PI) - std.f64.PI },
+        .Wrapcauchy => for i in 0..n { out[i] = round_from(out[i]) },
+        _ => {}
+    }
+    out
+}
+/// The angle in a turn that begins at 0.
+fn round_from(x: f64) -> f64 { x - 2.0 * std.f64.PI * std.f64.floor(x / (2.0 * std.f64.PI)) }
+
+/// n values of the standard distribution. Where two or more draws make one value, all of the first kind come before those of the second.
+fn Continuous.draw<R: nprand.Random>(d: Continuous, n: u64, mut g: R) -> Vec<f64> {
+    match d.family {
+        .Argus => return draw_argus(d.shapes[0], n, mut g),
+        .Geninvgauss => return draw_geninvgauss(d.shapes[0], d.shapes[1], n, mut g),
+        .LevyStable => return draw_stable(d.shapes, n, mut g),
+        _ => {}
+    }
+    if d.draw_by_parts(n, mut g) is .Some(x) { return x }
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n { out[i] = d.draw_one(mut g) }
+    out
+}
+fn even<R: nprand.Random>(n: u64, mut g: R) -> Vec<f64> {
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n { out[i] = g.uniform(0.0, 1.0) }
+    out
+}
+/// Those whose value is one draw of the generator, and all that have no method of their own.
+fn Continuous.draw_one<R: nprand.Random>(d: Continuous, mut g: R) -> f64 {
+    let s = d.shapes
+    let a = s[0]
+    let b = s[1]
+    match d.family {
+        .Norm => g.standard_normal(),
+        .Uniform => g.uniform(0.0, 1.0),
+        .Expon => g.standard_exponential(),
+        .Beta => g.beta(a, b),
+        .Chi => std.f64.sqrt(g.chisquare(a)),
+        .Rayleigh => std.f64.sqrt(g.chisquare(2.0)),
+        .Maxwell => std.f64.sqrt(g.chisquare(3.0)),
+        .Chi2 => g.chisquare(a),
+        .Gamma | .Erlang => g.standard_gamma(a),
+        .Gengamma => std.f64.pow(g.standard_gamma(a), 1.0 / b),
+        .Moyal => -std.f64.ln(g.standard_gamma(0.5) * 2.0),
+        .Nakagami => std.f64.sqrt(g.standard_gamma(a) / a),
+        .F => g.f(a, b),
+        .Ncf => g.noncentral_f(a, b, s[2]),
+        .Ncx2 => g.noncentral_chisquare(a, b),
+        .T => g.standard_t(a),
+        .Fatiguelife => {
+            let x = 0.5 * a * g.standard_normal()
+            1.0 + 2.0 * (x * x) + 2.0 * x * std.f64.sqrt(1.0 + x * x)
+        }
+        .Foldnorm => std.f64.abs(g.standard_normal() + a),
+        .Halfnorm => std.f64.abs(g.standard_normal()),
+        .Lognorm => std.f64.exp(a * g.standard_normal()),
+        .Gibrat => std.f64.exp(g.standard_normal()),
+        .Foldcauchy => std.f64.abs(cauchy().scaled(a, 1.0).ppf(g.uniform(0.0, 1.0))),
+        .Invgauss => g.wald(a, 1.0),
+        .Wald => g.wald(1.0, 1.0),
+        .Recipinvgauss => 1.0 / g.wald(a, 1.0),
+        .Laplace => g.laplace(0.0, 1.0),
+        .Logistic => g.logistic(0.0, 1.0),
+        .Triang => g.triangular(0.0, a, 1.0),
+        .Vonmises | .VonmisesLine => g.vonmises(0.0, a),
+        .Rdist => 2.0 * g.beta(a / 2.0, a / 2.0) - 1.0,
+        .JfSkewT => {
+            let p = g.beta(a, b)
+            (2.0 * p - 1.0) * std.f64.sqrt(a + b) / (2.0 * std.f64.sqrt(p * (1.0 - p)))
+        }
+        .Pearson3 => {
+            if std.f64.abs(a) < 0.000016 { return g.standard_normal() }
+            let rate = 2.0 / a
+            g.standard_gamma(rate * rate) / rate - rate
+        }
+        _ => d.held(.Ppf, g.uniform(0.0, 1.0)),
+    }
+}
+/// Those whose values are made of several draws each.
+fn Continuous.draw_by_parts<R: nprand.Random>(d: Continuous, n: u64, mut g: R) -> Option<Vec<f64>> {
+    let a = d.shapes[0]
+    let b = d.shapes[1]
+    let c = d.shapes[2]
+    let x = std.Vec.filled(n, 0.0f64)
+    match d.family {
+        .Betaprime => {
+            for i in 0..n { x[i] = g.standard_gamma(a) }
+            for i in 0..n { x[i] /= g.standard_gamma(b) }
+        }
+        .Dgamma => {
+            for i in 0..n { x[i] = g.uniform(0.0, 1.0) }
+            for i in 0..n { x[i] = g.standard_gamma(a) * (if x[i] >= 0.5 { 1.0 } else { -1.0 }) }
+        }
+        .Dweibull => {
+            for i in 0..n { x[i] = g.uniform(0.0, 1.0) }
+            for i in 0..n { x[i] = weibull_min(a).ppf(g.uniform(0.0, 1.0)) * (if x[i] >= 0.5 { 1.0 } else { -1.0 }) }
+        }
+        .DparetoLognorm => {
+            for i in 0..n { x[i] = g.normal(a, b) }
+            for i in 0..n { x[i] += g.standard_exponential() / c }
+            for i in 0..n { x[i] = std.f64.exp(x[i] - g.standard_exponential() / d.shapes[3]) }
+        }
+        .Exponnorm => {
+            for i in 0..n { x[i] = g.standard_exponential() * a }
+            for i in 0..n { x[i] += g.standard_normal() }
+        }
+        .Genhyperbolic => {
+            let size = std.f64.sqrt(b * b - c * c)
+            x = draw_geninvgauss(a, size, n, mut g)
+            for i in 0..n {
+                let v = x[i] / size
+                x[i] = c * v + std.f64.sqrt(v) * g.standard_normal()
+            }
+        }
+        .Norminvgauss => {
+            let mean = 1.0 / std.f64.sqrt((a + b) * (a - b))
+            for i in 0..n { x[i] = g.wald(mean, 1.0) }
+            for i in 0..n { x[i] = b * x[i] + std.f64.sqrt(x[i]) * g.standard_normal() }
+        }
+        .Landau => {
+            for i in 0..n { x[i] = g.uniform(-std.f64.PI / 2.0, std.f64.PI / 2.0) }
+            for i in 0..n {
+                let u = x[i]
+                x[i] = 2.0 / std.f64.PI * ((std.f64.PI / 2.0 + u) * std.f64.tan(u) - std.f64.ln(std.f64.PI / 2.0 * g.standard_exponential() * std.f64.cos(u) / (std.f64.PI / 2.0 + u)))
+            }
+        }
+        .Loggamma => {
+            for i in 0..n { x[i] = std.f64.ln(g.standard_gamma(a + 1.0)) }
+            for i in 0..n { x[i] += std.f64.ln(g.uniform(0.0, 1.0)) / a }
+        }
+        .Nct => {
+            for i in 0..n { x[i] = g.standard_normal() + b }
+            for i in 0..n { x[i] = x[i] * std.f64.sqrt(a) / std.f64.sqrt(g.chisquare(a)) }
+        }
+        .Rice => {
+            for i in 0..n { x[i] = sq(a / std.f64.sqrt(2.0) + g.standard_normal()) }
+            for i in 0..n { x[i] = std.f64.sqrt(x[i] + sq(a / std.f64.sqrt(2.0) + g.standard_normal())) }
+        }
+        .Irwinhall => {
+            for _ in 0..a.to_u64() { for i in 0..n { x[i] += g.uniform(0.0, 1.0) } }
+        }
+        .Semicircular => {
+            for i in 0..n { x[i] = std.f64.sqrt(g.uniform(0.0, 1.0)) }
+            for i in 0..n { x[i] *= std.f64.cos(std.f64.PI * g.uniform(0.0, 1.0)) }
+        }
+        .Skewnorm => {
+            for i in 0..n { x[i] = g.normal(0.0, 1.0) }
+            let part = a / std.f64.sqrt(1.0 + a * a)
+            for i in 0..n {
+                let u = part * x[i] + g.normal(0.0, 1.0) * std.f64.sqrt(1.0 - part * part)
+                x[i] = if x[i] >= 0.0 { u } else { -u }
+            }
+        }
+        .Gennorm => {
+            for i in 0..n { x[i] = std.f64.pow(g.standard_gamma(1.0 / a), 1.0 / a) }
+            for i in 0..n { if g.random() < 0.5 { x[i] = -x[i] } }
+        }
+        _ => return .None,
+    }
+    .Some(x)
+}
+@inline
+fn sq(x: f64) -> f64 { x * x }
+
+/// Devroye's method of rejection (Non-Uniform Random Variate Generation, 1986, II.3.2), and for chi above 1.8 a gamma distribution cut off at
+/// chi^2 / 2. The draws go in rounds, one for each value that is still missing.
+fn draw_argus<R: nprand.Random>(chi: f64, n: u64, mut g: R) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let half = chi * chi / 2.0
+    while out.len() < n {
+        let left = n - out.len()
+        if chi > 1.8 {
+            for _ in 0..left {
+                let y = g.standard_gamma(1.5)
+                if y <= half { out.push(std.f64.sqrt(1.0 - y / half)) }
+            }
+            continue
+        }
+        let u = even(left, mut g)
+        let v = even(left, mut g)
+        for i in 0..left {
+            if chi <= 0.5 {
+                let z = std.f64.pow(v[i], 2.0 / 3.0)
+                if std.f64.ln(u[i]) <= -half * z { out.push(std.f64.sqrt(1.0 - z)) }
+            } else {
+                let z = std.f64.ln(std.f64.exp(-half) * (1.0 - v[i]) + v[i]) / half
+                if u[i] * u[i] + z <= 0.0 { out.push(std.f64.sqrt(1.0 + z)) }
+            }
+        }
+    }
+    out
+}
+
+/// Hoermann and Leydold, Generating generalized inverse Gaussian random variates (2014): ratio of uniforms, around the mode or not, and for small
+/// p and b a hat of three parts.
+fn draw_geninvgauss<R: nprand.Random>(p: f64, b: f64, n: u64, mut g: R) -> Vec<f64> {
+    if p < 0.0 {
+        let out = draw_geninvgauss(-p, b, n, mut g)
+        for i in 0..n { out[i] = 1.0 / out[i] }
+        return out
+    }
+    let m = geninvgauss_mode(p, b)
+    let shift = p >= 1.0 || b > 1.0
+    if !shift && b < std.f64.min(0.5, 2.0 * std.f64.sqrt(1.0 - p) / 3.0) { return draw_by_hat(p, b, m, n, mut g) }
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let top: f64 = 1.0
+    let at_mode = log_weight(m, p, b)
+    if shift {
+        // The roots of x^3 + a2 x^2 + a1 x + m by Cardano's formula.
+        let a2 = -2.0 * (p + 1.0) / b - m
+        let a1 = 2.0 * m * (p - 1.0) / b - 1.0
+        let p1 = a1 - a2 * a2 / 3.0
+        let q1 = 2.0 * a2 * a2 * a2 / 27.0 - a2 * a1 / 3.0 + m
+        let phi = std.f64.acos(-q1 * std.f64.sqrt(-27.0 / (p1 * p1 * p1)) / 2.0)
+        let s1 = -std.f64.sqrt(-4.0 * p1 / 3.0)
+        let first = s1 * std.f64.cos(phi / 3.0 + std.f64.PI / 3.0) - a2 / 3.0
+        let second = -s1 * std.f64.cos(phi / 3.0) - a2 / 3.0
+        low = (first - m) * std.f64.exp(0.5 * (log_weight(first, p, b) - at_mode))
+        high = (second - m) * std.f64.exp(0.5 * (log_weight(second, p, b) - at_mode))
+    } else {
+        top = std.f64.exp(0.5 * at_mode)
+        let far = (1.0 + p + std.f64.sqrt((1.0 + p) * (1.0 + p) + b * b)) / b
+        high = far * std.f64.exp(0.5 * log_weight(far, p, b))
+    }
+    let out = Vec.with_capacity<f64>(n)
+    while out.len() < n {
+        let left = n - out.len()
+        let u = even(left, mut g)
+        let v = even(left, mut g)
+        for i in 0..left {
+            let height = top * u[i]
+            let x = (low + (high - low) * v[i]) / height + (if shift { m } else { 0.0 })
+            if 2.0 * std.f64.ln(height) <= log_weight(x, p, b) - (if shift { at_mode } else { 0.0 }) { out.push(x) }
+        }
+    }
+    out
+}
+/// The logarithm of the density but for a factor.
+fn log_weight(x: f64, p: f64, b: f64) -> f64 { if x > 0.0 { (p - 1.0) * std.f64.ln(x) - b * (x + 1.0 / x) / 2.0 } else { -std.f64.INFINITY } }
+fn draw_by_hat<R: nprand.Random>(p: f64, b: f64, m: f64, n: u64, mut g: R) -> Vec<f64> {
+    let x0 = b / (1.0 - p)
+    let xs = std.f64.max(x0, 2.0 / b)
+    let k1 = std.f64.exp(log_weight(m, p, b))
+    let a1 = k1 * x0
+    let k2: f64 = 0.0
+    let a2: f64 = 0.0
+    if x0 < 2.0 / b {
+        k2 = std.f64.exp(-b)
+        a2 = if p > 0.0 { k2 * (std.f64.pow(2.0 / b, p) - std.f64.pow(x0, p)) / p } else { k2 * std.f64.ln(2.0 / (b * b)) }
+    }
+    let k3 = std.f64.pow(xs, p - 1.0)
+    let a3 = 2.0 * k3 * std.f64.exp(-xs * b / 2.0) / b
+    let out = Vec.with_capacity<f64>(n)
+    while out.len() < n {
+        let left = n - out.len()
+        let u = even(left, mut g)
+        let v = even(left, mut g)
+        for i in 0..left { v[i] *= a1 + a2 + a3 }
+        for i in 0..left {
+            let x: f64 = 0.0
+            let hat = k1
+            if v[i] <= a1 {
+                x = x0 * v[i] / a1
+            } else if v[i] <= a1 + a2 {
+                x = if p > 0.0 { std.f64.pow(std.f64.pow(x0, p) + (v[i] - a1) * p / k2, 1.0 / p) } else { b * std.f64.exp((v[i] - a1) * std.f64.exp(b)) }
+                hat = k2 * std.f64.pow(x, p - 1.0)
+            } else {
+                x = -2.0 / b * std.f64.ln(std.f64.exp(-xs * b / 2.0) - b * (v[i] - a1 - a2) / (2.0 * k3))
+                hat = k3 * std.f64.exp(-x * b / 2.0)
+            }
+            if std.f64.ln(u[i] * hat) <= log_weight(x, p, b) { out.push(x) }
+        }
+    }
+    out
+}
+
+/// Weron's form of the method of Chambers, Mallows and Stuck.
+fn draw_stable<R: nprand.Random>(s: [f64; 4], n: u64, mut g: R) -> Vec<f64> {
+    let alpha = s[0]
+    let beta = s[1]
+    let out = even(n, mut g)
+    let tangent = beta * std.f64.tan(std.f64.PI / 2.0 * alpha)
+    for i in 0..n {
+        let u = out[i] * std.f64.PI - std.f64.PI / 2.0
+        let w = g.standard_exponential()
+        if alpha == 1.0 {
+            out[i] = 2.0 / std.f64.PI * ((std.f64.PI / 2.0 + beta * u) * std.f64.tan(u) - beta * std.f64.ln(std.f64.PI / 2.0 * w * std.f64.cos(u) / (std.f64.PI / 2.0 + beta * u)))
+            continue
+        }
+        let shift = if beta == 0.0 { 0.0 } else { tangent }
+        let x = w / (std.f64.cos(u) / std.f64.tan(alpha * (std.f64.atan(shift) / alpha + u)) + std.f64.sin(u))
+        let y = std.f64.cos(alpha * u) + std.f64.sin(alpha * u) * std.f64.tan(u) - shift * (std.f64.sin(alpha * u) - std.f64.cos(alpha * u) * std.f64.tan(u))
+        out[i] = x * std.f64.pow(y / w, 1.0 / alpha) - (if s[2] == 1.0 { tangent } else { 0.0 })
+    }
+    out
+}

@@ -1,0 +1,322 @@
+namespace sparselinalg
+
+/// What the functions here need of a kind of number: f64 and fourier.Complex have it.
+pub trait Number {
+    fn of(x: f64) -> Self from {};
+    /// The imaginary part is lost for f64.
+    fn pair(re: f64, im: f64) -> Self from {};
+    /// A copy that owes nothing to where it came from, so that it may be kept next to what is written.
+    fn own(a: Self) -> Self from {};
+    /// The same of a list.
+    fn own_all(a: [Self]) -> Vec<Self> from {};
+    fn re(a: Self) -> f64 from {};
+    fn im(a: Self) -> f64 from {};
+    fn plus(a: Self, b: Self) -> Self from {};
+    fn minus(a: Self, b: Self) -> Self from {};
+    fn by(a: Self, b: Self) -> Self from {};
+    fn over(a: Self, b: Self) -> Self from {};
+    fn grow(a: Self, by: f64) -> Self from {};
+    fn conj(a: Self) -> Self from {};
+    fn size(a: Self) -> f64 from {};
+    fn exp(a: Self) -> Self from {};
+    /// |re| + |im|, which LAPACK and SuperLU take for the size of a complex number when they look for a pivot.
+    fn rough(a: Self) -> f64 from {};
+    fn is_complex(a: Self) -> bool from {};
+    /// The sum of conj(a[i]) * b[i].
+    fn inner(a: [Self], b: [Self]) -> Self from {};
+    /// y += a * x
+    fn add_scaled(mut y: [Self], a: Self, x: [Self]);
+    /// y[to..to + rows] -= A x[from..from + cols], where column j of A starts at a[at + j * down].
+    fn take_product(mut y: [Self], to: u64, rows: u64, a: [Self], at: u64, down: u64, from: u64, cols: u64);
+    /// `inner` of each of the first k columns of v with w. The columns stand one after the other and are as long as w.
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> from {};
+    /// y += the sum of by[k] * v[at + k * down..], each as long as y.
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]);
+    /// The sum of a[k] * x[at[k]].
+    fn gather(a: [Self], at: [u64], x: [Self]) -> Self from {};
+}
+impl Number for f64 {
+    @inline fn of(x: f64) -> Self { x }
+    @inline fn pair(re: f64, im: f64) -> Self { re }
+    @inline fn own(a: Self) -> Self { a }
+    fn own_all(a: [Self]) -> Vec<Self> { a.to_vec() }
+    @inline fn re(a: Self) -> f64 { a }
+    @inline fn im(a: Self) -> f64 { 0.0 }
+    @inline fn plus(a: Self, b: Self) -> Self { a + b }
+    @inline fn minus(a: Self, b: Self) -> Self { a - b }
+    @inline fn by(a: Self, b: Self) -> Self { a * b }
+    @inline fn over(a: Self, b: Self) -> Self { a / b }
+    @inline fn grow(a: Self, by: f64) -> Self { a * by }
+    @inline fn conj(a: Self) -> Self { a }
+    @inline fn size(a: Self) -> f64 { std.f64.abs(a) }
+    fn exp(a: Self) -> Self { std.f64.exp(a) }
+    @inline fn rough(a: Self) -> f64 { std.f64.abs(a) }
+    @inline fn is_complex(a: Self) -> bool { false }
+    /// Each product is rounded before it is added, so that a[0] b[0] + a[1] b[1] is 0 when the two are: the solvers look for such a 0.
+    @overflow(wrap)
+    fn inner(a: [Self], b: [Self]) -> Self {
+        let n = a.len()
+        assert b.len() == n
+        let (s0, s1, s2, s3) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+        let k: u64 = 0
+        while k + 16 <= n {
+            s0 = std.simd.f64x4.add(s0, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, k), std.simd.f64x4.load_slice(b, k)))
+            s1 = std.simd.f64x4.add(s1, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, k + 4), std.simd.f64x4.load_slice(b, k + 4)))
+            s2 = std.simd.f64x4.add(s2, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, k + 8), std.simd.f64x4.load_slice(b, k + 8)))
+            s3 = std.simd.f64x4.add(s3, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, k + 12), std.simd.f64x4.load_slice(b, k + 12)))
+            k += 16
+        }
+        let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(s0, s1), std.simd.f64x4.add(s2, s3)))
+        while k < n {
+            s += a[k] * b[k]
+            k += 1
+        }
+        s
+    }
+    @overflow(wrap)
+    fn add_scaled(mut y: [Self], a: Self, x: [Self]) {
+        let n = y.len()
+        assert x.len() == n
+        let s = std.simd.f64x4.splat(a)
+        let k: u64 = 0
+        while k + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(x, k), std.simd.f64x4.load_slice(y, k)), mut y, k)
+            k += 4
+        }
+        while k < n {
+            y[k] = std.f64.fma(a, x[k], y[k])
+            k += 1
+        }
+    }
+    @overflow(wrap)
+    fn take_product(mut y: [Self], to: u64, rows: u64, a: [Self], at: u64, down: u64, from: u64, cols: u64) {
+        if rows == 0 || cols == 0 { return }
+        assert to + rows <= y.len() && from + cols <= y.len() && at + (cols - 1) * down + rows <= a.len()
+        let j: u64 = 0
+        while j + 4 <= cols {
+            let c0 = at + j * down
+            let c1 = c0 + down
+            let c2 = c1 + down
+            let c3 = c2 + down
+            let (x0, x1, x2, x3) = (-y[from + j], -y[from + j + 1], -y[from + j + 2], -y[from + j + 3])
+            let (s0, s1, s2, s3) = (std.simd.f64x4.splat(x0), std.simd.f64x4.splat(x1), std.simd.f64x4.splat(x2), std.simd.f64x4.splat(x3))
+            let i: u64 = 0
+            while i + 4 <= rows {
+                let v = std.simd.f64x4.load_slice(y, to + i)
+                v = std.simd.f64x4.fma(s0, std.simd.f64x4.load_slice(a, c0 + i), v)
+                v = std.simd.f64x4.fma(s1, std.simd.f64x4.load_slice(a, c1 + i), v)
+                v = std.simd.f64x4.fma(s2, std.simd.f64x4.load_slice(a, c2 + i), v)
+                v = std.simd.f64x4.fma(s3, std.simd.f64x4.load_slice(a, c3 + i), v)
+                std.simd.f64x4.store_slice(v, mut y, to + i)
+                i += 4
+            }
+            while i < rows {
+                y[to + i] += x0 * a[c0 + i] + x1 * a[c1 + i] + x2 * a[c2 + i] + x3 * a[c3 + i]
+                i += 1
+            }
+            j += 4
+        }
+        while j < cols {
+            let c = at + j * down
+            let x = -y[from + j]
+            let s = std.simd.f64x4.splat(x)
+            let i: u64 = 0
+            while i + 4 <= rows {
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(a, c + i), std.simd.f64x4.load_slice(y, to + i)), mut y, to + i)
+                i += 4
+            }
+            while i < rows {
+                y[to + i] += x * a[c + i]
+                i += 1
+            }
+            j += 1
+        }
+    }
+    /// Two columns at once, each summed as `inner` sums it.
+    @overflow(wrap)
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> {
+        let n = w.len()
+        assert k * n <= v.len()
+        let out = Vec.with_capacity<f64>(k)
+        let j: u64 = 0
+        while j + 2 <= k {
+            let a = v[j * n..(j + 1) * n]
+            let b = v[(j + 1) * n..(j + 2) * n]
+            let (s0, s1, s2, s3) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+            let (t0, t1, t2, t3) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+            let i: u64 = 0
+            while i + 16 <= n {
+                let (w0, w1) = (std.simd.f64x4.load_slice(w, i), std.simd.f64x4.load_slice(w, i + 4))
+                s0 = std.simd.f64x4.add(s0, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i), w0))
+                t0 = std.simd.f64x4.add(t0, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i), w0))
+                s1 = std.simd.f64x4.add(s1, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 4), w1))
+                t1 = std.simd.f64x4.add(t1, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 4), w1))
+                let (w2, w3) = (std.simd.f64x4.load_slice(w, i + 8), std.simd.f64x4.load_slice(w, i + 12))
+                s2 = std.simd.f64x4.add(s2, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 8), w2))
+                t2 = std.simd.f64x4.add(t2, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 8), w2))
+                s3 = std.simd.f64x4.add(s3, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 12), w3))
+                t3 = std.simd.f64x4.add(t3, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 12), w3))
+                i += 16
+            }
+            let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(s0, s1), std.simd.f64x4.add(s2, s3)))
+            let t = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(t0, t1), std.simd.f64x4.add(t2, t3)))
+            while i < n {
+                s += a[i] * w[i]
+                t += b[i] * w[i]
+                i += 1
+            }
+            out.push(s)
+            out.push(t)
+            j += 2
+        }
+        if j < k { out.push(Number.inner(v[j * n..(j + 1) * n], w)) }
+        out
+    }
+    @overflow(wrap)
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]) {
+        let n = y.len()
+        let j: u64 = 0
+        while j + 4 <= by.len() {
+            let c = at + j * down
+            let (a0, a1, a2, a3) = (v[c..c + n], v[c + down..c + down + n], v[c + 2 * down..c + 2 * down + n], v[c + 3 * down..c + 3 * down + n])
+            let (x0, x1, x2, x3) = (by[j], by[j + 1], by[j + 2], by[j + 3])
+            let (s0, s1, s2, s3) = (std.simd.f64x4.splat(x0), std.simd.f64x4.splat(x1), std.simd.f64x4.splat(x2), std.simd.f64x4.splat(x3))
+            let i: u64 = 0
+            while i + 4 <= n {
+                let u = std.simd.f64x4.fma(s0, std.simd.f64x4.load_slice(a0, i), std.simd.f64x4.load_slice(y, i))
+                u = std.simd.f64x4.fma(s1, std.simd.f64x4.load_slice(a1, i), u)
+                u = std.simd.f64x4.fma(s2, std.simd.f64x4.load_slice(a2, i), u)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(s3, std.simd.f64x4.load_slice(a3, i), u), mut y, i)
+                i += 4
+            }
+            while i < n {
+                y[i] = std.f64.fma(x3, a3[i], std.f64.fma(x2, a2[i], std.f64.fma(x1, a1[i], std.f64.fma(x0, a0[i], y[i]))))
+                i += 1
+            }
+            j += 4
+        }
+        while j < by.len() {
+            Number.add_scaled(mut y, by[j], v[at + j * down..at + j * down + n])
+            j += 1
+        }
+    }
+    @overflow(wrap)
+    fn gather(a: [Self], at: [u64], x: [Self]) -> Self {
+        let n = a.len()
+        let at = at[0..n]
+        let s: f64 = 0.0
+        for k in 0..n { s = std.f64.fma(a[k], x[at[k]], s) }
+        s
+    }
+}
+impl Number for fourier.Complex {
+    @inline fn of(x: f64) -> Self { fourier.complex(x, 0.0) }
+    @inline fn pair(re: f64, im: f64) -> Self { fourier.complex(re, im) }
+    @inline fn own(a: Self) -> Self { a }
+    fn own_all(a: [Self]) -> Vec<Self> { a.to_vec() }
+    @inline fn re(a: Self) -> f64 { a.re }
+    @inline fn im(a: Self) -> f64 { a.im }
+    @inline fn plus(a: Self, b: Self) -> Self { fourier.complex(a.re + b.re, a.im + b.im) }
+    @inline fn minus(a: Self, b: Self) -> Self { fourier.complex(a.re - b.re, a.im - b.im) }
+    @inline fn by(a: Self, b: Self) -> Self { a.mul(b) }
+    @inline fn over(a: Self, b: Self) -> Self { nd.c_div(a, b) }
+    @inline fn grow(a: Self, by: f64) -> Self { a.scale(by) }
+    @inline fn conj(a: Self) -> Self { fourier.complex(a.re, -a.im) }
+    @inline fn size(a: Self) -> f64 { std.f64.hypot(a.re, a.im) }
+    fn exp(a: Self) -> Self { nd.c_exp(a) }
+    @inline fn rough(a: Self) -> f64 { std.f64.abs(a.re) + std.f64.abs(a.im) }
+    @inline fn is_complex(a: Self) -> bool { true }
+    @overflow(wrap)
+    fn inner(a: [Self], b: [Self]) -> Self {
+        let n = a.len()
+        assert b.len() == n
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for k in 0..n {
+            let x = a[k]
+            let y = b[k]
+            re += x.re * y.re + x.im * y.im
+            im += x.re * y.im - x.im * y.re
+        }
+        fourier.complex(re, im)
+    }
+    @overflow(wrap)
+    fn add_scaled(mut y: [Self], a: Self, x: [Self]) {
+        let n = y.len()
+        assert x.len() == n
+        for k in 0..n {
+            let u = x[k]
+            let v = y[k]
+            y[k] = fourier.complex(v.re + (a.re * u.re - a.im * u.im), v.im + (a.re * u.im + a.im * u.re))
+        }
+    }
+    @overflow(wrap)
+    fn take_product(mut y: [Self], to: u64, rows: u64, a: [Self], at: u64, down: u64, from: u64, cols: u64) {
+        for j in 0..cols {
+            let c = at + j * down
+            let x = y[from + j]
+            for i in 0..rows {
+                let u = a[c + i]
+                let v = y[to + i]
+                y[to + i] = fourier.complex(v.re - (x.re * u.re - x.im * u.im), v.im - (x.re * u.im + x.im * u.re))
+            }
+        }
+    }
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> {
+        let n = w.len()
+        let out = Vec.with_capacity<fourier.Complex>(k)
+        for j in 0..k { out.push(Number.inner(v[j * n..(j + 1) * n], w)) }
+        out
+    }
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]) {
+        let n = y.len()
+        for j in 0..by.len() { Number.add_scaled(mut y, by[j], v[at + j * down..at + j * down + n]) }
+    }
+    @overflow(wrap)
+    fn gather(a: [Self], at: [u64], x: [Self]) -> Self {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for k in 0..a.len() {
+            let u = a[k]
+            let v = x[at[k]]
+            re += u.re * v.re - u.im * v.im
+            im += u.re * v.im + u.im * v.re
+        }
+        fourier.complex(re, im)
+    }
+}
+@inline priv fn zero<T: Number + Copy>() -> T { Number.of(0.0) }
+@inline priv fn is_zero<T: Number + Copy>(x: T) -> bool { x.re() == 0.0 && x.im() == 0.0 }
+@inline priv fn zeros_of<T: Number + Copy>(n: u64) -> Vec<T> { std.Vec.filled(n, zero<T>()) }
+
+/// The length of a list of numbers, without overflow and without loss of tiny ones.
+@overflow(wrap)
+pub fn length<T: Number + Copy>(x: [T]) -> f64 {
+    let s = Number.inner(x, x).re()
+    if s > 1e-280 && s < 1e280 { return std.f64.sqrt(s) }
+    let most: f64 = 0.0
+    for v in x {
+        let a = v.size()
+        if std.f64.is_nan(a) { return a }
+        if a > most { most = a }
+    }
+    if most == 0.0 || !std.f64.is_finite(most) { return most }
+    let t: f64 = 0.0
+    for v in x {
+        let a = v.size() / most
+        t += a * a
+    }
+    most * std.f64.sqrt(t)
+}
+@overflow(wrap)
+priv fn grow_all<T: Number + Copy>(mut x: [T], by: f64) { for i in 0..x.len() { x[i] = x[i].grow(by) } }
+@overflow(wrap)
+priv fn scale_all<T: Number + Copy>(mut x: [T], by: T) { for i in 0..x.len() { x[i] = x[i].by(by) } }
+@overflow(wrap)
+priv fn minus_all<T: Number + Copy>(a: [T], b: [T]) -> Vec<T> {
+    let n = a.len()
+    assert b.len() == n
+    let out = a.to_vec()
+    for i in 0..n { out[i] = out[i].minus(b[i]) }
+    out
+}

@@ -1,0 +1,183 @@
+namespace interpolate
+
+/// The numbers k for which a - k b is singular, where b has ones on its diagonal except for the first place and zeros
+/// elsewhere. Those that are infinite are left out. It is the QZ algorithm of Moler and Stewart (1973) as LAPACK's zhgeqz has it.
+fn pencil_values(move a: Vec<fourier.Complex>, n: u64) -> Vec<fourier.Complex> fails { Error } {
+    let q = Pencil { h: a, t: std.Vec.filled(n * n, complex(0.0)), n }
+    for i in 1..n { q.t[i * n + i] = complex(1.0) }
+    q.shape_up()
+    q.values()?
+}
+fn complex(v: f64) -> fourier.Complex { fourier.Complex { re: v, im: 0.0 } }
+/// Quick to work out, and never more than twice the size.
+@inline
+fn about(z: fourier.Complex) -> f64 { std.f64.abs(z.re) + std.f64.abs(z.im) }
+struct Pencil { h: Vec<fourier.Complex>, t: Vec<fourier.Complex>, n: u64 }
+
+/// The turn (c, s) that takes (f, g) to (r, 0): r = c f + s g and 0 = c g - s' f.
+fn turn_of(f: fourier.Complex, g: fourier.Complex) -> (f64, fourier.Complex, fourier.Complex) {
+    let (a, b) = (nd.c_abs(f), nd.c_abs(g))
+    if b == 0.0 { return (1.0, complex(0.0), f) }
+    if a == 0.0 { return (0.0, nd.Field.mirror(g).scale(1.0 / b), complex(b)) }
+    let r = std.f64.hypot(a, b)
+    let way = f.scale(1.0 / a)
+    (a / r, way.mul(nd.Field.mirror(g)).scale(1.0 / r), way.scale(r))
+}
+@inline
+fn turned_pair(mut m: [fourier.Complex], i: u64, j: u64, c: f64, s: fourier.Complex) {
+    let (x, y) = (m[i], m[j])
+    m[i] = x.scale(c).add(s.mul(y))
+    m[j] = y.scale(c).sub(nd.Field.mirror(s).mul(x))
+}
+/// Turns the rows i and i + 1 of both matrices from the column `from` up to `to`.
+fn Pencil.rows(mut q: Pencil, i: u64, c: f64, s: fourier.Complex, from: u64, to: u64) {
+    for k in from..to {
+        turned_pair(mut q.h, i * q.n + k, (i + 1) * q.n + k, c, s)
+        turned_pair(mut q.t, i * q.n + k, (i + 1) * q.n + k, c, s)
+    }
+}
+/// Turns the columns i and i - 1 of a matrix in the rows `from..to`.
+fn turn_columns(mut m: [fourier.Complex], n: u64, i: u64, c: f64, s: fourier.Complex, from: u64, to: u64) { for k in from..to { turned_pair(mut m, k * n + i, k * n + i - 1, c, s) } }
+
+/// Makes `h` 0 below the first line under the diagonal and keeps `t` a triangle.
+fn Pencil.shape_up(mut q: Pencil) {
+    let n = q.n
+    for j in 0..n.saturating_sub(2) {
+        for back in 0..n - 2 - j {
+            let i = n - 1 - back
+            let (c, s, r) = turn_of(q.h[(i - 1) * n + j], q.h[i * n + j])
+            q.rows(i - 1, c, s, j, n)
+            q.h[(i - 1) * n + j] = r
+            q.h[i * n + j] = complex(0.0)
+            q.clear_below(i, i, n)
+        }
+    }
+}
+/// Turns the columns i and i - 1 so that t[i][i - 1] is 0 again. The rows below `low` and `high` do not matter.
+fn Pencil.clear_below(mut q: Pencil, i: u64, low: u64, high: u64) {
+    let n = q.n
+    let (c, s, r) = turn_of(q.t[i * n + i], q.t[i * n + i - 1])
+    turn_columns(mut q.t, n, i, c, s, 0, low)
+    q.t[i * n + i] = r
+    q.t[i * n + i - 1] = complex(0.0)
+    turn_columns(mut q.h, n, i, c, s, 0, high)
+}
+fn whole_size(a: [fourier.Complex]) -> f64 {
+    let sum: f64 = 0.0
+    for z in a { sum += z.re * z.re + z.im * z.im }
+    std.f64.sqrt(sum)
+}
+fn Pencil.values(mut q: Pencil) -> Vec<fourier.Complex> fails { Error } {
+    let n = q.n
+    let eps = std.f64.EPSILON
+    let (small_h, small_t) = (eps * whole_size(q.h), eps * whole_size(q.t))
+    let out = Vec.new<fourier.Complex>()
+    let left = n
+    let turn: u64 = 0
+    let drift = complex(0.0)
+    while left > 0 {
+        let last = left - 1
+        let first = q.next_block(last, small_h, small_t)
+        if first == last {
+            let b = q.t[last * n + last]
+            if nd.c_abs(b) > small_t { out.push(nd.c_div(q.h[last * n + last], b)) }
+            left -= 1
+            turn = 0
+            drift = complex(0.0)
+            continue
+        }
+        turn += 1
+        if turn > 30 * n { fail .NotConverged }
+        let shift = if turn % 10 != 0 { q.near_shift(last) } else {
+            // a step off the path, should it go in circles
+            drift = drift.add(nd.c_div(q.h[last * n + last - 1], q.t[(last - 1) * n + last - 1]))
+            drift
+        }
+        q.sweep(first, last, shift)
+    }
+    out
+}
+/// Splits off what it can; the first row of the block that ends with the row `last`.
+fn Pencil.next_block(mut q: Pencil, last: u64, small_h: f64, small_t: f64) -> u64 {
+    let n = q.n
+    let eps = std.f64.EPSILON
+    if last == 0 { return 0 }
+    if nd.c_abs(q.t[last * n + last]) <= small_t { return q.split_last(last) }
+    let first: u64 = 0
+    for back in 0..last {
+        let i = last - back
+        if about(q.h[i * n + i - 1]) <= std.f64.max(1e-300, eps * (about(q.h[i * n + i]) + about(q.h[(i - 1) * n + i - 1]))) {
+            q.h[i * n + i - 1] = complex(0.0)
+            first = i
+            break
+        }
+    }
+    // a 0 on the diagonal of t is an infinite number: in the first row it splits off at once, elsewhere it is pushed down to the
+    // last row
+    for j in first..last {
+        if nd.c_abs(q.t[j * n + j]) > small_t { continue }
+        q.t[j * n + j] = complex(0.0)
+        if j == first {
+            let (c, s, r) = turn_of(q.h[j * n + j], q.h[(j + 1) * n + j])
+            q.rows(j, c, s, j + 1, last + 1)
+            q.h[j * n + j] = r
+            q.h[(j + 1) * n + j] = complex(0.0)
+            first = j + 1
+            continue
+        }
+        for k in j..last {
+            let (c, s, r) = turn_of(q.t[k * n + k + 1], q.t[(k + 1) * n + k + 1])
+            q.rows(k, c, s, k - 1, last + 1)
+            q.t[k * n + k + 1] = r
+            q.t[(k + 1) * n + k + 1] = complex(0.0)
+            let (c, s, r) = turn_of(q.h[(k + 1) * n + k], q.h[(k + 1) * n + k - 1])
+            turn_columns(mut q.h, n, k, c, s, 0, k + 1)
+            turn_columns(mut q.t, n, k, c, s, 0, k)
+            q.h[(k + 1) * n + k] = r
+            q.h[(k + 1) * n + k - 1] = complex(0.0)
+        }
+        return q.split_last(last)
+    }
+    first
+}
+fn Pencil.split_last(mut q: Pencil, last: u64) -> u64 {
+    let n = q.n
+    q.t[last * n + last] = complex(0.0)
+    let (c, s, r) = turn_of(q.h[last * n + last], q.h[last * n + last - 1])
+    turn_columns(mut q.h, n, last, c, s, 0, last)
+    turn_columns(mut q.t, n, last, c, s, 0, last)
+    q.h[last * n + last] = r
+    q.h[last * n + last - 1] = complex(0.0)
+    last
+}
+/// The value of the last two rows alone that is nearer to the last one (Wilkinson).
+fn Pencil.near_shift(q: Pencil, last: u64) -> fourier.Complex {
+    let n = q.n
+    let (i, j) = ((last - 1) * n + last - 1, last * n + last)
+    let (one, two) = (q.t[i], q.t[j])
+    let up = nd.c_div(q.t[i + 1], two)
+    let (a11, a21) = (nd.c_div(q.h[i], one), nd.c_div(q.h[j - 1], one))
+    let a12 = nd.c_div(q.h[i + 1], two).sub(up.mul(a11))
+    let a22 = nd.c_div(q.h[j], two).sub(up.mul(a21))
+    let side = nd.c_sqrt(a12).mul(nd.c_sqrt(a21))
+    if about(side) == 0.0 { return a22 }
+    let half = a11.sub(a22).scale(0.5)
+    let size = std.f64.max(about(side), about(half))
+    let (x, y) = (half.scale(1.0 / size), side.scale(1.0 / size))
+    let root = nd.c_sqrt(x.mul(x).add(y.mul(y))).scale(size)
+    if half.re * root.re + half.im * root.im < 0.0 { root = root.scale(-1.0) }
+    a22.sub(side.mul(nd.c_div(side, half.add(root))))
+}
+fn Pencil.sweep(mut q: Pencil, first: u64, last: u64, shift: fourier.Complex) {
+    let n = q.n
+    let (c, s, _) = turn_of(q.h[first * n + first].sub(shift.mul(q.t[first * n + first])), q.h[(first + 1) * n + first])
+    for j in first..last {
+        if j == first { q.rows(j, c, s, j, last + 1) } else {
+            let (c, s, r) = turn_of(q.h[j * n + j - 1], q.h[(j + 1) * n + j - 1])
+            q.rows(j, c, s, j, last + 1)
+            q.h[j * n + j - 1] = r
+            q.h[(j + 1) * n + j - 1] = complex(0.0)
+        }
+        q.clear_below(j + 1, j + 1, std.num.min(j + 3, last + 1))
+    }
+}

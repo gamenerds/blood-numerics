@@ -1,0 +1,223 @@
+namespace interpolate
+
+/// A curve of polynomials, one between every two places. `c` has the powers along its first dimension, the highest first,
+/// the pieces along the second, and any number of curves in the others. `axis` is where the dimension of the places goes
+/// among those of the answer.
+pub struct PPoly<T> {
+    pub c: nd.Array<T>
+    pub x: Vec<f64>
+    pub extrapolate: Extrapolate = .Yes
+    pub axis: u64 = 0
+}
+pub struct Pieces { pub extrapolate: Extrapolate = .Yes, pub axis: u64 = 0 }
+/// `nu` is the number of the derivative. Without `extrapolate` the curve's own is used.
+pub struct Eval { pub nu: u64 = 0, pub extrapolate: Option<Extrapolate> = .None }
+
+/// The checks that all curves of pieces share, and the dimension of the pieces brought to the front.
+fn pieces_of<T: Copy>(c: nd.Array<T>, x: [f64], axis: u64) -> nd.Array<T> {
+    assert c.shape.len() >= 2 && axis < c.shape.len() - 1 && x.len() >= 2
+    let out = if axis == 0 { c.clone() } else { c.moveaxis(axis.to_i64() + 1, 0).moveaxis(axis.to_i64() + 1, 0) }
+    assert out.shape[0] > 0 && out.shape[1] == x.len() - 1
+    assert one_way(x)
+    out
+}
+fn one_way(x: [f64]) -> bool {
+    let up = true
+    let down = true
+    for i in 1..x.len() {
+        let d = x[i] - x[i - 1]
+        up = up && d >= 0.0
+        down = down && d <= 0.0
+    }
+    up || down
+}
+fn is_rising(x: [f64]) -> bool { x[x.len() - 1] >= x[0] }
+
+/// A polynomial, or its `nu`th derivative (integral when below 0), at `s`. The highest of its `k` powers lies at `at`, the next ones `step` apart.
+@inline
+@overflow(wrap)
+fn poly1<T: nd.Num + nd.Field + Copy>(s: f64, c: [T], at: u64, step: u64, k: u64, nu: i64) -> T {
+    let out = nd.Num.zero<T>()
+    let z: f64 = 1.0
+    if nu == 0 {
+        let i = at + k * step
+        for _ in 0..k {
+            i -= step
+            out = more(out, c[i], z)
+            z *= s
+        }
+        return out
+    }
+    for _ in 0..-nu { z *= s }
+    for p in 0..k.to_i64() {
+        if p < nu { continue }
+        let by: f64 = 1.0
+        for i in p - nu + 1..p + 1 { by *= i.to_f64() }
+        for i in p + 1..p - nu + 1 { by /= i.to_f64() }
+        out = more(out, c[at + (k - 1 - p.to_u64()) * step], z * by)
+        z *= s
+    }
+    out
+}
+/// How many curves there are, and how far the powers of one lie apart.
+fn sizes<T>(c: nd.Array<T>) -> (u64, u64) {
+    let r = nd.count(c.shape[2..c.shape.len()])
+    (r, r * c.shape[1])
+}
+const OUTSIDE: u64 = 0xffffffffffffffff
+/// The piece that each place lies in, or OUTSIDE.
+fn pieces_at(x: [f64], at: [f64], extrapolate: bool) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(at.len())
+    let up = is_rising(x)
+    let last: u64 = 0
+    for v in at {
+        if find_interval(x, v, last, extrapolate, up) is .Some(j) {
+            last = j
+            out.push(j)
+        } else { out.push(OUTSIDE) }
+    }
+    out
+}
+
+pub fn PPoly.new<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, x: [f64], o: Pieces = Pieces {}) -> PPoly<T> {
+    PPoly { c: pieces_of(c, x, o.axis), x: x.to_vec(), extrapolate: o.extrapolate, axis: o.axis }
+}
+/// The values at `at`, whose dimensions stand in the answer where those of the places stood.
+pub fn PPoly.at<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, at: nd.Array<f64>, o: Eval = Eval {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? p.extrapolate
+    let places = if how == .Periodic { wrapped(at.data, p.x[0], p.x[p.x.len() - 1]) } else { at.data.clone() }
+    let (r, step) = sizes(p.c)
+    let k = p.c.shape[0]
+    let nu = o.nu.to_i64()
+    let c: [T] = p.c.data
+    let x: [f64] = p.x
+    let which = pieces_at(x, places, how == .Yes)
+    let out = Vec.with_capacity<T>(places.len() * r)
+    for i in 0..places.len() {
+        let j = which[i]
+        if j == OUTSIDE {
+            for _ in 0..r { out.push(no_number()) }
+            continue
+        }
+        let s = places[i] - x[j]
+        for q in 0..r { out.push(poly1(s, c, j * r + q, step, k, nu)) }
+    }
+    laid(out, at.shape, p.c.shape[2..p.c.shape.len()], p.axis)
+}
+/// The curve of the `nu`th derivatives.
+pub fn PPoly.derivative<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, nu: u64) -> PPoly<T> {
+    let step = p.c.data.len() / p.c.shape[0]
+    let k = p.c.shape[0]
+    let left = if nu < k { k - nu } else { 1 }
+    let shape = p.c.shape.clone()
+    shape[0] = left
+    let c = nd.full(shape, nd.Num.zero<T>())
+    if nu < k {
+        for a in 0..left {
+            let by = rising(left - a, nu)
+            for i in a * step..(a + 1) * step { c.data[i] = nd.Field.grown(p.c.data[i].clone(), by) }
+        }
+    }
+    PPoly { c, x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }
+}
+/// The curve whose `nu`th derivative this one is. It is 0 at the first place, and so are its derivatives below `nu`.
+pub fn PPoly.antiderivative<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, nu: u64) -> PPoly<T> {
+    if nu == 0 { return p.derivative(0) }
+    let (r, step) = sizes(p.c)
+    let k = p.c.shape[0]
+    let shape = p.c.shape.clone()
+    shape[0] = k + nu
+    let c = nd.full(shape, nd.Num.zero<T>())
+    for a in 0..k {
+        let by = rising(k - a, nu)
+        for i in a * step..(a + 1) * step { c.data[i] = nd.Field.shared(p.c.data[i].clone(), by) }
+    }
+    make_smooth(mut c.data.items.slice_mut(0, c.data.len()), p.x, r, k + nu, nu)
+    PPoly { c, x: p.x.clone(), extrapolate: if p.extrapolate == .Periodic { .No } else { p.extrapolate }, axis: p.axis }
+}
+/// Chooses the last `nu` powers of each piece so that the curve and its derivatives run on from the piece before.
+fn make_smooth<T: nd.Num + nd.Field + Copy>(mut c: [T], x: [f64], r: u64, k: u64, nu: u64) {
+    let step = r * (x.len() - 1)
+    for i in 1..x.len() - 1 {
+        for q in 0..r {
+            for back in 1..nu + 1 {
+                let d = nu - back
+                let v = poly1(x[i] - x[i - 1], c, (i - 1) * r + q, step, k, d.to_i64())
+                c[(k - 1 - d) * step + i * r + q] = nd.Field.shared(v, factorial(d))
+            }
+        }
+    }
+}
+/// The integral from a to b >= a of each curve; the pieces at both ends count only as far as a and b.
+fn integral<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, x: [f64], a: f64, b: f64, extrapolate: bool) -> Vec<T> {
+    let (r, step) = sizes(c)
+    let k = c.shape[0]
+    let up = is_rising(x)
+    let from = if up { a } else { b }
+    let to = if up { b } else { a }
+    let out = std.Vec.filled(r, nd.Field.join<T>(std.f64.NAN, std.f64.NAN))
+    let .Some(first) = find_interval(x, from, 0, extrapolate, up) else { return out }
+    let .Some(last) = find_interval(x, to, 0, extrapolate, up) else { return out }
+    for q in 0..r {
+        let sum = nd.Num.zero<T>()
+        for j in first..last + 1 {
+            let end = poly1((if j == last { to } else { x[j + 1] }) - x[j], c.data, j * r + q, step, k, -1)
+            sum = nd.Num.plus(sum, end)
+            if j == first { sum = less(sum, poly1(from - x[j], c.data, j * r + q, step, k, -1)) }
+        }
+        out[q] = if up { sum } else { nd.Field.grown(sum, -1.0) }
+    }
+    out
+}
+/// The integral of each curve from a to b.
+pub fn PPoly.integrate<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, a: f64, b: f64, o: Beyond = Beyond {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? p.extrapolate
+    let low = std.f64.min(a, b)
+    let high = std.f64.max(a, b)
+    let out = if how == .Periodic {
+        let from = p.x[0]
+        let to = p.x[p.x.len() - 1]
+        let period = to - from
+        let turns = std.f64.floor((high - low) / period)
+        let left = high - low - turns * period
+        let sum = std.Vec.filled(p.c.data.len() / (p.c.shape[0] * p.c.shape[1]), nd.Num.zero<T>())
+        if turns > 0.0 { add_to(mut sum, integral(p.c, p.x, from, to, false), turns) }
+        let start = from + nd.modulo(low - from, period)
+        if start + left <= to { add_to(mut sum, integral(p.c, p.x, start, start + left, false), 1.0) } else {
+            add_to(mut sum, integral(p.c, p.x, start, to, false), 1.0)
+            add_to(mut sum, integral(p.c, p.x, from, from + left + start - to, false), 1.0)
+        }
+        sum
+    } else { integral(p.c, p.x, low, high, how == .Yes) }
+    if b < a { for i in 0..out.len() { out[i] = nd.Field.grown(out[i].clone(), -1.0) } }
+    nd.of(p.c.shape[2..p.c.shape.len()], out)
+}
+pub struct Beyond { pub extrapolate: Option<Extrapolate> = .None }
+fn add_to<T: nd.Num + nd.Field + Copy>(mut sum: Vec<T>, part: [T], times: f64) { for i in 0..part.len() { sum[i] = more(sum[i], part[i], times) } }
+/// Puts more pieces before or after those that are there. `x` are the places of all of them but the one that is there already:
+/// their right ends when they come after, their left ends when they come before.
+pub fn PPoly.extend<T: nd.Num + nd.Field + Copy>(mut p: PPoly<T>, c: nd.Array<T>, x: [f64]) {
+    let (joined, places) = with_more(p.c, p.x, c, x)
+    p.c = joined
+    p.x = places
+}
+fn with_more<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, x: [f64], c2: nd.Array<T>, x2: [f64]) -> (nd.Array<T>, Vec<f64>) {
+    assert c2.shape.len() == c.shape.len() && c2.shape[2..c2.shape.len()].to_vec() == c.shape[2..c.shape.len()].to_vec() && x2.len() == c2.shape[1]
+    if c2.data.len() == 0 { return (c.clone(), x.to_vec()) }
+    let first = x2[0]
+    let last = x2[x2.len() - 1]
+    let up = is_rising(x)
+    assert one_way(x2) && (x2.len() == 1 || last == first || is_rising(x2) == up)
+    let after = if up { first >= x[x.len() - 1] } else { first <= x[x.len() - 1] }
+    assert after || (if up { last <= x[0] } else { last >= x[0] })
+    let k = std.num.max(c.shape[0], c2.shape[0])
+    let (mine, new) = (raised(c, k), raised(c2, k))
+    if after { (nd.concat([mine, new], 1), nd.concat([nd.list(x), nd.list(x2)], 0).data.clone()) } else { (nd.concat([new, mine], 1), nd.concat([nd.list(x2), nd.list(x)], 0).data.clone()) }
+}
+/// The same polynomials written with `k` powers.
+fn raised<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, k: u64) -> nd.Array<T> {
+    if c.shape[0] == k { return c.clone() }
+    let shape = c.shape.clone()
+    shape[0] = k - c.shape[0]
+    nd.concat([nd.full(shape, nd.Num.zero<T>()), c.clone()], 0)
+}

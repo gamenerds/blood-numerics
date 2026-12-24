@@ -1,0 +1,266 @@
+namespace scilinalg
+
+/// `err` is a guess of the relative error: near 1 where eigenvalues lie close together, infinite where the answer is not finite.
+pub struct Funm { pub f: nd.Array<fourier.Complex>, pub err: nd.Array<f64> }
+/// f(A) for any function f of a complex number, by Parlett's recurrence on the Schur form.
+pub fn funm<T: Scalar + Copy>(a: nd.Array<T>, f: fourier.Complex -> fourier.Complex from {}) -> Funm fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<fourier.Complex>()
+    let errors = Vec.new<f64>()
+    for i in 0..st.many {
+        let (x, err) = by_parlett(st.part(a, 2, i), n, f)?
+        out.append_move(move x)
+        errors.push(err)
+    }
+    Funm { f: nd.of(a.shape, out), err: nd.of(st.front, errors) }
+}
+priv fn by_parlett<T: Scalar + Copy>(move a: Vec<T>, n: u64, f: fourier.Complex -> fourier.Complex from {}) -> (Vec<fourier.Complex>, f64) fails { Error } {
+    finite(a)?
+    if n == 0 { return (Vec.new(), EPS) }
+    let s = in_triangle(a, n)?
+    let values = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n { values.push(f(s.t[i * n + i])) }
+    let (x, err) = parlett(s.t, n, values)
+    (s.back(x, n), err)
+}
+/// The function of a triangle whose values on the diagonal are known.
+priv fn parlett(t: [fourier.Complex], n: u64, values: [fourier.Complex]) -> (Vec<fourier.Complex>, f64) {
+    let f = std.Vec.filled(n * n, cx(0.0))
+    // the same turned over, so that columns are runs too
+    let ft = std.Vec.filled(n * n, cx(0.0))
+    let tt = turned(t, n, n)
+    for i in 0..n {
+        f[i * n + i] = values[i]
+        ft[i * n + i] = values[i]
+    }
+    let least = nd.c_abs(t[0])
+    for p in 1..n {
+        for i in 0..n - p {
+            let j = i + p
+            let s = t[i * n + j].mul(f[j * n + j].sub(f[i * n + i]))
+            if p > 1 { s = s.add(Scalar.dot_run(t, i * n + i + 1, ft, j * n + i + 1, p - 1, false).sub(Scalar.dot_run(f, i * n + i + 1, tt, j * n + i + 1, p - 1, false))) }
+            let gap = t[j * n + j].sub(t[i * n + i])
+            if !is_zero(gap) { s = nd.c_div(s, gap) }
+            f[i * n + j] = s
+            ft[j * n + i] = s
+            least = std.f64.min(least, nd.c_abs(gap))
+        }
+    }
+    let above = t.to_vec()
+    for i in 0..n { above[i * n + i] = cx(0.0) }
+    if least == 0.0 { least = EPS }
+    let err = std.f64.min(1.0, std.f64.max(EPS, EPS / least * norm1(above, n, n)))
+    (f, if all_finite(f) { err } else { std.f64.INFINITY })
+}
+/// 1 for the eigenvalues at the right of the imaginary axis and -1 for those at the left, in the basis of the eigenvectors.
+/// Newton's steps X = (X + X^-1) / 2 where Parlett's recurrence is not exact enough.
+pub fn signm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..st.many { out.append_move(sign_one(st.part(a, 2, i), n)?) }
+    nd.of(a.shape, out)
+}
+priv fn sign_one<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> fails { Error } {
+    finite(a)?
+    if n == 0 { return Vec.new() }
+    let s = in_triangle(copied(a), n)?
+    let most = -std.f64.INFINITY
+    for i in 0..n { most = std.f64.max(most, s.t[i * n + i].re) }
+    let values = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n {
+        let x = s.t[i * n + i].re
+        values.push(cx(if std.f64.abs(x) > 1e3 * EPS * most && x != 0.0 { std.f64.copysign(1.0, x) } else { 0.0 }))
+    }
+    let (f, err) = parlett(s.t, n, values)
+    if err < 1e3 * EPS {
+        let out = Vec.with_capacity<T>(n * n)
+        for x in s.back(f, n) { out.push(Scalar.make(x.re, x.im)) }
+        return out
+    }
+    let x = copied(a)
+    let shift = 0.5 / values_of_svd(copied(a), n, n)?[0]
+    for i in 0..n { x[i * n + i] = Scalar.plus(x[i * n + i], real(shift)) }
+    let before = err
+    for _ in 0..100 {
+        let y = whole_power(x, n, -1.0)?
+        for k in 0..n * n { x[k] = Scalar.scaled(Scalar.plus(x[k], y[k]), 0.5) }
+        // (X X + X) / 2 is a projection once X X = 1
+        let p = mul(x, x, n, n, n)
+        for k in 0..n * n { p[k] = Scalar.scaled(Scalar.plus(p[k], x[k]), 0.5) }
+        let gap = mul(p, p, n, n, n)
+        for k in 0..n * n { gap[k] = Scalar.minus(gap[k], p[k]) }
+        let now = norm1(gap, n, n)
+        if now < 1e3 * EPS || now == before { break }
+        before = now
+    }
+    x
+}
+
+@derive(Copy, Eq)
+priv enum Wave { Cos, Sin, Tan, Cosh, Sinh, Tanh }
+/// cos, sin and the like of a matrix come from its exponential.
+priv fn wave<T: Scalar + Copy>(a: nd.Array<T>, kind: Wave) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..st.many { out.append_move(wave_one(st.part(a, 2, i), n, kind)?) }
+    nd.of(a.shape, out)
+}
+priv fn wave_one<T: Scalar + Copy>(a: [T], n: u64, kind: Wave) -> Vec<T> fails { Error } {
+    if kind is .Tan | .Tanh {
+        let bottom = wave_one(a, n, if kind is .Tan { .Cos } else { .Cosh })?
+        let top = wave_one(a, n, if kind is .Tan { .Sin } else { .Sinh })?
+        let (swaps, broken) = factor_lu(mut bottom, n, n)
+        if broken { fail .Singular }
+        lu_back(bottom, swaps, n, false, false, mut top, n)
+        return top
+    }
+    if kind is .Cosh | .Sinh {
+        let less = copied(a)
+        Scalar.scale_run(mut less, real(-1.0), 0, n * n)
+        let up = expm_of(a, n)
+        Scalar.add_from(mut up, 0, real(if kind is .Cosh { 1.0 } else { -1.0 }), expm_of(less, n), 0, n * n)
+        Scalar.scale_run(mut up, real(0.5), 0, n * n)
+        return up
+    }
+    // exp(i A) = cos A + i sin A
+    let turned_ = Vec.with_capacity<fourier.Complex>(n * n)
+    for x in a { turned_.push(cx(-Scalar.im(x), Scalar.re(x))) }
+    let up = expm_of(turned_, n)
+    let out = Vec.with_capacity<T>(n * n)
+    if !complex_scalar<T>() {
+        for x in up { out.push(real(if kind is .Cos { x.re } else { x.im })) }
+        return out
+    }
+    Scalar.scale_run(mut turned_, cx(-1.0), 0, n * n)
+    let down = expm_of(turned_, n)
+    for k in 0..n * n {
+        let (p, q) = (up[k], down[k])
+        // (p + q) / 2 and (p - q) / 2i
+        out.push(if kind is .Cos { Scalar.make((p.re + q.re) / 2.0, (p.im + q.im) / 2.0) } else { Scalar.make((p.im - q.im) / 2.0, (q.re - p.re) / 2.0) })
+    }
+    out
+}
+pub fn cosm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Cos)? }
+pub fn sinm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Sin)? }
+/// cos(A)^-1 sin(A)
+pub fn tanm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Tan)? }
+pub fn coshm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Cosh)? }
+pub fn sinhm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Sinh)? }
+/// cosh(A)^-1 sinh(A)
+pub fn tanhm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> fails { Error } { wave(a, .Tanh)? }
+
+/// The exponential of A and how it changes with A in the direction E: exp(A + h E) = expm + h frechet + ...
+pub struct Frechet<T> { pub expm: nd.Array<T>, pub frechet: nd.Array<T> }
+/// Al-Mohy and Higham's scaling and squaring, with the derivative carried along.
+pub fn expm_frechet<T: Scalar + Copy>(a: nd.Array<T>, e: nd.Array<T>) -> Frechet<T> fails { Error } {
+    let n = square_of(a.shape)
+    assert square_of(e.shape) == n
+    let st = stack_of(a.shape, 2).with(e.shape, 2)
+    let (x, l) = (Vec.new<T>(), Vec.new<T>())
+    for i in 0..st.many {
+        let (p, q) = (st.part(a, 2, i), st.part(e, 2, i))
+        finite(p)?
+        finite(q)?
+        let (r, d) = frechet_one(p, q, n)
+        x.append_move(move r)
+        l.append_move(move d)
+    }
+    Frechet { expm: nd.of(st.shape([n, n]), x), frechet: nd.of(st.shape([n, n]), l) }
+}
+/// A B + C D
+priv fn two_products<T: Scalar + Copy>(a: [T], b: [T], c: [T], d: [T], n: u64) -> Vec<T> {
+    let out = mul(a, b, n, n, n)
+    Scalar.add_product(mut out, 0, n, one(), at(c, 0, n), at(d, 0, n), n, n, n)
+    out
+}
+priv fn frechet_one<T: Scalar + Copy>(move a: Vec<T>, move e: Vec<T>, n: u64) -> (Vec<T>, Vec<T>) {
+    let size = norm1(a, n, n)
+    let (degree, coefficients): (u64, [f64]) = if size <= 1.08e-2 { (3, PADE3) } else if size <= 2.00e-1 { (5, PADE5) } else if size <= 7.83e-1 { (7, PADE7) } else if size <= 1.78 { (9, PADE9) } else { (13, PADE13) }
+    let halvings: u64 = 0
+    if degree == 13 && size > 4.74 {
+        halvings = std.f64.ceil(std.f64.log2(size / 4.74)).to_u64()
+        Scalar.scale_run(mut a, real(std.f64.exp2(-halvings.to_f64())), 0, n * n)
+        Scalar.scale_run(mut e, real(std.f64.exp2(-halvings.to_f64())), 0, n * n)
+    }
+    // powers A^2, A^4, ... and their derivatives
+    let count = if degree == 13 { 3 } else { degree / 2 }
+    let powers = [mul(a, a, n, n, n)].to_vec()
+    let slopes = [two_products(a, e, e, a, n)].to_vec()
+    for k in 1..count {
+        slopes.push(two_products(powers[0], slopes[k - 1], slopes[0], powers[k - 1], n))
+        powers.push(mul(powers[0], powers[k - 1], n, n, n))
+    }
+    let (v, lv) = half_of_fraction(each_second(coefficients, 0), powers, slopes, n)
+    let (w, lw) = half_of_fraction(each_second(coefficients, 1), powers, slopes, n)
+    let u = mul(a, w, n, n, n)
+    let lu = two_products(a, lw, e, w, n)
+    // (V - U) R = V + U and (V - U) L = Lu + Lv + (Lu - Lv) R
+    let bottom = copied(v)
+    Scalar.add_from(mut bottom, 0, real(-1.0), u, 0, n * n)
+    let r = u
+    Scalar.add_from(mut r, 0, one(), v, 0, n * n)
+    let (swaps, _) = factor_lu(mut bottom, n, n)
+    lu_back(bottom, swaps, n, false, false, mut r, n)
+    let less = copied(lu)
+    Scalar.add_from(mut less, 0, real(-1.0), lv, 0, n * n)
+    let l = lu
+    Scalar.add_from(mut l, 0, one(), lv, 0, n * n)
+    Scalar.add_product(mut l, 0, n, one(), at(less, 0, n), at(r, 0, n), n, n, n)
+    lu_back(bottom, swaps, n, false, false, mut l, n)
+    for _ in 0..halvings {
+        l = two_products(r, l, l, r, n)
+        r = mul(r, r, n, n, n)
+    }
+    (r, l)
+}
+/// A polynomial in A^2 with these numbers, and its derivative. The last three of seven stand behind another A^6.
+priv fn half_of_fraction<T: Scalar + Copy>(c: [f64], powers: [Vec<T>], slopes: [Vec<T>], n: u64) -> (Vec<T>, Vec<T>) {
+    let low = c[0..if c.len() == 7 { 4 } else { c.len() }].to_vec()
+    let v = weighed(low, powers, n)
+    low[0] = 0.0
+    let slope = weighed(low, slopes, n)
+    if c.len() == 7 {
+        let high = weighed([0.0, c[4], c[5], c[6]], powers, n)
+        Scalar.add_product(mut slope, 0, n, one(), at(powers[2], 0, n), at(weighed([0.0, c[4], c[5], c[6]], slopes, n), 0, n), n, n, n)
+        Scalar.add_product(mut slope, 0, n, one(), at(slopes[2], 0, n), at(high, 0, n), n, n, n)
+        Scalar.add_product(mut v, 0, n, one(), at(powers[2], 0, n), at(high, 0, n), n, n, n)
+    }
+    (v, slope)
+}
+/// How much a small relative change of A can grow in exp(A), both measured by the root of the sum of squares.
+/// It works on a matrix of n^2 rows.
+pub fn expm_cond<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<f64> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<f64>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        let all = Vec.with_capacity<T>(n * n * n * n)
+        for k in 0..n * n {
+            let e = std.Vec.filled(n * n, zero<T>())
+            e[k] = one()
+            let (_, change) = frechet_one(copied(x), e, n)
+            all.append_move(change)
+        }
+        let most = values_of_svd(all, n * n, n * n)?
+        out.push((if most.len() == 0 { 0.0 } else { most[0] }) * length(x, 0, 1, n * n) / length(expm_of(x, n), 0, 1, n * n))
+    }
+    nd.of(st.front, out)
+}
+/// The products of each column of a with the same column of b, below each other: (m n) by k from m by k and n by k.
+pub fn khatri_rao<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let (m, k) = sides(a.shape)
+    let (n, cols) = sides(b.shape)
+    assert k == cols
+    let st = stack_of(a.shape, 2).with(b.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..st.many {
+        let (x, y) = (st.part(a, 2, i), st.part(b, 2, i))
+        for r in 0..m { for s in 0..n { for c in 0..k { out.push(Scalar.times(x[r * k + c], y[s * k + c])) } } }
+    }
+    nd.of(st.shape([m * n, k]), out)
+}

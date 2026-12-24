@@ -1,0 +1,243 @@
+namespace cluster
+
+/// Whether this is a linkage: four columns, no negative numbers, each cluster made before its use and used once.
+pub fn is_valid_linkage(z: nd.Array<f64>) -> bool {
+    if z.shape.len() != 2 || z.shape[1] != 4 || z.shape[0] == 0 { return false }
+    let n = z.shape[0]
+    // One merge is always taken for right, as scipy does.
+    if n < 2 { return true }
+    let used = Vec.filled(2 * n + 1, false)
+    for i in 0..n {
+        for j in 0..4 { if z.data[4 * i + j] < 0.0 { return false } }
+        if z.data[4 * i + 3] > n.to_f64() + 1.0 { return false }
+        for j in 0..2 {
+            let c = z.data[4 * i + j]
+            if !(c < (n + 1 + i).to_f64()) || used[c.to_u64()] { return false }
+            used[c.to_u64()] = true
+        }
+    }
+    true
+}
+/// Whether this can be the result of `inconsistent`.
+pub fn is_valid_im(r: nd.Array<f64>) -> bool {
+    if r.shape.len() != 2 || r.shape[1] != 4 || r.shape[0] == 0 { return false }
+    for i in 0..r.shape[0] { for j in 0..3 { if r.data[4 * i + j] < 0.0 { return false } } }
+    true
+}
+/// Whether no merge is at a smaller distance than the one before.
+pub fn is_monotonic(z: nd.Array<f64>) -> bool {
+    assert is_valid_linkage(z)
+    for i in 1..z.shape[0] { if !(z.data[4 * i + 2] >= z.data[4 * i - 2]) { return false } }
+    true
+}
+pub fn num_obs_linkage(z: nd.Array<f64>) -> u64 {
+    assert is_valid_linkage(z)
+    z.shape[0] + 1
+}
+/// Whether a linkage and a list of distances are of as many points.
+pub fn correspond(z: nd.Array<f64>, y: nd.Array<f64>) -> bool { spatial.num_obs_y(y) == num_obs_linkage(z) }
+
+/// The left or right cluster of a row.
+@inline
+fn child(z: nd.Array<f64>, row: u64, side: u64) -> u64 { z.data[4 * row + side].to_u64() }
+
+/// The linkage of MATLAB, which counts from 1 and has no fourth column.
+pub fn from_mlab_linkage(z: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    if z.data.len() == 0 { return nd.of(z.shape.clone(), []) }
+    assert z.shape.len() == 2 && z.shape[1] == 3
+    let m = z.shape[0]
+    let n = m + 1
+    let out = Vec.with_capacity<f64>(4 * m)
+    for i in 0..m {
+        let count: f64 = 0.0
+        for j in 0..2 {
+            let c = z.data[3 * i + j] - 1.0
+            if !(c >= 0.0 && c < (n + i).to_f64()) { fail .Counts }
+            count += if c.to_u64() < n { 1.0 } else { out[4 * (c.to_u64() - n) + 3] }
+            out.push(c)
+        }
+        out.push(z.data[3 * i + 2])
+        out.push(count)
+    }
+    nd.of([m, 4], out)
+}
+pub fn to_mlab_linkage(z: nd.Array<f64>) -> nd.Array<f64> {
+    if z.data.len() == 0 { return nd.of(z.shape.clone(), []) }
+    assert is_valid_linkage(z)
+    let out = Vec.with_capacity<f64>(3 * z.shape[0])
+    for i in 0..z.shape[0] {
+        out.push(z.data[4 * i] + 1.0)
+        out.push(z.data[4 * i + 1] + 1.0)
+        out.push(z.data[4 * i + 2])
+    }
+    nd.of([z.shape[0], 3], out)
+}
+
+/// A cluster of a tree. Points have no children.
+pub struct ClusterNode {
+    pub id: u64
+    pub left: Option<u64> = .None
+    pub right: Option<u64> = .None
+    pub dist: f64 = 0.0
+    pub count: u64 = 1
+}
+pub fn ClusterNode.is_leaf(c: ClusterNode) -> bool { c.left.is_none() }
+/// All clusters by their numbers; the last one is the root. Fails when the counts of the linkage are wrong.
+pub fn to_tree(z: nd.Array<f64>) -> Vec<ClusterNode> fails { Error } {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    let out = Vec.with_capacity<ClusterNode>(2 * n)
+    for i in 0..n { out.push(ClusterNode { id: i }) }
+    for i in 0..n - 1 {
+        let a = child(z, i, 0)
+        let b = child(z, i, 1)
+        if a >= n + i || b >= n + i { fail .Counts }
+        let count = out[a].count + out[b].count
+        if z.data[4 * i + 3] != count.to_f64() { fail .Counts }
+        out.push(ClusterNode { id: n + i, left: .Some(a), right: .Some(b), dist: z.data[4 * i + 2], count })
+    }
+    out
+}
+/// The points below a cluster, from left to right.
+pub fn pre_order(tree: [ClusterNode], id: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let todo: Vec<u64> = [id]
+    while popped(mut todo) is .Some(at) {
+        if tree[at].right is .Some(r) { todo.push(r) }
+        if tree[at].left is .Some(l) { todo.push(l) } else { out.push(at) }
+    }
+    out
+}
+/// The points in the order in which they are at the foot of the tree.
+pub fn leaves_list(z: nd.Array<f64>) -> nd.Array<i64> {
+    assert is_valid_linkage(z)
+    let (order, _) = footing(z)
+    let out = Vec.with_capacity<i64>(order.len())
+    for x in order { out.push(x.to_i64()) }
+    nd.of([out.len()], out)
+}
+/// The points from left to right, and for each cluster where its first one is among them. The points of a cluster are next to each other.
+fn footing(z: nd.Array<f64>) -> (Vec<u64>, Vec<u64>) {
+    let n = z.shape[0] + 1
+    let count = counts_of(z)
+    let first = Vec.filled(2 * n - 1, 0u64)
+    let order = Vec.filled(n, 0u64)
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let a = child(z, i, 0)
+        let b = child(z, i, 1)
+        first[a] = first[n + i]
+        first[b] = first[n + i] + count[a]
+    }
+    for p in 0..n { order[first[p]] = p }
+    (order, first)
+}
+/// How many points each cluster has, worked out from the links alone.
+fn counts_of(z: nd.Array<f64>) -> Vec<u64> {
+    let n = z.shape[0] + 1
+    let count = Vec.filled(2 * n - 1, 1u64)
+    for i in 0..n - 1 { count[n + i] = count[child(z, i, 0)] + count[child(z, i, 1)] }
+    count
+}
+
+/// For each pair of points the distance at which they come into one cluster.
+pub fn cophenet(z: nd.Array<f64>) -> nd.Array<f64> {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    let (order, first) = footing(z)
+    let count = counts_of(z)
+    let out = Vec.filled(n * (n - 1) / 2, 0.0f64)
+    for i in 0..n - 1 {
+        let a = child(z, i, 0)
+        let b = child(z, i, 1)
+        let d = z.data[4 * i + 2]
+        for p in first[a]..first[a] + count[a] { for q in first[b]..first[b] + count[b] { out[pair_at(n, order[p], order[q])] = d } }
+    }
+    nd.of([out.len()], out)
+}
+pub struct Cophenet {
+    /// How well the tree keeps the distances: the correlation of both lists.
+    pub c: f64
+    pub d: nd.Array<f64>
+}
+pub fn cophenet_with(z: nd.Array<f64>, y: nd.Array<f64>) -> Cophenet requires y.data.len() == z.shape[0] * (z.shape[0] + 1) / 2 {
+    let d = cophenet(z)
+    let my = y.mean()
+    let md = d.mean()
+    let yd: f64 = 0.0
+    let yy: f64 = 0.0
+    let dd: f64 = 0.0
+    for i in 0..y.data.len() {
+        let a = y.data[i] - my
+        let b = d.data[i] - md
+        yd += a * b
+        yy += a * a
+        dd += b * b
+    }
+    Cophenet { c: yd / std.f64.sqrt(yy * dd), d }
+}
+
+/// For each merge the mean and the standard deviation of the distances in the `d` levels below it, their count, and by how many deviations its own distance is above the mean.
+pub fn inconsistent(z: nd.Array<f64>, d: u64 = 2) -> nd.Array<f64> {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    let out = Vec.with_capacity<f64>(4 * n)
+    // Rows with their level; a row comes a second time, after its children, to be added.
+    let todo = Vec.new<(u64, u64, bool)>()
+    for i in 0..n - 1 {
+        let count: f64 = 0.0
+        let sum: f64 = 0.0
+        let squares: f64 = 0.0
+        todo.push((i, 1, false))
+        while popped(mut todo) is .Some((row, level, ready)) {
+            if ready || level >= d {
+                let x = z.data[4 * row + 2]
+                count += 1.0
+                sum += x
+                squares += x * x
+                continue
+            }
+            todo.push((row, level, true))
+            let b = child(z, row, 1)
+            let a = child(z, row, 0)
+            if b >= n { todo.push((b - n, level + 1, false)) }
+            if a >= n { todo.push((a - n, level + 1, false)) }
+        }
+        let mean = sum / count
+        let variance = if count < 2.0 { squares - sum * sum } else { (squares - sum * sum / count) / (count - 1.0) }
+        let spread = if variance > 0.0 { std.f64.sqrt(variance) } else { 0.0 }
+        out.push(mean)
+        out.push(spread)
+        out.push(count)
+        out.push(if spread > 0.0 { (z.data[4 * i + 2] - mean) / spread } else { 0.0 })
+    }
+    nd.of([n - 1, 4], out)
+}
+/// For each cluster the largest of `own(row)` among its merges.
+fn largest_below(z: nd.Array<f64>, own: |u64| -> f64 from {}) -> nd.Array<f64> {
+    let n = z.shape[0] + 1
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n - 1 {
+        let top = own(i)
+        for side in 0..2 {
+            let c = child(z, i, side)
+            if c >= n && out[c - n] > top { top = out[c - n] }
+        }
+        out.push(top)
+    }
+    nd.of([n - 1], out)
+}
+/// For each merge the largest distance in the tree below it, its own among them.
+pub fn maxdists(z: nd.Array<f64>) -> nd.Array<f64> {
+    assert is_valid_linkage(z)
+    largest_below(z) { i => z.data[4 * i + 2] }
+}
+/// For each merge the largest inconsistency in the tree below it.
+pub fn maxinconsts(z: nd.Array<f64>, r: nd.Array<f64>) -> nd.Array<f64> { maxRstat(z, r, 3) }
+/// For each merge the largest number of column `i` of `r` in the tree below it.
+pub fn maxRstat(z: nd.Array<f64>, r: nd.Array<f64>, i: u64) -> nd.Array<f64> requires i < 4 && r.shape[0] == z.shape[0] {
+    assert is_valid_linkage(z)
+    assert is_valid_im(r)
+    largest_below(z) { row => r.data[4 * row + i] }
+}

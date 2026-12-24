@@ -1,0 +1,348 @@
+namespace interpolate
+
+/// A function of the distance r to a point.
+@derive(Copy, Eq)
+pub enum Kernel {
+    /// -r
+    Linear
+    /// r^2 ln(r)
+    ThinPlateSpline
+    /// r^3
+    Cubic
+    /// -r^5
+    Quintic
+    /// -sqrt(1 + r^2)
+    Multiquadric
+    /// 1 / sqrt(1 + r^2)
+    InverseMultiquadric
+    /// 1 / (1 + r^2)
+    InverseQuadratic
+    /// exp(-r^2)
+    Gaussian
+}
+/// Puts the kernel in the place of each distance.
+fn Kernel.over(k: Kernel, mut r: [f64]) {
+    let n = r.len()
+    match k {
+        .Linear => for i in 0..n { r[i] = -r[i] },
+        .ThinPlateSpline => for i in 0..n { r[i] = if r[i] == 0.0 { 0.0 } else { r[i] * r[i] * std.f64.ln(r[i]) } },
+        .Cubic => for i in 0..n { r[i] = r[i] * r[i] * r[i] },
+        .Quintic => for i in 0..n {
+            let two = r[i] * r[i]
+            r[i] = -(two * two * r[i])
+        },
+        .Multiquadric => for i in 0..n { r[i] = -std.f64.sqrt(r[i] * r[i] + 1.0) },
+        .InverseMultiquadric => for i in 0..n { r[i] = 1.0 / std.f64.sqrt(r[i] * r[i] + 1.0) },
+        .InverseQuadratic => for i in 0..n { r[i] = 1.0 / (r[i] * r[i] + 1.0) },
+        .Gaussian => for i in 0..n { r[i] = std.f64.exp(-(r[i] * r[i])) },
+    }
+}
+/// The distances of a place to the rows of y.
+fn distances(x: [f64], y: [f64], mut out: [f64]) {
+    let m = x.len()
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        let row = y[i * m..(i + 1) * m]
+        for d in 0..m {
+            let off = x[d] - row[d]
+            sum += off * off
+        }
+        out[i] = std.f64.sqrt(sum)
+    }
+}
+/// The powers of the unknowns in each term of a polynomial, term by term from degree 0 on.
+fn monomials(unknowns: u64, degree: i64) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    // the unknowns that a term multiplies, in their order; a term grows from one of the degree before
+    let terms: Vec<Vec<u64>> = [Vec.new<u64>()]
+    for _ in 0..(degree + 1).to_u64() {
+        let more = Vec.new<Vec<u64>>()
+        for t in terms {
+            let powers = std.Vec.filled(unknowns, 0u64)
+            for d in t { powers[d] += 1 }
+            out.push(powers)
+            for d in (if t.len() > 0 { t[t.len() - 1] } else { 0u64 })..unknowns {
+                let longer = t.clone()
+                longer.push(d)
+                more.push(longer)
+            }
+        }
+        terms = more
+    }
+    out
+}
+fn monomial_values(x: [f64], powers: [Vec<u64>], mut out: [f64]) {
+    for i in 0..powers.len() {
+        let v: f64 = 1.0
+        for d in 0..x.len() { for _ in 0..powers[i][d] { v *= x[d] } }
+        out[i] = v
+    }
+}
+
+/// How `RBFInterpolator` works.
+pub struct Radial {
+    pub kernel: Kernel = .ThinPlateSpline
+    /// Multiplies the distances. The kernels that no scale changes (linear, thin plate, cubic and quintic) do without it, the
+    /// others need it.
+    pub epsilon: Option<f64> = .None
+    /// The degree of the polynomial that is added, -1 for none; none given stands for the least that makes the answer sure.
+    pub degree: Option<i64> = .None
+    /// How far the function may stay away from the values: one number, or one for each point. With 0 it goes through them.
+    pub smoothing: Vec<f64> = []
+    /// Use only so many of the nearest points for each place.
+    pub neighbors: Option<u64> = .None
+}
+/// Radial functions and polynomials that fit points in any number of dimensions.
+pub struct RBFInterpolator<T> {
+    /// One point a row.
+    pub y: nd.Array<f64>
+    pub d: nd.Array<T>
+    pub kernel: Kernel
+    pub epsilon: f64
+    pub smoothing: Vec<f64>
+    pub neighbors: Option<u64>
+    /// The powers of the unknowns in each term of the polynomial.
+    pub powers: Vec<Vec<u64>>
+    priv whole: Option<RadialSum>
+    priv tree: Option<spatial.KDTree>
+}
+/// The coefficients of the kernel at each point and then those of the polynomial, whose places are shifted and scaled to -1 to 1.
+struct RadialSum { y: Vec<f64>, shift: Vec<f64>, scale: Vec<f64>, c: Vec<f64>, n: u64 }
+
+pub fn RBFInterpolator.new<T: nd.Num + nd.Field + Copy>(y: nd.Array<f64>, d: nd.Array<T>, o: Radial = Radial {}) -> RBFInterpolator<T> fails { Error } {
+    assert y.shape.len() == 2 && d.shape.len() > 0 && d.shape[0] == y.shape[0]
+    let n = y.shape[0]
+    let least = match o.kernel {
+        .Multiquadric | .Linear => 0i64,
+        .ThinPlateSpline | .Cubic => 1,
+        .Quintic => 2,
+        _ => -1,
+    }
+    assert o.epsilon is .Some(_) || o.kernel == .Linear || o.kernel == .ThinPlateSpline || o.kernel == .Cubic || o.kernel == .Quintic
+    let degree = o.degree ?? std.num.max(least, 0)
+    assert degree >= -1 && (o.smoothing.len() <= 1 || o.smoothing.len() == n)
+    let smoothing = if o.smoothing.len() == n { o.smoothing.clone() } else { std.Vec.filled(n, if o.smoothing.len() == 1 { o.smoothing[0] } else { 0.0f64 }) }
+    let near: Option<u64> = if o.neighbors is .Some(k) { .Some(std.num.min(k, n)) } else { .None }
+    let powers = monomials(y.shape[1], degree)
+    assert powers.len() <= (near ?? n)
+    let q = RBFInterpolator { y: y.clone(), d: d.clone(), kernel: o.kernel, epsilon: o.epsilon ?? 1.0, smoothing, neighbors: near, powers, whole: .None, tree: .None }
+    if near is .Some(k) {
+        assert k > 0
+        if !all_finite(y.data) { fail .NotFinite }
+        q.tree = .Some(spatial.KDTree.new(y))
+    } else { q.whole = .Some(q.solved(y.data, flattened(d.data), q.smoothing)?) }
+    q
+}
+fn RBFInterpolator.solved<T>(q: RBFInterpolator<T>, y: [f64], d: [f64], smoothing: [f64]) -> RadialSum fails { Error } {
+    let (m, n) = (q.y.shape[1], smoothing.len())
+    let cols = if n > 0 { d.len() / n } else { 0u64 }
+    let (shift, scale) = (Vec.with_capacity<f64>(m), Vec.with_capacity<f64>(m))
+    for k in 0..m {
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for i in 0..n {
+            low = std.f64.min(low, y[i * m + k])
+            high = std.f64.max(high, y[i * m + k])
+        }
+        shift.push((low + high) / 2.0)
+        scale.push(if high == low { 1.0 } else { (high - low) / 2.0 })
+    }
+    let grown = Vec.with_capacity<f64>(y.len())
+    for v in y { grown.push(v * q.epsilon) }
+    let size = n + q.powers.len()
+    let a = std.Vec.filled(size * size, 0.0f64)
+    let row = std.Vec.filled(size, 0.0f64)
+    let x = std.Vec.filled(m, 0.0f64)
+    for i in 0..n {
+        distances(grown[i * m..(i + 1) * m], grown, mut row[0..n])
+        q.kernel.over(mut row[0..n])
+        row[i] += smoothing[i]
+        for k in 0..m { x[k] = (y[i * m + k] - shift[k]) / scale[k] }
+        monomial_values(x, q.powers, mut row[n..size])
+        for j in 0..size { a[i * size + j] = row[j] }
+        for j in n..size { a[j * size + i] = row[j] }
+    }
+    let b = std.Vec.filled(size * cols, 0.0f64)
+    for i in 0..d.len() { b[i] = d[i] }
+    let c = linalg.solve(a, b, size, cols) ?? fail .Singular
+    RadialSum { y: grown, shift, scale, c, n }
+}
+/// Writes the values at a place; `v` is room for a number of each coefficient and `x` for the place.
+fn RadialSum.at(s: RadialSum, place: [f64], kernel: Kernel, epsilon: f64, powers: [Vec<u64>], mut v: [f64], mut x: [f64], mut out: [f64]) {
+    let (m, all) = (place.len(), v.len())
+    for k in 0..m { x[k] = place[k] * epsilon }
+    distances(x, s.y, mut v[0..s.n])
+    kernel.over(mut v[0..s.n])
+    for k in 0..m { x[k] = (place[k] - s.shift[k]) / s.scale[k] }
+    monomial_values(x, powers, mut v[s.n..all])
+    let cols = out.len()
+    for c in 0..cols { out[c] = 0.0 }
+    for i in 0..v.len() { for c in 0..cols { out[c] += v[i] * s.c[i * cols + c] } }
+}
+/// The values at the rows of `x`. It fails when the nearest points of a place do not settle the function.
+pub fn RBFInterpolator.at<T: nd.Num + nd.Field + Copy>(q: RBFInterpolator<T>, x: nd.Array<f64>) -> nd.Array<T> fails { Error } {
+    let m = q.y.shape[1]
+    assert x.shape.len() == 2 && x.shape[1] == m
+    let (count, n) = (x.shape[0], q.y.shape[0])
+    let d = flattened(q.d.data)
+    let cols = if n > 0 { d.len() / n } else { 0u64 }
+    let out = std.Vec.filled(count * cols, 0.0f64)
+    let place = std.Vec.filled(m, 0.0f64)
+    if q.whole is .Some(s) {
+        let v = std.Vec.filled(n + q.powers.len(), 0.0f64)
+        for i in 0..count { s.at(x.data[i * m..(i + 1) * m], q.kernel, q.epsilon, q.powers, mut v, mut place, mut out[i * cols..(i + 1) * cols]) }
+    }
+    if q.tree is .Some(tree) {
+        let k = q.neighbors ?? 1
+        if !all_finite(x.data) { fail .NotFinite }
+        let near = tree.query(x, k).i.reshape([count.to_i64(), k.to_i64()]).sort(-1)
+        // places with the same neighbours share a sum
+        let keys = Vec.new<nd.Array<i64>>()
+        for back in 1..k + 1 { keys.push(near.take([(k - back).to_i64()], 1).reshape([-1])) }
+        let v = std.Vec.filled(k + q.powers.len(), 0.0f64)
+        let last: Option<u64> = .None
+        let s = RadialSum { y: [], shift: [], scale: [], c: [], n: 0 }
+        for at in nd.lexsort(keys).data {
+            let i = at.to_u64()
+            let own = near.data[i * k..(i + 1) * k]
+            let known = if last is .Some(j) { near.data[j * k..(j + 1) * k] == own } else { false }
+            if !known {
+                let (y, values, smoothing) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+                for r in own {
+                    let j = r.to_u64()
+                    for z in q.y.data[j * m..(j + 1) * m] { y.push(z) }
+                    for z in d[j * cols..(j + 1) * cols] { values.push(z) }
+                    smoothing.push(q.smoothing[j])
+                }
+                s = q.solved(y, values, smoothing)?
+                last = .Some(i)
+            }
+            s.at(x.data[i * m..(i + 1) * m], q.kernel, q.epsilon, q.powers, mut v, mut place, mut out[i * cols..(i + 1) * cols])
+        }
+    }
+    let shape = q.d.shape.clone()
+    shape[0] = count
+    nd.of(shape, unflattened(out))
+}
+
+/// The functions of a distance r that `Rbf` knows, with e for its `epsilon`.
+@derive(Copy, Eq)
+pub enum RbfFunction {
+    /// sqrt((r / e)^2 + 1)
+    Multiquadric
+    /// 1 / sqrt((r / e)^2 + 1)
+    InverseMultiquadric
+    /// exp(-(r / e)^2)
+    Gaussian
+    /// r
+    Linear
+    /// r^3
+    Cubic
+    /// r^5
+    Quintic
+    /// r^2 ln(r)
+    ThinPlate
+    /// The one that is given to `Rbf.by` and `Rbf.at_by`.
+    Own
+}
+pub struct RbfOptions {
+    pub function: RbfFunction = .Multiquadric
+    /// None stands for the mean distance of the points, had they filled their box evenly.
+    pub epsilon: Option<f64> = .None
+    /// How far the function may stay away from the values.
+    pub smooth: f64 = 0.0
+    pub norm: spatial.Metric = .Euclidean
+}
+/// A sum of radial functions through points. `RBFInterpolator` is the newer and better one.
+pub struct Rbf<T> {
+    /// One point a row.
+    pub xi: nd.Array<f64>
+    pub di: nd.Array<T>
+    pub nodes: nd.Array<T>
+    pub function: RbfFunction
+    pub epsilon: f64
+    pub smooth: f64
+    pub norm: spatial.Metric
+}
+fn rbf_value(f: RbfFunction, epsilon: f64, r: f64) -> f64 {
+    let v = 1.0 / epsilon * r
+    match f {
+        .Multiquadric => std.f64.sqrt(v * v + 1.0),
+        .InverseMultiquadric => 1.0 / std.f64.sqrt(v * v + 1.0),
+        .Gaussian => std.f64.exp(-(v * v)),
+        .Linear => r,
+        .Cubic => r * r * r,
+        .Quintic => r * r * r * r * r,
+        .ThinPlate => if r == 0.0 { 0.0 } else { r * r * std.f64.ln(r) },
+        .Own => r,
+    }
+}
+/// `x` has the coordinates of a point in its last dimension, and `d` a value for each point, or several of them.
+pub fn Rbf.new<T: nd.Num + nd.Field + Copy>(x: nd.Array<f64>, d: nd.Array<T>, o: RbfOptions = RbfOptions {}) -> Rbf<T> fails { Error } {
+    assert o.function != .Own
+    let q = plain_rbf(x, d, o)
+    let (function, epsilon) = (q.function, q.epsilon)
+    q.weigh({ r => rbf_value(function, epsilon, r) })?
+}
+/// With a function of the distance of your own.
+pub fn Rbf.by<T: nd.Num + nd.Field + Copy>(x: nd.Array<f64>, d: nd.Array<T>, f: |f64| -> f64 from {}, o: RbfOptions = RbfOptions {}) -> Rbf<T> fails { Error } {
+    let q = plain_rbf(x, d, o)
+    q.function = .Own
+    q.weigh({ r => f(r) })?
+}
+fn plain_rbf<T: Copy>(x: nd.Array<f64>, d: nd.Array<T>, o: RbfOptions) -> Rbf<T> {
+    assert x.shape.len() > 0 && x.shape[x.shape.len() - 1] > 0
+    let m = x.shape[x.shape.len() - 1]
+    let n = x.data.len() / m
+    assert n > 0 && d.shape.len() > 0 && d.shape[0] == n
+    let (volume, sides) = (1.0f64, 0.0f64)
+    for k in 0..m {
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for i in 0..n {
+            low = std.f64.min(low, x.data[i * m + k])
+            high = std.f64.max(high, x.data[i * m + k])
+        }
+        if high != low {
+            volume *= high - low
+            sides += 1.0
+        }
+    }
+    Rbf { xi: nd.of([n, m], x.data.clone()), di: d.clone(), nodes: d.clone(), function: o.function, epsilon: o.epsilon ?? std.f64.pow(volume / n.to_f64(), 1.0 / sides), smooth: o.smooth, norm: o.norm.clone() }
+}
+fn Rbf.weigh<T: nd.Num + nd.Field + Copy>(move q: Rbf<T>, f: |f64| -> f64 from {}) -> Rbf<T> fails { Error } {
+    let n = q.xi.shape[0]
+    let a = std.Vec.filled(n * n, f(0.0) - q.smooth)
+    let r = spatial.pdist(q.xi, q.norm)
+    let at: u64 = 0
+    for i in 0..n { for j in i + 1..n {
+        let v = f(r.data[at])
+        a[i * n + j] = v
+        a[j * n + i] = v
+        at += 1
+    } }
+    let b = flattened(q.di.data)
+    let c = linalg.solve(a, b, n, b.len() / n) ?? fail .Singular
+    let nodes = nd.of(q.di.shape.clone(), unflattened(c))
+    Rbf { nodes, ..q }
+}
+/// The values at the points along the last dimension of `x`.
+pub fn Rbf.at<T: nd.Num + nd.Field + Copy>(q: Rbf<T>, x: nd.Array<f64>) -> nd.Array<T> {
+    assert q.function != .Own
+    q.at_by(x, { r => rbf_value(q.function, q.epsilon, r) })
+}
+/// The values for the function that `Rbf.by` was given.
+pub fn Rbf.at_by<T: nd.Num + nd.Field + Copy>(q: Rbf<T>, x: nd.Array<f64>, f: |f64| -> f64 from {}) -> nd.Array<T> {
+    let (n, m) = (q.xi.shape[0], q.xi.shape[1])
+    assert x.shape.len() > 0 && x.shape[x.shape.len() - 1] == m
+    let count = x.data.len() / m
+    let r = spatial.cdist(nd.of([count, m], x.data.clone()), q.xi, q.norm)
+    let c = flattened(q.nodes.data)
+    let cols = c.len() / n
+    let out = std.Vec.filled(count * cols, 0.0f64)
+    for i in 0..count { for j in 0..n {
+        let v = f(r.data[i * n + j])
+        for k in 0..cols { out[i * cols + k] += v * c[j * cols + k] }
+    } }
+    let shape = x.shape[0..x.shape.len() - 1].to_vec()
+    for s in q.di.shape[1..q.di.shape.len()] { shape.push(s) }
+    nd.of(shape, unflattened(out))
+}

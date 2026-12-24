@@ -1,0 +1,236 @@
+namespace cluster
+
+// From a tree to groups of points.
+
+/// What makes a cluster of a branch.
+pub enum Criterion {
+    /// No merge in it has an inconsistency above `t`.
+    Inconsistent
+    /// No merge in it is at a distance above `t`.
+    Distance
+    /// The smallest distance that leaves no more than `t` clusters.
+    Maxclust
+    /// The number that `monocrit` has for it is not above `t`.
+    Monocrit
+    /// The smallest number of `monocrit` that leaves no more than `t` clusters.
+    MaxclustMonocrit
+}
+pub struct Flat {
+    pub criterion: Criterion = Criterion.Inconsistent
+    /// The levels that `inconsistent` looks at.
+    pub depth: u64 = 2
+    /// The result of `inconsistent`, when it is there already.
+    pub r: Option<nd.Array<f64>> = .None
+    /// One number for each merge; none may be smaller than those below it.
+    pub monocrit: Vec<f64> = []
+}
+/// The number of the cluster of each point, from 1 on.
+pub fn fcluster(z: nd.Array<f64>, t: f64, o: Flat = Flat {}) -> nd.Array<i64> {
+    assert is_valid_linkage(z)
+    match o.criterion {
+        .Inconsistent => {
+            let r = if o.r is .Some(given) { maxinconsts(z, given) } else { maxinconsts(z, inconsistent(z, o.depth)) }
+            below(z, r.data, t)
+        }
+        .Distance => below(z, maxdists(z).data, t),
+        .Maxclust => at_most(z, maxdists(z).data, t),
+        .Monocrit => below(z, o.monocrit, t),
+        .MaxclustMonocrit => at_most(z, o.monocrit, t),
+    }
+}
+pub struct FlatData {
+    pub criterion: Criterion = Criterion.Inconsistent
+    pub metric: spatial.Metric = spatial.Metric.Euclidean
+    pub depth: u64 = 2
+    pub method: Method = Method.Single
+    pub r: Option<nd.Array<f64>> = .None
+}
+/// Groups the rows of `x`: distances, a linkage and `fcluster` in one go. The method gets the distances, so every metric is allowed for each of them.
+pub fn fclusterdata(x: nd.Array<f64>, t: f64, o: FlatData = FlatData {}) -> nd.Array<i64> fails { Error } requires x.shape.len() == 2 {
+    let z = linkage(spatial.pdist(x, o.metric.clone()), method: o.method.clone())?
+    fcluster(z, t, Flat { criterion: o.criterion.clone(), depth: o.depth, r: if o.r is .Some(r) { .Some(nd.of(r.shape.clone(), r.data.clone())) } else { .None } })
+}
+/// A cluster for each highest branch whose number is not above `cutoff`. Of two children, points come after branches.
+priv fn below(z: nd.Array<f64>, top: [f64], cutoff: f64) -> nd.Array<i64> requires top.len() == z.shape[0] {
+    let n = z.shape[0] + 1
+    let out = Vec.filled(n, 0i64)
+    let groups: i64 = 0
+    // Clusters with whether they are part of one that is found.
+    let todo: Vec<(u64, bool)> = [(2 * n - 2, false)]
+    while popped(mut todo) is .Some((c, within)) {
+        let inside = within
+        if c < n {
+            if !inside { groups += 1 }
+            out[c] = groups
+            continue
+        }
+        if !inside && top[c - n] <= cutoff {
+            groups += 1
+            inside = true
+        }
+        let a = child(z, c - n, 0)
+        let b = child(z, c - n, 1)
+        if b < n { todo.push((b, inside)) }
+        if a < n { todo.push((a, inside)) }
+        if b >= n { todo.push((b, inside)) }
+        if a >= n { todo.push((a, inside)) }
+    }
+    nd.of([n], out)
+}
+/// Halves the list of numbers until it has the first one that leaves no more than `most` clusters.
+priv fn at_most(z: nd.Array<f64>, top: [f64], most: f64) -> nd.Array<i64> requires top.len() == z.shape[0] && most >= 1.0 {
+    let n = z.shape[0] + 1
+    if std.f64.trunc(most) >= n.to_f64() {
+        let each = Vec.with_capacity<i64>(n)
+        for i in 1..n + 1 { each.push(i.to_i64()) }
+        return nd.of([n], each)
+    }
+    let low: u64 = 0
+    let high = n - 1
+    while high > low {
+        let i = (low + high - 1) / 2
+        if clusters_at(z, top, top[i]).to_f64() > std.f64.trunc(most) { low = i + 1 } else { high = i }
+    }
+    below(z, top, top[high])
+}
+priv fn clusters_at(z: nd.Array<f64>, top: [f64], cutoff: f64) -> u64 {
+    let n = z.shape[0] + 1
+    let groups: u64 = 0
+    let todo: Vec<u64> = [2 * n - 2]
+    while popped(mut todo) is .Some(c) {
+        if c < n || top[c - n] <= cutoff {
+            groups += 1
+            continue
+        }
+        todo.push(child(z, c - n, 1))
+        todo.push(child(z, c - n, 0))
+    }
+    groups
+}
+
+pub struct Leaders {
+    /// The highest cluster of the tree that has only points of one group.
+    pub l: nd.Array<i64>
+    /// The label of that group.
+    pub m: nd.Array<i64>
+}
+/// The root of each flat cluster. Fails when a group is not a branch of the tree.
+pub fn leaders(z: nd.Array<f64>, t: nd.Array<i64>) -> Leaders fails { Error } requires t.data.len() == z.shape[0] + 1 {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    let l = Vec.new<i64>()
+    let m = Vec.new<i64>()
+    // The label of each cluster whose points agree.
+    let label = Vec.with_capacity<Option<i64>>(2 * n)
+    for x in t.data { label.push(.Some(x)) }
+    for i in 0..n - 1 {
+        let a = label[child(z, i, 0)]
+        let b = label[child(z, i, 1)]
+        label.push(if a == b { a } else { .None })
+    }
+    // In the order in which a walk leaves the clusters.
+    let todo: Vec<(u64, bool)> = [(2 * n - 2, false)]
+    while popped(mut todo) is .Some((c, ready)) {
+        if ready {
+            for side in 0..2 {
+                let part = child(z, c - n, side)
+                if label[part] is .Some(x) {
+                    l.push(part.to_i64())
+                    m.push(x)
+                }
+            }
+            continue
+        }
+        // Nothing below a cluster of one label is a leader.
+        if label[c].is_some() { continue }
+        todo.push((c, true))
+        todo.push((child(z, c - n, 1), false))
+        todo.push((child(z, c - n, 0), false))
+    }
+    if label[2 * n - 2] is .Some(x) {
+        l.push(2 * n.to_i64() - 2)
+        m.push(x)
+    }
+    let seen = m.clone()
+    seen.sort()
+    for i in 1..seen.len() { if seen[i] == seen[i - 1] { fail .Labels } }
+    Leaders { l: nd.of([l.len()], l), m: nd.of([m.len()], m) }
+}
+/// Whether two lists of labels make the same groups.
+pub fn is_isomorphic(t1: nd.Array<i64>, t2: nd.Array<i64>) -> bool requires t1.data.len() == t2.data.len() {
+    let there = std.Map.new<i64, i64>()
+    let back = std.Map.new<i64, i64>()
+    for i in 0..t1.data.len() {
+        let a = t1.data[i]
+        let b = t2.data[i]
+        if (there.get(a) ?? b) != b || (back.get(b) ?? a) != a { return false }
+        there.insert(a, b)
+        back.insert(b, a)
+    }
+    true
+}
+
+/// Where to cut a tree. Each number gives a column.
+pub enum Cut {
+    /// Once before each merge and once after the last.
+    All
+    Clusters(Vec<i64>)
+    Heights(Vec<f64>)
+}
+/// The groups at each cut: a row for each point, counted from 0.
+pub fn cut_tree(z: nd.Array<f64>, cut: Cut = Cut.All) -> nd.Array<i64> {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    let rows = by_distance(z)
+    // How many merges are done at each cut.
+    let done = Vec.new<u64>()
+    match cut {
+        .All => for i in 0..n { done.push(i) },
+        .Clusters(ks) => for k in ks { done.push(if k <= 0 { n } else if k.to_u64() >= n { 0 } else { n - k.to_u64() }) },
+        .Heights(hs) => for h in hs {
+            let i: u64 = 0
+            while i < rows.len() && (z.data[4 * rows[i] + 2] < h || std.f64.is_nan(h)) { i += 1 }
+            done.push(i)
+        },
+    }
+    let out = Vec.filled(n * done.len(), 0i64)
+    let (order, first) = footing(z)
+    let count = counts_of(z)
+    let group = Vec.with_capacity<i64>(n)
+    for i in 0..n { group.push(i.to_i64()) }
+    for step in 0..n {
+        if step > 0 {
+            let c = n + rows[step - 1]
+            let low = std.i64.MAX
+            let high = std.i64.MIN
+            for p in first[c]..first[c] + count[c] {
+                let g = group[order[p]]
+                if g < low { low = g }
+                if g > high { high = g }
+            }
+            for p in first[c]..first[c] + count[c] { group[order[p]] = low }
+            for i in 0..n { if group[i] > high { group[i] -= 1 } }
+        }
+        for j in 0..done.len() { if done[j] == step { for i in 0..n { out[i * done.len() + j] = group[i] } } }
+    }
+    nd.of([n, done.len()], out)
+}
+/// The merges by distance. Of equal ones, those that a walk down the tree, level by level and from the right, meets last come first.
+priv fn by_distance(z: nd.Array<f64>) -> Vec<u64> {
+    let n = z.shape[0] + 1
+    let walk: Vec<u64> = [n - 2]
+    let at: u64 = 0
+    while at < walk.len() {
+        for side in [1u64, 0] {
+            let c = child(z, walk[at], side)
+            if c >= n { walk.push(c - n) }
+        }
+        at += 1
+    }
+    walk.reverse()
+    let heights = Vec.with_capacity<f64>(walk.len())
+    for i in walk { heights.push(z.data[4 * i + 2]) }
+    let out = Vec.with_capacity<u64>(walk.len())
+    for i in nd.argsort_f64(nd.of([heights.len()], heights)).data { out.push(walk[i.to_u64()]) }
+    out
+}

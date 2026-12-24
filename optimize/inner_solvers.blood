@@ -1,0 +1,353 @@
+namespace optimize
+
+// Solvers of A x = b that only ask for products of A with vectors, from x = 0: the inner loop of Newton's method in `root`.
+
+/// The way the linear equations of a step are solved.
+@derive(Copy, Eq, Show)
+pub enum KrylovMethod { Lgmres, Gmres, Bicgstab, Cgs, Minres, Tfqmr }
+/// Newton's method with products of the Jacobian from differences of the function.
+pub struct Krylov {
+    /// The size of the steps of the differences, without one the root of the smallest difference from 1.
+    pub rdiff: Option<f64> = .None
+    pub method: KrylovMethod = .Lgmres
+    /// The most steps of a solver; `Lgmres` takes `inner_m` of them.
+    pub inner_maxiter: u64 = 20
+    /// Without one the tolerance is chosen from the progress that is made.
+    pub inner_rtol: Option<f64> = .None
+    pub inner_atol: f64 = 0.0
+    pub inner_m: u64 = 30
+    /// The directions `Lgmres` keeps from one step to the next.
+    pub outer_k: u64 = 10
+    /// A matrix close to the inverse of the Jacobian.
+    pub preconditioner: Option<nd.Array<f64>> = .None
+}
+
+/// Takes the oldest away.
+fn drop_first(mut l: Vec<Vec<f64>>) { let _ = l.remove(0) ?? Vec.new<f64>() }
+fn add_times(mut a: [f64], by: f64, b: [f64]) { for i in 0..a.len() { a[i] += by * b[i] } }
+priv fn eased(p: Option<nd.Array<f64>>, x: [f64]) -> Vec<f64> { if p is .Some(m) { linalg.matvec(m.data, x, x.len(), x.len()) } else { x.to_vec() } }
+
+/// `kept` holds the directions of earlier calls and takes the new one.
+fn krylov_solve(b: [f64], tol: f64, o: Krylov, mut kept: Vec<Vec<f64>>, a: [f64] -> Vec<f64> from {}) -> Vec<f64> fails { Error } {
+    let size = norm2(b)
+    let rtol = o.inner_rtol ?? tol
+    let atol = std.f64.max(o.inner_atol, rtol * size)
+    match o.method {
+        .Lgmres => {
+            if !all_finite(b) { fail .NotFinite }
+            if size == 0.0 { b.to_vec() } else { lgmres(b, atol, o, mut kept, a)? }
+        }
+        .Minres => minres(b, rtol, o, a)?,
+        .Gmres => if size == 0.0 { b.to_vec() } else { gmres(b, size, atol, o, a) },
+        .Bicgstab => if size == 0.0 { b.to_vec() } else { bicgstab(b, atol, o, a) },
+        .Cgs => if size == 0.0 { b.to_vec() } else { cgs(b, atol, o, a) },
+        .Tfqmr => if size == 0.0 { b.to_vec() } else { tfqmr(b, atol, o, a) },
+    }
+}
+
+/// The turn that brings (f, g) to (r, 0): c, s, r.
+priv fn turned_out(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 { return (1.0, 0.0, f) }
+    if f == 0.0 { return (0.0, if g < 0.0 { -1.0 } else { 1.0 }, std.f64.abs(g)) }
+    let d = std.f64.hypot(f, g)
+    let r = if f < 0.0 { -d } else { d }
+    (std.f64.abs(f) / d, g / r, r)
+}
+/// One cycle of the method of Baker, Jessup and Manteuffel, "A Technique for Accelerating the Convergence of Restarted GMRES" (2005).
+/// It searches in the kept directions first.
+priv fn lgmres(b: [f64], atol: f64, o: Krylov, mut kept: Vec<Vec<f64>>, a: [f64] -> Vec<f64> from {}) -> Vec<f64> fails { Error } {
+    let n = b.len()
+    a(zeros(n))
+    if norm2(b) <= atol { return zeros(n) }
+    let start = eased(o.preconditioner, b)
+    let size = norm2(start)
+    if size == 0.0 { fail .Singular }
+    let v0 = scaled(start, 1.0 / size)
+    let goal = std.f64.min(1.0, atol / norm2(b))
+    let m = o.inner_m + kept.len()
+    let vs: Vec<Vec<f64>> = [v0.clone()]
+    let zs = Vec.new<Vec<f64>>()
+    // the columns of R, and Q' e1
+    let r = Vec.new<Vec<f64>>()
+    let turns = Vec.new<(f64, f64)>()
+    let q: Vec<f64> = [1.0]
+    for j in 0..m {
+        let z = if j < kept.len() { kept[j].clone() } else if j == kept.len() { v0.clone() } else { vs[j].clone() }
+        let w = eased(o.preconditioner, a(z))
+        let before = norm2(w)
+        let h = Vec.with_capacity<f64>(j + 2)
+        for v in vs {
+            let t = dot(v, w)
+            h.push(t)
+            add_times(mut w, -t, v)
+        }
+        let rest = norm2(w)
+        h.push(rest)
+        if std.f64.is_finite(1.0 / rest) { w = scaled(w, 1.0 / rest) }
+        let breakdown = !(rest > EPS * before)
+        vs.push(w)
+        zs.push(z)
+        for i in 0..turns.len() {
+            let (c, s) = turns[i]
+            let t = c * h[i] + s * h[i + 1]
+            h[i + 1] = -s * h[i] + c * h[i + 1]
+            h[i] = t
+        }
+        let t = turned_out(h[j], h[j + 1])
+        turns.push((t.0, t.1))
+        h[j] = t.2
+        let last = q[j]
+        q[j] = t.0 * last
+        q.push(-t.1 * last)
+        r.push(h)
+        if std.f64.abs(q[j + 1]) < goal || breakdown { break }
+    }
+    let k = r.len()
+    if !std.f64.is_finite(r[k - 1][k - 1]) { return zeros(n) }
+    let upper = std.Vec.from_fn(k * k, { i => if i / k <= i % k { r[i % k][i / k] } else { 0.0 } })
+    let found = try { shortest(upper, q[0..k], k, k, EPS)? }
+    let y = if found is .Ok(v) { scaled(v, size) } else { return zeros(n) }
+    if !all_finite(y) { return zeros(n) }
+    let x = zeros(n)
+    for i in 0..k { add_times(mut x, y[i], zs[i]) }
+    let nx = norm2(x)
+    if nx > 0.0 { kept.push(scaled(x, 1.0 / nx)) }
+    while kept.len() > o.outer_k { drop_first(mut kept) }
+    x
+}
+/// One cycle of Saad and Schultz's method.
+priv fn gmres(b: [f64], size: f64, atol: f64, o: Krylov, a: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = b.len()
+    if size < atol { return zeros(n) }
+    let restart = std.num.min(o.inner_maxiter, n)
+    let v = Vec.new<Vec<f64>>()
+    let first = eased(o.preconditioner, b)
+    let length = norm2(first)
+    let goal = length * std.f64.min(1.0, atol / size)
+    v.push(scaled(first, 1.0 / length))
+    let h = Vec.new<Vec<f64>>()
+    let turns = Vec.new<(f64, f64)>()
+    let s: Vec<f64> = [length]
+    for col in 0..restart {
+        let w = eased(o.preconditioner, a(v[col]))
+        let h0 = norm2(w)
+        let line = Vec.with_capacity<f64>(col + 2)
+        for u in v {
+            let t = dot(u, w)
+            line.push(t)
+            add_times(mut w, -t, u)
+        }
+        let h1 = norm2(w)
+        let breakdown = h1 <= EPS * h0
+        line.push(if breakdown { 0.0 } else { h1 })
+        v.push(if breakdown { w } else { scaled(w, 1.0 / h1) })
+        for k in 0..col {
+            let (c, si) = turns[k]
+            let t = c * line[k] + si * line[k + 1]
+            line[k + 1] = -si * line[k] + c * line[k + 1]
+            line[k] = t
+        }
+        let t = turned_out(line[col], line[col + 1])
+        turns.push((t.0, t.1))
+        line[col] = t.2
+        h.push(line)
+        let last = s[col]
+        s[col] = t.0 * last
+        s.push(-t.1 * last)
+        if std.f64.abs(s[col + 1]) <= goal || breakdown { break }
+    }
+    let k = h.len()
+    if h[k - 1][k - 1] == 0.0 { s[k - 1] = 0.0 }
+    let x = zeros(n)
+    let i = k
+    while i > 0 {
+        i -= 1
+        if s[i] != 0.0 {
+            s[i] /= h[i][i]
+            for j in 0..i { s[j] -= s[i] * h[i][j] }
+        }
+    }
+    for i in 0..k { add_times(mut x, s[i], v[i]) }
+    // what is left over is worked out as after every cycle, which counts as a call of the function
+    a(x)
+    x
+}
+/// Van der Vorst's method.
+priv fn bicgstab(b: [f64], atol: f64, o: Krylov, a: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let x = zeros(b.len())
+    let r = b.to_vec()
+    let p = b.to_vec()
+    let v = zeros(b.len())
+    let rho_prev: f64 = 1.0
+    let omega: f64 = 1.0
+    let alpha: f64 = 1.0
+    for turn in 0..o.inner_maxiter {
+        if norm2(r) < atol { return x }
+        let rho = dot(b, r)
+        if std.f64.abs(rho) < EPS * EPS { return x }
+        if turn > 0 {
+            if std.f64.abs(omega) < EPS * EPS { return x }
+            let beta = rho / rho_prev * (alpha / omega)
+            for i in 0..p.len() { p[i] = (p[i] - omega * v[i]) * beta + r[i] }
+        }
+        let ph = eased(o.preconditioner, p)
+        v = a(ph)
+        let rv = dot(b, v)
+        if rv == 0.0 { return x }
+        alpha = rho / rv
+        add_times(mut r, -alpha, v)
+        if norm2(r) < atol {
+            add_times(mut x, alpha, ph)
+            return x
+        }
+        let sh = eased(o.preconditioner, r)
+        let t = a(sh)
+        omega = dot(t, r) / dot(t, t)
+        add_times(mut x, alpha, ph)
+        add_times(mut x, omega, sh)
+        add_times(mut r, -omega, t)
+        rho_prev = rho
+    }
+    x
+}
+/// Sonneveld's conjugate gradients squared.
+priv fn cgs(b: [f64], atol: f64, o: Krylov, a: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = b.len()
+    let x = zeros(n)
+    let r = b.to_vec()
+    let p = b.to_vec()
+    let u = b.to_vec()
+    let q = zeros(n)
+    let rho_prev: f64 = 1.0
+    for turn in 0..o.inner_maxiter {
+        if norm2(r) < atol { return x }
+        let rho = dot(b, r)
+        if std.f64.abs(rho) < EPS * EPS { return x }
+        if turn > 0 {
+            let beta = rho / rho_prev
+            for i in 0..n {
+                u[i] = r[i] + beta * q[i]
+                p[i] = (p[i] * beta + q[i]) * beta + u[i]
+            }
+        }
+        let v = a(eased(o.preconditioner, p))
+        let rv = dot(b, v)
+        if rv == 0.0 { return x }
+        let alpha = rho / rv
+        q = along(u, -alpha, v)
+        add_times(mut x, alpha, eased(o.preconditioner, plus(u, q)))
+        r = minus(b, a(x))
+        rho_prev = rho
+    }
+    x
+}
+/// Freund's method without transposes.
+priv fn tfqmr(b: [f64], atol: f64, o: Krylov, a: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = b.len()
+    let x = zeros(n)
+    let u = b.to_vec()
+    let next = zeros(n)
+    let w = b.to_vec()
+    let v = eased(o.preconditioner, a(b))
+    let uh = v.clone()
+    let d = zeros(n)
+    let theta: f64 = 0.0
+    let eta: f64 = 0.0
+    let alpha: f64 = 0.0
+    let rho = dot(b, b)
+    let rho_last = rho
+    let tau = std.f64.sqrt(rho)
+    for turn in 0..o.inner_maxiter {
+        let even = turn % 2 == 0
+        if even {
+            let vr = dot(b, v)
+            if vr == 0.0 { return x }
+            alpha = rho / vr
+            next = along(u, -alpha, v)
+        }
+        add_times(mut w, -alpha, uh)
+        d = along(u, theta * theta / alpha * eta, d)
+        theta = norm2(w) / tau
+        let c = std.f64.sqrt(1.0 / (1.0 + theta * theta))
+        tau *= theta * c
+        eta = c * c * alpha
+        add_times(mut x, eta, eased(o.preconditioner, d))
+        if tau * std.f64.sqrt((turn + 1).to_f64()) < atol { return x }
+        if even {
+            uh = eased(o.preconditioner, a(next))
+            u = next.clone()
+            rho_last = rho
+        } else {
+            rho = dot(b, w)
+            let beta = rho / rho_last
+            u = along(w, beta, u)
+            v = along(scaled(uh, beta), beta * beta, v)
+            uh = eased(o.preconditioner, a(u))
+            add_times(mut v, 1.0, uh)
+        }
+    }
+    x
+}
+/// Paige and Saunders's method for symmetric matrices.
+priv fn minres(b: [f64], rtol: f64, o: Krylov, a: [f64] -> Vec<f64> from {}) -> Vec<f64> fails { Error } {
+    let n = b.len()
+    let x = zeros(n)
+    let r1 = b.to_vec()
+    let y = eased(o.preconditioner, b)
+    let beta1 = dot(b, y)
+    if beta1 < 0.0 { fail .Singular }
+    if beta1 == 0.0 { return x }
+    beta1 = std.f64.sqrt(beta1)
+    let oldb: f64 = 0.0
+    let beta = beta1
+    let dbar: f64 = 0.0
+    let epsln: f64 = 0.0
+    let phibar = beta1
+    let tnorm2: f64 = 0.0
+    let gmax: f64 = 0.0
+    let gmin: f64 = 1.7976931348623157e308
+    let cs: f64 = -1.0
+    let sn: f64 = 0.0
+    let w = zeros(n)
+    let w2 = zeros(n)
+    let r2 = b.to_vec()
+    for turn in 1..o.inner_maxiter + 1 {
+        let v = scaled(y, 1.0 / beta)
+        y = a(v)
+        if turn >= 2 { add_times(mut y, -(beta / oldb), r1) }
+        let alfa = dot(v, y)
+        add_times(mut y, -(alfa / beta), r2)
+        r1 = r2.clone()
+        r2 = y.clone()
+        y = eased(o.preconditioner, r2)
+        oldb = beta
+        beta = dot(r2, y)
+        if beta < 0.0 { fail .Singular }
+        beta = std.f64.sqrt(beta)
+        tnorm2 += alfa * alfa + oldb * oldb + beta * beta
+        let last = turn == 1 && beta / beta1 <= 10.0 * EPS
+        let oldeps = epsln
+        let delta = cs * dbar + sn * alfa
+        let gbar = sn * dbar - cs * alfa
+        epsln = sn * beta
+        dbar = -cs * beta
+        let root = std.f64.hypot(gbar, dbar)
+        let gamma = larger(std.f64.hypot(gbar, beta), EPS)
+        cs = gbar / gamma
+        sn = beta / gamma
+        let phi = cs * phibar
+        phibar = sn * phibar
+        let w1 = w2.clone()
+        w2 = w.clone()
+        for i in 0..n { w[i] = (v[i] - oldeps * w1[i] - delta * w2[i]) * (1.0 / gamma) }
+        add_times(mut x, phi, w)
+        gmax = larger(gmax, gamma)
+        gmin = smaller(gmin, gamma)
+        let anorm = std.f64.sqrt(tnorm2)
+        let ynorm = norm2(x)
+        let test1 = if ynorm == 0.0 || anorm == 0.0 { std.f64.INFINITY } else { phibar / (anorm * ynorm) }
+        let test2 = if anorm == 0.0 { std.f64.INFINITY } else { root / anorm }
+        if last || 1.0 + test2 <= 1.0 || 1.0 + test1 <= 1.0 || gmax / gmin >= 0.1 / EPS || anorm * ynorm * EPS >= beta1 || test2 <= rtol || test1 <= rtol { break }
+    }
+    x
+}

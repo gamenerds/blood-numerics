@@ -1,0 +1,346 @@
+namespace optimize
+
+// Systems of equations by a guess of the Jacobian that is corrected on the way: Broyden's two methods, Anderson's mixing, simpler
+// mixings, and Newton's method with a Krylov solver.
+
+/// The search along the step.
+@derive(Copy, Eq, Show)
+pub enum StepSearch { Full, Armijo, Wolfe }
+/// When and how `root` stops with the methods of this file.
+pub struct Nonlin {
+    /// Take this many steps, whatever the tolerances say.
+    pub nit: Option<u64> = .None
+    /// The most steps, without one 100 for each variable and one more.
+    pub maxiter: Option<u64> = .None
+    /// The largest value, as a share of the first one.
+    pub ftol: f64 = std.f64.INFINITY
+    pub fatol: f64 = 6.055454452393343e-6
+    /// The last step, as a share of x.
+    pub xtol: f64 = std.f64.INFINITY
+    pub xatol: f64 = std.f64.INFINITY
+    pub line_search: StepSearch = .Armijo
+}
+/// What is done when a Broyden matrix has too many parts.
+@derive(Copy, Eq, Show)
+pub enum Reduction {
+    /// Drop all.
+    Restart
+    /// Drop the oldest.
+    Simple
+    /// Keep the largest by the singular values, `max_rank - 2` of them unless a number is given.
+    Svd(Option<u64>)
+}
+pub struct Broyden {
+    /// The first guess of the Jacobian is -1 / alpha.
+    pub alpha: Option<f64> = .None
+    pub reduction_method: Reduction = .Restart
+    pub max_rank: Option<u64> = .None
+}
+pub struct Anderson {
+    pub alpha: Option<f64> = .None
+    /// Keeps the equations for the mixture solvable.
+    pub w0: f64 = 0.01
+    /// How many steps are mixed.
+    pub m: u64 = 5
+}
+pub struct ExcitingMixing { pub alpha: Option<f64> = .None, pub alphamax: f64 = 1.0 }
+/// The guess that is corrected on the way.
+enum Guess {
+    Broyden1(Broyden)
+    Broyden2(Broyden)
+    Anderson(Anderson)
+    Linear(Option<f64>)
+    Diagonal(Option<f64>)
+    Exciting(ExcitingMixing)
+    Krylov(Krylov)
+}
+
+/// alpha I + the sum of c d', which becomes a full matrix when there are more than n parts.
+struct LowRank { alpha: f64, cs: Vec<Vec<f64>>, ds: Vec<Vec<f64>>, full: Option<Vec<f64>> = .None }
+fn LowRank.new(alpha: f64) -> LowRank { LowRank { alpha, cs: Vec.new<Vec<f64>>(), ds: Vec.new<Vec<f64>>() } }
+fn LowRank.dot(g: LowRank, v: [f64], turned: bool) -> Vec<f64> {
+    let n = v.len()
+    if g.full is .Some(a) { return linalg.matvec(if turned { linalg.transposed(a, n, n) } else { a.clone() }, v, n, n) }
+    let w = scaled(v, g.alpha)
+    for i in 0..g.cs.len() { if turned { add_times(mut w, dot(g.cs[i], v), g.ds[i]) } else { add_times(mut w, dot(g.ds[i], v), g.cs[i]) } }
+    w
+}
+priv fn add_outer(mut a: [f64], c: [f64], d: [f64]) { for i in 0..c.len() { for j in 0..d.len() { a[i * d.len() + j] += c[i] * d[j] } } }
+fn LowRank.add(mut g: LowRank, move c: Vec<f64>, move d: Vec<f64>) {
+    let n = c.len()
+    if g.full is .Some(a) {
+        let sum = a.clone()
+        add_outer(mut sum, c, d)
+        g.full = .Some(sum)
+        return
+    }
+    g.cs.push(c)
+    g.ds.push(d)
+    if g.cs.len() <= n { return }
+    let a = zeros(n * n)
+    for i in 0..n { a[i * n + i] = g.alpha }
+    for i in 0..g.cs.len() { add_outer(mut a, g.cs[i], g.ds[i]) }
+    g.full = .Some(a)
+}
+fn LowRank.reduce(mut g: LowRank, o: Broyden) fails { Error } {
+    let most = o.max_rank ?? return
+    assert most > 1
+    if g.full.is_some() { return }
+    match o.reduction_method {
+        .Restart => if g.cs.len() > most - 1 {
+            g.cs.clear()
+            g.ds.clear()
+        }
+        .Simple => while g.cs.len() > most - 1 {
+            drop_first(mut g.cs)
+            drop_first(mut g.ds)
+        }
+        .Svd(keep) => {
+            if g.cs.len() == 0 { return }
+            let p = std.num.min(most - 1, g.cs[0].len())
+            let q = std.num.min(keep ?? (if most > 3 { most - 3 } else { 0 }), p - 1)
+            if g.cs.len() >= p { g.keep_largest(q)? }
+        }
+    }
+}
+priv fn LowRank.keep_largest(mut g: LowRank, q: u64) fails { Error } {
+    let m = g.cs.len()
+    let n = g.cs[0].len()
+    let f = linalg.qr(std.Vec.from_fn(n * m, { i => g.ds[i % m][i / m] }), n, m, false)
+    let c = linalg.matmul(std.Vec.from_fn(n * m, { i => g.cs[i % m][i / m] }), linalg.transposed(f.r, m, m), n, m, m)
+    let r = try { linalg.svd(c, n, m)? }
+    let s = if r is .Ok(s) { s.clone() } else { fail .NoConvergence }
+    let turn = linalg.transposed(s.v, m, m)
+    let cs = linalg.matmul(c, turn, n, m, m)
+    let ds = linalg.matmul(f.q, turn, n, m, m)
+    g.cs.truncate(q)
+    g.ds.truncate(q)
+    for k in 0..q {
+        for i in 0..n {
+            g.cs[k][i] = cs[i * m + k]
+            g.ds[k][i] = ds[i * m + k]
+        }
+    }
+}
+
+/// The guess at the place x.
+struct Slopes {
+    alpha: f64 = 1.0
+    x: Vec<f64>
+    f: Vec<f64>
+    low: LowRank
+    /// the steps and the changes of the values that Anderson's method mixes, or the directions Krylov's keeps
+    dx: Vec<Vec<f64>>
+    df: Vec<Vec<f64>>
+    /// a number for each variable
+    each: Vec<f64>
+}
+fn Slopes.new(x: [f64], f: [f64], g: Guess) -> Slopes {
+    let nf = norm2(f)
+    let given: Option<f64> = match g {
+        .Broyden1(o) | .Broyden2(o) => o.alpha,
+        .Anderson(o) => o.alpha,
+        .Linear(a) | .Diagonal(a) => a,
+        .Exciting(o) => o.alpha,
+        .Krylov(_) => .Some(1.0),
+    }
+    let alpha = given ?? (if nf != 0.0 { 0.5 * larger(norm2(x), 1.0) / nf } else { 1.0 })
+    Slopes { alpha, x: x.to_vec(), f: f.to_vec(), low: LowRank.new(-alpha), dx: Vec.new<Vec<f64>>(), df: Vec.new<Vec<f64>>(), each: std.Vec.filled(x.len(), if g is .Diagonal(_) { 1.0 / alpha } else { alpha }) }
+}
+/// The x for which the guessed Jacobian times x is v.
+fn Slopes.solve(mut s: Slopes, v: [f64], tol: f64, g: Guess, f: [f64] -> Vec<f64> from {}) -> Vec<f64> fails { Error } {
+    match g {
+        .Broyden1(_) | .Broyden2(_) => {
+            let r = s.low.dot(v, false)
+            if all_finite(r) { return r }
+            s.low = LowRank.new(-s.alpha)
+            s.low.dot(v, false)
+        }
+        .Anderson(o) => s.mixed(v, o),
+        .Linear(_) => scaled(v, -s.alpha),
+        .Diagonal(_) => std.Vec.from_fn(v.len(), { i => -v[i] / s.each[i] }),
+        .Exciting(_) => std.Vec.from_fn(v.len(), { i => -v[i] * s.each[i] }),
+        .Krylov(o) => {
+            let omega = (o.rdiff ?? 1.4901161193847656e-8) * larger(1.0, norm_inf(s.x)) / larger(1.0, norm_inf(s.f))
+            let bad = false
+            let (at, there) = (s.x.clone(), s.f.clone())
+            let x = krylov_solve(v, tol, o, mut s.dx, { (u: [f64]) -> Vec<f64> =>
+                let nu = norm2(u)
+                if nu == 0.0 { return scaled(u, 0.0) }
+                let sc = omega / nu
+                let w = f(along(at, sc, u))
+                for i in 0..w.len() { w[i] = (w[i] - there[i]) / sc }
+                if !all_finite(w) && all_finite(u) { bad = true }
+                w
+            })?
+            if bad { fail .NotFinite }
+            x
+        }
+    }
+}
+priv fn Slopes.mixed(mut s: Slopes, v: [f64], o: Anderson) -> Vec<f64> {
+    let out = scaled(v, -s.alpha)
+    let n = s.dx.len()
+    if n == 0 { return out }
+    let a = zeros(n * n)
+    for i in 0..n {
+        for j in i..n {
+            a[i * n + j] = (if i == j { 1.0 + o.w0 * o.w0 } else { 1.0 }) * dot(s.df[i], s.df[j])
+            a[j * n + i] = a[i * n + j]
+        }
+    }
+    let r = try { linalg.solve(a, std.Vec.from_fn(n, { k => dot(s.df[k], v) }), n, 1)? }
+    if r is .Ok(gamma) {
+        for k in 0..n { for i in 0..out.len() { out[i] += gamma[k] * (s.dx[k][i] + s.alpha * s.df[k][i]) } }
+    } else {
+        s.dx.clear()
+        s.df.clear()
+    }
+    out
+}
+fn Slopes.update(mut s: Slopes, x: [f64], f: [f64], g: Guess) fails { Error } {
+    let dx = minus(x, s.x)
+    let df = minus(f, s.f)
+    match g {
+        .Broyden1(o) => {
+            s.low.reduce(o)?
+            let v = s.low.dot(dx, true)
+            let c = minus(dx, s.low.dot(df, false))
+            let by = dot(df, v)
+            s.low.add(c, std.Vec.from_fn(v.len(), { i => v[i] / by }))
+        }
+        .Broyden2(o) => {
+            s.low.reduce(o)?
+            let c = minus(dx, s.low.dot(df, false))
+            let nf = norm2(df)
+            s.low.add(c, std.Vec.from_fn(df.len(), { i => df[i] / (nf * nf) }))
+        }
+        .Anderson(o) => if o.m > 0 {
+            s.dx.push(dx)
+            s.df.push(df)
+            while s.dx.len() > o.m {
+                drop_first(mut s.dx)
+                drop_first(mut s.df)
+            }
+        }
+        .Diagonal(_) => {
+            let nx = norm2(dx)
+            for i in 0..dx.len() { s.each[i] -= (df[i] + s.each[i] * dx[i]) * dx[i] / (nx * nx) }
+        }
+        .Exciting(o) => for i in 0..f.len() {
+            s.each[i] = held(if f[i] * s.f[i] > 0.0 { s.each[i] + s.alpha } else { s.alpha }, 0.0, o.alphamax)
+        }
+        .Linear(_) | .Krylov(_) => {}
+    }
+    copy_to(mut s.x, x)
+    copy_to(mut s.f, f)
+}
+
+/// A step that lowers the value enough: halved or by a cubic until it does or is smaller than amin.
+priv fn armijo(phi0: f64, slope: f64, amin: f64, phi: f64 -> f64 from {}) -> Option<f64> {
+    let c1 = 1e-4
+    let a0: f64 = 1.0
+    let p0 = phi(a0)
+    if p0 <= phi0 + c1 * a0 * slope { return .Some(a0) }
+    let a1 = -slope * (a0 * a0) / 2.0 / (p0 - phi0 - slope * a0)
+    let p1 = phi(a1)
+    if p1 <= phi0 + c1 * a1 * slope { return .Some(a1) }
+    while a1 > amin {
+        let factor = a0 * a0 * (a1 * a1) * (a1 - a0)
+        let a = (a0 * a0 * (p1 - phi0 - slope * a1) - a1 * a1 * (p0 - phi0 - slope * a0)) / factor
+        let b = (-(a0 * a0 * a0) * (p1 - phi0 - slope * a1) + a1 * a1 * a1 * (p0 - phi0 - slope * a0)) / factor
+        let a2 = (-b + std.f64.sqrt(std.f64.abs(b * b - 3.0 * a * slope))) / (3.0 * a)
+        let p2 = phi(a2)
+        if p2 <= phi0 + c1 * a2 * slope { return .Some(a2) }
+        if a1 - a2 > a1 / 2.0 || 1.0 - a2 / a1 < 0.96 { a2 = a1 / 2.0 }
+        a0 = a1
+        a1 = a2
+        p0 = p1
+        p1 = p2
+    }
+    .None
+}
+/// The last kept place of a search: how far along the step, the sum of the squares and the values.
+struct Trial { at: f64 = 0.0, sum: f64, values: Vec<f64> }
+priv fn Trial.look(mut t: Trial, s: f64, keep: bool, x: [f64], dx: [f64], f: [f64] -> Vec<f64> from {}) -> f64 {
+    if s == t.at { return t.sum }
+    let v = f(along(x, s, dx))
+    let sum = if all_finite(v) { square(norm2(v)) } else { std.f64.INFINITY }
+    if keep {
+        t.at = s
+        t.sum = sum
+        t.values = v
+    }
+    sum
+}
+/// The slope of the sum of the squares.
+priv fn Trial.slope(mut t: Trial, s: f64, long: f64, x: [f64], dx: [f64], f: [f64] -> Vec<f64> from {}) -> f64 {
+    let ds = (std.f64.abs(s) + long + 1.0) * 1e-8
+    let ahead = t.look(s + ds, false, x, dx, f)
+    (ahead - t.look(s, true, x, dx, f)) / ds
+}
+/// Moves x along dx, and gives the values there.
+priv fn searched(mut x: Vec<f64>, fx: [f64], dx: [f64], how: StepSearch, f: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let first = square(norm2(fx))
+    let t = Trial { sum: first, values: fx.to_vec() }
+    let long = norm2(x) / norm2(dx)
+    let s: f64 = 1.0
+    if how == .Wolfe {
+        let slope = t.slope(0.0, long, x, dx, f)
+        s = wolfe1(first, .None, slope, 1e-4, 0.9, 1e-2, 50.0, 1e-2, { (ask: OnLine, a: f64) -> f64 => if ask is .Slope { t.slope(a, long, x, dx, f) } else { t.look(a, true, x, dx, f) } }).alpha ?? 1.0
+    } else {
+        s = armijo(first, -first, 1e-2, { a => t.look(a, true, x, dx, f) }) ?? 1.0
+    }
+    x = along(x, s, dx)
+    if s == t.at { t.values.clone() } else { f(x) }
+}
+priv fn square(x: f64) -> f64 { x * x }
+
+/// `size` is the measure of a list that the tolerances speak of.
+fn nonlin_solve(x0: [f64], g: Guess, o: Nonlin, f: [f64] -> Vec<f64> from {}, size: [f64] -> f64 from {}) -> RootSolution fails { Error } {
+    let x = x0.to_vec()
+    let nfev: u64 = 1
+    let fx = f(x)
+    let slopes = Slopes.new(x, fx, g)
+    let dx = std.Vec.filled(x.len(), std.f64.INFINITY)
+    let most = o.maxiter ?? (if o.nit is .Some(k) { k + 1 } else { 100 * (x.len() + 1) })
+    if !all_finite(fx) || !all_finite(x) { fail .NotFinite }
+    let length = norm2(fx)
+    let first = size(fx)
+    let eta: f64 = 1e-3
+    let status: u64 = 0
+    let nit: u64 = 0
+    while nit < most && status == 0 {
+        nit += 1
+        let now = size(fx)
+        let long = size(x)
+        let step = size(dx)
+        if now == 0.0 { status = 1 } else if o.nit is .Some(k) { if nit > k { status = 2 } } else if now <= o.fatol && now / o.ftol <= first && step <= o.xatol && step / o.xtol <= long { status = 1 }
+        if status != 0 { break }
+        dx = scaled(slopes.solve(fx, smaller(eta, eta * length), g, { x => {
+            nfev += 1
+            f(x)
+        } })?, -1.0)
+        if !all_finite(dx) { fail .NotFinite }
+        if norm2(dx) == 0.0 { fail .Singular }
+        if o.line_search == .Full {
+            x = plus(x, dx)
+            nfev += 1
+            fx = f(x)
+        } else {
+            fx = searched(mut x, fx, dx, o.line_search, { x => {
+                nfev += 1
+                f(x)
+            } })
+        }
+        if !all_finite(fx) { fail .NotFinite }
+        slopes.update(x, fx, g)?
+        let next = norm2(fx)
+        let wish = 0.9 * (next * next) / (length * length)
+        eta = smaller(0.9999, if 0.9 * (eta * eta) < 0.1 { wish } else { larger(wish, 0.9 * (eta * eta)) })
+        length = next
+    }
+    if status == 0 { status = 2 }
+    let message = if status == 1 { "A solution was found at the specified tolerance." } else { "The maximum number of iterations allowed has been reached." }
+    RootSolution { x, fun: fx, success: status == 1, status, message, nfev, nit }
+}

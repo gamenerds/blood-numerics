@@ -1,0 +1,214 @@
+namespace signal
+
+/// The bell that a B-spline of order n comes near to.
+pub fn gauss_spline(x: f64, n: u64) -> f64 {
+    let s = (n + 1).to_f64() / 12.0
+    std.f64.exp(-x * x / 2.0 / s) / std.f64.sqrt(2.0 * std.f64.PI * s)
+}
+priv fn cubic(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if a < 1.0 { 2.0 / 3.0 - a * a + a * a * a / 2.0 } else if a < 2.0 { (2.0 - a) * (2.0 - a) * (2.0 - a) / 6.0 } else { 0.0 }
+}
+priv fn quadratic(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if a < 0.5 { 0.75 - a * a } else if a < 1.5 { (1.5 - a) * (1.5 - a) / 2.0 } else { 0.0 }
+}
+/// The numbers that a spline through the signal has at its knots, the signal being mirrored at both ends; `lamb` above 1 / 144 smooths.
+pub fn cspline1d<T: Sample + Copy>(signal: [T], lamb: f64 = 0.0) -> nd.Array<T> requires signal.len() > 0 {
+    nd.list(if lamb == 0.0 { one_pole(signal, -2.0 + std.f64.sqrt(3.0), 6.0) } else { smooth_cubic(signal, lamb) })
+}
+/// The same for a spline of parabolas.
+pub fn qspline1d<T: Sample + Copy>(signal: [T]) -> nd.Array<T> requires signal.len() > 0 { nd.list(one_pole(signal, -3.0 + 2.0 * std.f64.sqrt(2.0), 8.0)) }
+/// There and back with one pole z (M. Unser, A. Aldroubi, M. Eden, "B-spline signal processing", 1993).
+priv fn one_pole<T: Sample + Copy>(x: [T], z: f64, scale: f64) -> Vec<T> {
+    let n = x.len()
+    // mirrored, one number is a constant signal, and a constant is its own spline
+    if n == 1 { return [Sample.same(x[0])] }
+    let y: T = Sample.same(x[0])
+    let power = z
+    for v in x {
+        y = Sample.plus(y, Sample.grown(v, power))
+        power *= z
+    }
+    let out = std.Vec.filled(n, Sample.nil<T>())
+    out[0] = Sample.same(y)
+    for i in 1..n { out[i] = Sample.plus(x[i], Sample.grown(out[i - 1], z)) }
+    let last: T = Sample.grown(out[n - 1], z / (z - 1.0))
+    out[n - 1] = Sample.same(last)
+    for back in 2..n + 1 { out[n - back] = Sample.grown(Sample.minus(out[n - back + 1], out[n - back]), z) }
+    for i in 0..n { out[i] = Sample.grown(out[i], scale) }
+    out
+}
+/// The two poles r exp(+-i omega) of the smoothing spline.
+priv fn smooth_pole(lamb: f64) -> (f64, f64) {
+    assert lamb > 1.0 / 144.0
+    let t = std.f64.sqrt(3.0 + 144.0 * lamb)
+    let xi = 1.0 - 96.0 * lamb + 24.0 * lamb * t
+    let omega = std.f64.atan(std.f64.sqrt((144.0 * lamb - 1.0) / xi))
+    ((24.0 * lamb - 1.0 - std.f64.sqrt(xi)) / (24.0 * lamb) * std.f64.sqrt((48.0 * lamb + 24.0 * lamb * t) / xi), omega)
+}
+/// What the pair of poles makes of one impulse, k steps later.
+priv fn pair_after(k: i64, cs: f64, r: f64, omega: f64) -> f64 {
+    if k < 0 { return 0.0 }
+    let x = k.to_f64()
+    let y = cs * std.f64.pow(r, x)
+    if omega == 0.0 { y * (x + 1.0) } else if omega == std.f64.PI { y * (x + 1.0) * (if k % 2 == 0 { 1.0 } else { -1.0 }) } else { y * std.f64.sin(omega * (x + 1.0)) / std.f64.sin(omega) }
+}
+/// The same after going there and back.
+priv fn pair_around(k: i64, cs: f64, r: f64, omega: f64) -> f64 {
+    let x = std.f64.abs(k.to_f64())
+    let q = r * r
+    let y = cs * cs * std.f64.pow(r, x) * (1.0 + q)
+    if omega == 0.0 || omega == std.f64.PI {
+        let sign = if omega == 0.0 || k % 2 == 0 { 1.0 } else { -1.0 }
+        return y / ((1.0 - q) * (1.0 - q) * (1.0 - q)) * (1.0 + sign * (1.0 - q) / (1.0 + q) * x)
+    }
+    y / (1.0 - q) / (1.0 - 2.0 * q * std.f64.cos(2.0 * omega) + q * q) * (std.f64.cos(omega * x) + (1.0 - q) / (1.0 + q) / std.f64.tan(omega) * std.f64.sin(omega * x))
+}
+priv fn smooth_cubic<T: Sample + Copy>(x: [T], lamb: f64) -> Vec<T> {
+    let (r, omega) = smooth_pole(lamb)
+    assert x.len() > 1
+    // every term counts here, however small
+    two_poles(x, r, omega, 0.0).0
+}
+/// There and back with a pair of poles. The sums for the ends stop at a term below `precision` on the way there, and at one whose square is on the way back.
+/// Also whether they got that far within the signal.
+priv fn two_poles<T: Sample + Copy>(x: [T], r: f64, omega: f64, precision: f64) -> (Vec<T>, bool) {
+    let n = x.len()
+    let a = 2.0 * r * std.f64.cos(omega)
+    let b = -r * r
+    let cs = 1.0 - a - b
+    let out = std.Vec.filled(n, Sample.nil<T>())
+    let forth = precision * precision
+    let done = true
+    for start in 0..2 {
+        let sum: T = Sample.grown(x[start], cs)
+        if start == 1 { sum = Sample.plus(sum, Sample.grown(x[0], pair_after(1, cs, r, omega))) }
+        let k: u64 = 0
+        let small = false
+        while k < n && !small {
+            let y = pair_after((k + 1 + start).to_i64(), cs, r, omega)
+            sum = Sample.plus(sum, Sample.grown(x[k], y))
+            small = y * y <= forth
+            k += 1
+        }
+        if k >= n { done = false }
+        out[start] = Sample.same(sum)
+    }
+    for i in 2..n { out[i] = Sample.plus(Sample.grown(x[i], cs), Sample.plus(Sample.grown(out[i - 1], a), Sample.grown(out[i - 2], b))) }
+    for start in 0..2 {
+        let sum: T = Sample.nil()
+        let s = start.to_i64()
+        let k: u64 = 0
+        let small = false
+        while k < n && !small {
+            let y = pair_around(k.to_i64() - s, cs, r, omega) + pair_around(k.to_i64() + 1 + s, cs, r, omega)
+            sum = Sample.plus(sum, Sample.grown(x[n - 1 - k], y))
+            small = y * y <= precision
+            k += 1
+        }
+        if k >= n { done = false }
+        out[n - 1 - start] = Sample.same(sum)
+    }
+    for back in 3..n + 1 {
+        let i = n - back
+        out[i] = Sample.plus(Sample.grown(out[i], cs), Sample.plus(Sample.grown(out[i + 1], a), Sample.grown(out[i + 2], b)))
+    }
+    (out, done)
+}
+
+/// `dx` is the step between the knots, `x0` the place of the first.
+pub struct Knots { pub dx: f64 = 1.0, pub x0: f64 = 0.0 }
+/// The spline with the coefficients that `cspline1d` gave, at any place; beyond the ends it is mirrored.
+pub fn cspline1d_eval<T: Sample + Copy>(cj: [T], newx: nd.Array<f64>, o: Knots = Knots {}) -> nd.Array<T> { spline_values(cj, newx, o, true) }
+pub fn qspline1d_eval<T: Sample + Copy>(cj: [T], newx: nd.Array<f64>, o: Knots = Knots {}) -> nd.Array<T> { spline_values(cj, newx, o, false) }
+priv fn spline_values<T: Sample + Copy>(cj: [T], newx: nd.Array<f64>, o: Knots, by_cubes: bool) -> nd.Array<T> requires cj.len() > 0 {
+    let last = (cj.len() - 1).to_f64()
+    let out = Vec.with_capacity<T>(newx.data.len())
+    for v in newx.data {
+        let x = std.f64.abs((v - o.x0) / o.dx)
+        if x > last {
+            x = if last == 0.0 { 0.0 } else { std.f64.rem_euclid(x, 2.0 * last) }
+            if x > last { x = 2.0 * last - x }
+        }
+        let first = std.f64.floor(x - (if by_cubes { 2.0 } else { 1.5 })).to_i64() + 1
+        let sum: T = Sample.nil()
+        let many: i64 = if by_cubes { 4 } else { 3 }
+        for i in 0..many {
+            let j = first + i
+            let at = std.num.clamp(j, 0, cj.len().to_i64() - 1).to_u64()
+            let d = x - j.to_f64()
+            sum = Sample.plus(sum, Sample.grown(cj[at], if by_cubes { cubic(d) } else { quadratic(d) }))
+        }
+        out.push(sum)
+    }
+    nd.of(newx.shape, out)
+}
+
+/// `precision` is how small the terms have to get that are left out of the sums for the ends.
+pub struct Symmetric { pub precision: f64 = 1e-11, pub axis: i64 = -1 }
+/// The filter c0 / ((1 - z1 / z) (1 - z1 z)), there and back, for a signal mirrored at its ends. Fails when the signal is too short for `precision`.
+pub fn symiirorder1<T: Sample + Copy>(signal: nd.Array<T>, c0: T, z1: T, o: Symmetric = Symmetric {}) -> nd.Array<T> fails { linalg.Error } {
+    assert Sample.size(z1) < 1.0
+    let l = lanes_of(signal, o.axis)
+    let n = l.cols
+    assert n > 0
+    let out = std.Vec.filled(l.rows.len(), Sample.nil<T>())
+    let end = Sample.over(c0, Sample.minus(Sample.real<T>(1.0), z1))
+    for r in 0..lane_count(l) {
+        let x = l.rows[r * n..(r + 1) * n]
+        let sum: T = Sample.same(x[0])
+        let power: T = Sample.real(1.0)
+        let k: u64 = 0
+        let small = false
+        while k < n && !small {
+            power = Sample.times(power, z1)
+            sum = Sample.plus(sum, Sample.times(power, x[k]))
+            let size = Sample.size(power)
+            small = size * size <= o.precision * o.precision
+            k += 1
+        }
+        if k >= n { fail .NotConverged }
+        let y = out[r * n..(r + 1) * n].to_vec()
+        y[0] = sum
+        for i in 1..n { y[i] = Sample.plus(x[i], Sample.times(z1, y[i - 1])) }
+        out[r * n + n - 1] = Sample.times(end, y[n - 1])
+        for back in 2..n + 1 { out[r * n + n - back] = Sample.plus(Sample.times(c0, y[n - back]), Sample.times(z1, out[r * n + n - back + 1])) }
+    }
+    put_back(l, out, n, o.axis)
+}
+/// The filter with the poles r exp(+-i omega), there and back.
+pub fn symiirorder2<T: Sample + Copy>(input: nd.Array<T>, r: f64, omega: f64, o: Symmetric = Symmetric {}) -> nd.Array<T> fails { linalg.Error } {
+    assert r < 1.0
+    let l = lanes_of(input, o.axis)
+    let n = l.cols
+    assert n > 1
+    let out = Vec.with_capacity<T>(l.rows.len())
+    for k in 0..lane_count(l) {
+        let (y, done) = two_poles(l.rows[k * n..(k + 1) * n], r, omega, o.precision)
+        if !done { fail .NotConverged }
+        for v in y { out.push(Sample.same(v)) }
+    }
+    put_back(l, out, n, o.axis)
+}
+/// `lamb` above 1 / 144 smooths.
+pub struct Spline2d { pub lamb: f64 = 0.0, pub precision: f64 = 1e-6 }
+/// The coefficients of a cubic spline in two dimensions.
+pub fn cspline2d<T: Sample + Copy>(signal: nd.Array<T>, o: Spline2d = Spline2d {}) -> nd.Array<T> fails { linalg.Error } requires signal.shape.len() == 2 {
+    if o.lamb <= 1.0 / 144.0 { return both_ways(signal, -2.0 + std.f64.sqrt(3.0), 6.0, o.precision)? }
+    let (r, omega) = smooth_pole(o.lamb)
+    symiirorder2(symiirorder2(signal, r, omega, precision: o.precision)?, r, omega, precision: o.precision, axis: 0)?
+}
+pub fn qspline2d<T: Sample + Copy>(signal: nd.Array<T>, precision: f64 = 1e-6) -> nd.Array<T> fails { linalg.Error } requires signal.shape.len() == 2 {
+    both_ways(signal, -3.0 + 2.0 * std.f64.sqrt(2.0), 8.0, precision)?
+}
+priv fn both_ways<T: Sample + Copy>(x: nd.Array<T>, z: f64, scale: f64, precision: f64) -> nd.Array<T> fails { linalg.Error } {
+    let c0: T = Sample.real(-z * scale)
+    let z1: T = Sample.real(z)
+    symiirorder1(symiirorder1(x, c0, z1, precision: precision)?, c0, z1, precision: precision, axis: 0)?
+}
+/// A picture made smooth by a cubic spline that is not held to its numbers. `precision` as in `Spline2d`.
+pub fn spline_filter<T: Sample + Copy>(x: nd.Array<T>, lmbda: f64 = 5.0, precision: f64 = 1e-6) -> nd.Array<T> fails { linalg.Error } requires x.shape.len() == 2 {
+    let taps: Vec<T> = [Sample.real(1.0 / 6.0), Sample.real(4.0 / 6.0), Sample.real(1.0 / 6.0)]
+    sepfir2d(cspline2d(x, lamb: lmbda, precision: precision)?, taps, taps)
+}

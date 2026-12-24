@@ -1,10 +1,209 @@
 namespace signal_check
 
 /// The answer of the package to a recorded call; fails with Skip where it has none.
-fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
-    match c.name {
-        _ => fail .Skip,
+fn answer(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    try { return windows(c)? } catch { replay.Skip.Skip => () }
+    try { return convolutions(c)? } catch { replay.Skip.Skip => () }
+    try { return filters(c)? } catch { replay.Skip.Skip => () }
+    try { return rates(c)? } catch { replay.Skip.Skip => () }
+    try { return analytic(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
+    try { return peaks(c)? } catch { replay.Skip.Skip => () }
+    try { return shapes(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
+    try { return forms(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
+    spectra(c)?
+}
+/// A call that fails here is one that differs: only those are recorded for which scipy had an answer.
+fn answered(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    try { answer(c)? } catch {
+        linalg.Error.Singular => .Text("Singular"),
+        linalg.Error.NotPositiveDefinite => .Text("NotPositiveDefinite"),
+        linalg.Error.NotConverged => .Text("NotConverged"),
+        _ => ?
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+/// The largest number that goes in.
+fn largest(c: replay.Case, names: [str]) -> f64 {
+    let most: f64 = 0.0
+    for n in names {
+        let x = c.get(n) ?? replay.Val.None
+        for z in (x.c() ?? nd.zeros([0]).to_complex()).data { if std.f64.is_finite(nd.c_abs(z)) { most = std.f64.max(most, nd.c_abs(z)) } }
+    }
+    most
+}
+fn kind_in(kind: str, kinds: [str]) -> bool {
+    for k in kinds { if kind == k { return true } }
+    false
+}
+/// Whether every number of an answer is one of float32, as they are when scipy worked in that kind.
+fn is_narrow(v: replay.Val) -> bool {
+    if v is .List(l) {
+        for x in l { if !is_narrow(x) { return false } }
+        return true
+    }
+    let a = v.c() ?? return true
+    for z in a.data { for x in [z.re, z.im] { if std.f64.is_finite(x) && x.to_f32().to_f64() != x { return false } } }
+    true
+}
+/// Whether an argument was float32 or complex64: the kind of a complex one is not written down, but its fractions tell.
+fn came_narrow(c: replay.Case, name: str) -> bool {
+    if c.kind(name) == "f4" { return true }
+    let v = c.get(name) ?? return false
+    let .Arr(.Complex(a)) = v else { return false }
+    let whole = true
+    for z in a.data { if std.f64.floor(z.re) != z.re || std.f64.floor(z.im) != z.im { whole = false } }
+    !whole && is_narrow(v)
+}
+/// How far an answer may be from scipy's, where that is more than the usual.
+fn loose(c: replay.Case) -> replay.Loose {
+    match c.name {
+        // what is left when nearly all of the signal goes away is as exact as the signal was, not as itself
+        "detrend" => .{ abs: 1e-14 * largest(c, ["data"]) },
+        "hilbert2" => .{ abs: 1e-15 * largest(c, ["x"]) },
+        // the length of a sum of unit vectors
+        "vectorstrength" => .{ abs: 1e-15 },
+        // Gustafsson's way solves for the state at both ends, and with poles near 1 that costs three digits more: a last digit in a moves scipy by 4e-6
+        "filtfilt" => .{ abs: (1e-15 + (if (c.text("method", "pad") ?? "") == "gust" { 1e3 } else { 4.0 }) * (recursion_noise(c) ?? 0.0)) * largest(c, ["x"]) },
+        // what is left where the divisor goes in without a rest
+        "deconvolve" => .{ abs: 1e-14 * largest(c, ["signal"]) },
+        // scipy solves with the powers of up to 15 as they are; from degree 9 on that costs it 1e-5
+        "savgol_coeffs" => if (c.num("polyorder", 0.0) ?? 0.0) >= 9.0 { .{ rel: 1e-5, scale: 1e-7 } } else { .{} },
+        "minimum_phase" => .{ scale: 1e-12 + (phase_noise(c) ?? 0.0) },
+        // with taps of 1/6 in float32
+        "spline_filter" => .{ rel: 1e-6, scale: 1e-6 },
+        // the least smooth part of a smooth signal is as exact as the signal; the best lamb is looked for to 1e-8 where its function is flat
+        "whittaker_henderson" => .{ rel: if c.has("lamb") { 1e-9 } else { 1e-6 }, abs: 1e-14 * largest(c, ["signal"]) + (smooth_noise(c) ?? 0.0) },
+        // what the least squares do not see is as small as a rounding error in the square of the response
+        "firls" => .{ abs: 1e-7 },
+        "freqz" => .{ abs: 4.0 * (freqz_noise(c) ?? 0.0) },
+        // the parameter m of an elliptic filter comes so close to 1 at high orders that 1 - m has half of its digits: one rounding in
+        // K moves scipy's own gain by 2e-10 at order 16 and by 2e-8 at order 21
+        "ellip" | "iirfilter" => {
+            let n = if c.name == "ellip" || (c.text("ftype", "") ?? "") == "ellip" { c.num("N", 0.0) ?? 0.0 } else { 0.0 }
+            if n >= 22.0 { .{ rel: 1e-5, scale: 1e-7 } } else if n >= 20.0 { .{ rel: 1e-6, scale: 1e-8 } } else if n >= 16.0 { .{ rel: 1e-7, scale: 1e-9 } } else { .{} }
+        }
+        // a pole that comes twice is as exact as the root of a rounding error, and the usual times come from it
+        "impulse" | "step" => if c.has("T") { .{} } else { .{ rel: 5e-8 } },
+        // a line without its trend is nothing but the rounding of its numbers, squared
+        "welch" | "periodogram" | "ShortTimeFFT.spectrogram" => .{ abs: 1e-28 * square_of(c) },
+        // only one of the two may be such a line
+        "csd" => .{ abs: (if is_line(c.f("x") ?? nd.zeros([0])) || is_line(c.f("y") ?? nd.zeros([0])) { 1e-15 } else { 1e-28 }) * largest(c, ["x"]) * largest(c, ["y"]) },
+        "spectrogram" => if c.has("mode") { .{} } else { .{ abs: 1e-28 * square_of(c) } },
+        "ShortTimeFFT.stft_detrend" => .{ abs: 1e-15 * largest(c, ["x"]) },
+        "ShortTimeFFT.istft" => .{ abs: 1e-16 * largest(c, ["S"]) },
+        // an angle of 1e7 radians is known to 1e-9
+        "lombscargle" => .{ abs: 1e-14 * largest(c, ["x"]) * largest(c, ["freqs"]) },
+        "group_delay" => .{ abs: 4.0 * (delay_noise(c) ?? 0.0) },
+        // the edges of a band-stop are where a function is least, looked for to 1e-5
+        "buttord" | "cheb1ord" | "cheb2ord" | "ellipord" => .{ rel: 1e-6 },
+        "cont2discrete" => .{ abs: 1e-14 * discrete_size(c) },
+        // decibels and degrees of a response of 1
+        "bode" | "dbode" => .{ abs: 1e-13 },
+        "iirdesign" => if is_stop(c) ?? false { .{ rel: 1e-4, scale: 1e-6 } } else { .{} },
+        _ => .{},
+    }
+}
+/// Whether the passband of an `iirdesign` lies on both sides of the stopband.
+fn is_stop(c: replay.Case) -> bool fails { replay.Skip } {
+    let wp = row_f(c, "wp")?
+    wp.len() == 2 && wp[0] < row_f(c, "ws")?[0]
+}
+fn taps_in(c: replay.Case, name: str) -> u64 { ((c.get(name) ?? replay.Val.None).any() ?? nd.Any.F64(nd.zeros([0]))).shape()[0] }
+fn square_of(c: replay.Case) -> f64 { largest(c, ["x"]) * largest(c, ["x", "y"]) }
+fn gave_zpk(c: replay.Case) -> bool { if c.want is .List(l) { l.len() == 4 } else { false } }
+/// Answers that scipy itself did not get right.
+fn theirs(c: replay.Case) -> str {
+    if c.name == "sosfiltfilt" {
+        let s = c.f("sos") ?? nd.zeros([0])
+        if s.data.len() == 6 && s.data[0] == s.data[3] && s.data[1] == s.data[4] && s.data[2] == s.data[5] { return "a filter that changes nothing changes the signal by 5e-11" }
+    }
+    if c.name == "cspline1d" && c.has("lamb") { return "the second of its starting sums takes the first two numbers the wrong way round" }
+    if kind_in(c.name, ["cspline1d", "qspline1d"]) && is_one(c, "signal") { return "for one number the coefficients are not those of a spline through it" }
+    if kind_in(c.name, ["freqs_zpk", "freqz_zpk"]) && any_complex(c, ["k"]) { return "the imaginary part of the gain is dropped" }
+    if c.name == "resample_poly" && is_one(c, "x") && kind_in(c.text("padtype", "") ?? "", ["reflect", "antireflect", "smooth", "line"]) { return "from one number it reads outside the signal or divides 0 by 0" }
+    if c.name == "envelope" && (from_zero(c) ?? false) { return "a band from 0 on takes everything out of the rest" }
+    if c.name == "coherence" && (c.text("detrend", "constant") ?? "") == "linear" {
+        if is_line(c.f("x") ?? nd.zeros([0])) || is_line(c.f("y") ?? nd.zeros([0])) { return "of a line without its trend only rounding is left, and it divides that by itself" }
+    }
+    if c.name == "lombscargle" && is_one(c, "x") && (c.text("normalize", "") ?? "") == "amplitude" { return "one number has no wave: it divides a rounding error by another" }
+    if c.name == "sepfir2d" {
+        let x = c.get("input") ?? replay.Val.None
+        let n = (x.any() ?? nd.Any.F64(nd.zeros([1, 1]))).shape().clone()
+        if taps_in(c, "hrow") > n[1] || taps_in(c, "hcol") > n[0] { return "with more taps than numbers it reads beyond the picture" }
+    }
+    ""
+}
+/// Both answers brought to one form that says all there is to compare.
+fn in_form(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "group_delay" => known_delays(c, v)?,
+        "residue" | "residuez" => parted(v)?,
+        "firls" => in_bands(c, v)?,
+        "dfreqresp" => without_poles(v)?,
+        "spectrogram" => if c.text("mode", "psd")? == "angle" || c.text("mode", "psd")? == "phase" { as_arrows(v)? } else { all_nan(v)? },
+        "stft" => all_nan(v)?,
+        "tf2sos" => multiplied(v)?,
+        "ZerosPolesGain.to_discrete" => {
+            let .List(l) = v else { fail .Skip }
+            rebuilt(.List([l[1].clone(), l[2].clone(), l[3].clone()]))?
+        }
+        "vectorstrength" => arrow(v),
+        _ => rebuilt(v)?,
+    }
+}
+fn both_as_form(c: replay.Case, got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
+    let .Ok(v) = got else { return .NotOffered }
+    let want = in_form(c, c.want) ?? return .Differs("the recorded answer has no such form", "")
+    replay.verdict(replay.Case { name: c.name.clone(), args: c.args.clone(), want }, .Ok(in_form(c, v) ?? v.clone()), loose(c))
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    // whole numbers of few bits go round in scipy's sums, and there are none here
+    let folds = kind_in(c.name, ["convolve", "correlate", "fftconvolve", "convolve2d", "correlate2d"])
+    if folds && kind_in(c.to, ["u1", "u2", "u4", "u8", "i1", "i2"]) { return .NotOffered }
+    let got: Result<replay.Val, replay.Skip> = try { answered(c)? }
+    if kind_in(c.name, ["vectorstrength", "group_delay", "residue", "residuez"]) { return both_as_form(c, got) }
+    let v = replay.verdict(c, got, loose(c))
+    if !(v is .Differs(_, _)) { return v }
+    if kind_in(c.name, ["tf2zpk", "sos2zpk", "tf2sos", "firls", "dfreqresp", "stft", "ZerosPolesGain.to_discrete"]) || c.name == "cont2discrete" && gave_zpk(c) {
+        let formed = both_as_form(c, got)
+        if formed is .Agrees { return formed }
+    }
+    if c.name == "whittaker_henderson" && !(c.has("lamb") && (c.num("lamb", -1.0) ?? -1.0) >= 0.0) { if among_nudged(c) ?? false { return .Agrees } }
+    if c.name == "find_peaks_cwt" { if same_when_nudged(c) ?? false { return .Agrees } }
+    if c.name == "find_peaks" && c.has("distance") { if got is .Ok(a) { if thinned_as_well(c, a) ?? false { return .Agrees } } }
+    if c.name == "spectrogram" {
+        let whole = if got is .Ok(a) { (c.text("mode", "psd") ?? "") != "phase" || (unwound(c, a) ?? false) } else { false }
+        if whole { return both_as_form(c, got) }
+    }
+    if kind_in(c.name, ["istft", "ShortTimeFFT.istft"]) {
+        if got is .Ok(a) {
+            let why = wrong_way_back(c, a) ?? ""
+            if why != "" { return .Theirs(why) }
+        }
+    }
+    if c.name == "place_poles" { if got is .Ok(a) { if placed_as_well(c, a) ?? false { return .Agrees } } }
+    if kind_in(c.name, ["bode", "freqresp"]) && !has_points(c) {
+        let d = at_its_points(c) ?? return v
+        return replay.verdict(d, try { answered(d)? }, loose(c))
+    }
+    let why = theirs(c)
+    if why != "" { return .Theirs(why) }
+    // a transform of float32 is done in float32, whatever it is multiplied with then
+    let half = folds && (came_narrow(c, "in1") || came_narrow(c, "in2")) || kind_in(c.name, ["welch", "csd", "periodogram"]) && came_narrow(c, "x")
+    if half || is_narrow(c.want) {
+        // a filter with feedback in float32 is another filter
+        if kind_in(c.name, ["lfilter", "sosfilt"]) && (came_narrow(c, "x") || came_narrow(c, "b")) { return .NotOffered }
+        if c.name == "minimum_phase" { return .NotOffered }
+        return replay.verdict(c, got, .{ rel: 1e-5, scale: 1e-6 })
+    }
+    v
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

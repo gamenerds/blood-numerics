@@ -8,6 +8,7 @@ They are not numpy, scipy, scikit-image or OpenCV, and have no link with those p
 | --- | --- | --- | --- |
 | [`nd`](nd) | Arrays of any number of dimensions: maths, statistics, sorting, linear algebra, files | `numpy` | BSD-3-Clause |
 | [`ndimage`](ndimage) | Filters, warps, morphology and measurements in any number of dimensions | `scipy.ndimage` | BSD-3-Clause |
+| [`signal`](signal) | Filters and their design, spectra, windows, peaks, linear systems | `scipy.signal` | BSD-3-Clause |
 | [`skimage`](skimage) | Image processing, from colours to segmentation | scikit-image | BSD-3-Clause and others, see its `LICENSE` |
 | [`linalg`](linalg) | Linear algebra on plain lists | `numpy.linalg` | BSD-3-Clause |
 | [`accel`](accel) | `linalg` on Apple's Accelerate library, for macOS | `numpy.linalg` | BSD-3-Clause |

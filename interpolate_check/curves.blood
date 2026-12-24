@@ -1,0 +1,179 @@
+namespace interpolate_check
+
+/// A derivative by its number and its values.
+fn one_end<T: Shown + Copy>(v: replay.Val) -> (u64, nd.Array<T>) fails { replay.Skip } {
+    if v is .List(l) { return (l[0].int()?.to_u64(), Shown.seen(l[1])?) }
+    let a = Shown.seen<T>(v)?
+    let whole = v.c()?
+    (whole.data[0].re.to_u64(), a.slice([.At(1)]))
+}
+fn end_of<T: Shown + Copy>(v: replay.Val) -> interpolate.Bc<T> fails { replay.Skip } {
+    match v {
+        .None => .NotAKnot,
+        .Text(t) => match t {
+            "not-a-knot" => .NotAKnot,
+            "periodic" => .Periodic,
+            "clamped" => .Clamped,
+            "natural" => .Natural,
+            _ => fail .Skip,
+        },
+        .List(l) => {
+            if l.len() == 2 && l[0] is .Int(_) { return .Given([one_end(v)?]) }
+            let all = Vec.new<(u64, nd.Array<T>)>()
+            for x in l { all.push(one_end(x)?) }
+            .Given(all)
+        }
+        .Arr(a) => {
+            if a.shape().len() == 1 { return .Given([one_end(v)?]) }
+            let all = Vec.new<(u64, nd.Array<T>)>()
+            for i in 0..a.shape()[0] { all.push(one_end(row_of(v, i)?)?) }
+            .Given(all)
+        }
+        _ => fail .Skip,
+    }
+}
+fn row_of(v: replay.Val, i: u64) -> replay.Val fails { replay.Skip } {
+    match v {
+        .List(l) => l[i].clone(),
+        .Arr(a) => if a is .Complex(z) { replay.vc(z.slice([.At(i.to_i64())])) } else { replay.vf(v.f()?.slice([.At(i.to_i64())])) },
+        _ => fail .Skip,
+    }
+}
+fn ends_of<T: Shown + Copy>(c: replay.Case) -> (interpolate.Bc<T>, interpolate.Bc<T>) fails { replay.Skip } {
+    if !c.has("bc_type") { return (.NotAKnot, .NotAKnot) }
+    let v = c.get("bc_type")?
+    if v is .Text(_) { return (end_of(v)?, end_of(v)?) }
+    (end_of(row_of(v, 0)?)?, end_of(row_of(v, 1)?)?)
+}
+fn cubic_curve<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case, m: replay.Case, kind: str) -> replay.Val fails { replay.Skip } {
+    let x = m.f("x")?.data
+    let axis = m.int("axis", 0)?
+    let e = how_of(m, "extrapolate")?
+    let p = if kind == "CubicSpline" {
+        let (from, to) = ends_of<T>(m)?
+        interpolate.CubicSpline(x, Shown.seen<T>(m.get("y")?)?, bc_start: from, bc_end: to, axis: axis, extrapolate: e) ?? return refused()
+    } else { interpolate.CubicHermiteSpline(x, Shown.seen<T>(m.get("y")?)?, Shown.seen<T>(m.get("dydx")?)?, axis: axis, extrapolate: e ?? interpolate.Extrapolate.Yes) ?? return refused() }
+    if method_of(c) == "" { show_pp(p) } else { pp_call(c, p, method_of(c))? }
+}
+fn cubics(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    for a in c.args { if a.name == "state.c" { return pieces(replay.Case { name: "PPoly.${method_of(c)}", args: c.args.clone(), want: .None })? } }
+    let m = makers(c)
+    let kind = c.name.split(".")[0].clone()
+    if kind == "pchip_interpolate" {
+        let x = c.f("xi")?.data
+        if c.has("der") {
+            let der = c.get("der")?.ints()?
+            if der.shape.len() > 0 {
+                let out = Vec.new<replay.Val>()
+                for d in der.data { out.push(replay.vf(interpolate.pchip_interpolate(x, c.f("yi")?, c.f("x")?, der: d.to_u64(), axis: c.int("axis", 0)?) ?? return refused())) }
+                return .List(out)
+            }
+        }
+        return replay.vf(interpolate.pchip_interpolate(x, c.f("yi")?, c.f("x")?, der: c.int("der", 0)?.to_u64(), axis: c.int("axis", 0)?) ?? return refused())
+    }
+    if kind == "CubicSpline" || kind == "CubicHermiteSpline" {
+        let some = false
+        for a in m.args { if a.name != "x" && number_within(a.val) { some = true } }
+        if method_of(c) == "roots" || method_of(c) == "solve" {
+            let (from, to) = ends_of<f64>(m)?
+            let e = how_of(m, "extrapolate")?
+            let p = if kind == "CubicSpline" { interpolate.CubicSpline(m.f("x")?.data, m.f("y")?, bc_start: from, bc_end: to, axis: m.int("axis", 0)?, extrapolate: e) ?? return refused() } else { interpolate.CubicHermiteSpline(m.f("x")?.data, m.f("y")?, m.f("dydx")?, axis: m.int("axis", 0)?, extrapolate: e ?? interpolate.Extrapolate.Yes) ?? return refused() }
+            return root_lists(p.solve(c.num("y", 0.0)?, discontinuity: c.flag("discontinuity", true)?, extrapolate: how_of(c, "extrapolate")?) ?? return refused(), p.c.shape[2..p.c.shape.len()])
+        }
+        return if some { cubic_curve<fourier.Complex>(c, m, kind)? } else { cubic_curve<f64>(c, m, kind)? }
+    }
+    let x = m.f("x")?.data
+    let e = how_of(m, "extrapolate")?
+    let p = if kind == "PchipInterpolator" { interpolate.PchipInterpolator(x, m.f("y")?, axis: m.int("axis", 0)?, extrapolate: e ?? interpolate.Extrapolate.Yes) ?? return refused() } else {
+        interpolate.Akima1DInterpolator(x, m.f("y")?, axis: m.int("axis", 0)?, method: if m.text("method", "akima")? == "akima" { .Akima } else { .Makima }, extrapolate: e ?? interpolate.Extrapolate.No) ?? return refused()
+    }
+    match method_of(c) {
+        "" => show_pp(p),
+        "roots" | "solve" => root_lists(p.solve(c.num("y", 0.0)?, discontinuity: c.flag("discontinuity", true)?, extrapolate: how_of(c, "extrapolate")?) ?? return refused(), p.c.shape[2..p.c.shape.len()]),
+        _ => pp_call(c, p, method_of(c))?,
+    }
+}
+/// Whether there is a complex number in it.
+fn number_within(v: replay.Val) -> bool {
+    if v is .List(l) {
+        for x in l { if number_within(x) { return true } }
+        return false
+    }
+    is_complex(v)
+}
+fn polynomials(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.name == "lagrange" { return .List([.Text("coef"), replay.vl(interpolate.lagrange(c.f("x")?.data, c.f("w")?.data))]) }
+    if c.name == "approximate_taylor_polynomial" {
+        let order: Option<u64> = if c.has("order") { .Some(c.int("order", 0)?.to_u64()) } else { .None }
+        let which = c.text("f", "")?
+        return .List([.Text("coef"), replay.vl(interpolate.approximate_taylor_polynomial({ x => named(which, x) }, c.num("x", 0.0)?, c.int("degree", 0)?.to_u64(), c.num("scale", 1.0)?, order: order) ?? return refused())])
+    }
+    let some = false
+    for a in c.args { if number_within(a.val) { some = true } }
+    if some { polynomial<fourier.Complex>(c)? } else { polynomial<f64>(c)? }
+}
+fn polynomial<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let kind = c.name.split(".")[0].clone()
+    if kind == "pade" {
+        let n: Option<u64> = if c.has("n") { .Some(c.int("n", 0)?.to_u64()) } else { .None }
+        let (p, q) = interpolate.pade(Shown.seen<T>(c.get("an")?)?.data, c.int("m", 0)?.to_u64(), n: n) ?? return refused()
+        return .List([.List([.Text("coef"), Shown.shown(nd.list(p))]), .List([.Text("coef"), Shown.shown(nd.list(q))])])
+    }
+    let der: Vec<u64> = if c.has("der") { c.get("der")?.shape()? } else { [] }
+    let single = !c.has("der") || c.get("der")?.ints()?.shape.len() == 0
+    let axis = c.int("axis", 0)?
+    let most: u64 = 0
+    for d in der { most = std.num.max(most, d + 1) }
+    if kind == "krogh_interpolate" || kind == "barycentric_interpolate" {
+        let x = c.f("xi")?.data
+        let y = Shown.seen<T>(c.get("yi")?)?
+        let at = c.f("x")?
+        if single {
+            let d = if der.len() > 0 { der[0] } else { 0 }
+            return Shown.shown(if kind == "krogh_interpolate" { interpolate.krogh_interpolate(x, y, at, der: d, axis: axis) ?? return refused() } else { interpolate.barycentric_interpolate(x, y, at, der: d, axis: axis) ?? return refused() })
+        }
+        let all = if kind == "krogh_interpolate" { (interpolate.KroghInterpolator.new(x, y, axis: axis) ?? return refused()).derivatives(at, most) } else { (interpolate.BarycentricInterpolator.new(x, y, axis: axis) ?? return refused()).derivatives(at, most) }
+        let which = Vec.new<i64>()
+        for d in der { which.push(d.to_i64()) }
+        return Shown.shown(all.take(which, 0))
+    }
+    let m = makers(c)
+    let x = m.f("xi")?.data
+    let y = if m.has("yi") { Shown.seen<T>(m.get("yi")?)? } else { nd.full([x.len(), 0], nd.Num.zero<T>()) }
+    let count = if c.has("der") { der[0] } else if method_of(c) == "derivative" { 1 } else { x.len() }
+    if kind == "KroghInterpolator" {
+        let p = interpolate.KroghInterpolator.new(x, y, axis: m.int("axis", 0)?) ?? return refused()
+        return match method_of(c) {
+            // the last row there is always 0
+            "" => .List([.Text("xi"), replay.vl(p.x), .Text("c"), Shown.shown(nd.concat([nd.of([x.len(), nd.count(p.rest)], p.c), nd.full([1, nd.count(p.rest)], nd.Num.zero<T>())], 0))]),
+            "__call__" => Shown.shown(p.at(c.f("x")?)),
+            "derivatives" => Shown.shown(p.derivatives(c.f("x")?, count)),
+            "derivative" => Shown.shown(p.derivative(c.f("x")?, count)),
+            _ => fail .Skip,
+        }
+    }
+    let given = Vec.new<f64>()
+    if m.has("wi") { given = m.f("wi")?.data.clone() }
+    let p = interpolate.BarycentricInterpolator.new(x, y, axis: m.int("axis", 0)?, weights: given) ?? return refused()
+    match method_of(c) {
+        "__call__" => Shown.shown(p.at(c.f("x")?)),
+        "derivatives" => Shown.shown(p.derivatives(c.f("x")?, count)),
+        "derivative" => Shown.shown(p.derivative(c.f("x")?, count)),
+        "" | "add_xi" | "set_yi" => {
+            if method_of(c) == "add_xi" { p.add_xi(c.f("xi")?.data, Shown.seen<T>(c.get("yi")?)?) ?? return refused() }
+            if method_of(c) == "set_yi" { p.set_yi(Shown.seen<T>(c.get("yi")?)?, axis: c.int("axis", p.axis.to_i64())?) }
+            .List([.Text("xi"), replay.vl(p.x), .Text("yi"), if m.has("yi") || c.has("yi") { Shown.shown(nd.of([p.x.len(), nd.count(p.rest)], p.y)) } else { .None }, .Text("wi"), replay.vl(p.weights)])
+        }
+        _ => fail .Skip,
+    }
+}
+/// The functions that calls name.
+fn named(name: str, x: f64) -> f64 {
+    match name {
+        "fn:exp" => std.f64.exp(x),
+        "fn:sin" => std.f64.sin(x),
+        "fn:cos" => std.f64.cos(x),
+        "fn:runge" => 1.0 / (1.0 + x * x),
+        _ => std.f64.NAN,
+    }
+}
