@@ -1,0 +1,681 @@
+namespace integrate
+
+/// LSODA of ODEPACK, which changes between Adams methods and backward differentiation as the problem becomes stiff or not: L. R. Petzold,
+/// Automatic selection of methods for solving stiff and nonstiff systems of ordinary differential equations, SIAM Journal on Scientific and
+/// Statistical Computing 4 (1983), 136-148, and A. C. Hindmarsh, ODEPACK, a systematized collection of ODE solvers, Scientific Computing (1983), 55-64.
+struct Lsoda {
+    n: u64 = 0
+    rtol: Vec<f64> = []
+    atol: Vec<f64> = []
+    given: bool = false
+    /// The matrix of derivatives has ml diagonals below and mu above the main one, in rows of a packed form.
+    banded: bool = false
+    ml: u64 = 0
+    mu: u64 = 0
+    /// with the sign of the direction; 0 is the solver's own choice
+    first_step: f64 = 0.0
+    /// 1 / the longest step
+    hmxi: f64 = 0.0
+    hmin: f64 = 0.0
+    /// the most steps in one call
+    mxstep: u64 = 500
+    mxordn: u64 = 12
+    mxords: u64 = 5
+    begun: bool = false
+    repeats: u64 = 0
+    tn: f64 = 0.0
+    h: f64 = 0.0
+    /// the last step made, its order and its method
+    hu: f64 = 0.0
+    nqu: u64 = 0
+    mused: u64 = 0
+    /// where the method was changed last
+    tsw: f64 = 0.0
+    tolsf: f64 = 0.0
+    /// the unknown with the largest error, counted from 1, when a step failed
+    imxer: u64 = 0
+    /// 1 for Adams, 2 for backward differentiation
+    meth: u64 = 1
+    newton: bool = false
+    /// the derivatives are due
+    ipup: bool = false
+    nq: u64 = 1
+    l: u64 = 2
+    ialth: u64 = 0
+    icount: i64 = 0
+    limited: bool = false
+    nst: u64 = 0
+    nfe: u64 = 0
+    nje: u64 = 0
+    nslp: u64 = 0
+    nslast: u64 = 0
+    jstart: LsodaStart = .First
+    hold: f64 = 0.0
+    rc: f64 = 0.0
+    el0: f64 = 0.0
+    crate: f64 = 0.0
+    conit: f64 = 0.0
+    rmax: f64 = 0.0
+    pdest: f64 = 0.0
+    pdlast: f64 = 0.0
+    pdnorm: f64 = 0.0
+    el: Vec<f64> = []
+    elco: Vec<f64> = []
+    tesco: Vec<f64> = []
+    cm1: Vec<f64> = []
+    cm2: Vec<f64> = []
+    /// h^j / j! times the j-th derivative in row j
+    yh: Vec<f64> = []
+    ewt: Vec<f64> = []
+    savf: Vec<f64> = []
+    acor: Vec<f64> = []
+    held: Option<Factors> = .None
+}
+@derive(Copy, Eq)
+enum LsodaStart { First, On, NewMethod, NewStep }
+/// Return to the caller at `tout` by interpolation, after one step, at the first step's end past `tout`, or the first two without a step past `tcrit`.
+@derive(Copy, Eq)
+enum Task { At, Step, Past, AtBefore, StepBefore }
+/// Limits of the step for the stability of the Adams methods.
+priv const SM1: [f64; 12] = [0.5, 0.575, 0.55, 0.45, 0.35, 0.25, 0.2, 0.15, 0.1, 0.075, 0.05, 0.025]
+priv const LSODA_ROUNDS: u64 = 3
+
+fn Lsoda.new(n: u64, o: Ivp) -> Lsoda {
+    let s = Lsoda { n, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n), given: o.jac is .Given, hmin: o.min_step, hmxi: if std.f64.is_infinite(o.max_step) { 0.0 } else { 1.0 / o.max_step } }
+    for i in 0..n { if s.rtol[i] < 100.0 * EPS { s.rtol[i] = 100.0 * EPS } }
+    assert !(o.jac is .Constant(_)) && o.jac_sparsity is .None
+    s.bands(o.lband, o.uband)
+    s
+}
+fn Lsoda.bands(mut s: Lsoda, below: Option<u64>, above: Option<u64>) {
+    s.banded = below is .Some(_) || above is .Some(_)
+    s.ml = below ?? 0
+    s.mu = above ?? 0
+    assert s.n == 0 || s.ml < s.n && s.mu < s.n
+}
+fn weighted_max(v: [f64], w: [f64]) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..w.len() { m = std.f64.max(m, std.f64.abs(v[i]) * w[i]) }
+    m
+}
+/// Coefficients of the methods: `elco` has 13 numbers for each order, `tesco` 3 for the error tests.
+fn method_tables(meth: u64) -> (Vec<f64>, Vec<f64>) {
+    let elco = std.Vec.filled(13 * 12, 0.0f64)
+    let tesco = std.Vec.filled(3 * 13, 0.0f64)
+    let pc = std.Vec.filled(13, 0.0f64)
+    pc[0] = 1.0
+    if meth == 2 {
+        let before: f64 = 1.0
+        for k in 0..5u64 {
+            let q = (k + 1).to_f64()
+            pc[k + 1] = 0.0
+            for back in 0..=k { pc[k - back + 1] = pc[k - back] + q * pc[k - back + 1] }
+            pc[0] *= q
+            for i in 0..=k + 1 { elco[i + k * 13] = pc[i] / pc[1] }
+            elco[1 + k * 13] = 1.0
+            tesco[3 * k] = before
+            tesco[3 * k + 1] = (q + 1.0) / elco[k * 13]
+            tesco[3 * k + 2] = (q + 2.0) / elco[k * 13]
+            before /= q
+        }
+        return (elco, tesco)
+    }
+    elco[0] = 1.0
+    elco[1] = 1.0
+    tesco[1] = 2.0
+    tesco[3] = 1.0
+    let factor: f64 = 1.0
+    for k in 1..12u64 {
+        let q = k.to_f64()
+        let before = factor
+        factor /= q + 1.0
+        pc[k] = 0.0
+        for back in 0..k { pc[k - back] = pc[k - back - 1] + q * pc[k - back] }
+        pc[0] *= q
+        // the integrals of the polynomial and of x times it from -1 to 0
+        let whole = pc[0]
+        let first = pc[0] * 0.5
+        let sign: f64 = 1.0
+        for i in 1..=k {
+            sign = -sign
+            whole += sign * pc[i] / (i + 1).to_f64()
+            first += sign * pc[i] / (i + 2).to_f64()
+        }
+        elco[k * 13] = whole * before
+        elco[1 + k * 13] = 1.0
+        for i in 1..=k { elco[i + 1 + k * 13] = before * pc[i] / (i + 1).to_f64() }
+        let again = 1.0 / (factor * first)
+        tesco[3 * k + 1] = again
+        if k < 11 { tesco[3 * (k + 1)] = again * factor / (q + 2.0) }
+        tesco[3 * (k - 1) + 2] = again
+    }
+    (elco, tesco)
+}
+/// The weights of the errors; false if one of them is not above zero.
+priv fn Lsoda.weigh(mut s: Lsoda) -> bool {
+    for i in 0..s.n {
+        let w = s.rtol[i] * std.f64.abs(s.yh[i]) + s.atol[i]
+        if w <= 0.0 { return false }
+        s.ewt[i] = 1.0 / w
+    }
+    true
+}
+
+/// Goes on from t to `tout`, as `task` says, and gives the time reached and 2, or a negative number for what went wrong; 1 if there was nothing to do.
+fn Lsoda.run(mut s: Lsoda, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64], t: f64, tout: f64, task: Task, tcrit: f64) -> (f64, i64) {
+    let n = s.n
+    let bounded = task == .AtBefore || task == .StepBefore
+    let fresh = !s.begun
+    if fresh {
+        if tout == t {
+            s.repeats += 1
+            return (t, if s.repeats < 5 { 1 } else { -8 })
+        }
+        s.repeats = 0
+        let h0 = s.first_step
+        if (tout - t) * h0 < 0.0 { return (t, -3) }
+        if bounded {
+            if (tcrit - tout) * (tout - t) < 0.0 { return (t, -3) }
+            if h0 != 0.0 && (t + h0 - tcrit) * h0 > 0.0 { h0 = tcrit - t }
+        }
+        s.tn = t
+        s.tsw = t
+        s.yh = std.Vec.filled((std.num.max(s.mxordn, s.mxords) + 1) * n, 0.0f64)
+        s.ewt = std.Vec.filled(n, 0.0f64)
+        s.savf = std.Vec.filled(n, 0.0f64)
+        s.acor = std.Vec.filled(n, 0.0f64)
+        f(t, y, mut s.yh[n..2 * n])
+        s.nfe = 1
+        for i in 0..n { s.yh[i] = y[i] }
+        if !s.weigh() { return (t, -3) }
+        if h0 == 0.0 {
+            let long = std.f64.abs(tout - t)
+            let w0 = std.f64.max(std.f64.abs(t), std.f64.abs(tout))
+            if long < 2.0 * EPS * w0 { return (t, -3) }
+            let tol: f64 = 0.0
+            for r in s.rtol { tol = std.f64.max(tol, r) }
+            if tol <= 0.0 { for i in 0..n { if y[i] != 0.0 { tol = std.f64.max(tol, s.atol[i] / std.f64.abs(y[i])) } } }
+            tol = std.f64.min(std.f64.max(tol, 100.0 * EPS), 0.001)
+            let sum = weighted_max(s.yh[n..2 * n], s.ewt)
+            h0 = std.f64.min(1.0 / std.f64.sqrt(1.0 / (tol * w0 * w0) + tol * sum * sum), long)
+            h0 = std.f64.copysign(h0, tout - t)
+        }
+        let over = std.f64.abs(h0) * s.hmxi
+        if over > 1.0 { h0 /= over }
+        s.h = h0
+        for i in n..2 * n { s.yh[i] *= h0 }
+    } else {
+        s.nslast = s.nst
+        if task == .At && (s.tn - tout) * s.h >= 0.0 { return s.between(mut y, tout) }
+        if task == .Past {
+            if (s.tn - s.hu * (1.0 + 100.0 * EPS) - tout) * s.h > 0.0 { return (t, -3) }
+            if (s.tn - tout) * s.h >= 0.0 { return s.handed(mut y, s.tn, 2) }
+        }
+        if bounded {
+            if (s.tn - tcrit) * s.h > 0.0 { return (t, -3) }
+            if task == .AtBefore {
+                if (tcrit - tout) * s.h < 0.0 { return (t, -3) }
+                if (s.tn - tout) * s.h >= 0.0 { return s.between(mut y, tout) }
+            }
+            if s.near(tcrit) { return s.handed(mut y, tcrit, 2) }
+            s.shorten(tcrit)
+        }
+    }
+    let first = fresh
+    while true {
+        if !first {
+            if s.nst - s.nslast >= s.mxstep { return s.handed(mut y, s.tn, -1) }
+            if !s.weigh() { return s.handed(mut y, s.tn, -6) }
+        }
+        first = false
+        let tolsf = EPS * weighted_max(s.yh[0..n], s.ewt)
+        if tolsf > 0.01 {
+            s.tolsf = tolsf * 200.0
+            if s.nst == 0 { return (t, -3) }
+            return s.handed(mut y, s.tn, -2)
+        }
+        let went = s.advance({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y)
+        if went != 0 {
+            let most: f64 = 0.0
+            for i in 0..n {
+                let e = std.f64.abs(s.acor[i] * s.ewt[i])
+                if e > most {
+                    most = e
+                    s.imxer = i + 1
+                }
+            }
+            return s.handed(mut y, s.tn, if went == -1 { -4 } else { -5 })
+        }
+        s.begun = true
+        if s.meth != s.mused {
+            s.tsw = s.tn
+            s.jstart = .NewMethod
+        }
+        match task {
+            .At => if (s.tn - tout) * s.h >= 0.0 { return s.between(mut y, tout) },
+            .Step => return s.handed(mut y, s.tn, 2),
+            .Past => if (s.tn - tout) * s.h >= 0.0 { return s.handed(mut y, s.tn, 2) },
+            .AtBefore => {
+                if (s.tn - tout) * s.h >= 0.0 { return s.between(mut y, tout) }
+                if s.near(tcrit) { return s.handed(mut y, tcrit, 2) }
+                s.shorten(tcrit)
+            }
+            .StepBefore => return s.handed(mut y, if s.near(tcrit) { tcrit } else { s.tn }, 2),
+        }
+    }
+    (t, -3)
+}
+priv fn Lsoda.near(s: Lsoda, tcrit: f64) -> bool { std.f64.abs(s.tn - tcrit) <= 100.0 * EPS * (std.f64.abs(s.tn) + std.f64.abs(s.h)) }
+/// Makes the next step end before `tcrit`.
+priv fn Lsoda.shorten(mut s: Lsoda, tcrit: f64) {
+    if (s.tn + s.h * (1.0 + 4.0 * EPS) - tcrit) * s.h <= 0.0 { return }
+    s.h = (tcrit - s.tn) * (1.0 - 4.0 * EPS)
+    if s.jstart != .NewMethod { s.jstart = .NewStep }
+}
+priv fn Lsoda.handed(s: Lsoda, mut y: [f64], t: f64, state: i64) -> (f64, i64) {
+    for i in 0..s.n { y[i] = s.yh[i] }
+    (t, state)
+}
+/// The solution at a time within the last step.
+priv fn Lsoda.between(s: Lsoda, mut y: [f64], t: f64) -> (f64, i64) {
+    let tp = s.tn - s.hu - 100.0 * EPS * (s.tn + s.hu)
+    if (t - tp) * (t - s.tn) > 0.0 { return (t, -3) }
+    let x = (t - s.tn) / s.h
+    for i in 0..s.n {
+        let v = s.yh[i + s.nq * s.n]
+        for back in 1..=s.nq { v = s.yh[i + (s.nq - back) * s.n] + x * v }
+        y[i] = v
+    }
+    (t, 2)
+}
+
+/// Takes the coefficients of the order nq.
+priv fn Lsoda.take_order(mut s: Lsoda) {
+    s.el = s.elco[(s.nq - 1) * 13..s.nq * 13].to_vec()
+    s.rc = s.rc * s.el[0] / s.el0
+    s.el0 = s.el[0]
+    s.conit = 0.5 / (s.nq + 2).to_f64()
+}
+/// Makes the step `by` times as long, as far as the limits allow it.
+priv fn Lsoda.rescale(mut s: Lsoda, by: f64) {
+    let rh = std.f64.min(by, s.rmax)
+    rh /= std.f64.max(1.0, std.f64.abs(s.h) * s.hmxi * rh)
+    if s.meth != 2 {
+        s.limited = false
+        let pdh = std.f64.max(std.f64.abs(s.h) * s.pdlast, 0.000001)
+        if rh * pdh * 1.00001 >= SM1[s.nq - 1] {
+            rh = SM1[s.nq - 1] / pdh
+            s.limited = true
+        }
+    }
+    let r: f64 = 1.0
+    for j in 1..s.l {
+        r *= rh
+        for i in j * s.n..(j + 1) * s.n { s.yh[i] *= r }
+    }
+    s.h *= rh
+    s.rc *= rh
+    s.ialth = s.l
+}
+priv fn Lsoda.predict(mut s: Lsoda) {
+    if std.f64.abs(s.rc - 1.0) > 0.3 || s.nst >= s.nslp + 20 { s.ipup = s.newton }
+    s.tn += s.h
+    for back in 1..=s.nq { for i in (s.nq - back) * s.n..s.nq * s.n { s.yh[i] += s.yh[i + s.n] } }
+}
+priv fn Lsoda.unpredict(mut s: Lsoda, told: f64) {
+    s.tn = told
+    for back in 1..=s.nq { for i in (s.nq - back) * s.n..s.nq * s.n { s.yh[i] -= s.yh[i + s.n] } }
+}
+priv fn Lsoda.at_least(s: Lsoda, rh: f64) -> f64 { std.f64.max(rh, s.hmin / std.f64.abs(s.h)) }
+
+/// Finds the derivatives and the factors of I - h el0 J; false if there are none.
+priv fn Lsoda.prepare(mut s: Lsoda, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64]) -> bool {
+    let n = s.n
+    s.nje += 1
+    let hl0 = s.h * s.el0
+    let rows = s.ml + s.mu + 1
+    let j = std.Vec.filled(if s.banded { rows * n } else { n * n }, 0.0f64)
+    if s.given { jac(s.tn, y, mut j) } else {
+        let r0 = 1000.0 * std.f64.abs(s.h) * EPS * n.to_f64() * weighted_max(s.savf, s.ewt)
+        if r0 == 0.0 { r0 = 1.0 }
+        let there = std.Vec.filled(n, 0.0f64)
+        // columns that are `apart` from each other have no row in common
+        let apart = if s.banded { std.num.min(rows, n) } else { n }
+        for first in 0..apart {
+            let kept = y.to_vec()
+            for k in first..n { if (k - first) % apart == 0 { y[k] += std.f64.max(std.f64.sqrt(EPS) * std.f64.abs(kept[k]), r0 / s.ewt[k]) } }
+            f(s.tn, y, mut there)
+            for k in first..n {
+                if (k - first) % apart != 0 { continue }
+                y[k] = kept[k]
+                let r = std.f64.max(std.f64.sqrt(EPS) * std.f64.abs(kept[k]), r0 / s.ewt[k])
+                if s.banded {
+                    for i in k - std.num.min(k, s.mu)..std.num.min(k + s.ml + 1, n) { j[(i + s.mu - k) * n + k] = (there[i] - s.savf[i]) / r }
+                } else {
+                    for i in 0..n { j[i * n + k] = (there[i] - s.savf[i]) / r }
+                }
+            }
+        }
+        s.nfe += apart
+    }
+    let norm: f64 = 0.0
+    for i in 0..n {
+        let sum: f64 = 0.0
+        if s.banded { for k in i - std.num.min(i, s.ml)..std.num.min(i + s.mu + 1, n) { sum += std.f64.abs(j[(i + s.mu - k) * n + k]) / s.ewt[k] } } else { for k in 0..n { sum += std.f64.abs(j[i * n + k]) / s.ewt[k] } }
+        norm = std.f64.max(norm, sum * s.ewt[i])
+    }
+    s.pdnorm = norm
+    let held = if s.banded { banded_factors(j, n, s.ml, s.mu, hl0) } else { factors(Matrix { n, complex: false, entries: j }, .None, fourier.complex(1.0, 0.0), hl0) }
+    let good = !held.singular()
+    s.held = .Some(held)
+    good
+}
+/// The factors of I - b J for a real matrix in packed form.
+fn banded_factors(j: [f64], n: u64, ml: u64, mu: u64, b: f64) -> Factors {
+    let m = BandLu.zeros<f64>(n, ml, mu)
+    for i in 0..n { for k in i - std.num.min(i, ml)..std.num.min(i + mu + 1, n) { m.set(i, k, (if i == k { 1.0 } else { 0.0 }) - b * j[(i + mu - k) * n + k]) } }
+    m.factor()
+    .Band(m)
+}
+@derive(Copy, Eq)
+priv enum Correction { Good, Retry, Bad }
+/// Solves for the corrections `acor`. Gives the number of rounds before the last and the size of the last change as well.
+priv fn Lsoda.correct(mut s: Lsoda, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64], pnorm: f64, mut fresh: bool) -> (Correction, u64, f64) {
+    let n = s.n
+    for i in 0..n { y[i] = s.yh[i] }
+    f(s.tn, y, mut s.savf)
+    s.nfe += 1
+    if s.ipup {
+        fresh = true
+        let good = s.prepare({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y)
+        s.ipup = false
+        s.rc = 1.0
+        s.nslp = s.nst
+        s.crate = 0.7
+        if !good { return (.Bad, 0, 0.0) }
+    }
+    for i in 0..n { s.acor[i] = 0.0 }
+    let (m, rate, before): (u64, f64, f64) = (0, 0.0, 0.0)
+    while true {
+        let change: f64 = 0.0
+        if !s.newton {
+            for i in 0..n {
+                s.savf[i] = s.h * s.savf[i] - s.yh[i + n]
+                y[i] = s.savf[i] - s.acor[i]
+            }
+            change = weighted_max(y, s.ewt)
+            for i in 0..n {
+                y[i] = s.yh[i] + s.el[0] * s.savf[i]
+                s.acor[i] = s.savf[i]
+            }
+        } else {
+            for i in 0..n { y[i] = s.h * s.savf[i] - (s.yh[i + n] + s.acor[i]) }
+            let by = if s.held is .Some(held) { held.solve(.None, y) } else { y.to_vec() }
+            change = weighted_max(by, s.ewt)
+            for i in 0..n {
+                s.acor[i] += by[i]
+                y[i] = s.yh[i] + s.el[0] * s.acor[i]
+            }
+        }
+        if change <= 100.0 * pnorm * EPS { return (.Good, m, change) }
+        if m != 0 || s.meth != 1 {
+            if m != 0 {
+                let rm = if change <= 1024.0 * before { change / before } else { 1024.0 }
+                rate = std.f64.max(rate, rm)
+                s.crate = std.f64.max(0.2 * s.crate, rm)
+            }
+            if change * std.f64.min(1.0, 1.5 * s.crate) / (s.tesco[1 + (s.nq - 1) * 3] * s.conit) <= 1.0 {
+                s.pdest = std.f64.max(s.pdest, rate / std.f64.abs(s.h * s.el[0]))
+                if s.pdest != 0.0 { s.pdlast = s.pdest }
+                return (.Good, m, change)
+            }
+        }
+        m += 1
+        if m == LSODA_ROUNDS || (m >= 2 && change > 2.0 * before) {
+            if s.newton && !fresh {
+                s.ipup = true
+                return (.Retry, m, change)
+            }
+            return (.Bad, m, change)
+        }
+        before = change
+        f(s.tn, y, mut s.savf)
+        s.nfe += 1
+    }
+    (.Bad, m, 0.0)
+}
+priv fn growth(error: f64, power: f64, safety: f64) -> f64 { 1.0 / (safety * std.f64.pow(error, power) + safety * 0.000001) }
+
+/// One step. Gives 0, or -1 when the errors stay too large, or -2 when the correction does not converge.
+priv fn Lsoda.advance(mut s: Lsoda, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64]) -> i64 {
+    let n = s.n
+    s.prepare_step()
+    let told = s.tn
+    let (failed, uncorrected): (u64, u64) = (0, 0)
+    let fresh = false
+    s.predict()
+    let pnorm = weighted_max(s.yh[0..n], s.ewt)
+    while true {
+        let (how, rounds, change) = s.correct({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y, pnorm, mut fresh)
+        if how == .Retry { continue }
+        if how == .Bad {
+            uncorrected += 1
+            s.rmax = 2.0
+            s.unpredict(told)
+            if std.f64.abs(s.h) <= s.hmin * 1.00001 || uncorrected == 10 { return s.ended(-2) }
+            s.ipup = s.newton
+            s.rescale(s.at_least(0.25))
+            s.predict()
+            pnorm = weighted_max(s.yh[0..n], s.ewt)
+            continue
+        }
+        fresh = false
+        let error = (if rounds == 0 { change } else { weighted_max(s.acor, s.ewt) }) / s.tesco[1 + (s.nq - 1) * 3]
+        if error > 1.0 {
+            failed += 1
+            s.unpredict(told)
+            s.rmax = 2.0
+            if std.f64.abs(s.h) <= s.hmin * 1.00001 || failed == 10 { return s.ended(-1) }
+            if failed >= 3 {
+                // the derivatives of higher order are taken for wrong: begin again with order 1
+                s.h *= s.at_least(0.1)
+                for i in 0..n { y[i] = s.yh[i] }
+                f(s.tn, y, mut s.savf)
+                s.nfe += 1
+                for i in 0..n { s.yh[i + n] = s.h * s.savf[i] }
+                s.ipup = s.newton
+                s.ialth = 5
+                if s.nq != 1 {
+                    s.nq = 1
+                    s.l = 2
+                    s.take_order()
+                }
+            } else {
+                s.choose(error, 0.0, failed)
+            }
+            s.predict()
+            pnorm = weighted_max(s.yh[0..n], s.ewt)
+            continue
+        }
+        s.nst += 1
+        s.hu = s.h
+        s.nqu = s.nq
+        s.mused = s.meth
+        for j in 0..s.l { add_row(mut s.yh[j * n..(j + 1) * n], s.acor, s.el[j]) }
+        s.icount -= 1
+        if s.icount < 0 && s.changed_method(error, pnorm) {
+            s.rmax = 10.0
+            return s.ended(0)
+        }
+        s.ialth -= 1
+        let top = (s.lmax() - 1) * n
+        if s.ialth == 0 {
+            let up: f64 = 0.0
+            if s.l != s.lmax() {
+                for i in 0..n { s.savf[i] = s.acor[i] - s.yh[i + top] }
+                up = growth(weighted_max(s.savf, s.ewt) / s.tesco[2 + (s.nq - 1) * 3], 1.0 / (s.l + 1).to_f64(), 1.4)
+            }
+            if s.choose(error, up, 0) { s.rmax = 10.0 }
+        } else if s.ialth == 1 && s.l != s.lmax() { for i in 0..n { s.yh[i + top] = s.acor[i] } }
+        return s.ended(0)
+    }
+    -2
+}
+priv fn Lsoda.lmax(s: Lsoda) -> u64 { (if s.meth == 2 { s.mxords } else { s.mxordn }) + 1 }
+priv fn Lsoda.ended(mut s: Lsoda, how: i64) -> i64 {
+    if how == 0 { for i in 0..s.n { s.acor[i] /= s.tesco[1 + (s.nqu - 1) * 3] } }
+    s.hold = s.h
+    s.jstart = .On
+    how
+}
+/// What has to be made anew before a step.
+priv fn Lsoda.prepare_step(mut s: Lsoda) {
+    match s.jstart {
+        .First => {
+            s.nq = 1
+            s.l = 2
+            s.ialth = 2
+            s.rmax = 10000.0
+            s.rc = 0.0
+            s.el0 = 1.0
+            s.crate = 0.7
+            s.hold = s.h
+            s.ipup = false
+            s.icount = 20
+            let stiff = method_tables(2)
+            for i in 0..5u64 { s.cm2.push(stiff.1[1 + i * 3] * stiff.0[i + 1 + i * 13]) }
+            let (elco, tesco) = method_tables(1)
+            for i in 0..12u64 { s.cm1.push(tesco[1 + i * 3] * elco[i + 1 + i * 13]) }
+            s.elco = elco
+            s.tesco = tesco
+            s.take_order()
+            return
+        }
+        .On => return,
+        .NewMethod => {
+            s.ipup = s.newton
+            if s.ialth == 1 { s.ialth = 2 }
+            let (elco, tesco) = method_tables(s.meth)
+            s.elco = elco
+            s.tesco = tesco
+            s.ialth = s.l
+            s.take_order()
+        }
+        .NewStep => (),
+    }
+    if s.h != s.hold {
+        let rh = s.h / s.hold
+        s.h = s.hold
+        s.rescale(if s.jstart == .NewMethod { s.at_least(rh) } else { rh })
+    }
+}
+/// Changes the method if the other one could go on with clearly longer steps.
+priv fn Lsoda.changed_method(mut s: Lsoda, error: f64, pnorm: f64) -> bool {
+    let n = s.n
+    let even = 1.0 / s.l.to_f64()
+    let from = s.nq - 1
+    if s.meth == 1 {
+        if s.nq > 5 { return false }
+        let (to, rh): (u64, f64) = (std.num.min(s.nq, s.mxords), 2.0)
+        if error > 100.0 * pnorm * EPS && s.pdest != 0.0 {
+            let same = growth(error, even, 1.2)
+            let pdh = s.pdlast * std.f64.abs(s.h)
+            same = std.f64.min(same, if pdh * same > 0.00001 { SM1[from] / pdh } else { 2.0 * same })
+            rh = if s.nq > s.mxords { growth(weighted_max(s.yh[(to + 1) * n..(to + 2) * n], s.ewt) / s.cm2[to - 1], 1.0 / (to + 1).to_f64(), 1.2) } else { growth(error * (s.cm1[from] / s.cm2[from]), even, 1.2) }
+            if rh < 5.0 * same { return false }
+        } else if !s.limited { return false }
+        s.meth = 2
+        s.newton = true
+        s.nq = to
+        s.pdlast = 0.0
+        s.icount = 20
+        s.l = to + 1
+        s.rescale(s.at_least(rh))
+        return true
+    }
+    let to = std.num.min(s.nq, s.mxordn)
+    let power = 1.0 / (to + 1).to_f64()
+    let other = if to == s.nq { error * (s.cm2[from] / s.cm1[from]) } else { weighted_max(s.yh[(to + 1) * n..(to + 2) * n], s.ewt) / s.cm1[to - 1] }
+    let rh = growth(other, power, 1.2)
+    let pdh = s.pdnorm * std.f64.abs(s.h)
+    rh = std.f64.min(rh, if pdh * rh > 0.00001 { SM1[to - 1] / pdh } else { 2.0 * rh })
+    if rh * 5.0 < 5.0 * growth(error, even, 1.2) { return false }
+    if std.f64.pow(std.f64.max(0.001, rh), power) * other <= 1000.0 * EPS * pnorm { return false }
+    s.meth = 1
+    s.newton = false
+    s.nq = to
+    s.pdlast = 0.0
+    s.icount = 20
+    s.l = to + 1
+    s.rescale(s.at_least(rh))
+    true
+}
+/// Chooses the order and the step from the errors at the order below, at this one and at the next, of which the last comes as the growth `higher`.
+/// Gives false if all stays as it is.
+priv fn Lsoda.choose(mut s: Lsoda, error: f64, higher: f64, failed: u64) -> bool {
+    let n = s.n
+    let up = higher
+    let (same, below) = (growth(error, 1.0 / s.l.to_f64(), 1.2), 0.0f64)
+    if s.nq != 1 { below = growth(weighted_max(s.yh[(s.l - 1) * n..s.l * n], s.ewt) / s.tesco[(s.nq - 1) * 3], 1.0 / s.nq.to_f64(), 1.3) }
+    let pdh: f64 = 0.0
+    if s.meth == 1 {
+        pdh = std.f64.max(std.f64.abs(s.h) * s.pdlast, 0.000001)
+        if s.l < s.lmax() { up = std.f64.min(up, SM1[s.l - 1] / pdh) }
+        same = std.f64.min(same, SM1[s.nq - 1] / pdh)
+        if s.nq > 1 { below = std.f64.min(below, SM1[s.nq - 2] / pdh) }
+        s.pdest = 0.0
+    }
+    let (order, rh) = (s.nq, same)
+    if same < up && up > below {
+        if up < 1.1 {
+            s.ialth = 3
+            return false
+        }
+        let r = s.el[s.l - 1] / s.l.to_f64()
+        for i in 0..n { s.yh[i + s.l * n] = s.acor[i] * r }
+        s.nq = s.l
+        s.l += 1
+        s.take_order()
+        s.rescale(s.at_least(up))
+        return true
+    }
+    if same < up || same < below {
+        order = s.nq - 1
+        rh = if failed > 0 { std.f64.min(below, 1.0) } else { below }
+    }
+    let stable = s.meth == 1 && rh * pdh * 1.00001 >= SM1[order - 1]
+    if !stable && failed == 0 && rh < 1.1 {
+        s.ialth = 3
+        return false
+    }
+    if failed >= 2 { rh = std.f64.min(rh, 0.2) }
+    if order != s.nq {
+        s.nq = order
+        s.l = order + 1
+        s.take_order()
+    }
+    s.rescale(s.at_least(rh))
+    true
+}
+
+fn OdeSolver.lsoda_step(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }) -> bool {
+    let y = s.y.clone()
+    let (t, state) = s.lsoda.run({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y, s.t, s.t_bound, .StepBefore, s.t_bound)
+    s.nfev = s.lsoda.nfe
+    if state < 0 { return false }
+    s.njev = s.lsoda.nje
+    s.nlu = s.lsoda.nje
+    s.t = t
+    s.y = y
+    true
+}
+fn OdeSolver.lsoda_dense(s: OdeSolver, old: f64) -> DenseOutput {
+    let (n, order) = (s.n, s.lsoda.nqu)
+    let rows = s.lsoda.yh[n..(order + 1) * n].to_vec()
+    // when the order was lowered, the last row still belongs to the step before
+    if s.lsoda.nq < order {
+        let by = std.f64.pow(s.lsoda.h / s.lsoda.hu, order.to_f64())
+        for i in (order - 1) * n..order * n { rows[i] *= by }
+    }
+    DenseOutput { t_old: old, t: s.t, kind: .Nordsieck, base: s.lsoda.yh[0..n].to_vec(), rows, h: s.lsoda.h }
+}
