@@ -1,0 +1,358 @@
+namespace fourier
+
+// Cosine and sine transforms of types 1 to 4, each by one Fourier transform of real numbers. The methods are those of ducc0 (LICENSE):
+// types 2 and 3 after Makhoul, "A fast cosine transform in one and two dimensions" (1980), type 4 of odd length as in FFTW's REDFT11.
+
+/// Which way is divided by the logical length N: only back, both by its root, or only there.
+@derive(Copy, Eq)
+pub enum Norm { Backward, Ortho, Forward }
+
+/// `kind` is the type of the transform, 1 to 4. With `ortho` the first and last numbers get the factors that make the matrix orthogonal;
+/// left out, it follows from the norm.
+pub struct Trig { pub kind: u64 = 2, pub norm: Norm = .Backward, pub ortho: Option<bool> = .None }
+
+/// Transforms of many rows of real numbers of one length, odd ones two at a time as the parts of a complex row.
+enum Real { Even(RealPlan), Odd(Plan) }
+priv fn real_plan(n: u64) -> Real { if n % 2 == 0 { .Even(RealPlan.new(n)) } else { .Odd(Plan.new(n)) } }
+@overflow(wrap)
+fn Real.there(p: Real, x: [f64], mut out: [Complex], rows: u64) {
+    match p {
+        .Even(q) => q.rfft_batch(x, q.n, mut out, rows),
+        .Odd(q) => {
+            let n = q.n
+            let cols = n / 2 + 1
+            let two = std.Vec.filled((rows + 1) / 2 * n, Complex { re: 0.0, im: 0.0 })
+            for r in 0..rows {
+                let from = x[r * n..(r + 1) * n]
+                let at = r / 2 * n
+                if r % 2 == 0 { for i in 0..n { two[at + i].re = from[i] } } else { for i in 0..n { two[at + i].im = from[i] } }
+            }
+            let got = std.Vec.filled(two.len(), Complex { re: 0.0, im: 0.0 })
+            q.run_batch(two, n, mut got, (rows + 1) / 2, false)
+            for r in 0..rows {
+                let z = got[r / 2 * n..(r / 2 + 1) * n]
+                for k in 0..cols {
+                    let a = z[k]
+                    let b = z[if k == 0 { 0 } else { n - k }]
+                    out[r * cols + k] = if r % 2 == 0 { Complex { re: 0.5 * (a.re + b.re), im: 0.5 * (a.im - b.im) } } else { Complex { re: 0.5 * (a.im + b.im), im: 0.5 * (b.re - a.re) } }
+                }
+            }
+        }
+    }
+}
+/// Back again, divided by the length.
+@overflow(wrap)
+fn Real.back(p: Real, x: [Complex], mut out: [f64], rows: u64) {
+    match p {
+        .Even(q) => q.irfft_batch(x, q.n / 2 + 1, mut out, rows),
+        .Odd(q) => {
+            let n = q.n
+            let cols = n / 2 + 1
+            let two = std.Vec.filled((rows + 1) / 2 * n, Complex { re: 0.0, im: 0.0 })
+            for r in 0..rows {
+                let z = x[r * cols..(r + 1) * cols]
+                let at = r / 2 * n
+                for k in 0..cols {
+                    let a = if k == 0 { Complex { re: z[0].re, im: 0.0 } } else { z[k] }
+                    let there = if r % 2 == 0 { a } else { Complex { re: -a.im, im: a.re } }
+                    two[at + k] = two[at + k].add(there)
+                    if k > 0 { two[at + n - k] = two[at + n - k].add(if r % 2 == 0 { Complex { re: a.re, im: -a.im } } else { Complex { re: a.im, im: a.re } }) }
+                }
+            }
+            let got = std.Vec.filled(two.len(), Complex { re: 0.0, im: 0.0 })
+            q.run_batch(two, n, mut got, (rows + 1) / 2, true)
+            for r in 0..rows {
+                let z = got[r / 2 * n..(r / 2 + 1) * n]
+                if r % 2 == 0 { for i in 0..n { out[r * n + i] = z[i].re } } else { for i in 0..n { out[r * n + i] = z[i].im } }
+            }
+        }
+    }
+}
+
+/// exp(-2 pi i (first + step j) / n) for j below `count`, each as the product of a coarse and a fine root.
+@overflow(wrap)
+priv fn roots(first: u64, step: u64, n: u64, count: u64) -> Vec<Complex> {
+    let side: u64 = 1
+    while side * side < count { side *= 2 }
+    let fine = Vec.with_capacity<Complex>(side)
+    for j in 0..side { fine.push(root(first + step * j, n)) }
+    let out = Vec.with_capacity<Complex>(count)
+    let j: u64 = 0
+    while j < count {
+        let coarse = root(step * j, n)
+        for z in fine[0..std.num.min(side, count - j)] { out.push(coarse.mul(z)) }
+        j += side
+    }
+    out
+}
+
+enum Inner { Real(Real), Whole(Plan) }
+/// What is worked out once for a type, a length and a parity.
+pub struct TrigPlan {
+    pub n: u64
+    pub kind: u64
+    pub sine: bool
+    priv inner: Inner
+    priv turn: Vec<Complex>
+}
+pub fn TrigPlan.new(kind: u64, sine: bool, n: u64) -> TrigPlan requires n > 0 && kind >= 1 && kind <= 4 && (kind > 1 || sine || n > 1) {
+    match kind {
+        1 => TrigPlan { n, kind, sine, inner: .Real(real_plan(if sine { 2 * (n + 1) } else { 2 * (n - 1) })), turn: [] },
+        4 => if n % 2 == 0 {
+            TrigPlan { n, kind, sine, inner: .Whole(Plan.new(n / 2)), turn: roots(1, 8, 16 * n, n / 2) }
+        } else { TrigPlan { n, kind, sine, inner: .Real(real_plan(n)), turn: [] } },
+        _ => TrigPlan { n, kind, sine, inner: .Real(real_plan(n)), turn: roots(0, 1, 4 * n, n / 2 + 1) },
+    }
+}
+/// The logical length N that norms divide by.
+pub fn TrigPlan.logical(p: TrigPlan) -> u64 { if p.kind > 1 { 2 * p.n } else if p.sine { 2 * (p.n + 1) } else { 2 * (p.n - 1) } }
+
+priv const SQRT2: f64 = 1.414213562373095048801688724209698
+/// Rows of one batch: enough for the four at a time of `RealPlan`, few enough to stay in the cache.
+priv const TOGETHER: u64 = 16
+
+/// Transforms rows of `p.n` numbers in place and multiplies them by `by`.
+@overflow(wrap)
+pub fn TrigPlan.run_batch(p: TrigPlan, mut x: [f64], by: f64, ortho: bool) {
+    let n = p.n
+    assert x.len() % n == 0
+    let rows = x.len() / n
+    let r: u64 = 0
+    while r < rows {
+        let many = std.num.min(TOGETHER, rows - r)
+        let from = r * n
+        let to = (r + many) * n
+        match p.inner {
+            .Real(q) => match p.kind {
+                1 => p.first(q, mut x[from..to], many, by, ortho),
+                2 => p.second(q, mut x[from..to], many, by, ortho),
+                3 => p.third(q, mut x[from..to], many, by, ortho),
+                _ => p.fourth_odd(q, mut x[from..to], many, by),
+            },
+            .Whole(q) => p.fourth_even(q, mut x[from..to], many, by),
+        }
+        r += many
+    }
+}
+@overflow(wrap)
+priv fn TrigPlan.first(p: TrigPlan, q: Real, mut x: [f64], rows: u64, by: f64, ortho: bool) {
+    let n = p.n
+    let long = p.logical()
+    let cols = long / 2 + 1
+    let wide = std.Vec.filled(rows * long, 0.0f64)
+    for r in 0..rows {
+        let c = x[r * n..(r + 1) * n]
+        let w = wide.slice_mut(r * long, (r + 1) * long)
+        if p.sine {
+            for i in 0..n {
+                w[i + 1] = c[i]
+                w[long - 1 - i] = -c[i]
+            }
+        } else {
+            for i in 0..n { w[i] = c[i] }
+            if ortho {
+                w[0] *= SQRT2
+                w[n - 1] *= SQRT2
+            }
+            for i in 1..n - 1 { w[long - i] = w[i] }
+        }
+    }
+    let got = std.Vec.filled(rows * cols, Complex { re: 0.0, im: 0.0 })
+    q.there(wide, mut got, rows)
+    for r in 0..rows {
+        let z = got[r * cols..(r + 1) * cols]
+        let at = r * n
+        if p.sine { for i in 0..n { x[at + i] = -z[i + 1].im * by } } else {
+            for i in 0..n { x[at + i] = z[i].re * by }
+            if ortho {
+                x[at + 0] *= 0.5 * SQRT2
+                x[at + n - 1] *= 0.5 * SQRT2
+            }
+        }
+    }
+}
+@overflow(wrap)
+priv fn TrigPlan.second(p: TrigPlan, q: Real, mut x: [f64], rows: u64, by: f64, ortho: bool) {
+    let n = p.n
+    let cols = n / 2 + 1
+    let half = (n + 1) / 2
+    let sorted = std.Vec.filled(rows * n, 0.0f64)
+    let sign: f64 = if p.sine { -1.0 } else { 1.0 }
+    for r in 0..rows {
+        let c = x[r * n..(r + 1) * n]
+        let w = sorted.slice_mut(r * n, (r + 1) * n)
+        for i in 0..half { w[i] = c[2 * i] }
+        for i in 0..n / 2 { w[n - 1 - i] = sign * c[2 * i + 1] }
+    }
+    let got = std.Vec.filled(rows * cols, Complex { re: 0.0, im: 0.0 })
+    q.there(sorted, mut got, rows)
+    let turn = p.turn[0..cols]
+    let by = 2.0 * by
+    for r in 0..rows {
+        let z = got[r * cols..(r + 1) * cols]
+        let at = r * n
+        let first = z[0].re * by * (if ortho { 0.5 * SQRT2 } else { 1.0 })
+        if p.sine {
+            x[at + n - 1] = first
+            for k in 1..cols {
+                let y = z[k].mul(turn[k])
+                x[at + k - 1] = -y.im * by
+                x[at + n - 1 - k] = y.re * by
+            }
+        } else {
+            x[at + 0] = first
+            for k in 1..cols {
+                let y = z[k].mul(turn[k])
+                x[at + n - k] = -y.im * by
+                x[at + k] = y.re * by
+            }
+        }
+    }
+}
+@overflow(wrap)
+priv fn TrigPlan.third(p: TrigPlan, q: Real, mut x: [f64], rows: u64, by: f64, ortho: bool) {
+    let n = p.n
+    let cols = n / 2 + 1
+    let half = (n + 1) / 2
+    let turn = p.turn[0..cols]
+    let into = std.Vec.filled(rows * cols, Complex { re: 0.0, im: 0.0 })
+    let by = by * n.to_f64()
+    let edge = if ortho { SQRT2 } else { 1.0 }
+    for r in 0..rows {
+        let c = x[r * n..(r + 1) * n]
+        let z = into.slice_mut(r * cols, (r + 1) * cols)
+        if p.sine {
+            z[0] = Complex { re: c[n - 1] * edge * by, im: 0.0 }
+            for k in 1..cols {
+                let t = turn[k]
+                let a = c[n - 1 - k]
+                let b = c[k - 1]
+                z[k] = Complex { re: (a * t.re - b * t.im) * by, im: -(a * t.im + b * t.re) * by }
+            }
+        } else {
+            z[0] = Complex { re: c[0] * edge * by, im: 0.0 }
+            for k in 1..cols {
+                let t = turn[k]
+                let a = c[k]
+                let b = c[n - k]
+                z[k] = Complex { re: (a * t.re - b * t.im) * by, im: -(a * t.im + b * t.re) * by }
+            }
+        }
+    }
+    let sorted = std.Vec.filled(rows * n, 0.0f64)
+    q.back(into, mut sorted, rows)
+    let sign: f64 = if p.sine { -1.0 } else { 1.0 }
+    for r in 0..rows {
+        let w = sorted[r * n..(r + 1) * n]
+        let at = r * n
+        for i in 0..half { x[at + 2 * i] = w[i] }
+        for i in 0..n / 2 { x[at + 2 * i + 1] = sign * w[n - 1 - i] }
+    }
+}
+@overflow(wrap)
+priv fn TrigPlan.fourth_even(p: TrigPlan, q: Plan, mut x: [f64], rows: u64, by: f64) {
+    let n = p.n
+    let m = n / 2
+    let turn = p.turn[0..m]
+    let into = std.Vec.filled(rows * m, Complex { re: 0.0, im: 0.0 })
+    for r in 0..rows {
+        let c = x[r * n..(r + 1) * n]
+        let y = into.slice_mut(r * m, (r + 1) * m)
+        if p.sine { for i in 0..m { y[i] = Complex { re: c[n - 1 - 2 * i], im: c[2 * i] }.mul(turn[i]) } } else { for i in 0..m { y[i] = Complex { re: c[2 * i], im: c[n - 1 - 2 * i] }.mul(turn[i]) } }
+    }
+    let got = std.Vec.filled(rows * m, Complex { re: 0.0, im: 0.0 })
+    q.run_batch(into, m, mut got, rows, false)
+    let by = 2.0 * by
+    let odd = if p.sine { by } else { -by }
+    for r in 0..rows {
+        let y = got[r * m..(r + 1) * m]
+        let at = r * n
+        for i in 0..m {
+            let z = y[i].mul(turn[i])
+            x[at + 2 * i] = z.re * by
+            x[at + n - 1 - 2 * i] = z.im * odd
+        }
+    }
+}
+@overflow(wrap)
+priv fn TrigPlan.fourth_odd(p: TrigPlan, q: Real, mut x: [f64], rows: u64, by: f64) {
+    let n = p.n
+    let half = n / 2
+    let cols = half + 1
+    let sorted = std.Vec.filled(rows * n, 0.0f64)
+    for r in 0..rows {
+        let c = x[r * n..(r + 1) * n]
+        let w = sorted.slice_mut(r * n, (r + 1) * n)
+        let m = half
+        for i in 0..n {
+            // the numbers go on past the end as an even function about n and an odd one about 2n
+            let at = m % (4 * n)
+            let place = if at < n { at } else if at < 2 * n { 2 * n - 1 - at } else if at < 3 * n { at - 2 * n } else { 4 * n - 1 - at }
+            let v = c[if p.sine { n - 1 - place } else { place }]
+            w[i] = if at >= n && at < 3 * n { -v } else { v }
+            m += 4
+        }
+    }
+    let got = std.Vec.filled(rows * cols, Complex { re: 0.0, im: 0.0 })
+    q.there(sorted, mut got, rows)
+    let by = SQRT2 * by
+    for r in 0..rows {
+        let z = got[r * cols..(r + 1) * cols]
+        let at = r * n
+        x[at + half] = z[0].re * signed(half + 1, by)
+        let i: u64 = 0
+        let k: u64 = 1
+        while k < half {
+            let a = z[k]
+            let b = z[k + 1]
+            x[at + i] = a.re * signed(i + 1, by) + a.im * signed(i, by)
+            x[at + n - i - 1] = a.re * signed(n - i, by) - a.im * signed(n - i - 1, by)
+            x[at + half - i - 1] = b.re * signed(half - i, by) - b.im * signed(half - i - 1, by)
+            x[at + half + i + 1] = b.re * signed(half + i + 2, by) + b.im * signed(half + i + 1, by)
+            i += 1
+            k += 2
+        }
+        if k == half {
+            let a = z[k]
+            x[at + i] = a.re * signed(i + 1, by) + a.im * signed(i, by)
+            x[at + n - i - 1] = a.re * signed(i + 2, by) + a.im * signed(i + 1, by)
+        }
+        if p.sine {
+            let k: u64 = 1
+            while k < n {
+                x[at + k] = -x[at + k]
+                k += 2
+            }
+        }
+    }
+}
+@inline priv fn signed(i: u64, x: f64) -> f64 { if i & 2 == 0 { x } else { -x } }
+
+/// The other type that undoes a type: 2 and 3 undo each other.
+pub fn undoing(kind: u64) -> u64 {
+    match kind {
+        2 => 3,
+        3 => 2,
+        _ => kind,
+    }
+}
+pub fn TrigPlan.factor(p: TrigPlan, back: bool, norm: Norm) -> f64 {
+    let long = p.logical().to_f64()
+    match norm {
+        .Backward => if back { 1.0 / long } else { 1.0 },
+        .Ortho => 1.0 / std.f64.sqrt(long),
+        .Forward => if back { 1.0 } else { 1.0 / long },
+    }
+}
+priv fn trig(x: [f64], sine: bool, back: bool, o: Trig) -> Vec<f64> {
+    let plan = TrigPlan.new(if back { undoing(o.kind) } else { o.kind }, sine, x.len())
+    let out = x.to_vec()
+    plan.run_batch(mut out, plan.factor(back, o.norm), o.ortho ?? o.norm == Norm.Ortho)
+    out
+}
+/// The cosine transform; of type 2, sum of 2 x[j] cos(pi k (2 j + 1) / (2 n)).
+pub fn dct(x: [f64], o: Trig = Trig {}) -> Vec<f64> { trig(x, false, false, o) }
+pub fn idct(x: [f64], o: Trig = Trig {}) -> Vec<f64> { trig(x, false, true, o) }
+/// The sine transform; of type 2, sum of 2 x[j] sin(pi (k + 1) (2 j + 1) / (2 n)).
+pub fn dst(x: [f64], o: Trig = Trig {}) -> Vec<f64> { trig(x, true, false, o) }
+pub fn idst(x: [f64], o: Trig = Trig {}) -> Vec<f64> { trig(x, true, true, o) }
