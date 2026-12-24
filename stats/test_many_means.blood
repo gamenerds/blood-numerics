@@ -1,0 +1,153 @@
+namespace stats
+
+/// The mean of `f` over a random s, where s^2 df is chi-squared with df degrees of freedom. The trapezoid rule in ln(s), whose error falls faster than any
+/// power of the step.
+priv fn t_over_spread(df: f64, f: f64 -> f64) -> f64 {
+    let step = std.f64.min(0.05, 0.4 / std.f64.sqrt(2.0 * df))
+    let top = std.f64.ln(2.0) + df / 2.0 * std.f64.ln(df / 2.0) - special.gammaln(df / 2.0) - df / 2.0
+    let sum: f64 = 0.0
+    for side in [-1.0f64, 1.0] {
+        let i: f64 = if side < 0.0 { 0.0 } else { 1.0 }
+        loop {
+            let u = side * i * step
+            let p = std.f64.exp(top + df * u - df / 2.0 * std.f64.expm1(2.0 * u))
+            if p * step < 1e-17 { break }
+            sum += p * f(std.f64.exp(u))
+            i += 1.0
+        }
+    }
+    sum * step
+}
+/// The mean of `f` over a standard normal number.
+priv fn t_over_normal(f: f64 -> f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..171 {
+        let z = (i.to_f64() - 85.0) / 10.0
+        sum += std.f64.exp(-z * z / 2.0) * f(z)
+    }
+    sum * 0.1 / std.f64.sqrt(2.0 * std.f64.PI)
+}
+/// The chance that the range of k standard normal numbers over an estimate of their spread with df degrees of freedom is more than q.
+priv fn t_range_above(q: f64, k: f64, df: f64) -> f64 {
+    if q != q || df != df { return std.f64.NAN }
+    if q <= 0.0 { return 1.0 }
+    t_share(1.0 - t_over_spread(df) { s => k * t_over_normal { z => std.f64.pow(special.ndtr(z) - special.ndtr(z - q * s), k - 1.0) } })
+}
+/// The x from 0 up where a falling function of it comes down to `level`.
+priv fn t_falls_to(level: f64, f: f64 -> f64) -> f64 {
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    while f(high) > level {
+        low = high
+        high *= 2.0
+    }
+    if (try { optimize.brentq(low, high, { x => f(x) - level })? }) is .Ok(r) { r.root } else { std.f64.NAN }
+}
+
+/// Both have a row and a column for each sample; the statistic is the mean of the row less that of the column.
+pub struct TukeyHSDResult { pub statistic: nd.Array<f64>, pub pvalue: nd.Array<f64>, samples: u64, df: Vec<f64>, error: Vec<f64> }
+/// Tukey's honestly significant difference: which of several samples of at least two observations have different means? For samples of different sizes with the
+/// change of C. Kramer; without equal variances by P. Games and J. Howell (1976).
+pub fn tukey_hsd(samples: [Vec<f64>], equal_var: bool = true) -> TukeyHSDResult requires samples.len() > 1 {
+    let k = samples.len()
+    let (means, spreads, within, all): (Vec<f64>, Vec<f64>, f64, f64) = ([], [], 0.0, 0.0)
+    for s in samples {
+        assert s.len() > 1
+        for x in s { assert !std.f64.is_infinite(x) }
+        means.push(nd.mean_of(s))
+        spreads.push(nd.variance_by(s, 1.0))
+        within += spreads[spreads.len() - 1] * (s.len().to_f64() - 1.0)
+        all += s.len().to_f64()
+    }
+    within /= all - k.to_f64()
+    let (statistic, pvalue, dfs, errors) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    for i in 0..k {
+        for j in 0..k {
+            let (n, m) = (samples[i].len().to_f64(), samples[j].len().to_f64())
+            let (a, b) = (spreads[i] / n, spreads[j] / m)
+            let error = std.f64.sqrt((if equal_var { within * (1.0 / n + 1.0 / m) } else { a + b }) / 2.0)
+            let df = if equal_var { all - k.to_f64() } else { (a + b) * (a + b) / (a * a / (n - 1.0) + b * b / (m - 1.0)) }
+            statistic.push(means[i] - means[j])
+            errors.push(error)
+            dfs.push(df)
+            pvalue.push(if j < i { pvalue[j * k + i] } else { t_range_above(std.f64.abs(means[i] - means[j]) / error, k.to_f64(), df) })
+        }
+    }
+    TukeyHSDResult { statistic: nd.of([k, k], statistic), pvalue: nd.of([k, k], pvalue), samples: k, df: dfs, error: errors }
+}
+/// Where the differences of all means lie together with this confidence.
+pub fn TukeyHSDResult.confidence_interval(r: TukeyHSDResult, confidence_level: f64 = 0.95) -> ConfidenceInterval requires confidence_level > 0.0 && confidence_level < 1.0 {
+    let (low, high) = (r.statistic.clone(), r.statistic.clone())
+    let (df, range) = (std.f64.NAN, std.f64.NAN)
+    for i in 0..r.df.len() {
+        if r.df[i] != df {
+            df = r.df[i]
+            range = if df != df { df } else { t_falls_to(1.0 - confidence_level) { q => t_range_above(q, r.samples.to_f64(), df) } }
+        }
+        low.data[i] = low.data[i] - range * r.error[i]
+        high.data[i] = high.data[i] + range * r.error[i]
+    }
+    ConfidenceInterval { low, high }
+}
+
+pub struct DunnettResult {
+    pub statistic: Vec<f64>
+    pub pvalue: Vec<f64>
+    alternative: Alternative
+    df: f64
+    shares: Vec<f64>
+    off: Vec<f64>
+    error: Vec<f64>
+}
+/// Dunnett's test: which of several samples have another mean than a control? C. W. Dunnett (1955). The statistics are correlated only through the control, so
+/// the chance for all of them together is an integral over two numbers, done here to about 1e-12; no random numbers are drawn.
+pub fn dunnett(samples: [Vec<f64>], control: [f64], alternative: Alternative = .TwoSided) -> DunnettResult requires samples.len() > 0 && control.len() > 0 {
+    let middle = nd.mean_of(control)
+    let n0 = control.len().to_f64()
+    let (within, all) = (t_squares(control, middle), n0)
+    let (off, error, shares) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    for s in samples {
+        assert s.len() > 0
+        let (n, mean) = (s.len().to_f64(), nd.mean_of(s))
+        within += t_squares(s, mean)
+        all += n
+        off.push(mean - middle)
+        error.push(std.f64.sqrt(1.0 / n + 1.0 / n0))
+        shares.push(1.0 / (n0 / n + 1.0))
+    }
+    let df = all - samples.len().to_f64() - 1.0
+    for e in mut error { e *= std.f64.sqrt(within / df) }
+    let (statistic, pvalue) = (Vec.new<f64>(), Vec.new<f64>())
+    for i in 0..off.len() {
+        let t = off[i] / error[i]
+        statistic.push(t)
+        pvalue.push(match alternative {
+            .TwoSided => t_any_beyond(std.f64.abs(t), shares, df, true),
+            .Greater => t_any_beyond(t, shares, df, false),
+            .Less => t_any_beyond(-t, shares, df, false),
+        })
+    }
+    DunnettResult { statistic, pvalue, alternative, df, shares, off, error }
+}
+/// The chance that any of several t statistics is beyond t; `shares` are the parts of their variances that come from what they have in common.
+priv fn t_any_beyond(t: f64, shares: [f64], df: f64, both: bool) -> f64 {
+    if t != t { return t }
+    t_share(1.0 - t_over_spread(df) { s => t_over_normal { z =>
+        let p: f64 = 1.0
+        for share in shares {
+            let (common, own) = (std.f64.sqrt(share) * z, std.f64.sqrt(1.0 - share))
+            p *= special.ndtr((t * s - common) / own) - (if both { special.ndtr((-t * s - common) / own) } else { 0.0 })
+        }
+        p
+    } })
+}
+/// Where the differences from the mean of the control lie together with this confidence.
+pub fn DunnettResult.confidence_interval(r: DunnettResult, confidence_level: f64 = 0.95) -> ConfidenceInterval requires confidence_level > 0.0 && confidence_level < 1.0 {
+    let both = r.alternative == .TwoSided
+    let t = t_falls_to(1.0 - confidence_level) { x => t_any_beyond(x, r.shares, r.df, both) }
+    let (low, high) = (Vec.new<f64>(), Vec.new<f64>())
+    for i in 0..r.off.len() {
+        low.push(if r.alternative == .Less { -std.f64.INFINITY } else { r.off[i] - t * r.error[i] })
+        high.push(if r.alternative == .Greater { std.f64.INFINITY } else { r.off[i] + t * r.error[i] })
+    }
+    ConfidenceInterval { low: nd.list(low), high: nd.list(high) }
+}
