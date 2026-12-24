@@ -1,0 +1,153 @@
+namespace optimize
+
+/// MINPACK's fdjac2: a step of sqrt(max(epsfcn, 2.2e-16)) of each variable. Columns, one after the other.
+fn fdjac(x: [f64], f0: [f64], epsfcn: f64, f: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let eps = std.f64.sqrt(std.f64.max(epsfcn, EPS))
+    let at = x.to_vec()
+    let out = Vec.with_capacity<f64>(x.len() * f0.len())
+    for j in 0..x.len() {
+        let h = eps * std.f64.abs(x[j])
+        if h == 0.0 { h = eps }
+        at[j] = x[j] + h
+        let v = f(at)
+        at[j] = x[j]
+        for i in 0..f0.len() { out.push((v[i] - f0[i]) / h) }
+    }
+    out
+}
+/// `least_squares` by `Lm`.
+fn by_marquardt(x0: [f64], f0: [f64], s: Residuals, scale: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: LeastSquares) -> LeastSquaresResult fails { Error } {
+    let n = x0.len()
+    let m = f0.len()
+    assert o.ftol >= EPS && o.xtol >= EPS && o.gtol >= EPS
+    let e = marquardt(x0, 0, { (jac: bool, x: [f64], mut out: Vec<f64>) -> () =>
+        if jac {
+            let j = s.jacobian(x, out, tell)
+            out = linalg.transposed(j.a, m, n)
+        } else {
+            out = s.values(x, tell)
+        }
+    }, Marquardt { ftol: o.ftol, xtol: o.xtol, gtol: o.gtol, maxfev: o.max_nfev ?? 100 * n, factor: 100.0, diag: std.Vec.from_fn(scale.len(), { i => 1.0 / scale[i] }) })
+    let j = s.jacobian(e.x, e.fvec, tell)
+    let g = j.tdot(e.fvec, tell)
+    let status: i64 = match e.info {
+        0 => -1,
+        1 | 6 => 2,
+        2 | 7 => 3,
+        3 => 4,
+        5 => 0,
+        _ => 1,
+    }
+    told(e.x, 0.5 * dot(e.fvec, e.fvec), e.fvec, j, g, norm_inf(g), std.Vec.filled(n, 0), e.nfev, e.njev, status)
+}
+
+/// The options of `leastsq`.
+pub struct LeastSq {
+    pub ftol: f64 = 1.49012e-8
+    pub xtol: f64 = 1.49012e-8
+    pub gtol: f64 = 0.0
+    /// The most calls: without one 200 for each variable and one more, and half of that when the Jacobian is given.
+    pub maxfev: Option<u64> = .None
+    /// The steps of differences are its root times x; 0 is as good as 2.2e-16.
+    pub epsfcn: f64 = 2.220446049250313e-16
+    pub factor: f64 = 100.0
+    /// What a change of each variable counts; empty for the lengths of the Jacobian's columns.
+    pub diag: Vec<f64> = []
+}
+pub struct LeastSqResult {
+    pub x: Vec<f64>
+    /// The inverse of J'J at x; times the variance of the residuals it is the covariance of x. None when it cannot be found.
+    pub cov_x: Option<nd.Array<f64>>
+    pub fvec: Vec<f64>
+    /// The QR decomposition of the Jacobian with its columns in the order `ipvt`: a row for each column, R up to the diagonal.
+    pub fjac: nd.Array<f64>
+    pub ipvt: Vec<u64>
+    /// The first numbers of Q' fvec.
+    pub qtf: Vec<f64>
+    pub nfev: u64
+    pub njev: u64
+    /// 1 to 4: found; 5: out of calls; 6, 7, 8: `ftol`, `xtol`, `gtol` is too small to be reached; 0: the input is not proper.
+    pub ier: u64
+    pub mesg: str
+}
+/// The x near `x0` for which the sum of the squares of `f` is least, by MINPACK's Levenberg and Marquardt.
+pub fn leastsq(x0: [f64], f: [f64] -> Vec<f64> from {}, o: LeastSq = LeastSq {}) -> LeastSqResult {
+    lsq_told(x0, false, { (want: bool, x: [f64]) -> Vec<f64> => f(x) }, o)
+}
+/// The same with the Jacobian, a row for each residual.
+pub fn leastsq_jac(x0: [f64], f: [f64] -> Vec<f64> from {}, jac: [f64] -> nd.Array<f64> from {}, o: LeastSq = LeastSq {}) -> LeastSqResult {
+    lsq_told(x0, true, { (want: bool, x: [f64]) -> Vec<f64> => if want { jac(x).data.clone() } else { f(x) } }, o)
+}
+/// `tell(false, x)` gives the residuals and, when `given`, `tell(true, x)` the Jacobian.
+fn lsq_told(x0: [f64], given: bool, tell: (bool, [f64]) -> Vec<f64> from {}, o: LeastSq) -> LeastSqResult {
+    let n = x0.len()
+    told_lsq(marquardt(x0, if given { 0 } else { n }, { (want: bool, x: [f64], mut out: Vec<f64>) -> () =>
+        out = if !want { tell(false, x) } else if given { linalg.transposed(tell(true, x), out.len(), n) } else { fdjac(x, out, o.epsfcn, { at => tell(false, at) }) }
+    }, o.limits(if given { 100 * (n + 1) } else { 200 * (n + 1) })))
+}
+priv fn LeastSq.limits(o: LeastSq, usual: u64) -> Marquardt { Marquardt { ftol: o.ftol, xtol: o.xtol, gtol: o.gtol, maxfev: o.maxfev ?? usual, factor: o.factor, diag: o.diag.clone() } }
+priv fn told_lsq(e: MarquardtEnd) -> LeastSqResult {
+    let n = e.x.len()
+    let m = e.fvec.len()
+    let mesg = match e.info {
+        0 => "Improper input parameters.",
+        1 => "Both actual and predicted relative reductions in the sum of squares are at most `ftol`.",
+        2 => "The relative error between two consecutive iterates is at most `xtol`.",
+        3 => "Both actual and predicted relative reductions in the sum of squares are at most `ftol` and the relative error between two consecutive iterates is at most `xtol`.",
+        4 => "The cosine of the angle between the residuals and any column of the Jacobian is at most `gtol` in absolute value.",
+        5 => "Number of calls to function has reached `maxfev`.",
+        6 => "`ftol` is too small, no further reduction in the sum of squares is possible.",
+        7 => "`xtol` is too small, no further improvement in the approximate solution is possible.",
+        _ => "`gtol` is too small, the residuals are orthogonal to the columns of the Jacobian to machine precision.",
+    }
+    LeastSqResult { x: e.x.clone(), cov_x: if e.info >= 1 && e.info <= 4 { covariance(e) } else { .None }, fvec: e.fvec.clone(), fjac: nd.of([n, m], e.fjac.clone()), ipvt: e.ipvt.clone(), qtf: e.qtf.clone(), nfev: e.nfev, njev: e.njev, ier: e.info, mesg }
+}
+/// The inverse of R'R, for the variables in their own order.
+priv fn covariance(e: MarquardtEnd) -> Option<nd.Array<f64>> {
+    let n = e.x.len()
+    let m = e.fvec.len()
+    let inv = zeros(n * n)
+    for c in 0..n {
+        if e.fjac[c + m * c] == 0.0 { return .None }
+        // R x = the unit vector c; the rows go where the variables belong
+        let x = zeros(n)
+        let i = c + 1
+        while i > 0 {
+            i -= 1
+            let v: f64 = if i == c { 1.0 } else { 0.0 }
+            for k in i + 1..c + 1 { v -= e.fjac[i + m * k] * x[k] }
+            x[i] = v / e.fjac[i + m * i]
+        }
+        for i in 0..c + 1 { inv[e.ipvt[i] * n + c] = x[i] }
+    }
+    let out = zeros(n * n)
+    for i in 0..n {
+        for j in 0..n {
+            let sum: f64 = 0.0
+            for k in 0..n { sum += inv[i * n + k] * inv[j * n + k] }
+            out[i * n + j] = sum
+        }
+    }
+    .Some(nd.of([n, n], out))
+}
+
+/// Compares a Jacobian with the function: 1 for a value whose derivatives are right, 0 for one where they are wrong, and between them where
+/// it cannot be told. MINPACK's chkder.
+pub fn check_gradient(x: [f64], f: [f64] -> Vec<f64> from {}, jac: [f64] -> nd.Array<f64> from {}) -> Vec<f64> {
+    let n = x.len()
+    let eps = std.f64.sqrt(EPS)
+    let f0 = f(x)
+    let j = jac(x)
+    assert j.data.len() == f0.len() * n
+    let f1 = f(std.Vec.from_fn(n, { i => x[i] + std.f64.max(eps * std.f64.abs(x[i]), eps) }))
+    let least = std.f64.log10(eps)
+    std.Vec.from_fn(f0.len(), { i =>
+        let want: f64 = 0.0
+        for k in 0..n { want += (if x[k] == 0.0 { 1.0 } else { std.f64.abs(x[k]) }) * j.data[i * n + k] }
+        let off: f64 = 1.0
+        if f0[i] != 0.0 && f1[i] != 0.0 && std.f64.abs(f1[i] - f0[i]) >= 100.0 * EPS * std.f64.abs(f0[i]) {
+            off = eps * std.f64.abs((f1[i] - f0[i]) / eps - want) / (std.f64.abs(f0[i]) + std.f64.abs(f1[i]))
+        }
+        if off >= eps { 0.0 } else if off > EPS { (std.f64.log10(off) - least) / least } else { 1.0 }
+    })
+}

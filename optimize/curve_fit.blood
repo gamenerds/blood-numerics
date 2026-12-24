@@ -1,0 +1,186 @@
+namespace optimize
+
+/// What to do with points that hold no number.
+@derive(Copy, Eq, Show)
+pub enum NanPolicy {
+    /// Give up with `NotFinite`; so do infinite numbers.
+    Raise
+    /// Leave the points out.
+    Omit
+    /// Do not look.
+    Unchecked
+}
+pub struct CurveFit {
+    /// The errors of the data: one for all or one for each. Empty when they are all alike.
+    pub sigma: Vec<f64> = []
+    /// The covariance of the data, in place of `sigma`.
+    pub covariance: Option<nd.Array<f64>> = .None
+    /// Whether the errors are in the units of the data; otherwise only their ratios count and the size is read off the fit.
+    pub absolute_sigma: bool = false
+    /// Without one: `Lm`, and `Trf` when there are bounds.
+    pub method: Option<LsqMethod> = .None
+    pub nan_policy: NanPolicy = .Raise
+    /// The options of `Lm`.
+    pub lm: LeastSq = LeastSq {}
+    /// The options of `Trf` and `Dogbox`; their bounds hold for the parameters.
+    pub trf: LeastSquares = LeastSquares {}
+}
+pub struct CurveFitResult {
+    pub popt: Vec<f64>
+    /// The covariance of the parameters; infinite where it cannot be told.
+    pub pcov: nd.Array<f64>
+    pub nfev: u64
+    /// The residuals, each divided by its error.
+    pub fvec: Vec<f64>
+    /// As `ier` of `leastsq` or `status` of `least_squares`.
+    pub ier: i64
+    pub mesg: str
+}
+/// The parameters near `p0` with which `f(x, parameters)` comes closest to the points.
+pub fn curve_fit(xdata: [f64], ydata: [f64], p0: [f64], f: (f64, [f64]) -> f64 from {}, move o: CurveFit = CurveFit {}) -> CurveFitResult fails { Error } {
+    assert xdata.len() == ydata.len()
+    let kept = o.chosen(xdata, ydata)?
+    let xs = picked(xdata, kept)
+    let ys = picked(ydata, kept)
+    if kept.len() < ydata.len() { o.leave_out(kept, ydata.len()) }
+    fit(ys, p0, { (jac: bool, p: [f64]) -> Vec<f64> =>
+        let out = Vec.with_capacity<f64>(xs.len())
+        for x in xs { out.push(f(x, p)) }
+        out
+    }, false, o)?
+}
+/// The same with the derivatives by the parameters: `jac(x, parameters)` has one for each.
+pub fn curve_fit_jac(xdata: [f64], ydata: [f64], p0: [f64], f: (f64, [f64]) -> f64 from {}, jac: (f64, [f64]) -> Vec<f64> from {}, move o: CurveFit = CurveFit {}) -> CurveFitResult fails { Error } {
+    assert xdata.len() == ydata.len()
+    let kept = o.chosen(xdata, ydata)?
+    let xs = picked(xdata, kept)
+    let ys = picked(ydata, kept)
+    if kept.len() < ydata.len() { o.leave_out(kept, ydata.len()) }
+    fit(ys, p0, { (want: bool, p: [f64]) -> Vec<f64> =>
+        let out = Vec.new<f64>()
+        for x in xs { if want { for v in jac(x, p) { out.push(v) } } else { out.push(f(x, p)) } }
+        out
+    }, true, o)?
+}
+/// For a model that gives all its values at once, from data of any kind. No point can be left out here.
+pub fn curve_fit_all(ydata: [f64], p0: [f64], f: [f64] -> Vec<f64> from {}, o: CurveFit = CurveFit {}) -> CurveFitResult fails { Error } {
+    if o.nan_policy != .Unchecked && !all_finite(ydata) { fail .NotFinite }
+    fit(ydata, p0, { (jac: bool, p: [f64]) -> Vec<f64> => f(p) }, false, o)?
+}
+/// A start for parameters with nothing known but their bounds: the middle, or 1 from the only bound, or 1.
+pub fn feasible_start(lb: [f64], ub: [f64]) -> Vec<f64> {
+    std.Vec.from_fn(lb.len(), { i =>
+        let low = std.f64.is_finite(lb[i])
+        let up = std.f64.is_finite(ub[i])
+        if low && up { 0.5 * (lb[i] + ub[i]) } else if low { lb[i] + 1.0 } else if up { ub[i] - 1.0 } else { 1.0 }
+    })
+}
+/// The points to use.
+priv fn CurveFit.chosen(o: CurveFit, x: [f64], y: [f64]) -> Vec<u64> fails { Error } {
+    let out = Vec.new<u64>()
+    for i in 0..y.len() {
+        let missing = std.f64.is_nan(x[i]) || std.f64.is_nan(y[i])
+        if o.nan_policy == .Raise && !(std.f64.is_finite(x[i]) && std.f64.is_finite(y[i])) { fail .NotFinite }
+        if !(o.nan_policy == .Omit && missing) { out.push(i) }
+    }
+    out
+}
+priv fn CurveFit.leave_out(mut o: CurveFit, kept: [u64], m: u64) {
+    if o.sigma.len() > 1 { o.sigma = picked(o.sigma, kept) }
+    if o.covariance is .Some(c) {
+        assert c.shape == [m, m]
+        let a = Vec.new<f64>()
+        for i in kept { for j in kept { a.push(c.data[i * m + j]) } }
+        o.covariance = .Some(nd.of([kept.len(), kept.len()], a))
+    }
+}
+/// `model(false, p)` is the curve and `model(true, p)` its derivatives, a row for each point.
+priv fn fit(y: [f64], p0: [f64], model: (bool, [f64]) -> Vec<f64> from {}, given: bool, o: CurveFit) -> CurveFitResult fails { Error } {
+    let m = y.len()
+    let n = p0.len()
+    assert m > 0
+    assert o.sigma.len() <= 1 || o.sigma.len() == m
+    let root = Vec.new<f64>()
+    if o.covariance is .Some(c) {
+        assert c.shape == [m, m]
+        let r = try { linalg.cholesky(c.data, m)? }
+        if r is .Ok(l) { root = l.clone() } else { fail .Singular }
+    }
+    let bounded = false
+    for v in o.trf.lb { if v > std.f64.NEG_INFINITY { bounded = true } }
+    for v in o.trf.ub { if v < std.f64.INFINITY { bounded = true } }
+    let method = o.method ?? if bounded { LsqMethod.Trf } else { LsqMethod.Lm }
+    assert method != .Lm || !bounded
+    let out = CurveFitResult { popt: [], pcov: nd.zeros([n, n]), nfev: 0, fvec: [], ier: 0, mesg: "" }
+    let known = false
+    let cost: f64 = 0.0
+    if method == .Lm {
+        assert m == 1 || n <= m
+        let r = lsq_told(p0, given, { (jac: bool, p: [f64]) -> Vec<f64> => weighed(model(jac, p), jac, y, o.sigma, root, n) }, o.lm)
+        if r.ier < 1 || r.ier > 4 { fail .NoConvergence }
+        if r.cov_x is .Some(c) {
+            out.pcov = c.clone()
+            known = true
+        }
+        cost = dot(r.fvec, r.fvec)
+        out.popt = r.x.clone()
+        out.nfev = r.nfev
+        out.fvec = r.fvec.clone()
+        out.ier = r.ier.to_i64()
+        out.mesg = r.mesg.clone()
+    } else {
+        let own = o.trf.clone()
+        own.method = method
+        if given { own.jac = .Given }
+        let r = least_squares_ask(p0, { (want: Want, p: [f64], mut out: Vec<f64>) -> () => out = weighed(model(want == .Jac, p), want == .Jac, y, o.sigma, root, n) }, own)?
+        if !r.success { fail .NoConvergence }
+        out.pcov = inverse_square(r.jac)?
+        known = true
+        cost = 2.0 * r.cost
+        out.popt = r.x.clone()
+        out.nfev = r.nfev
+        out.fvec = r.fun.clone()
+        out.ier = r.status
+        out.mesg = r.message.clone()
+    }
+    if any_nan(out.pcov.data) || !known || !o.absolute_sigma && m <= n {
+        out.pcov = nd.of([n, n], std.Vec.filled(n * n, std.f64.INFINITY))
+    } else if !o.absolute_sigma {
+        out.pcov = nd.of([n, n], scaled(out.pcov.data, cost / (m - n).to_f64()))
+    }
+    out
+}
+/// The residuals (or the rows of derivatives) over their errors.
+priv fn weighed(v: Vec<f64>, jac: bool, y: [f64], sigma: [f64], root: [f64], n: u64) -> Vec<f64> {
+    let m = y.len()
+    let cols = if jac { n } else { 1 }
+    assert v.len() == m * cols
+    let out = v.clone()
+    if !jac { for i in 0..m { out[i] -= y[i] } }
+    if root.len() > 0 {
+        for i in 0..m {
+            for c in 0..cols {
+                let sum = out[i * cols + c]
+                for k in 0..i { sum -= root[i * m + k] * out[k * cols + c] }
+                out[i * cols + c] = sum / root[i * m + i]
+            }
+        }
+    } else if sigma.len() > 0 {
+        for i in 0..m { for c in 0..cols { out[i * cols + c] *= 1.0 / each_or_one(sigma, i) } }
+    }
+    out
+}
+/// The inverse of J'J, with no regard to directions in which J is 0.
+priv fn inverse_square(j: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (m, n) = (j.shape[0], j.shape[1])
+    let r = try { linalg.svd(j.data, m, n)? }
+    let out = zeros(n * n)
+    if r is .Ok(s) {
+        for k in 0..s.few {
+            let w = s.values[k]
+            if !(w > EPS * std.num.max(m, n).to_f64() * s.values[0]) { continue }
+            for a in 0..n { for b in 0..n { out[a * n + b] += s.v[k * n + a] / (w * w) * s.v[k * n + b] } }
+        }
+    } else { fail .NoConvergence }
+    nd.of([n, n], out)
+}

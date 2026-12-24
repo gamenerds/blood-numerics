@@ -1,0 +1,178 @@
+namespace optimize_check
+
+fn dense(c: replay.Case, name: str) -> nd.Array<f64> fails { replay.Skip } {
+    let a = c.f(name)?
+    if a.shape.len() != 2 { fail .Skip }
+    a
+}
+fn nnls(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let a = dense(c, "a")?
+    let b = numbers(c, "b")?
+    let maxiter = limit(c, "maxiter")?
+    told(try {
+        let r = optimize.nnls(a, b, maxiter)?
+        .List([replay.vl(r.x), .Num(r.rnorm)])
+    })
+}
+fn floats(x: [i64]) -> replay.Val { replay.vl(std.Vec.from_fn(x.len(), { i => x[i].to_f64() })) }
+/// The parts of the answer to compare with.
+fn parts(c: replay.Case) -> Vec<replay.Val> fails { replay.Skip } { if c.want is .List(l) { l.clone() } else { [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None] } }
+fn tolerance(c: replay.Case, name: str, other: f64) -> f64 fails { replay.Skip } { if c.kind(name) == "N" { 0.0 } else { c.num(name, other)? } }
+fn squares_options(c: replay.Case) -> optimize.LeastSquares fails { replay.Skip } {
+    let o = optimize.LeastSquares {
+        jac: source(c, "jac", .TwoPoint)?, jac_products: c.flag("operator", false)?, lb: numbers(c, "lb")?, ub: numbers(c, "ub")?,
+        ftol: tolerance(c, "ftol", 1e-8)?, xtol: tolerance(c, "xtol", 1e-8)?, gtol: tolerance(c, "gtol", 1e-8)?, f_scale: c.num("f_scale", 1.0)?, diff_step: numbers(c, "diff_step")?, max_nfev: limit(c, "max_nfev")?,
+        regularize: c.flag("tr.regularize", true)?, lsmr: optimize.Lsmr { damp: c.num("tr.damp", 0.0)?, atol: c.num("tr.atol", 1e-6)?, btol: c.num("tr.btol", 1e-6)?, maxiter: limit(c, "tr.maxiter")? },
+    }
+    o.method = match c.text("method", "")? {
+        "dogbox" => .Dogbox,
+        "lm" => .Lm,
+        _ => .Trf,
+    }
+    o.loss = match c.text("loss", "")? {
+        "huber" => .Huber,
+        "soft_l1" => .SoftL1,
+        "cauchy" => .Cauchy,
+        "arctan" => .Arctan,
+        "linear" | "" => .Linear,
+        _ => .Own,
+    }
+    o.tr_solver = match c.text("tr_solver", "")? {
+        "exact" => .Some(.Exact),
+        "lsmr" => .Some(.Lsmr),
+        _ => .None,
+    }
+    if c.has("x_scale") { o.x_scale = .Some(if (try { c.text("x_scale", "")? }) is .Ok(_) { .ByJac } else { .By(numbers(c, "x_scale")?) }) }
+    if c.has("jac_sparsity") { o.jac_sparsity = .Some(optimize.sparse_rows(dense(c, "jac_sparsity")?)) }
+    o
+}
+fn least_squares(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let o = squares_options(c)?
+    let j = if o.jac == .Given { tape(c, "jac")? } else { f.clone() }
+    let l = if o.loss == .Own { tape(c, "loss")? } else { f.clone() }
+    let n = x0.len()
+    let want = parts(c)?
+    told(try {
+        let r = optimize.least_squares_ask(x0, { (want: optimize.Want, x: [f64], mut out: Vec<f64>) -> () =>
+            match want {
+                .Values => { out = f.all(x) }
+                .Loss => { out = l.all(x) }
+                .Jac => {
+                    let all = j.all(x)
+                    if o.jac_sparsity is .Some(p) {
+                        out.clear()
+                        for i in 0..p.rows { for k in p.indptr[i]..p.indptr[i + 1] { out.push(all[i * n + p.indices[k]]) } }
+                    } else { out = all }
+                }
+                .JacDot => { out = linalg.matvec(j.all(x), out, j.outs.len() / n, n) }
+                .JacTransposedDot => { out = linalg.matvec(linalg.transposed(j.all(x), out.len(), n), out, n, out.len()) }
+            }
+        }, o)?
+        let jac = if r.sparse_jac is .Some(s) { s.dense() } else { r.jac.clone() }
+        .List([replay.vl(r.x), .Num(r.cost), replay.vl(r.fun), replay.vf(jac), replay.vl(r.grad), .Num(r.optimality), floats(r.active_mask), vn(r.nfev), counted(want[8], r.njev), .Int(r.status), .Flag(r.success), .Text(r.message.clone())])
+    })
+}
+fn matrix(a: Option<nd.Array<f64>>) -> replay.Val { if a is .Some(m) { replay.vf(m) } else { .None } }
+fn whole(x: [u64]) -> replay.Val { replay.vl(std.Vec.from_fn(x.len(), { i => x[i].to_f64() })) }
+fn marquardt_options(c: replay.Case) -> optimize.LeastSq fails { replay.Skip } {
+    optimize.LeastSq { ftol: c.num("ftol", 1.49012e-8)?, xtol: c.num("xtol", 1.49012e-8)?, gtol: c.num("gtol", 0.0)?, maxfev: limit(c, "maxfev")?, epsfcn: c.num("epsfcn", 2.220446049250313e-16)?, factor: c.num("factor", 100.0)?, diag: numbers(c, "diag")? }
+}
+fn rows_of(j: Tape, x: [f64]) -> nd.Array<f64> { nd.of([j.outs.len() / x.len(), x.len()], j.all(x)) }
+fn leastsq_of(c: replay.Case, o: optimize.LeastSq) -> optimize.LeastSqResult fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    if !c.has("jac") { return optimize.leastsq(x0, { x => f.all(x) }, o) }
+    let j = tape(c, "jac")?
+    optimize.leastsq_jac(x0, { x => f.all(x) }, { x => rows_of(j, x) }, o)
+}
+fn leastsq(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let r = leastsq_of(c, marquardt_options(c)?)?
+    .List([replay.vl(r.x), matrix(r.cov_x), replay.vl(r.fvec), replay.vf(r.fjac), whole(r.ipvt), replay.vl(r.qtf), vn(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.ier)])
+}
+fn hybrid_options(c: replay.Case) -> optimize.Hybr fails { replay.Skip } {
+    let o = optimize.Hybr { xtol: c.num("xtol", c.num("tol", 1.49012e-8)?)?, maxfev: limit(c, "maxfev")?, eps: c.num("epsfcn", c.num("eps", 2.220446049250313e-16)?)?, factor: c.num("factor", 100.0)?, diag: numbers(c, "diag")? }
+    if c.has("band") {
+        let b = c.get("band")?.list()?
+        o.band = .Some((b[0].to_u64(), b[1].to_u64()))
+    }
+    o
+}
+fn fsolve_of(c: replay.Case) -> optimize.HybrResult fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let o = hybrid_options(c)?
+    if !c.has("jac") { return optimize.fsolve(x0, { x => f.all(x) }, o) }
+    let j = tape(c, "jac")?
+    optimize.fsolve_jac(x0, { x => f.all(x) }, { x => rows_of(j, x) }, o)
+}
+/// The original calls the function twice more, to see what it gives.
+fn calls_there(n: u64) -> replay.Val { vn(n + 2) }
+fn fsolve(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let r = fsolve_of(c)?
+    .List([replay.vl(r.x), replay.vl(r.fun), replay.vf(r.fjac), replay.vl(r.r), replay.vl(r.qtf), calls_there(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.status)])
+}
+fn check_gradient(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let j = tape(c, "jac")?
+    .List([replay.vl(optimize.check_gradient(numbers(c, "x0")?, { x => f.all(x) }, { x => rows_of(j, x) }))])
+}
+fn curve_fit(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let o = optimize.CurveFit { absolute_sigma: c.flag("absolute_sigma", false)?, lm: marquardt_options(c)?, trf: squares_options(c)? }
+    if c.has("maxfev") { o.trf.max_nfev = limit(c, "maxfev")? }
+    if c.has("sigma") { if c.f("sigma")?.shape.len() == 2 { o.covariance = .Some(c.f("sigma")?) } else { o.sigma = numbers(c, "sigma")? } }
+    if c.text("nan_policy", "")? == "omit" { o.nan_policy = .Omit }
+    o.method = match c.text("method", "")? {
+        "trf" => .Some(.Trf),
+        "dogbox" => .Some(.Dogbox),
+        "lm" => .Some(.Lm),
+        _ => .None,
+    }
+    let xs = numbers(c, "x")?
+    let ys = numbers(c, "y")?
+    let p0 = numbers(c, "p0")?
+    let given = c.has("jac")
+    let j = if given { tape(c, "jac")? } else { f.clone() }
+    if !given { o.trf.jac = .TwoPoint }
+    told(try {
+        let r = if given { optimize.curve_fit_jac(xs, ys, p0, { (x, p) -> f64 => f.one(joined(x, p)) }, { (x, p) -> Vec<f64> => j.all(joined(x, p)) }, o)? } else { optimize.curve_fit(xs, ys, p0, { (x, p) -> f64 => f.one(joined(x, p)) }, o)? }
+        .List([replay.vl(r.popt), replay.vf(r.pcov), vn(r.nfev), replay.vl(r.fvec), .Int(r.ier)])
+    })
+}
+fn joined(x: f64, p: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(p.len() + 1)
+    out.push(x)
+    for v in p { out.push(v) }
+    out
+}
+fn lsq_linear(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let a = dense(c, "a")?
+    let b = numbers(c, "b")?
+    let o = optimize.LsqLinear { lb: numbers(c, "lb")?, ub: numbers(c, "ub")?, tol: c.num("tol", 1e-10)?, max_iter: limit(c, "max_iter")?, lsmr_maxiter: limit(c, "lsmr_maxiter")? }
+    if c.text("method", "")? == "bvls" { o.method = .Bvls }
+    if c.text("lsq_solver", "")? == "lsmr" { o.lsq_solver = .Some(.Lsmr) }
+    if c.has("lsmr_tol") { o.lsmr_tol = if (try { c.text("lsmr_tol", "")? }) is .Ok(_) { .Auto } else { .To(c.num("lsmr_tol", 0.0)?) } }
+    let sparse = c.flag("sparse", false)?
+    told(try {
+        let r = if sparse { optimize.lsq_linear_sparse(optimize.sparse_rows(a), b, o)? } else { optimize.lsq_linear(a, b, o)? }
+        .List([replay.vl(r.x), replay.vl(r.fun), .Num(r.cost), .Num(r.optimality), floats(r.active_mask), replay.vl(r.unbounded_sol), vn(r.nit), .Int(r.status), .Text(r.message.clone()), .Flag(r.success)])
+    })
+}
+/// `root` with the methods of MINPACK.
+fn root(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let want = parts(c)?
+    if c.text("method", "")? == "hybr" {
+        let r = fsolve_of(c)?
+        return .List([replay.vl(r.x), replay.vl(r.fun), calls_there(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.status), .Flag(r.success), .None])
+    }
+    if c.text("method", "")? != "lm" { fail .Skip }
+    let o = marquardt_options(c)?
+    o.xtol = c.num("tol", o.xtol)?
+    // the names of the options are others there, and so is one default
+    if c.has("maxiter") { o.maxfev = limit(c, "maxiter")? }
+    o.epsfcn = 0.0
+    let r = leastsq_of(c, o)?
+    .List([replay.vl(r.x), replay.vl(r.fvec), calls_there(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.ier), .Flag(r.ier >= 1 && r.ier <= 4), matrix(r.cov_x)])
+}

@@ -1,0 +1,381 @@
+namespace optimize
+
+@derive(Copy, Eq, Show)
+pub enum LsqMethod {
+    /// Trust region reflective: steps are thrown back from the bounds. The choice for most problems.
+    Trf
+    /// A box for a trust region; for small problems with bounds.
+    Dogbox
+    /// Levenberg and Marquardt, as MINPACK has it: no bounds, no loss, and no fewer residuals than variables.
+    Lm
+}
+/// How the step inside the trust region is found.
+@derive(Copy, Eq, Show)
+pub enum TrustSolver {
+    /// By the singular values of the Jacobian.
+    Exact
+    /// In the plane of the gradient and the step of Gauss and Newton, which LSMR finds. For large sparse Jacobians.
+    Lsmr
+}
+pub enum XScale {
+    /// One number for all variables or one for each: a change by it matters as much as one by another variable's.
+    By(Vec<f64>)
+    /// The lengths of the Jacobian's columns.
+    ByJac
+}
+pub struct LeastSquares {
+    pub method: LsqMethod = .Trf
+    pub jac: Jac = .TwoPoint
+    /// The closure gives products with the Jacobian in place of the Jacobian.
+    pub jac_products: bool = false
+    /// One number for all variables or one for each, infinite where there is no bound; empty without bounds.
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+    /// The search ends when the cost falls by less than this share, x moves by less, or the gradient is smaller; 0 leaves a rule out.
+    pub ftol: f64 = 1e-8
+    pub xtol: f64 = 1e-8
+    pub gtol: f64 = 1e-8
+    /// Without one: 1, and the Jacobian's columns for `Lm`.
+    pub x_scale: Option<XScale> = .None
+    pub loss: Loss = .Linear
+    /// The size of residual from which the loss begins to hold it back.
+    pub f_scale: f64 = 1.0
+    /// The relative step of differences; one for all or one for each.
+    pub diff_step: Vec<f64> = []
+    pub tr_solver: Option<TrustSolver> = .None
+    pub lsmr: Lsmr = Lsmr {}
+    /// With `Lsmr` and `Trf`: adds a term to the step of Gauss and Newton that suits a Jacobian of less than full rank.
+    pub regularize: bool = true
+    /// The places where the Jacobian may differ from 0.
+    pub jac_sparsity: Option<SparseRows> = .None
+    /// Calls that differences make do not count, except those of `Lm`. Without one: 100 for each variable.
+    pub max_nfev: Option<u64> = .None
+}
+pub struct LeastSquaresResult {
+    pub x: Vec<f64>
+    /// Half the sum of the losses.
+    pub cost: f64
+    /// The residuals at x.
+    pub fun: Vec<f64>
+    /// The Jacobian there, weighted by the loss; empty when it is sparse or known by products.
+    pub jac: nd.Array<f64>
+    pub sparse_jac: Option<SparseRows> = .None
+    pub grad: Vec<f64>
+    /// The largest part of the gradient, with bounds scaled.
+    pub optimality: f64
+    /// -1 for a variable at its lower bound, 1 at its upper one.
+    pub active_mask: Vec<i64>
+    pub nfev: u64
+    pub njev: u64
+    /// 0: out of calls; 1, 2, 3: `gtol`, `ftol`, `xtol` is reached; 4: the last two.
+    pub status: i64
+    pub message: str = ""
+    pub success: bool = false
+}
+/// The x near `x0` for which the sum of the squares of `f` is least.
+pub fn least_squares(x0: [f64], f: [f64] -> Vec<f64> from {}, o: LeastSquares = LeastSquares {}) -> LeastSquaresResult fails { Error } {
+    assert o.jac != .Given && o.loss != .Own
+    least_squares_ask(x0, { (want: Want, x: [f64], mut out: Vec<f64>) -> () => { out = f(x) } }, o)?
+}
+/// The same with the Jacobian: a row for each residual and a column for each variable.
+pub fn least_squares_jac(x0: [f64], f: [f64] -> Vec<f64> from {}, jac: [f64] -> nd.Array<f64> from {}, move o: LeastSquares = LeastSquares {}) -> LeastSquaresResult fails { Error } {
+    assert o.loss != .Own
+    o.jac = .Given
+    least_squares_ask(x0, { (want: Want, x: [f64], mut out: Vec<f64>) -> () => if want == .Values { out = f(x) } else { copy_to(mut out, jac(x).data) } }, o)?
+}
+/// Everything at once: `tell` answers whatever the options say is given.
+pub fn least_squares_ask(x0: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: LeastSquares = LeastSquares {}) -> LeastSquaresResult fails { Error } {
+    let n = x0.len()
+    let lb = spread_out(o.lb, n, std.f64.NEG_INFINITY)
+    let ub = spread_out(o.ub, n, std.f64.INFINITY)
+    let bounded = false
+    for i in 0..n {
+        assert lb[i] < ub[i] && x0[i] >= lb[i] && x0[i] <= ub[i]
+        if lb[i] != std.f64.NEG_INFINITY || ub[i] != std.f64.INFINITY { bounded = true }
+    }
+    let x = if o.method == .Trf { make_strictly_feasible(x0, lb, ub, 1e-10) } else { x0.to_vec() }
+    let s = Residuals {
+        jac: o.jac, products: o.jac_products, loss: o.loss, f_scale: o.f_scale, pattern: o.jac_sparsity.clone(), groups: [],
+        diff: Difference { method: if o.jac == .ThreePoint { .ThreePoint } else { .TwoPoint }, rel_step: o.diff_step.clone(), lb: if bounded { lb.clone() } else { [] }, ub: if bounded { ub.clone() } else { [] } },
+    }
+    if o.jac_sparsity is .Some(p) { s.groups = group_columns(p) }
+    let f0 = s.values(x, tell)
+    if !all_finite(f0) { fail .NotFinite }
+    if o.jac_sparsity is .Some(p) { assert p.rows == f0.len() && p.cols == n }
+    let scale = Vec.new<f64>()
+    if o.x_scale is .Some(v) { if v is .By(by) { scale = spread_out(by, n, 1.0) } } else if o.method != .Lm { scale = std.Vec.filled(n, 1.0f64) }
+    let r = match o.method {
+        .Lm => {
+            assert !bounded && o.loss == .Linear && f0.len() >= n && o.jac_sparsity.is_none() && !o.jac_products
+            by_marquardt(x, f0, s, scale, tell, o)?
+        }
+        .Trf => trf(x, f0, s, lb, ub, bounded, scale, tell, o)?,
+        .Dogbox => dogbox(x, f0, s, lb, ub, scale, tell, o)?,
+    }
+    r.success = r.status > 0
+    r.message = match r.status {
+        -1 => "Improper input parameters.",
+        0 => "The maximum number of function evaluations is exceeded.",
+        1 => "`gtol` termination condition is satisfied.",
+        2 => "`ftol` termination condition is satisfied.",
+        3 => "`xtol` termination condition is satisfied.",
+        _ => "Both `ftol` and `xtol` termination conditions are satisfied.",
+    }
+    r
+}
+/// One number for each of n: the list, its only number for all of them, or `other` when it is empty.
+fn spread_out(x: [f64], n: u64, other: f64) -> Vec<f64> {
+    if x.len() == 0 { return std.Vec.filled(n, other) }
+    if x.len() == 1 { return std.Vec.filled(n, x[0]) }
+    assert x.len() == n
+    x.to_vec()
+}
+fn told(x: Vec<f64>, cost: f64, fun: Vec<f64>, j: Matrix, grad: Vec<f64>, optimality: f64, active: Vec<i64>, nfev: u64, njev: u64, status: i64) -> LeastSquaresResult {
+    let r = LeastSquaresResult { x: x.clone(), cost, fun: fun.clone(), jac: nd.zeros([0, j.n]), grad: grad.clone(), optimality, active_mask: active.clone(), nfev, njev, status }
+    match j.kind {
+        .Dense => { r.jac = nd.of([j.m, j.n], j.a.clone()) }
+        .Sparse => { r.sparse_jac = .Some(SparseRows { rows: j.m, cols: j.n, indptr: j.indptr.clone(), indices: j.indices.clone(), data: j.a.clone() }) }
+        .Products => {}
+    }
+    r
+}
+/// Branch, Coleman and Li, "A Subspace, Interior, and Conjugate Gradient Method for Large-Scale Bound-Constrained Minimization
+/// Problems", SIAM J. Sci. Comput. 21 (1999).
+priv fn trf(x0: [f64], f0: [f64], s: Residuals, lb: [f64], ub: [f64], bounded: bool, x_scale: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: LeastSquares) -> LeastSquaresResult fails { Error } {
+    let n = x0.len()
+    let m = f0.len()
+    let x = x0.to_vec()
+    let f = f0.to_vec()
+    let j = s.jacobian(x, f, tell)
+    let exact = if o.tr_solver is .Some(t) { t == .Exact } else { j.kind == .Dense }
+    assert !exact || j.kind == .Dense
+    let f_true = f.clone()
+    let cost = s.cost(f, tell)
+    s.weigh(mut f, mut j, tell)
+    let g = j.tdot(f, tell)
+    let by_jac = x_scale.len() == 0
+    // how many of its own units a variable is worth
+    let inv = if by_jac { column_scale(j, []) } else { std.Vec.from_fn(n, { i => 1.0 / x_scale[i] }) }
+    let scale = if by_jac { std.Vec.from_fn(n, { i => 1.0 / inv[i] }) } else { x_scale.to_vec() }
+    let delta: f64 = 0.0
+    if bounded {
+        let (v, dv) = scaling_vector(x, g, lb, ub)
+        delta = norm2(std.Vec.from_fn(n, { i => x[i] * inv[i] / std.f64.sqrt(if dv[i] != 0.0 { v[i] * inv[i] } else { v[i] }) }))
+    } else {
+        delta = norm2(times(x, inv))
+    }
+    if delta == 0.0 { delta = 1.0 }
+    let nfev: u64 = 1
+    let njev: u64 = 1
+    let max_nfev = o.max_nfev ?? 100 * n
+    let alpha: f64 = 0.0
+    let status: i64 = 0
+    let g_norm: f64 = 0.0
+    loop {
+        let d = scale.clone()
+        let diag = Vec.new<f64>()
+        if bounded {
+            let (v, dv) = scaling_vector(x, g, lb, ub)
+            g_norm = norm_inf(times(g, v))
+            for i in 0..n {
+                d[i] = std.f64.sqrt(if dv[i] != 0.0 { v[i] * inv[i] } else { v[i] }) * scale[i]
+                diag.push(g[i] * dv[i] * scale[i])
+            }
+        } else {
+            g_norm = norm_inf(g)
+        }
+        if g_norm < o.gtol { status = 1 }
+        if status != 0 || nfev == max_nfev { break }
+        let gh = times(d, g)
+        let jh = j.scaled(d)
+        let sv = Vec.new<f64>()
+        let vt = Vec.new<f64>()
+        let uf = Vec.new<f64>()
+        let plane = StepPlane { basis: [], b: [], g: [] }
+        if exact {
+            let rows = if bounded { m + n } else { m }
+            let a = jh.a.clone()
+            let rhs = f.clone()
+            for i in 0..diag.len() {
+                for k in 0..n { a.push(if i == k { std.f64.sqrt(diag[i]) } else { 0.0 }) }
+                rhs.push(0.0)
+            }
+            if !all_finite(a) { fail .NotFinite }
+            let r = try { linalg.svd(a, rows, n)? }
+            if r is .Ok(t) {
+                sv = t.values.clone()
+                vt = t.v.clone()
+                uf = linalg.matvec(t.u, rhs, t.few, rows)
+            } else { fail .NoConvergence }
+        } else {
+            let reg: f64 = 0.0
+            if o.regularize {
+                let (a, b) = quadratic_1d(jh, gh, scaled(gh, -1.0), diag, tell)
+                reg = -minimize_quadratic_1d(a, b, 0.0, delta / norm2(gh), 0.0).1 / (delta * delta)
+            }
+            let step = if bounded { with_diagonal(jh, f, std.Vec.from_fn(n, { i => std.f64.sqrt(diag[i] + reg) }), tell, o.lsmr) } else {
+                let p = o.lsmr
+                p.damp = std.f64.sqrt(p.damp * p.damp + reg)
+                lsmr(f, n, { (back: bool, v: [f64]) -> Vec<f64> => if back { jh.tdot(v, tell) } else { jh.dot(v, tell) } }, p).x
+            }
+            plane = plane_of(jh, gh, step, diag, tell)
+        }
+        let theta = std.f64.max(0.995, 1.0 - g_norm)
+        let gained: f64 = -1.0
+        let x_new = x.clone()
+        let f_new = f.clone()
+        let cost_new = cost
+        while gained <= 0.0 && nfev < max_nfev {
+            let ph = Vec.new<f64>()
+            if exact {
+                let r = solve_lsq_trust_region(n, if bounded { m + n } else { m }, uf, sv, vt, delta, alpha)
+                ph = r.0.clone()
+                alpha = r.1
+            } else {
+                ph = plane.step(delta)
+            }
+            let step = times(d, ph)
+            let promised: f64 = 0.0
+            if bounded {
+                promised = select_step(x, jh, diag, gh, mut step, mut ph, d, delta, lb, ub, theta, tell)
+                x_new = make_strictly_feasible(plus(x, step), lb, ub, 0.0)
+            } else {
+                promised = -evaluate_quadratic(jh, gh, ph, [], tell)
+                x_new = plus(x, step)
+            }
+            f_new = s.values(x_new, tell)
+            nfev += 1
+            let long = norm2(ph)
+            if !all_finite(f_new) {
+                delta = 0.25 * long
+                continue
+            }
+            cost_new = s.cost(f_new, tell)
+            gained = cost - cost_new
+            let (delta_new, ratio) = update_tr_radius(delta, gained, promised, long, long > 0.95 * delta)
+            status = check_termination(gained, cost, norm2(step), norm2(x), ratio, o.ftol, o.xtol)
+            if status != 0 { break }
+            alpha *= delta / delta_new
+            delta = delta_new
+        }
+        if gained > 0.0 {
+            x = x_new
+            f = f_new
+            f_true = f.clone()
+            cost = cost_new
+            j = s.jacobian(x, f, tell)
+            njev += 1
+            s.weigh(mut f, mut j, tell)
+            g = j.tdot(f, tell)
+            if by_jac {
+                inv = column_scale(j, inv)
+                for i in 0..n { scale[i] = 1.0 / inv[i] }
+            }
+        }
+    }
+    told(x, cost, f_true, j, g, g_norm, if bounded { find_active_constraints(x, lb, ub, o.xtol) } else { std.Vec.filled(n, 0) }, nfev, njev, status)
+}
+/// The least squares step for the matrix with a diagonal under it.
+fn with_diagonal(j: Matrix, f: [f64], diag: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: Lsmr) -> Vec<f64> {
+    let m = f.len()
+    let rhs = f.to_vec()
+    for _ in diag { rhs.push(0.0) }
+    lsmr(rhs, diag.len(), { (back: bool, v: [f64]) -> Vec<f64> =>
+        if back {
+            let out = j.tdot(v[0..m], tell)
+            for i in 0..out.len() { out[i] += diag[i] * v[m + i] }
+            out
+        } else {
+            let out = j.dot(v, tell)
+            for i in 0..diag.len() { out.push(diag[i] * v[i]) }
+            out
+        }
+    }, o).x
+}
+/// The plane through two directions, and the quadratic model in it.
+priv struct StepPlane { basis: Vec<Vec<f64>>, b: Vec<f64>, g: Vec<f64> }
+priv fn plane_of(j: Matrix, g: [f64], step: [f64], diag: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> StepPlane {
+    let n = g.len()
+    let both = Vec.with_capacity<f64>(2 * n)
+    for i in 0..n {
+        both.push(g[i])
+        both.push(step[i])
+    }
+    let q = linalg.qr(both, n, 2, false)
+    let basis = Vec.new<Vec<f64>>()
+    let sent = Vec.new<Vec<f64>>()
+    for c in 0..q.k {
+        let v = std.Vec.from_fn(n, { i => q.q[i * q.k + c] })
+        sent.push(j.dot(v, tell))
+        basis.push(v)
+    }
+    let b = Vec.new<f64>()
+    let gs = Vec.new<f64>()
+    for r in 0..q.k {
+        for c in 0..q.k { b.push(dot(sent[r], sent[c]) + if diag.len() > 0 { dot(times(basis[r], diag), basis[c]) } else { 0.0 }) }
+        gs.push(dot(basis[r], g))
+    }
+    StepPlane { basis, b, g: gs }
+}
+priv fn StepPlane.step(s: StepPlane, delta: f64) -> Vec<f64> {
+    if s.basis.len() == 1 {
+        let far = -s.g[0] / s.b[0]
+        return scaled(s.basis[0], if s.b[0] > 0.0 && std.f64.abs(far) <= delta { far } else { std.f64.copysign(delta, -s.g[0]) })
+    }
+    let (a, b) = solve_trust_region_2d(s.b, s.g, delta)
+    std.Vec.from_fn(s.basis[0].len(), { i => a * s.basis[0][i] + b * s.basis[1][i] })
+}
+/// The best of three ways on inside the bounds: the step up to the first bound, the step thrown back from it, and the way of the
+/// gradient. Leaves it in `p` and, scaled, in `ph`, and gives what it promises.
+priv fn select_step(x: [f64], j: Matrix, diag: [f64], g: [f64], mut p: Vec<f64>, mut ph: Vec<f64>, d: [f64], delta: f64, lb: [f64], ub: [f64], theta: f64, tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> f64 {
+    let n = x.len()
+    if in_bounds(plus(x, p), lb, ub) { return -evaluate_quadratic(j, g, ph, diag, tell) }
+    let (stride, hits) = step_size_to_bound(x, p, lb, ub)
+    let rh = std.Vec.from_fn(n, { i => if hits[i] != 0 { -ph[i] } else { ph[i] } })
+    let r = times(d, rh)
+    for i in 0..n {
+        p[i] *= stride
+        ph[i] *= stride
+    }
+    let to_tr = intersect_trust_region(ph, rh, delta).1
+    let to_bound = step_size_to_bound(plus(x, p), r, lb, ub).0
+    let far = std.f64.min(to_bound, to_tr)
+    let low: f64 = 0.0
+    let high: f64 = -1.0
+    if far > 0.0 {
+        low = (1.0 - theta) * stride / far
+        high = if far == to_bound { theta * to_bound } else { to_tr }
+    }
+    let r_value = std.f64.INFINITY
+    if low <= high {
+        let (a, b, c) = quadratic_1d_from(j, g, rh, diag, ph, tell)
+        let (t, value) = minimize_quadratic_1d(a, b, low, high, c)
+        r_value = value
+        for i in 0..n {
+            rh[i] = rh[i] * t + ph[i]
+            r[i] = rh[i] * d[i]
+        }
+    }
+    for i in 0..n {
+        p[i] *= theta
+        ph[i] *= theta
+    }
+    let p_value = evaluate_quadratic(j, g, ph, diag, tell)
+    let ah = scaled(g, -1.0)
+    let ag = times(d, ah)
+    let edge = delta / norm2(ah)
+    let bound = step_size_to_bound(x, ag, lb, ub).0
+    let (a, b) = quadratic_1d(j, g, ah, diag, tell)
+    let (t, ag_value) = minimize_quadratic_1d(a, b, 0.0, if bound < edge { theta * bound } else { edge }, 0.0)
+    if p_value < r_value && p_value < ag_value { return -p_value }
+    if r_value < p_value && r_value < ag_value {
+        copy_to(mut p, r)
+        copy_to(mut ph, rh)
+        return -r_value
+    }
+    for i in 0..n {
+        p[i] = ag[i] * t
+        ph[i] = ah[i] * t
+    }
+    -ag_value
+}

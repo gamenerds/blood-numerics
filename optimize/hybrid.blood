@@ -1,0 +1,337 @@
+namespace optimize
+
+/// The options of Powell's hybrid method.
+pub struct Hybr {
+    pub xtol: f64 = 1.49012e-8
+    /// The most calls: without one 200 for each variable and one more, and half of that when the Jacobian is given.
+    pub maxfev: Option<u64> = .None
+    /// How many diagonals below and above the main one the Jacobian has, when it has few.
+    pub band: Option<(u64, u64)> = .None
+    /// The steps of differences are its root times x.
+    pub eps: f64 = 2.220446049250313e-16
+    pub factor: f64 = 100.0
+    /// What a change of each variable counts; empty for the lengths of the Jacobian's columns.
+    pub diag: Vec<f64> = []
+}
+pub struct HybrResult {
+    pub x: Vec<f64>
+    pub fun: Vec<f64>
+    /// Q of the last Jacobian: a row for each column.
+    pub fjac: nd.Array<f64>
+    /// R, its upper part row after row.
+    pub r: Vec<f64>
+    /// Q' times the values.
+    pub qtf: Vec<f64>
+    pub nfev: u64
+    pub njev: u64
+    pub success: bool
+    /// 1: found; 2: out of calls; 3: `xtol` is too small to be reached; 4, 5: no good progress; 0: the input is not proper.
+    pub status: u64
+    pub message: str
+}
+/// The x near `x0` at which all values of `f`, as many as there are variables, are 0.
+pub fn fsolve(x0: [f64], f: [f64] -> Vec<f64> from {}, o: Hybr = Hybr {}) -> HybrResult {
+    let n = x0.len()
+    let (ml, mu) = o.band ?? (n, n)
+    let wide = std.num.min(n, ml + mu + 1)
+    hybrid(x0, wide, { (jac: bool, x: [f64], mut out: Vec<f64>) -> () => out = if !jac { f(x) } else if wide == n { fdjac(x, out, o.eps, f) } else { banded_jacobian(x, out, ml, mu, o.eps, f) } }, o, 200 * (n + 1))
+}
+/// The same with the Jacobian, a row for each value.
+pub fn fsolve_jac(x0: [f64], f: [f64] -> Vec<f64> from {}, jac: [f64] -> nd.Array<f64> from {}, o: Hybr = Hybr {}) -> HybrResult {
+    let n = x0.len()
+    hybrid(x0, 0, { (want: bool, x: [f64], mut out: Vec<f64>) -> () => out = if want { linalg.transposed(jac(x).data, n, n) } else { f(x) } }, o, 100 * (n + 1))
+}
+/// Variables `ml + mu + 1` apart are moved together. Columns, one after the other.
+priv fn banded_jacobian(x: [f64], f0: [f64], ml: u64, mu: u64, epsfcn: f64, f: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = x.len()
+    let eps = std.f64.sqrt(std.f64.max(epsfcn, EPS))
+    let wide = ml + mu + 1
+    let h = std.Vec.from_fn(n, { i => if x[i] == 0.0 { eps } else { eps * std.f64.abs(x[i]) } })
+    let out = zeros(n * n)
+    for k in 0..wide {
+        let v = f(std.Vec.from_fn(n, { i => if i % wide == k { x[i] + h[i] } else { x[i] } }))
+        for j in 0..n {
+            if j % wide != k { continue }
+            for i in 0..n { if i + mu >= j && i <= j + ml { out[i + n * j] = (v[i] - f0[i]) / h[j] } }
+        }
+    }
+    out
+}
+/// MINPACK's hybrd and hybrj; `tell` as for `marquardt`.
+fn hybrid(x0: [f64], jac_calls: u64, tell: (bool, [f64], mut Vec<f64>) -> () from {}, o: Hybr, usual: u64) -> HybrResult {
+    let n = x0.len()
+    let maxfev = o.maxfev ?? usual
+    let x = x0.to_vec()
+    let fvec = Vec.new<f64>()
+    tell(false, x, mut fvec)
+    assert fvec.len() == n
+    let nfev: u64 = 1
+    let njev: u64 = 0
+    let info: u64 = 0
+    let given = o.diag.len() > 0
+    let diag = if given { o.diag.clone() } else { zeros(n) }
+    let q = zeros(n * n)
+    let r = zeros(n * (n + 1) / 2)
+    let qtf = zeros(n)
+    let good = n > 0 && o.xtol >= 0.0 && maxfev > 0 && o.factor > 0.0
+    for d in o.diag { if d <= 0.0 { good = false } }
+    let fnorm = enorm(fvec)
+    let delta: f64 = 0.0
+    let xnorm: f64 = 0.0
+    let first = true
+    let fails: u64 = 0
+    let wins: u64 = 0
+    let slow1: u64 = 0
+    let slow2: u64 = 0
+    while good && info == 0 {
+        q = fvec.clone()
+        tell(true, x, mut q)
+        assert q.len() == n * n
+        nfev += jac_calls
+        njev += 1
+        let fresh = true
+        let t = qrfac(mut q, n, n, false)
+        if first {
+            if !given { for j in 0..n { diag[j] = if t.acnorm[j] == 0.0 { 1.0 } else { t.acnorm[j] } } }
+            xnorm = enorm(times(diag, x))
+            delta = o.factor * xnorm
+            if delta == 0.0 { delta = o.factor }
+        }
+        qtf = fvec.clone()
+        qr_apply(q, n, n, mut qtf)
+        let l: u64 = 0
+        for i in 0..n {
+            r[l] = t.rdiag[i]
+            for j in i + 1..n { r[l + j - i] = q[i + n * j] }
+            l += n - i
+        }
+        spread_mirrors(mut q, n)
+        if !given { for j in 0..n { diag[j] = std.f64.max(diag[j], t.acnorm[j]) } }
+        loop {
+            let step = scaled(powell_step(r, diag, qtf, delta), -1.0)
+            let x1 = plus(x, step)
+            let pnorm = enorm(times(diag, step))
+            if first { delta = std.f64.min(delta, pnorm) }
+            let f1 = Vec.new<f64>()
+            tell(false, x1, mut f1)
+            nfev += 1
+            let fnorm1 = enorm(f1)
+            let actred = if fnorm1 < fnorm { 1.0 - fnorm1 / fnorm * (fnorm1 / fnorm) } else { -1.0 }
+            let w = upper_times(r, step)
+            for i in 0..n { w[i] = qtf[i] + w[i] }
+            let left = enorm(w)
+            let prered = if left < fnorm { 1.0 - left / fnorm * (left / fnorm) } else { 0.0 }
+            let ratio = if prered > 0.0 { actred / prered } else { 0.0 }
+            if ratio < 0.1 {
+                wins = 0
+                fails += 1
+                delta = 0.5 * delta
+            } else {
+                fails = 0
+                wins += 1
+                if ratio >= 0.5 || wins > 1 { delta = std.f64.max(delta, pnorm / 0.5) }
+                if std.f64.abs(ratio - 1.0) <= 0.1 { delta = pnorm / 0.5 }
+            }
+            if ratio >= 0.0001 {
+                x = x1
+                fvec = f1.clone()
+                xnorm = enorm(times(diag, x))
+                fnorm = fnorm1
+                first = false
+            }
+            slow1 = if actred >= 0.001 { 0 } else { slow1 + 1 }
+            if fresh { slow2 += 1 }
+            if actred >= 0.1 { slow2 = 0 }
+            if delta <= o.xtol * xnorm || fnorm == 0.0 {
+                info = 1
+                break
+            }
+            if nfev >= maxfev { info = 2 }
+            if 0.1 * std.f64.max(0.1 * delta, pnorm) <= EPS * xnorm { info = 3 }
+            if slow2 == 5 { info = 4 }
+            if slow1 == 10 { info = 5 }
+            if info != 0 || fails == 2 { break }
+            // Broyden's correction of the Jacobian by what the step showed
+            let u = zeros(n)
+            let v = zeros(n)
+            for j in 0..n {
+                let sum: f64 = 0.0
+                for i in 0..n { sum += q[i + n * j] * f1[i] }
+                v[j] = (sum - w[j]) / pnorm
+                u[j] = diag[j] * (diag[j] * step[j] / pnorm)
+                if ratio >= 0.0001 { qtf[j] = sum }
+            }
+            let turns = r1updt(mut r, n, u, mut v)
+            r1mpyq(mut q, n, n, v, turns)
+            r1mpyq(mut qtf, 1, n, v, turns)
+            fresh = false
+        }
+    }
+    let message = match info {
+        0 => "Improper input parameters were entered.",
+        1 => "The solution converged.",
+        2 => "The number of calls to function has reached `maxfev`.",
+        3 => "`xtol` is too small, no further improvement in the approximate solution is possible.",
+        4 => "The iteration is not making good progress, as measured by the improvement from the last five Jacobian evaluations.",
+        _ => "The iteration is not making good progress, as measured by the improvement from the last ten iterations.",
+    }
+    HybrResult { x, fun: fvec, fjac: nd.of([n, n], q), r, qtf, nfev, njev, success: info == 1, status: info, message }
+}
+/// The product of a packed upper triangle with a vector.
+priv fn upper_times(r: [f64], x: [f64]) -> Vec<f64> {
+    let l: u64 = 0
+    let n = x.len()
+    let out = zeros(n)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for j in i..n {
+            sum += r[l] * x[j]
+            l += 1
+        }
+        out[i] = sum
+    }
+    out
+}
+/// Powell's dogleg: the Newton step, or where it is too long a mix of it with the way of steepest descent.
+priv fn powell_step(r: [f64], diag: [f64], qtb: [f64], delta: f64) -> Vec<f64> {
+    let n = diag.len()
+    let x = zeros(n)
+    let jj = n * (n + 1) / 2
+    let j = n
+    while j > 0 {
+        j -= 1
+        jj -= n - j
+        let sum: f64 = 0.0
+        for i in j + 1..n { sum += r[jj + i - j] * x[i] }
+        let t = r[jj]
+        if t == 0.0 {
+            let l = j
+            for i in 0..j + 1 {
+                t = std.f64.max(t, std.f64.abs(r[l]))
+                if i < j { l += n - i - 1 }
+            }
+            t *= EPS
+            if t == 0.0 { t = EPS }
+        }
+        x[j] = (qtb[j] - sum) / t
+    }
+    let qnorm = enorm(times(diag, x))
+    if qnorm <= delta { return x }
+    let g = zeros(n)
+    let l: u64 = 0
+    for j in 0..n {
+        for i in j..n {
+            g[i] += r[l] * qtb[j]
+            l += 1
+        }
+        g[j] /= diag[j]
+    }
+    let gnorm = enorm(g)
+    let sgnorm: f64 = 0.0
+    let alpha = delta / qnorm
+    if gnorm != 0.0 {
+        for j in 0..n { g[j] = g[j] / gnorm / diag[j] }
+        let t = enorm(upper_times(r, g))
+        sgnorm = gnorm / t / t
+        alpha = 0.0
+        if sgnorm < delta {
+            let bnorm = enorm(qtb)
+            let a = delta / qnorm
+            let s = sgnorm / delta
+            let t = bnorm / gnorm * (bnorm / qnorm) * s
+            t = t - a * (s * s) + std.f64.sqrt((t - a) * (t - a) + (1.0 - a * a) * (1.0 - s * s))
+            alpha = a * (1.0 - s * s) / t
+        }
+    }
+    let t = (1.0 - alpha) * std.f64.min(sgnorm, delta)
+    std.Vec.from_fn(n, { j => t * g[j] + alpha * x[j] })
+}
+/// Q itself from the mirrors that `qrfac` left.
+@overflow(wrap)
+priv fn spread_mirrors(mut q: [f64], n: u64) {
+    for j in 1..n { for i in 0..j { q[i + j * n] = 0.0 } }
+    let k = n
+    while k > 0 {
+        k -= 1
+        let w = std.Vec.from_fn(n, { i => if i < k { 0.0 } else { q[i + n * k] } })
+        for i in k..n { q[i + n * k] = 0.0 }
+        q[k + n * k] = 1.0
+        if w[k] == 0.0 { continue }
+        for j in k..n {
+            let sum: f64 = 0.0
+            for i in k..n { sum += q[i + n * j] * w[i] }
+            let t = sum / w[k]
+            for i in k..n { q[i + n * j] -= t * w[i] }
+        }
+    }
+}
+/// A turn in one number: its cosine from `turn_said`.
+priv fn turn_name(c: f64, s: f64, by_cotan: bool) -> f64 { if by_cotan { if std.f64.abs(c) * 1.7976931348623157e308 > 1.0 { 1.0 / c } else { 1.0 } } else { s } }
+priv fn turn_said(v: f64) -> (f64, f64) {
+    if std.f64.abs(v) > 1.0 {
+        let c = 1.0 / v
+        return (c, std.f64.sqrt(1.0 - c * c))
+    }
+    (std.f64.sqrt(1.0 - v * v), v)
+}
+/// Makes the packed triangle s plus u v' a triangle again. The turns are left in `v` and in what is given back.
+@overflow(wrap)
+priv fn r1updt(mut s: [f64], n: u64, u: [f64], mut v: [f64]) -> Vec<f64> {
+    let w = zeros(n)
+    let jj = n * (n + 1) / 2 - 1
+    w[n - 1] = s[jj]
+    let j = n - 1
+    while j > 0 {
+        j -= 1
+        jj -= n - j
+        if v[j] == 0.0 { continue }
+        let cotan = std.f64.abs(v[n - 1]) < std.f64.abs(v[j])
+        let (c, si) = turn_of(v[n - 1], v[j])
+        v[n - 1] = si * v[j] + c * v[n - 1]
+        v[j] = turn_name(c, si, cotan)
+        for i in j..n {
+            let t = c * s[jj + i - j] - si * w[i]
+            w[i] = si * s[jj + i - j] + c * w[i]
+            s[jj + i - j] = t
+        }
+    }
+    for i in 0..n { w[i] += v[n - 1] * u[i] }
+    for j in 0..n - 1 {
+        if w[j] != 0.0 {
+            let cotan = std.f64.abs(s[jj]) < std.f64.abs(w[j])
+            let (c, si) = turn_of(s[jj], w[j])
+            for i in j..n {
+                let t = c * s[jj + i - j] + si * w[i]
+                w[i] = -si * s[jj + i - j] + c * w[i]
+                s[jj + i - j] = t
+            }
+            w[j] = turn_name(c, si, cotan)
+        }
+        jj += n - j
+    }
+    s[jj] = w[n - 1]
+    w
+}
+/// The matrix `a` with m rows times the turns that `r1updt` left.
+@overflow(wrap)
+priv fn r1mpyq(mut a: [f64], m: u64, n: u64, v: [f64], w: [f64]) {
+    let last = m * (n - 1)
+    let j = n - 1
+    while j > 0 {
+        j -= 1
+        let (c, s) = turn_said(v[j])
+        for i in 0..m {
+            let t = c * a[i + j * m] - s * a[i + last]
+            a[i + last] = s * a[i + j * m] + c * a[i + last]
+            a[i + j * m] = t
+        }
+    }
+    for j in 0..n - 1 {
+        let (c, s) = turn_said(w[j])
+        for i in 0..m {
+            let t = c * a[i + j * m] + s * a[i + last]
+            a[i + last] = -s * a[i + j * m] + c * a[i + last]
+            a[i + j * m] = t
+        }
+    }
+}

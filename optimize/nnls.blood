@@ -1,0 +1,177 @@
+namespace optimize
+
+// Least squares with no negative numbers in the answer: the active set method of Lawson and Hanson, "Solving Least Squares
+// Problems" (1974), chapter 23. The columns in use are kept as a triangle by mirrors and turns.
+
+pub struct Nnls { pub x: Vec<f64>, pub rnorm: f64 }
+
+/// Turns x into the vector of the mirror that sends it to (length, 0, ...), with a length that is never negative, and gives
+/// (length, tau); the first number of the vector is 1 and not written down. LAPACK's dlarfgp.
+@overflow(wrap)
+priv fn mirror_up(mut a: [f64], from: u64, to: u64) -> (f64, f64) {
+    let alpha = a[from]
+    let rest = std.f64.sqrt(run(a, from + 1, a, from + 1, to - from - 1))
+    if rest <= 1.1102230246251565e-16 * std.f64.abs(alpha) {
+        for i in from + 1..to { a[i] = 0.0 }
+        return if alpha >= 0.0 { (alpha, 0.0) } else { (-alpha, 2.0) }
+    }
+    let long = std.f64.hypot(alpha, rest)
+    let first = if alpha < 0.0 { alpha - long } else { -rest * (rest / (alpha + long)) }
+    for i in from + 1..to { a[i] = a[i] / first }
+    (long, -first / long)
+}
+@inline @overflow(wrap)
+priv fn run(a: [f64], i: u64, b: [f64], j: u64, n: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..n { sum += a[i + k] * b[j + k] }
+    sum
+}
+/// The mirror of column `v` (from its row `row`) put to use on `to`, whose row `row` is at `at`.
+@overflow(wrap)
+priv fn reflect(v: [f64], row: u64, tau: f64, mut to: [f64], at: u64) {
+    let n = v.len() - row
+    let s = to[at]
+    for i in 1..n { s += v[row + i] * to[at + i] }
+    s *= tau
+    to[at] = to[at] - s
+    for i in 1..n { to[at + i] = to[at + i] - s * v[row + i] }
+}
+/// The x without a negative number that makes the length of a x - b least, and that length. After `maxiter` steps (three for
+/// each column when nothing is said) it gives up with `NoConvergence`.
+pub fn nnls(a: nd.Array<f64>, b: [f64], maxiter: Option<u64> = .None) -> Nnls fails { Error } {
+    assert a.shape.len() == 2 && a.shape[0] == b.len()
+    let m = a.shape[0]
+    let n = a.shape[1]
+    if !all_finite(a.data) || !all_finite(b) { fail .NotFinite }
+    if n == 0 || m == 0 { return Nnls { x: zeros(n), rnorm: norm2(b) } }
+    solve_nnls(linalg.transposed(a.data, m, n), b.to_vec(), m, n, maxiter ?? 3 * n)?
+}
+/// `a` column after column; both are used up.
+fn solve_nnls(move a: Vec<f64>, move b: Vec<f64>, m: u64, n: u64, maxiter: u64) -> Nnls fails { Error } {
+    let order = std.Vec.from_fn(n, { i => i })
+    let x = zeros(n)
+    let w = zeros(n)
+    let used: u64 = 0
+    let steps: u64 = 0
+    while used < std.num.min(m, n) {
+        for k in used..n {
+            let j = order[k]
+            w[j] = run(a, used + j * m, b, used, m - used)
+        }
+        let z = Vec.new<f64>()
+        let v = Vec.new<f64>()
+        let tau: f64 = 0.0
+        let long: f64 = 0.0
+        let which = n
+        loop {
+            let best: f64 = 0.0
+            for k in used..n {
+                if w[order[k]] > best {
+                    best = w[order[k]]
+                    which = k
+                }
+            }
+            if best <= 0.0 {
+                which = n
+                break
+            }
+            let j = order[which]
+            v = a.items.slice(j * m, (j + 1) * m).to_vec()
+            let above = std.f64.sqrt(run(v, 0, v, 0, used))
+            let sent = mirror_up(mut v, used, m)
+            long = sent.0
+            tau = sent.1
+            if long > 100.0 * (if above > 0.0 { next_up(above) - above } else { 0.0 }) {
+                z = b.clone()
+                reflect(v, used, tau, mut z, used)
+                if z[used] / long > 0.0 { break }
+            }
+            w[j] = 0.0
+        }
+        if which == n { break }
+        let j = order[which]
+        copy_to(mut b, z)
+        order[which] = order[used]
+        order[used] = j
+        for k in used + 1..n { reflect(v, used, tau, mut a, used + order[k] * m) }
+        for i in 0..used { a[i + j * m] = v[i] }
+        a[used + j * m] = long
+        for i in used + 1..m { a[i + j * m] = 0.0 }
+        used += 1
+        w[j] = 0.0
+        back_substitute(a, order, used, m, mut z)
+        loop {
+            steps += 1
+            if steps >= maxiter { fail .NoConvergence }
+            let share: f64 = 2.0
+            let out: u64 = 0
+            for i in 0..used {
+                if z[i] > 0.0 { continue }
+                let old = x[order[i]]
+                let t = -old / (z[i] - old)
+                if share > t {
+                    share = t
+                    out = i
+                }
+            }
+            if share == 2.0 { break }
+            for i in 0..used {
+                let k = order[i]
+                x[k] = x[k] + share * (z[i] - x[k])
+            }
+            loop {
+                let gone = order[out]
+                x[gone] = 0.0
+                for i in out + 1..used {
+                    let k = order[i]
+                    order[i - 1] = k
+                    let (c, s, r) = turn(a[i - 1 + k * m], a[i + k * m])
+                    for q in 0..n {
+                        let up = a[i - 1 + q * m]
+                        let low = a[i + q * m]
+                        a[i - 1 + q * m] = c * up + s * low
+                        a[i + q * m] = c * low - s * up
+                    }
+                    a[i - 1 + k * m] = r
+                    a[i + k * m] = 0.0
+                    let up = b[i - 1]
+                    b[i - 1] = c * up + s * b[i]
+                    b[i] = c * b[i] - s * up
+                }
+                used -= 1
+                order[used] = gone
+                // others may have come to 0 by rounding at the same time
+                out = used
+                for i in 0..used {
+                    if x[order[i]] <= 0.0 {
+                        out = i
+                        break
+                    }
+                }
+                if out == used { break }
+            }
+            copy_to(mut z, b)
+            back_substitute(a, order, used, m, mut z)
+        }
+        for i in 0..used { x[order[i]] = z[i] }
+    }
+    Nnls { x, rnorm: std.f64.sqrt(run(b, used, b, used, m - used)) }
+}
+/// The next number after a positive one.
+fn next_up(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(x) + 1) }
+/// The turn (cos, sin) that sends (f, g) to (r, 0) with r not negative.
+priv fn turn(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 { return if f < 0.0 { (-1.0, 0.0, -f) } else { (1.0, 0.0, f) } }
+    let r = std.f64.hypot(f, g)
+    (f / r, g / r, r)
+}
+@overflow(wrap)
+priv fn back_substitute(a: [f64], order: [u64], used: u64, m: u64, mut z: [f64]) {
+    let i = used
+    while i > 0 {
+        i -= 1
+        let j = order[i] * m
+        z[i] = z[i] / a[i + j]
+        for k in 0..i { z[k] = z[k] - a[k + j] * z[i] }
+    }
+}
