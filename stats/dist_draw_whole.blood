@@ -1,0 +1,345 @@
+namespace stats
+
+/// Random values: `n` of them, the same ones as SciPy's `rvs(size=n, random_state=g)` with the same generator in the same state.
+pub fn Discrete.rvs<R: nprand.Random>(d: Discrete, n: u64, mut g: R) -> Vec<f64> {
+    assert d.good()
+    let out = d.draw(n, mut g)
+    for i in 0..n { out[i] += d.loc }
+    out
+}
+fn Discrete.draw<R: nprand.Random>(d: Discrete, n: u64, mut g: R) -> Vec<f64> {
+    let s = d.shapes
+    let a = s[0]
+    let b = s[1]
+    let x = std.Vec.filled(n, 0.0f64)
+    match d.family {
+        .Betabinom => {
+            for i in 0..n { x[i] = g.beta(b, s[2]) }
+            for i in 0..n { x[i] = g.binomial(a.to_i64(), x[i]).to_f64() }
+        }
+        .Betanbinom => {
+            for i in 0..n { x[i] = g.beta(b, s[2]) }
+            for i in 0..n { x[i] = g.negative_binomial(a, x[i]).to_f64() }
+        }
+        .Skellam => {
+            for i in 0..n { x[i] = g.poisson(a).to_f64() }
+            for i in 0..n { x[i] -= g.poisson(b).to_f64() }
+        }
+        .Dlaplace => {
+            let p = -std.f64.expm1(-a)
+            for i in 0..n { x[i] = g.geometric(p).to_f64() }
+            for i in 0..n { x[i] -= g.geometric(p).to_f64() }
+        }
+        .Yulesimon => {
+            for i in 0..n { x[i] = g.standard_exponential() }
+            for i in 0..n { x[i] = std.f64.ceil(-x[i] / std.f64.log1p(-std.f64.exp(-g.standard_exponential() / a))) }
+        }
+        .PoissonBinom => for i in 0..n { for p in d.table { x[i] += g.binomial(1, p).to_f64() } },
+        .NchypergeomFisher => return urn_of(s).draw_fisher(n, mut g),
+        .NchypergeomWallenius => return urn_of(s).draw_wallenius(n, mut g),
+        _ => for i in 0..n { x[i] = d.draw_one(mut g) },
+    }
+    x
+}
+fn Discrete.draw_one<R: nprand.Random>(d: Discrete, mut g: R) -> f64 {
+    let s = d.shapes
+    let a = s[0]
+    let b = s[1]
+    match d.family {
+        .Bernoulli => g.binomial(1, a).to_f64(),
+        .Binom => g.binomial(a.to_i64(), b).to_f64(),
+        .Nbinom => g.negative_binomial(a, b).to_f64(),
+        .Geom => g.geometric(a).to_f64(),
+        .Planck => g.geometric(-std.f64.expm1(-a)).to_f64() - 1.0,
+        .Hypergeom => g.hypergeometric(b.to_i64(), (a - b).to_i64(), s[2].to_i64()).to_f64(),
+        .Logser => g.logseries(a).to_f64(),
+        .Poisson => g.poisson(a).to_f64(),
+        .Zipf => g.zipf(a).to_f64(),
+        .Randint => g.integers(a.to_i64(), b.to_i64()).to_f64(),
+        _ => d.held(.Ppf, g.uniform(0.0, 1.0)),
+    }
+}
+
+// The draws from urns are those of Agner Fog's BiasedUrn, which SciPy calls.
+
+/// A value by the ratio of uniforms (Stadlober 1990) under a hat with this centre and width, thrown away outside of `least` to `most`, with the
+/// uniform number that goes with it.
+fn under_hat<R: nprand.Random>(centre: f64, width: f64, least: f64, most: f64, mut g: R) -> (f64, f64) {
+    loop {
+        let u = g.random()
+        if u == 0.0 { continue }
+        let x = centre + width * (g.random() - 0.5) / u
+        if x < 0.0 || x > 2e9 || std.f64.floor(x) < least || std.f64.floor(x) > most { continue }
+        return (std.f64.floor(x), u)
+    }
+}
+/// Whether a value is taken whose chance is e^log_f times that of the mode.
+fn is_taken(u: f64, log_f: f64) -> bool { u * (4.0 - u) - 3.0 <= log_f || (u * (u - log_f) <= 1.0 && 2.0 * std.f64.ln(u) <= log_f) }
+
+/// The same urn with no more balls of the first kind than of the second, and no more drawn than there are of the first; a value x of it stands for
+/// `turn * x + add`.
+struct Turned { first: f64, drawn: f64, rest: f64, turn: f64, add: f64 }
+fn Urn.turned(u: Urn) -> Turned {
+    let all = u.first + u.rest
+    let m = u.first
+    let n = u.drawn
+    let turn: f64 = 1.0
+    let add: f64 = 0.0
+    if m > std.f64.floor(all / 2.0) {
+        m = all - m
+        turn = -1.0
+        add = n
+    }
+    if n > std.f64.floor(all / 2.0) {
+        n = all - n
+        add += turn * m
+        turn = -turn
+    }
+    Turned { first: std.f64.max(m, n), drawn: std.f64.min(m, n), rest: all - m - n, turn, add }
+}
+/// The logarithm of what stands below the line in the chance of k.
+fn Turned.below(t: Turned, k: f64) -> f64 { special.gammaln(k + 1.0) + special.gammaln(t.first - k + 1.0) + special.gammaln(t.drawn - k + 1.0) + special.gammaln(t.rest + k + 1.0) }
+
+/// Without a bias.
+fn Urn.draw_plain<R: nprand.Random>(u: Urn, n: u64, mut g: R) -> Vec<f64> {
+    let t = u.turned()
+    let all = u.first + u.rest
+    if t.drawn == 0.0 { return std.Vec.filled(n, t.add) }
+    let m = t.first
+    let k = t.drawn
+    if all <= 680.0 && k <= 70.0 {
+        let p = (m + 1.0) / (all + 2.0)
+        let mode = std.f64.floor((k + 1.0) * p)
+        // Two modes when p is 1/2 and the place is a whole number.
+        let below = if mode == (k + 1.0) * p && p == 0.5 { mode } else { mode + 1.0 }
+        if below == mode { mode -= 1.0 }
+        let same = Urn { first: m, rest: all - m, drawn: k, odds: 1.0 }
+        let table = same.fisher(mode)
+        let out = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { out[i] = t.turn * from_mode(table, mode, below, g.random()) + t.add }
+        return out
+    }
+    let mean = k * m / all
+    let mode = std.f64.floor((k + 1.0) * (m + 1.0) / (all * (all + 2.0)) * all)
+    let var = k * m * (all - m) * (all - k) / (all * all * (all - 1.0))
+    let width = std.f64.sqrt(2.943035529371538573 * (var + 0.5)) + 0.8989161620588987408
+    let most = std.f64.min(std.f64.floor(mean + 0.5 + 4.0 * width), k)
+    let at_mode = t.below(mode)
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        loop {
+            let (x, v) = under_hat(mean + 0.5, width, 0.0, most, mut g)
+            if is_taken(v, at_mode - t.below(x)) {
+                out[i] = t.turn * x + t.add
+                break
+            }
+        }
+    }
+    out
+}
+/// The value at which the chances add up to u, taken from the mode outwards: one below, one above, and so on.
+fn from_mode(t: Chances, mode: f64, below: f64, u: f64) -> f64 {
+    let left = u - chance_at(t, mode)
+    if left <= 0.0 { return mode }
+    let i: f64 = 1.0
+    while true {
+        if i <= mode {
+            left -= chance_at(t, below - i - 1.0)
+            if left <= 0.0 { return below - i - 1.0 }
+        }
+        left -= chance_at(t, mode + i)
+        if left <= 0.0 || mode + i > t.from + t.p.len().to_f64() { return mode + i }
+        i += 1.0
+    }
+    mode
+}
+fn chance_at(t: Chances, x: f64) -> f64 { if x < t.from || x >= t.from + t.p.len().to_f64() { 0.0 } else { t.p[(x - t.from).to_u64()] } }
+
+fn Urn.draw_fisher<R: nprand.Random>(u: Urn, n: u64, mut g: R) -> Vec<f64> {
+    if u.odds == 1.0 { return u.draw_plain(n, mut g) }
+    let t = u.turned()
+    let k = t.drawn
+    if k == 0.0 { return std.Vec.filled(n, t.add) }
+    let odds = if t.turn < 0.0 { 1.0 / u.odds } else { u.odds }
+    let all = u.first + u.rest
+    if k < 30.0 && all < 1024.0 && odds > 1e-5 && odds < 1e5 {
+        let table = Urn { first: t.first, rest: all - t.first, drawn: k, odds }.fisher(0.0)
+        let out = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { out[i] = t.turn * from_below(table, g.random()) + t.add }
+        return out
+    }
+    let same = Urn { first: t.first, rest: all - t.first, drawn: k, odds }
+    let mean = same.cornfield()
+    let r1 = mean * (t.first - mean)
+    let r2 = (k - mean) * (mean + t.rest)
+    let var = all * r1 * r2 / ((all - 1.0) * (t.first * r2 + (k + t.rest) * r1))
+    let slope = std.f64.ln(odds)
+    let width = 1.028 + 1.717 * std.f64.sqrt(var + 0.5) + 0.032 * std.f64.abs(slope)
+    let most = std.f64.min(std.f64.floor(mean + 4.0 * width), k)
+    let mode = std.f64.floor(mean)
+    if (t.first - mode) * (k - mode) * odds > (mode + 1.0) * (t.rest + mode + 1.0) && mode < k { mode += 1.0 }
+    let at_mode = mode * slope - t.below(mode)
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        loop {
+            let (x, v) = under_hat(mean + 0.5, width, 0.0, most, mut g)
+            if is_taken(v, x * slope - t.below(x) - at_mode) {
+                out[i] = t.turn * x + t.add
+                break
+            }
+        }
+    }
+    out
+}
+/// The value at which the chances add up to u, taken from the lowest on.
+fn from_below(t: Chances, u: f64) -> f64 {
+    let left = u
+    for i in 0..t.p.len() {
+        left -= t.p[i]
+        if left <= 0.0 { return t.from + i.to_f64() }
+    }
+    t.from + t.p.len().to_f64() - 1.0
+}
+
+fn Urn.draw_wallenius<R: nprand.Random>(u: Urn, n: u64, mut g: R) -> Vec<f64> {
+    if u.drawn == 0.0 || u.first == 0.0 { return std.Vec.filled(n, 0.0f64) }
+    if u.rest == 0.0 { return std.Vec.filled(n, u.drawn) }
+    let all = u.first + u.rest
+    if u.drawn == all { return std.Vec.filled(n, u.first) }
+    if u.odds == 1.0 { return u.draw_plain(n, mut g) }
+    if u.drawn < 30.0 {
+        let out = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { out[i] = u.one_by_one(mut g) }
+        return out
+    }
+    let table = u.wallenius_table()
+    if u.drawn * all < 10000.0 {
+        let out = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { out[i] = from_below(table, g.random()) }
+        return out
+    }
+    let mean = u.wallenius_mean()
+    let r1 = mean * (u.first - mean)
+    let r2 = (u.drawn - mean) * (mean + u.rest - u.drawn)
+    if all * r1 * r2 / ((all - 1.0) * (u.first * r2 + u.rest * r1)) < 4.0 {
+        // From the mean down and up by turns.
+        let out = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { out[i] = from_mean(table, std.f64.floor(mean), g.random()) }
+        return out
+    }
+    let mode: f64 = 0.0
+    let top: f64 = 0.0
+    for i in 0..table.p.len() {
+        if table.p[i] > top {
+            top = table.p[i]
+            mode = table.from + i.to_f64()
+        }
+    }
+    let side = 0.40 + 0.8579 * std.f64.sqrt(sq(0.3989422804014326857 / top) + 0.5) + 0.4 * std.f64.abs(mean - mode)
+    let room = std.f64.min(u.high() - mean - side, mean - side - u.low())
+    let more = if (u.odds > 5.0 || u.odds < 0.2) && room >= -0.5 && room <= 8.0 { 0.029 * std.f64.pow(all, 0.23) / sq(std.f64.max(room, 1.0)) } else { 0.0 }
+    let width = 2.0 * (side + more)
+    let least = std.f64.max(std.f64.trunc(mean - 4.0 * width), u.low())
+    let most = std.f64.min(std.f64.floor(mean + 4.0 * width), u.high())
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        loop {
+            let (x, v) = under_hat(mean + 0.5, width, least, most, mut g)
+            let far = sq(x - mean)
+            let hat = if sq(width / 2.0) >= far { 1.0 } else { sq(width / 2.0) / far }
+            if u.toss(x, hat * top * 1.01, v * v * top * 1.01, mut g) {
+                out[i] = x
+                break
+            }
+        }
+    }
+    out
+}
+fn Urn.one_by_one<R: nprand.Random>(u: Urn, mut g: R) -> f64 {
+    let first = u.first
+    let rest = u.rest
+    let left = u.drawn
+    let x: f64 = 0.0
+    while left > 0.0 {
+        if g.random() * (first * u.odds + rest) < first * u.odds {
+            x += 1.0
+            first -= 1.0
+            if first == 0.0 { break }
+        } else {
+            rest -= 1.0
+            if rest == 0.0 { return x + left - 1.0 }
+        }
+        left -= 1.0
+    }
+    x
+}
+fn from_mean(t: Chances, mean: f64, u: f64) -> f64 {
+    let left = u
+    let i: f64 = 0.0
+    while i <= t.p.len().to_f64() {
+        left -= chance_at(t, mean - i)
+        if left <= 0.0 { return mean - i }
+        left -= chance_at(t, mean + 1.0 + i)
+        if left <= 0.0 { return mean + 1.0 + i }
+        i += 1.0
+    }
+    mean
+}
+/// True with the probability f(x) / h, for a value `rh` drawn evenly from 0 to h. Where the integral that f(x) is lies below a bell curve of an area
+/// under h, one more value drawn under that bell decides, and the integral itself is not needed.
+fn Urn.toss<R: nprand.Random>(u: Urn, x: f64, h: f64, rh: f64, mut g: R) -> bool {
+    let y = u.drawn - x
+    let front = log_choose(u.first, x) + log_choose(u.rest, y)
+    let p = u.peak(x)
+    // How much wider the bell has to be.
+    let e = std.f64.ln(p.spread)
+    let k = p.width * (1.0 + 0.0271 * e * std.f64.sqrt(e))
+    let middle = -LN_2 * (p.rd - 1.0) + log_missing(-p.r * u.odds * LN_2, x) + log_missing(-p.r * LN_2, y)
+    let area = p.rd * std.f64.exp(middle + front) * std.f64.sqrt(2.0 * std.f64.PI) * k * special.erf(std.f64.sqrt(0.125) / k)
+    if area > h { return rh < std.f64.exp(u.wallenius(x)) }
+    let t: f64 = 1.0
+    while std.f64.abs(t) >= 0.5 { t = k * g.ziggurat_normal() }
+    let sum: f64 = 0.0
+    for s in [0.5 + t, 0.5 - t] {
+        let l = std.f64.ln(s)
+        sum += std.f64.exp(log_missing(p.r * l * u.odds, x) + log_missing(p.r * l, y) + (p.rd - 1.0) * l + front)
+    }
+    rh < area * sum / 2.0 * std.f64.exp(-(middle + front - 0.5 * sq(t / k)))
+}
+/// ln((1 - e^q)^x)
+fn log_missing(q: f64, x: f64) -> f64 { special.xlogy(x, -std.f64.expm1(q)) }
+/// Fog's change of variable: the power r that brings the peak of the integrand to the middle of 0 to 1, r times the weight that stays in the urn, the
+/// width of the peak there, and how many times the whole weight is that which stays.
+struct Peak { r: f64, rd: f64, width: f64, spread: f64 }
+fn Urn.peak(u: Urn, x: f64) -> Peak {
+    let y = u.drawn - x
+    // Weights of at most 1.
+    let w1 = std.f64.min(u.odds, 1.0)
+    let w2 = std.f64.min(1.0 / u.odds, 1.0)
+    let d = w1 * (u.first - x) + w2 * (u.rest - y)
+    let r = if d <= 1.0 { 1.2 / d } else { 1.0 }
+    for i in 0..70u64 {
+        let before = r
+        let z = d - 1.0 / r
+        let slope = 1.0 / (r * r)
+        for (w, count) in [(w1, x), (w2, y)] {
+            if r * w < 100.0 {
+                let a = w / -std.f64.expm1(r * w * LN_2)
+                z += count * a
+                slope += count * a * a * LN_2 * std.f64.exp(r * w * LN_2)
+            }
+        }
+        r -= z / slope
+        if r <= 1.0 / d { r = before * 0.125 + 0.875 / d }
+        if std.f64.abs(r - before) <= r * 1e-6 { break }
+    }
+    let rd = r * d
+    if u.odds > 1.0 { r *= w2 }
+    let bend = -4.0 * r * r * (x * sq(u.odds) * peak_part(r * u.odds) + y * peak_part(r))
+    Peak { r, rd, width: 1.0 / std.f64.sqrt(-bend), spread: (w1 * u.first + w2 * u.rest) / d }
+}
+fn peak_part(q: f64) -> f64 {
+    if q >= 300.0 { return 0.0 }
+    let k = 1.0 / std.f64.expm1(q * LN_2)
+    k + k * k
+}
