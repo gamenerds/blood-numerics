@@ -1,0 +1,582 @@
+namespace skimage
+
+/// Places on an image: the rows and the columns.
+pub struct Trace { pub r: Vec<i64> = [], pub c: Vec<i64> = [] }
+/// Places on an image and how much of each is covered.
+pub struct Soft { pub r: Vec<i64> = [], pub c: Vec<i64> = [], pub part: Vec<f64> = [] }
+fn Trace.add(mut t: Trace, r: i64, c: i64) {
+    t.r.push(r)
+    t.c.push(c)
+}
+fn Trace.join(mut t: Trace, o: Trace) { for i in 0..o.r.len() { t.add(o.r[i], o.c[i]) } }
+fn Soft.add(mut t: Soft, r: i64, c: i64, part: f64) {
+    t.r.push(r)
+    t.c.push(c)
+    t.part.push(part)
+}
+fn on_image(r: i64, c: i64, h: u64, w: u64) -> bool { r >= 0 && c >= 0 && r < h.to_i64() && c < w.to_i64() }
+/// Only the places that lie on an image of this size.
+pub fn Trace.inside(t: Trace, h: u64, w: u64) -> Trace {
+    let out = Trace {}
+    for i in 0..t.r.len() { if on_image(t.r[i], t.c[i], h, w) { out.add(t.r[i], t.c[i]) } }
+    out
+}
+pub fn Soft.inside(t: Soft, h: u64, w: u64) -> Soft {
+    let out = Soft {}
+    for i in 0..t.r.len() { if on_image(t.r[i], t.c[i], h, w) { out.add(t.r[i], t.c[i], t.part[i]) } }
+    out
+}
+/// Paints places of a gray image, or of one with channels at the end; places outside are left out.
+pub fn set_color(mut a: nd.Array<f64>, t: Soft, color: [f64]) {
+    let h = a.shape[0]
+    let w = a.shape[1]
+    let k = nd.count(a.shape[2..a.shape.len()])
+    // a place that comes twice is painted from what was there before
+    let was = a.data.clone()
+    for i in 0..t.r.len() {
+        if !on_image(t.r[i], t.c[i], h, w) { continue }
+        let at = (t.r[i].to_u64() * w + t.c[i].to_u64()) * k
+        for c in 0..k { a.data[at + c] = was[at + c] * (1.0 - t.part[i]) + color[if color.len() == 1 { 0 } else { c }] * t.part[i] }
+    }
+}
+pub fn Trace.solid(t: Trace) -> Soft { Soft { r: t.r.clone(), c: t.c.clone(), part: std.Vec.filled(t.r.len(), 1.0f64) } }
+
+pub fn line(r0: i64, c0: i64, r1: i64, c1: i64) -> Trace {
+    let out = Trace {}
+    let r = r0
+    let c = c0
+    let dr = std.i64.abs(r1 - r0)
+    let dc = std.i64.abs(c1 - c0)
+    let sr: i64 = if r1 > r0 { 1 } else { -1 }
+    let sc: i64 = if c1 > c0 { 1 } else { -1 }
+    let steep = dr > dc
+    if steep {
+        c = r0
+        r = c0
+        dr = dc
+        dc = std.i64.abs(r1 - r0)
+        let turned = sr
+        sr = sc
+        sc = turned
+    }
+    let d = 2 * dr - dc
+    for _ in 0..dc {
+        if steep { out.add(c, r) } else { out.add(r, c) }
+        while d >= 0 {
+            r += sr
+            d -= 2 * dc
+        }
+        c += sc
+        d += 2 * dr
+    }
+    out.add(r1, c1)
+    out
+}
+/// A line with soft edges.
+pub fn line_aa(r0: i64, c0: i64, r1: i64, c1: i64) -> Soft {
+    let out = Soft {}
+    let dc = std.i64.abs(c0 - c1)
+    let dr = std.i64.abs(r0 - r1)
+    let err = dc - dr
+    let sc: i64 = if c0 < c1 { 1 } else { -1 }
+    let sr: i64 = if r0 < r1 { 1 } else { -1 }
+    let long = if dc + dr == 0 { 1.0 } else { std.f64.sqrt((dc * dc + dr * dr).to_f64()) }
+    let c = c0
+    let r = r0
+    loop {
+        out.add(r, c, 1.0 - std.i64.abs(err - dc + dr).to_f64() / long)
+        let e = err
+        let from = c
+        if 2 * e >= -dc {
+            if c == c1 { break }
+            if (e + dr).to_f64() < long { out.add(r + sr, c, 1.0 - std.i64.abs(e + dr).to_f64() / long) }
+            err -= dr
+            c += sc
+        }
+        if 2 * e <= dr {
+            if r == r1 { break }
+            if (dc - e).to_f64() < long { out.add(r, from + sc, 1.0 - std.i64.abs(dc - e).to_f64() / long) }
+            err += dc
+            r += sr
+        }
+    }
+    out
+}
+/// The places on the way from one point to another in any number of dimensions, one list for each. The last point comes only with `endpoint`.
+pub fn line_nd(from: [f64], to: [f64], endpoint: bool, whole: bool) -> Vec<Vec<f64>> requires from.len() == to.len() {
+    let most: f64 = 0.0
+    for d in 0..from.len() { most = std.f64.max(most, std.f64.abs(to[d] - from[d])) }
+    let n = std.f64.ceil(most).to_u64() + (if endpoint { 1 } else { 0 })
+    let out = Vec.new<Vec<f64>>()
+    for d in 0..from.len() {
+        let x = nd.linspace(from[d], to[d], n, endpoint: endpoint).data
+        if whole {
+            let down = n > 1 && nd.modulo(x[0], 1.0) == 0.5 && x[1] - x[0] == 1.0
+            for y in mut x { y = if down { std.f64.floor(y) } else { std.f64.round_ties_even(y) } }
+        }
+        out.push(x)
+    }
+    out
+}
+/// Where a point lies: outside, inside, on a corner or on an edge of a polygon.
+@derive(Copy, Eq)
+pub enum Where { Outside, Inside, Vertex, Edge }
+@derive(Copy)
+struct Point { r: f64, c: f64 }
+pub fn point_in_polygon(xs: [f64], ys: [f64], x: f64, y: f64) -> Where requires xs.len() == ys.len() && xs.len() > 0 {
+    let eps: f64 = 1e-12
+    let left = false
+    let right = false
+    let n = xs.len()
+    let x1 = xs[n - 1] - x
+    let y1 = ys[n - 1] - y
+    for i in 0..n {
+        let x0 = xs[i] - x
+        let y0 = ys[i] - y
+        if std.f64.abs(x0) < eps && std.f64.abs(y0) < eps { return .Vertex }
+        if (y0 > 0.0) != (y1 > 0.0) && (x0 * y1 - x1 * y0) / (y1 - y0) > 0.0 { right = !right }
+        if (y0 < 0.0) != (y1 < 0.0) && (x0 * y1 - x1 * y0) / (y1 - y0) < 0.0 { left = !left }
+        x1 = x0
+        y1 = y0
+    }
+    if left != right { .Edge } else if right { .Inside } else { .Outside }
+}
+/// The places in a polygon with these corners, its edge included. Without a size the image has no end at the bottom and at the right.
+pub fn polygon(r: [f64], c: [f64], size: Option<(u64, u64)>) -> Trace requires r.len() == c.len() && r.len() > 0 {
+    let (bottom, right) = most_place(r, c, size)
+    let out = Trace {}
+    let top = std.f64.max(nd.list(r).min(), 0.0).to_i64()
+    let left = std.f64.max(nd.list(c).min(), 0.0).to_i64()
+    let y = top
+    while y <= bottom {
+        let x = left
+        while x <= right {
+            match point_in_polygon(c, r, x.to_f64(), y.to_f64()) {
+                .Outside => {}
+                _ => out.add(y, x),
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+fn most_place(r: [f64], c: [f64], size: Option<(u64, u64)>) -> (i64, i64) {
+    let bottom = std.f64.ceil(nd.list(r).max()).to_i64()
+    let right = std.f64.ceil(nd.list(c).max()).to_i64()
+    if size is .Some(s) { (std.num.min(bottom, s.0.to_i64() - 1), std.num.min(right, s.1.to_i64() - 1)) } else { (bottom, right) }
+}
+/// The corners of a polygon cut to a box. The last corner is the first again.
+fn polygon_clip(r: [f64], c: [f64], r0: f64, c0: f64, r1: f64, c1: f64) -> Vec<Point> {
+    let now = Vec.new<Point>()
+    for i in 0..r.len() { now.push(Point { r: r[i], c: c[i] }) }
+    for side in 0..4u64 {
+        let next = Vec.new<Point>()
+        for i in 0..now.len() {
+            let a = now[if i == 0 { now.len() - 1 } else { i - 1 }]
+            let b = now[i]
+            let da = beyond(a, side, r0, c0, r1, c1)
+            let db = beyond(b, side, r0, c0, r1, c1)
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db)
+                next.push(Point { r: a.r + (b.r - a.r) * t, c: a.c + (b.c - a.c) * t })
+            }
+            if db >= 0.0 { next.push(b) }
+        }
+        now = next
+    }
+    let n = now.len()
+    if n == 1 || n > 1 && (now[0].r != now[n - 1].r || now[0].c != now[n - 1].c) { now.push(now[0]) }
+    now
+}
+/// How far a point is on the inner side of an edge of the box.
+fn beyond(p: Point, side: u64, r0: f64, c0: f64, r1: f64, c1: f64) -> f64 {
+    match side {
+        0 => p.r - r0,
+        1 => r1 - p.r,
+        2 => p.c - c0,
+        _ => c1 - p.c,
+    }
+}
+/// The edge of a polygon. With `clip` it is closed along the border of the image, otherwise what lies outside is left out.
+pub fn polygon_perimeter(r: [f64], c: [f64], size: Option<(u64, u64)>, clip: bool) -> Trace requires r.len() == c.len() && r.len() > 0 {
+    let p = Vec.new<Point>()
+    if clip && size is .Some(s) { p = polygon_clip(r, c, 0.0, 0.0, s.0.to_f64() - 1.0, s.1.to_f64() - 1.0) } else {
+        for i in 0..r.len() { p.push(Point { r: r[i], c: c[i] }) }
+        // closed, if it is not already
+        let last = p.len() - 1
+        if last == 0 || p[last].r != p[0].r || p[last].c != p[0].c { p.push(p[0]) }
+    }
+    let out = Trace {}
+    for i in 1..p.len() {
+        let a = p[i - 1]
+        let b = p[i]
+        out.join(line(near(a.r), near(a.c), near(b.r), near(b.c)))
+    }
+    if size is .Some(s) { out.inside(s.0, s.1) } else { out }
+}
+fn near(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+/// The places in an ellipse, turned by `rotation`.
+pub fn draw_ellipse(r: f64, c: f64, r_radius: f64, c_radius: f64, size: Option<(u64, u64)>, rotation: f64) -> Trace {
+    let turn = nd.modulo(rotation, std.f64.PI)
+    let sin = std.f64.sin(turn)
+    let cos = std.f64.cos(turn)
+    let high = std.f64.abs(r_radius * cos) + c_radius * sin
+    let wide = r_radius * sin + std.f64.abs(c_radius * cos)
+    let top = std.f64.ceil(r - high).to_i64()
+    let left = std.f64.ceil(c - wide).to_i64()
+    let bottom = std.f64.floor(r + high).to_i64()
+    let right = std.f64.floor(c + wide).to_i64()
+    if size is .Some(s) {
+        top = std.num.max(top, 0)
+        left = std.num.max(left, 0)
+        bottom = std.num.min(bottom, s.0.to_i64() - 1)
+        right = std.num.min(right, s.1.to_i64() - 1)
+    }
+    let out = Trace {}
+    let y = top
+    while y <= bottom {
+        let x = left
+        while x <= right {
+            let dr = (y - top).to_f64() - (r - top.to_f64())
+            let dc = (x - left).to_f64() - (c - left.to_f64())
+            if sq((dr * cos + dc * sin) / r_radius) + sq((dr * sin - dc * cos) / c_radius) < 1.0 { out.add(y, x) }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+pub fn draw_disk(r: f64, c: f64, radius: f64, size: Option<(u64, u64)>) -> Trace { draw_ellipse(r, c, radius, radius, size, 0.0) }
+/// A circle. The way of Andres leaves no gaps between circles in one another.
+pub fn circle_perimeter(r0: i64, c0: i64, radius: i64, andres: bool) -> Trace {
+    let out = Trace {}
+    let c: i64 = 0
+    let r = radius
+    let d = if andres { radius - 1 } else { 3 - 2 * radius }
+    while r >= c {
+        for (y, x) in [(r, c), (-r, c), (r, -c), (-r, -c), (c, r), (-c, r), (c, -r), (-c, -r)] { out.add(r0 + y, c0 + x) }
+        if !andres {
+            if d < 0 { d += 4 * c + 6 } else {
+                d += 4 * (c - r) + 10
+                r -= 1
+            }
+            c += 1
+        } else if d >= 2 * (c - 1) {
+            d -= 2 * c
+            c += 1
+        } else if d <= 2 * (radius - r) {
+            d += 2 * r - 1
+            r -= 1
+        } else {
+            d += 2 * (r - c - 1)
+            r -= 1
+            c += 1
+        }
+    }
+    out
+}
+/// A circle with soft edges.
+pub fn circle_perimeter_aa(r0: i64, c0: i64, radius: i64) -> Soft {
+    let out = Soft {}
+    let c: i64 = 0
+    let r = radius
+    let before: f64 = 0.0
+    for (y, x) in [(r, c), (c, r), (r, -c), (c, -r), (-r, c), (-c, r), (-r, -c), (-c, -r)] { out.add(r0 + y, c0 + x, 1.0) }
+    while r > c + 1 {
+        c += 1
+        let root = std.f64.sqrt((radius * radius - c * c).to_f64())
+        let d = std.f64.ceil(root) - root
+        if d < before { r -= 1 }
+        for (y, x) in [(r, c), (r - 1, c), (c, r), (c, r - 1), (r, -c), (r - 1, -c), (c, -r), (c, 1 - r)] { out.add(r0 + y, c0 + x, 1.0 - d) }
+        for (y, x) in [(-r, c), (1 - r, c), (-c, r), (-c, r - 1), (-r, -c), (1 - r, -c), (-c, -r), (-c, 1 - r)] { out.add(r0 + y, c0 + x, 1.0 - d) }
+        let n = out.part.len()
+        for i in 0..8u64 { out.part[n - 15 + 2 * i] = d }
+        before = d
+    }
+    out
+}
+/// The outline of an ellipse, turned by `orientation`.
+pub fn ellipse_perimeter(r0: i64, c0: i64, r_radius: i64, c_radius: i64, orientation: f64) -> Trace {
+    let out = Trace {}
+    if r_radius == 0 && c_radius == 0 {
+        out.add(r0, c0)
+        return out
+    }
+    let rd = r_radius * r_radius
+    let cd = c_radius * c_radius
+    if orientation == 0.0 {
+        let c = -c_radius
+        let r: i64 = 0
+        let err = c * (2 * rd + c) + rd
+        while c <= 0 {
+            out.add(r0 + r, c0 - c)
+            out.add(r0 + r, c0 + c)
+            out.add(r0 - r, c0 + c)
+            out.add(r0 - r, c0 - c)
+            let e = 2 * err
+            if e >= (2 * c + 1) * rd {
+                c += 1
+                err += (2 * c + 1) * rd
+            }
+            if e <= (2 * r + 1) * cd {
+                r += 1
+                err += (2 * r + 1) * cd
+            }
+        }
+        while r < r_radius {
+            r += 1
+            out.add(r0 + r, c0)
+            out.add(r0 - r, c0)
+        }
+        return out
+    }
+    let sin = std.f64.sin(orientation)
+    let za = (cd - rd).to_f64() * sin
+    let ca = std.f64.sqrt(cd.to_f64() - za * sin)
+    let ra = std.f64.sqrt(rd.to_f64() + za * sin)
+    let a = ca + 0.5
+    let b = ra + 0.5
+    za = za * a * b / (ca * ra)
+    let top = (r0.to_f64() - b).to_i64()
+    let left = (c0.to_f64() - a).to_i64()
+    let bottom = (r0.to_f64() + b).to_i64()
+    let right = (c0.to_f64() + a).to_i64()
+    ca = (right - left).to_f64()
+    ra = (bottom - top).to_f64()
+    za = 4.0 * za * std.f64.cos(orientation)
+    let w = ca * ra
+    if w != 0.0 { w = (w - za) / (w + w) }
+    let ic = std.f64.floor(ca * w + 0.5).to_i64()
+    let ir = std.f64.floor(ra * w + 0.5).to_i64()
+    out.join(bezier_segment(top + ir, left, top, left, top, left + ic, 1.0 - w))
+    out.join(bezier_segment(top + ir, left, bottom, left, bottom, right - ic, w))
+    out.join(bezier_segment(bottom - ir, right, bottom, right, bottom, right - ic, 1.0 - w))
+    out.join(bezier_segment(bottom - ir, right, top, right, top, left + ic, w))
+    out
+}
+/// A part of a curve that bends one way only.
+priv fn bezier_segment(from_r: i64, from_c: i64, r1: i64, c1: i64, to_r: i64, to_c: i64, heavy: f64) -> Trace {
+    let out = Trace {}
+    let r0 = from_r
+    let c0 = from_c
+    let r2 = to_r
+    let c2 = to_c
+    let w = heavy
+    let sc = (c2 - c1).to_f64()
+    let sr = (r2 - r1).to_f64()
+    let d2c = (c0 - c2).to_f64()
+    let d2r = (r0 - r2).to_f64()
+    let d1c = (c0 - c1).to_f64()
+    let d1r = (r0 - r1).to_f64()
+    let rc = d1c * sr + d1r * sc
+    let cur = d1c * sr - d1r * sc
+    if cur != 0.0 && w > 0.0 {
+        if sc * sc + sr * sr > d1c * d1c + d1r * d1r {
+            c2 = c0
+            c0 -= d2c.to_i64()
+            r2 = r0
+            r0 -= d2r.to_i64()
+            cur = -cur
+        }
+        d1c = 2.0 * (4.0 * w * sc * d1c + d2c * d2c)
+        d1r = 2.0 * (4.0 * w * sr * d1r + d2r * d2r)
+        sc = if c0 < c2 { 1.0 } else { -1.0 }
+        sr = if r0 < r2 { 1.0 } else { -1.0 }
+        rc = -2.0 * sc * sr * (2.0 * w * rc + d2c * d2r)
+        if cur * sc * sr < 0.0 {
+            d1c = -d1c
+            d1r = -d1r
+            rc = -rc
+            cur = -cur
+        }
+        d2c = 4.0 * w * (c1 - c0).to_f64() * sr * cur + d1c / 2.0 + rc
+        d2r = 4.0 * w * (r0 - r1).to_f64() * sc * cur + d1r / 2.0 + rc
+        if w < 0.5 && (d2r > rc || d2c < rc) {
+            let half = (w + 1.0) / 2.0
+            w = std.f64.sqrt(w)
+            let by = 1.0 / (w + 1.0)
+            let mc = std.f64.floor((c0.to_f64() + 2.0 * w * c1.to_f64() + c2.to_f64()) * by * 0.5 + 0.5).to_i64()
+            let mr = std.f64.floor((r0.to_f64() + 2.0 * w * r1.to_f64() + r2.to_f64()) * by * 0.5 + 0.5).to_i64()
+            let nc = std.f64.floor((w * c1.to_f64() + c0.to_f64()) * by + 0.5).to_i64()
+            let nr = std.f64.floor((r1.to_f64() * w + r0.to_f64()) * by + 0.5).to_i64()
+            return bezier_segment(r0, c0, nr, nc, mr, mc, half)
+        }
+        let err = d2c + d2r - rc
+        while d2r <= rc && d2c >= rc {
+            out.add(r0, c0)
+            if c0 == c2 && r0 == r2 { return out }
+            let first = 2.0 * err > d2r
+            let second = 2.0 * (err + d1r) < -d2r
+            if 2.0 * err < d2c || second {
+                r0 += sr.to_i64()
+                d2r += rc
+                d2c += d1c
+                err += d2c
+            }
+            if 2.0 * err > d2c || first {
+                c0 += sc.to_i64()
+                d2c += rc
+                d2r += d1r
+                err += d2r
+            }
+        }
+    }
+    let rest = line(c0, r0, c2, r2)
+    for i in 0..rest.r.len() { out.add(rest.c[i], rest.r[i]) }
+    out
+}
+priv fn half_up(x: f64) -> i64 { (x + 0.5).to_i64() }
+/// A curve from the first point to the last that is drawn towards the middle one, the more the greater the weight.
+pub fn bezier_curve(from_r: i64, from_c: i64, mid_r: i64, mid_c: i64, to_r: i64, to_c: i64, heavy: f64) -> Trace {
+    let out = Trace {}
+    let r0 = from_r
+    let c0 = from_c
+    let r1 = mid_r
+    let c1 = mid_c
+    let r2 = to_r
+    let c2 = to_c
+    let w = heavy
+    let vc = c0 - 2 * c1 + c2
+    let vr = r0 - 2 * r1 + r2
+    if (c0 - c1) * (c2 - c1) > 0 {
+        if (r0 - r1) * (r2 - r1) != 0 && std.i64.abs((c0 - c1) * vr) > std.i64.abs((r0 - r1) * vc) {
+            let dc = c0 - c1
+            let dr = r0 - r1
+            c0 = c2
+            c2 = dc + c1
+            r0 = r2
+            r2 = dr + r1
+        }
+        let t: f64 = if c0 == c2 || w == 1.0 { (c0 - c1).to_f64() / vc.to_f64() } else {
+            let q = std.f64.sqrt(4.0 * w * w * ((c0 - c1) * (c2 - c1)).to_f64() + sq((c2 - c0).to_f64()))
+            if c1 < c0 { q = -q }
+            (2.0 * w * (c0 - c1).to_f64() - c0.to_f64() + c2.to_f64() + q) / (2.0 * (1.0 - w) * (c2 - c0).to_f64())
+        }
+        let (dc, dr, ww, next) = cut_at(t, w, r0, c0, r1, c1, r2, c2)
+        w = next
+        let mc = half_up(dc)
+        let mr = half_up(dr)
+        let k = (dc - c0.to_f64()) * (r1 - r0).to_f64() / (c1 - c0).to_f64() + r0.to_f64()
+        out.join(bezier_segment(r0, c0, half_up(k), mc, mr, mc, ww))
+        k = (dc - c2.to_f64()) * (r1 - r2).to_f64() / (c1 - c2).to_f64() + r2.to_f64()
+        r1 = half_up(k)
+        c0 = mc
+        c1 = mc
+        r0 = mr
+    }
+    if (r0 - r1) * (r2 - r1) > 0 {
+        let t: f64 = if r0 == r2 || w == 1.0 { (r0 - r1).to_f64() / (r0 - 2 * r1 + r2).to_f64() } else {
+            let q = std.f64.sqrt(4.0 * w * w * ((r0 - r1) * (r2 - r1)).to_f64() + sq((r2 - r0).to_f64()))
+            if r1 < r0 { q = -q }
+            (2.0 * w * (r0 - r1).to_f64() - r0.to_f64() + r2.to_f64() + q) / (2.0 * (1.0 - w) * (r2 - r0).to_f64())
+        }
+        let (dc, dr, ww, next) = cut_at(t, w, r0, c0, r1, c1, r2, c2)
+        w = next
+        let mc = half_up(dc)
+        let mr = half_up(dr)
+        let k = (c1 - c0).to_f64() * (dr - r0.to_f64()) / (r1 - r0).to_f64() + c0.to_f64()
+        out.join(bezier_segment(r0, c0, mr, half_up(k), mr, mc, ww))
+        k = (c1 - c2).to_f64() * (dr - r2.to_f64()) / (r1 - r2).to_f64() + c2.to_f64()
+        c1 = half_up(k)
+        c0 = mc
+        r0 = mr
+        r1 = mr
+    }
+    out.join(bezier_segment(r0, c0, r1, c1, r2, c2, w * w))
+    out
+}
+/// The point of the curve at t, column first, and the weights of the parts before and behind it.
+priv fn cut_at(t: f64, w: f64, r0: i64, c0: i64, r1: i64, c1: i64, r2: i64, c2: i64) -> (f64, f64, f64, f64) {
+    let q = 1.0 / (2.0 * t * (1.0 - t) * (w - 1.0) + 1.0)
+    let c = (t * t * (c0.to_f64() - 2.0 * w * c1.to_f64() + c2.to_f64()) + 2.0 * t * (w * c1.to_f64() - c0.to_f64()) + c0.to_f64()) * q
+    let r = (t * t * (r0.to_f64() - 2.0 * w * r1.to_f64() + r2.to_f64()) + 2.0 * t * (w * r1.to_f64() - r0.to_f64()) + r0.to_f64()) * q
+    let k = t * (w - 1.0) + 1.0
+    (c, r, k * k * q, ((1.0 - t) * (w - 1.0) + 1.0) * std.f64.sqrt(q))
+}
+/// The first and the last place along each dimension between two corners, both included.
+pub fn between(a: [f64], b: [f64]) -> Vec<(i64, i64)> requires a.len() == b.len() {
+    let out = Vec.new<(i64, i64)>()
+    for d in 0..a.len() { out.push((near(std.f64.min(a[d], b[d])), near(std.f64.max(a[d], b[d])) + 1)) }
+    out
+}
+/// The places of a box: a list for each dimension, laid out as scikit-image does with the first two dimensions swapped.
+pub fn rectangle(box: [(i64, i64)], shape: [u64]) -> Vec<nd.Array<i64>> {
+    let lists = Vec.new<nd.Array<i64>>()
+    for d in 0..box.len() {
+        let (from, to) = box[d]
+        if shape.len() > 0 {
+            from = std.num.max(from, 0)
+            to = std.num.min(to, shape[d].to_i64())
+        }
+        lists.push(nd.range(from, std.num.max(from, to), 1))
+    }
+    let out = nd.meshgrid_ij(lists)
+    if box.len() > 1 { for a in mut out { a = a.swapaxes(0, 1) } }
+    out
+}
+pub fn rectangle_perimeter(box: [(i64, i64)], size: Option<(u64, u64)>, clip: bool) -> Trace requires box.len() == 2 {
+    let top = (box[0].0 - 1).to_f64()
+    let left = (box[1].0 - 1).to_f64()
+    let bottom = box[0].1.to_f64()
+    let right = box[1].1.to_f64()
+    polygon_perimeter([top, top, bottom, bottom, top], [left, right, right, left, left], size, clip)
+}
+/// An ellipsoid in a box that just holds it: at most 0 inside, more outside.
+pub fn ellipsoid(a: f64, b: f64, c: f64, spacing: [f64; 3]) -> nd.Array<f64> {
+    let radii = [a, b, c]
+    let lists = Vec.new<Vec<f64>>()
+    for d in 0..3u64 {
+        let s = spacing[d]
+        let low = std.f64.ceil(-radii[d] - s)
+        let high = std.f64.floor(radii[d] + s + 1.0)
+        if nd.modulo(high - low, 2.0) == 0.0 { low -= 1.0 }
+        let below: f64 = -std.f64.INFINITY
+        let zero = false
+        for x in nd.arange(low, high, s).data {
+            if x == 0.0 { zero = true }
+            if x < 0.0 { below = std.f64.max(below, x) }
+        }
+        if !zero { low -= below }
+        lists.push(nd.arange(low, high, s).data.clone())
+    }
+    nd.from_fn([lists[0].len(), lists[1].len(), lists[2].len()]) { at => sq(lists[0][at[0]] / a) + sq(lists[1][at[1]] / b) + sq(lists[2][at[2]] / c) - 1.0 }
+}
+/// Volume and surface of an ellipsoid.
+pub fn ellipsoid_stats(a: f64, b: f64, c: f64) -> (f64, f64) {
+    let volume = 4.0 / 3.0 * std.f64.PI * a * b * c
+    (volume, 3.0 * volume * elliprg(1.0 / (a * a), 1.0 / (b * b), 1.0 / (c * c)))
+}
+/// Carlson's symmetric integrals of the first and of the second kind.
+priv fn elliprf(x0: f64, y0: f64, z0: f64) -> f64 {
+    let x = x0
+    let y = y0
+    let z = z0
+    for _ in 0..40 {
+        let l = std.f64.sqrt(x * y) + std.f64.sqrt(y * z) + std.f64.sqrt(z * x)
+        x = (x + l) / 4.0
+        y = (y + l) / 4.0
+        z = (z + l) / 4.0
+    }
+    1.0 / std.f64.sqrt((x + y + z) / 3.0)
+}
+priv fn elliprd(x0: f64, y0: f64, z0: f64) -> f64 {
+    let x = x0
+    let y = y0
+    let z = z0
+    let sum: f64 = 0.0
+    let by: f64 = 1.0
+    for _ in 0..40 {
+        let l = std.f64.sqrt(x * y) + std.f64.sqrt(y * z) + std.f64.sqrt(z * x)
+        sum += by / (std.f64.sqrt(z) * (z + l))
+        by /= 4.0
+        x = (x + l) / 4.0
+        y = (y + l) / 4.0
+        z = (z + l) / 4.0
+    }
+    let mean = (x + y + 3.0 * z) / 5.0
+    3.0 * sum + by / (mean * std.f64.sqrt(mean))
+}
+priv fn elliprg(x: f64, y: f64, z: f64) -> f64 {
+    0.5 * (z * elliprf(x, y, z) - (x - z) * (y - z) * elliprd(x, y, z) / 3.0 + std.f64.sqrt(x * y / z))
+}

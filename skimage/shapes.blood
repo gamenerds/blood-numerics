@@ -1,0 +1,107 @@
+namespace skimage
+
+@derive(Copy, Eq)
+pub enum Figure { Rectangle, Circle, Triangle, Ellipse }
+/// What was drawn and the box around it: from, up to but without.
+pub struct Drawn { pub figure: Figure, pub rows: (i64, i64), pub cols: (i64, i64) }
+pub struct Shapes {
+    pub min_shapes: u64 = 1
+    pub min_size: u64 = 2
+    /// The longer side of the image when left out
+    pub max_size: Option<u64> = .None
+    /// One range of intensities for all channels, or one for each; 0 to 254 when empty
+    pub intensity: Vec<(i64, i64)> = []
+    /// Any when left out
+    pub figure: Option<Figure> = .None
+    pub overlap: bool = false
+    pub trials: u64 = 100
+}
+/// An image of 255 with shapes on it at random, channels last.
+pub fn random_shapes(size: (u64, u64), channels: u64, max_shapes: u64, mut g: nprand.Generator, o: Shapes = Shapes {}) -> (nd.Array<i64>, Vec<Drawn>) {
+    let (rows, cols) = size
+    let most = o.max_size ?? std.num.max(rows, cols)
+    let image = nd.full([rows, cols, channels], 255i64)
+    let filled = nd.full([rows, cols], false)
+    let labels = Vec.new<Drawn>()
+    let count = g.integers(o.min_shapes.to_i64(), max_shapes.to_i64() + 1).to_u64()
+    let colors = Vec.new<i64>()
+    for k in 0..channels {
+        let (low, high): (i64, i64) = if o.intensity.len() == 0 { (0, 254) } else { o.intensity[if o.intensity.len() == 1 { 0 } else { k }] }
+        for _ in 0..count { colors.push(g.integers(low, high + 1)) }
+    }
+    for s in 0..count {
+        let figure: Figure = o.figure ?? (match g.integers(0, 4) {
+            0 => .Rectangle,
+            1 => .Circle,
+            2 => .Triangle,
+            _ => .Ellipse,
+        })
+        for _ in 0..o.trials {
+            let col = g.integers(0, std.num.max(1, cols.to_i64() - o.min_size.to_i64()))
+            let row = g.integers(0, std.num.max(1, rows.to_i64() - o.min_size.to_i64()))
+            let (trace, drawn) = placed(figure, row, col, size, o.min_size.to_i64(), most.to_i64(), mut g) ?? continue
+            let places = Vec.new<u64>()
+            let free = true
+            for i in 0..trace.r.len() {
+                // indexes below 0 count from the end
+                let at = trace.r[i].rem_floor(rows.to_i64()).to_u64() * cols + trace.c[i].rem_floor(cols.to_i64()).to_u64()
+                if filled.data[at] { free = false }
+                places.push(at)
+            }
+            if !free && !o.overlap { continue }
+            for at in places {
+                filled.data[at] = true
+                for k in 0..channels { image.data[at * channels + k] = colors[k * count + s] }
+            }
+            labels.push(drawn)
+            break
+        }
+    }
+    (image, labels)
+}
+/// None where the shape does not fit.
+priv fn placed(figure: Figure, row: i64, col: i64, size: (u64, u64), low: i64, high: i64, mut g: nprand.Generator) -> Option<(Trace, Drawn)> {
+    let right = size.1.to_i64() - col
+    let below = size.0.to_i64() - row
+    let y = row.to_f64()
+    let x = col.to_f64()
+    match figure {
+        .Rectangle => {
+            let w = std.num.min(right, high) - low
+            let h = std.num.min(below, high) - low
+            let r = low + g.integers(0, std.num.max(1, h)) - 1
+            let c = low + g.integers(0, std.num.max(1, w)) - 1
+            let trace = polygon([y, y + r.to_f64(), y + r.to_f64(), y], [x, x, x + c.to_f64(), x + c.to_f64()], .None)
+            .Some((trace, Drawn { figure, rows: (row, row + r + 1), cols: (col, col + c + 1) }))
+        }
+        .Circle => {
+            let least = low / 2
+            let room = std.num.min(std.num.min(std.num.min(col, right), std.num.min(row, below)), high / 2) - least
+            if room < 0 { return .None }
+            let radius = least + g.integers(0, std.num.max(1, room))
+            .Some((draw_disk(y, x, radius.to_f64(), .None), Drawn { figure, rows: (row - radius + 1, row + radius), cols: (col - radius + 1, col + radius) }))
+        }
+        .Triangle => {
+            let room = std.num.min(std.num.min(right, row), high) - low
+            let side = low + g.integers(0, std.num.max(1, room)) - 1
+            let tall = std.f64.ceil(std.f64.sqrt(0.75) * side.to_f64()).to_i64()
+            let trace = polygon([y, y - tall.to_f64(), y], [x, x + (side / 2).to_f64(), x + side.to_f64()], .None)
+            .Some((trace, Drawn { figure, rows: (row - tall, row + 1), cols: (col, col + side + 1) }))
+        }
+        .Ellipse => {
+            let least = low.to_f64() / 2.0
+            let room = std.f64.min(std.num.min(std.num.min(col, right), std.num.min(row, below)).to_f64(), high.to_f64() / 2.0)
+            if room < least { return .None }
+            let r = g.uniform(least, room + 1.0)
+            let c = g.uniform(least, room + 1.0)
+            let turn = g.uniform(-std.f64.PI, std.f64.PI)
+            let trace = draw_ellipse(y, x, r, c, .Some(size), turn)
+            let drawn = Drawn { figure, rows: (row, row + 1), cols: (col, col + 1) }
+            for i in 0..trace.r.len() {
+                drawn.rows = (std.num.min(drawn.rows.0, trace.r[i]), std.num.max(drawn.rows.1, trace.r[i] + 1))
+                drawn.cols = (std.num.min(drawn.cols.0, trace.c[i]), std.num.max(drawn.cols.1, trace.c[i] + 1))
+            }
+            .Some((trace, drawn))
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace accel
+
+priv fn max_diff(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let m = 0.0
+    for i in 0..a.len() {
+        let d = std.f64.abs(a[i] - b[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+test "Accelerate FFI matches pure Blood linalg" {
+    provide { Accelerate } {
+        let n = 48u64
+        let a = std.Vec.filled(n * n, 0.0f64)
+        let b = std.Vec.filled(n * n, 0.0f64)
+        let spd = std.Vec.filled(n * n, 0.0f64)
+        let rhs = std.Vec.filled(n, 0.0f64)
+        for i in 0..n {
+            rhs[i] = ((i + 1).to_f64()) * 0.1
+            for j in 0..n {
+                let fi = (i + 1).to_f64()
+                let fj = (j + 1).to_f64()
+                a[i * n + j] = std.f64.sin(fi * 0.37 + fj * 0.71)
+                b[i * n + j] = std.f64.cos(fi * 0.53 - fj * 0.29)
+                let d = if i > j { (i - j).to_f64() } else { (j - i).to_f64() }
+                spd[i * n + j] = 1.0 / (1.0 + d) + (if i == j { 4.0 } else { 0.0 })
+            }
+        }
+
+        // dot, matvec, matmul
+        assert std.f64.abs(dot(rhs, rhs) - linalg.dot(rhs, rhs)) < 1e-12
+        assert max_diff(matvec(a, rhs, n, n), linalg.matvec(a, rhs, n, n)) < 1e-11
+        assert max_diff(matmul(a, b, n, n, n), linalg.matmul(a, b, n, n, n)) < 1e-10
+
+        // lu, solve, inv, cholesky
+        let f1 = linalg.lu(spd, n)
+        let f2 = lu(spd, n)
+        assert f1.swaps == f2.swaps
+        assert max_diff(f1.lu, f2.lu) < 1e-10
+
+        let x1 = match try linalg.solve(spd, rhs, n, 1) { .Ok(v) => v, .Err(_) => { assert false; rhs.clone() } }
+        let x2 = match try solve(spd, rhs, n, 1) { .Ok(v) => v, .Err(_) => { assert false; rhs.clone() } }
+        assert max_diff(x1, x2) < 1e-10
+
+        let iv1 = match try linalg.inv(spd, n) { .Ok(v) => v, .Err(_) => { assert false; spd.clone() } }
+        let iv2 = match try inv(spd, n) { .Ok(v) => v, .Err(_) => { assert false; spd.clone() } }
+        assert max_diff(iv1, iv2) < 1e-10
+
+        let c1 = match try linalg.cholesky(spd, n) { .Ok(v) => v, .Err(_) => { assert false; spd.clone() } }
+        let c2 = match try cholesky(spd, n) { .Ok(v) => v, .Err(_) => { assert false; spd.clone() } }
+        assert max_diff(c1, c2) < 1e-10
+
+        // qr
+        let qres = qr(a, n, n)
+        let recon = matmul(qres.q, qres.r, n, n, n)
+        assert max_diff(recon, a) < 1e-10
+
+        // eigh
+        let eh1 = match try linalg.eigh(spd, n) { .Ok(v) => v, .Err(_) => { assert false; linalg.Eigh { values: [], rows: [] } } }
+        let eh2 = match try eigh(spd, n) { .Ok(v) => v, .Err(_) => { assert false; linalg.Eigh { values: [], rows: [] } } }
+        assert max_diff(eh1.values, eh2.values) < 1e-10
+        // Verify A * v_j = lambda_j * v_j for every eigenvector row j
+        for j in 0..n {
+            let vj = eh2.rows[j * n..(j + 1) * n]
+            let av = matvec(spd, vj, n, n)
+            let lv = std.Vec.filled(n, 0.0f64)
+            for i in 0..n { lv[i] = eh2.values[j] * vj[i] }
+            assert max_diff(av, lv) < 1e-10
+        }
+
+        // svd
+        let sv1 = match try linalg.svd(a, n, n) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        let sv2 = match try svd(a, n, n) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        assert max_diff(sv1.values, sv2.values) < 1e-10
+        // Verify A = sum_k s[k] * u[k] * v[k]^T
+        let rec_svd = std.Vec.filled(n * n, 0.0f64)
+        for k in 0..n {
+            let sk = sv2.values[k]
+            for i in 0..n {
+                let ui = sk * sv2.u[k * n + i]
+                for j in 0..n { rec_svd[i * n + j] += ui * sv2.v[k * n + j] }
+            }
+        }
+        assert max_diff(rec_svd, a) < 1e-10
+
+        // complex matmul (2x2 sanity)
+        let ca = [1.0f64, 2.0, 3.0, -1.0, 0.5, 1.5, -2.0, 0.25]
+        let cb = [2.0f64, -0.5, 1.0, 3.0, -1.0, 2.0, 0.5, -1.5]
+        let cc = matmul_complex_interleaved(ca, cb, 2, 2, 2)
+        // (1+2i)(2-0.5i) + (3-i)(-1+2i) = (3 + 3.5i) + (-1 + 7i) = 2 + 10.5i
+        assert std.f64.abs(cc[0] - 2.0) < 1e-12 && std.f64.abs(cc[1] - 10.5) < 1e-12
+
+        // rectangular svd (m=32, n=48 and m=48, n=32)
+        let rect = a[0..32 * 48]
+        let sv_r1 = match try svd(rect, 32, 48) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        let sv_r1_ref = match try linalg.svd(rect, 32, 48) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        assert max_diff(sv_r1.values, sv_r1_ref.values) < 1e-10
+        let sv_r2 = match try svd(rect, 48, 32) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        let sv_r2_ref = match try linalg.svd(rect, 48, 32) { .Ok(v) => v, .Err(_) => { assert false; linalg.Svd { u: [], values: [], v: [], few: 0 } } }
+        assert max_diff(sv_r2.values, sv_r2_ref.values) < 1e-10
+
+        // eig
+        let eg = match try eig(a, n) { .Ok(v) => v, .Err(_) => { assert false; linalg.Eig { re: [], im: [], re_rows: [], im_rows: [] } } }
+        for j in 0..n {
+            let vr = eg.re_rows[j * n..(j + 1) * n]
+            let vi = eg.im_rows[j * n..(j + 1) * n]
+            let avr = matvec(a, vr, n, n)
+            let avi = matvec(a, vi, n, n)
+            let lvr = std.Vec.filled(n, 0.0f64)
+            let lvi = std.Vec.filled(n, 0.0f64)
+            for i in 0..n {
+                lvr[i] = eg.re[j] * vr[i] - eg.im[j] * vi[i]
+                lvi[i] = eg.re[j] * vi[i] + eg.im[j] * vr[i]
+            }
+            assert max_diff(avr, lvr) < 1e-9
+            assert max_diff(avi, lvi) < 1e-9
+        }
+    }
+}

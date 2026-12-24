@@ -1,0 +1,165 @@
+namespace image_check
+
+/// The names that numpy.pad has for what lies outside, or those of scipy when `scipy`.
+fn outside_of(t: str) -> ndimage.Mode fails { nd_check.Skip } {
+    match t {
+        "constant" => .Constant,
+        "edge" => .Nearest,
+        "symmetric" => .Reflect,
+        "reflect" => .Mirror,
+        "wrap" => .Wrap,
+        _ => fail .Skip,
+    }
+}
+fn resample_of(c: nd_check.Case, mode: str) -> skimage.Resample fails { nd_check.Skip } {
+    let order: i64 = if kind_of(c, "image") == skimage.Kind.Bool { 0 } else { 1 }
+    skimage.Resample { order: c.int("order", order)?.to_u64(), mode: outside_of(c.text("mode", mode)?)?, cval: c.num("cval", 0.0)?, clip: c.flag("clip", true)? }
+}
+/// The image as floats, unless it keeps its numbers or is not mixed at all.
+fn source(c: nd_check.Case, order: u64) -> nd.Array<f64> fails { nd_check.Skip } {
+    let a = c.f("image")?
+    if order == 0 || c.flag("preserve_range", false)? { return a }
+    skimage.img_as_float(a, kind_of(c, "image"))
+}
+fn axis_given(c: nd_check.Case) -> Option<i64> fails { nd_check.Skip } { if c.has("channel_axis") { .Some(c.int("channel_axis", -1)?) } else { .None } }
+fn maybe(c: nd_check.Case, name: str) -> Option<f64> fails { nd_check.Skip } { if c.has(name) { .Some(c.num(name, 0.0)?) } else { .None } }
+fn maybe_count(c: nd_check.Case, name: str) -> Option<u64> fails { nd_check.Skip } { if c.has(name) { .Some(c.num(name, 0.0)?.to_u64()) } else { .None } }
+/// Channels in front, as the images they are.
+fn blur_for(c: nd_check.Case, o: skimage.Resample) -> skimage.Antialias fails { nd_check.Skip } {
+    let k = kind_of(c, "image")
+    let own = !(k == skimage.Kind.Bool || (k != skimage.Kind.Float && o.order == 0))
+    if !c.flag("anti_aliasing", own)? { return .Never }
+    if c.has("anti_aliasing_sigma") { return .Sigma(c.f("anti_aliasing_sigma")?.data.clone()) }
+    .Auto
+}
+fn call_transform(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "resize" => {
+            let o = resample_of(c, "reflect")?
+            let a = source(c, o.order)?
+            let shape = Vec.new<u64>()
+            for x in c.f("output_shape")?.data { shape.push(x.to_u64()) }
+            while shape.len() > a.shape.len() { a = a.expand_dims(-1) }
+            if shape.len() + 1 == a.shape.len() { shape.push(a.shape[a.shape.len() - 1]) }
+            many(skimage.resize(a, shape, blur_for(c, o)?, o))
+        }
+        "rescale" => {
+            let o = resample_of(c, "reflect")?
+            let a = source(c, o.order)?
+            let own = c.int("channel_axis", -1)?
+            let has = c.has("channel_axis")
+            if has { a = a.moveaxis(own, -1) }
+            let s = c.f("scale")?.data
+            let by = Vec.new<f64>()
+            for d in 0..a.shape.len() { by.push(if has && d == a.shape.len() - 1 { 1.0 } else if s.len() == 1 { s[0] } else { s[d] }) }
+            many(skimage.rescale(a, by, blur_for(c, o)?, o).moveaxis(-1, own))
+        }
+        "rotate" => {
+            let o = resample_of(c, "constant")?
+            let a = source(c, o.order)?
+            let center: Option<(f64, f64)> = if c.has("center") { .Some(pair_of(c.get("center")?)?) } else { .None }
+            many(skimage.rotate(a, c.num("angle", 0.0)?, c.flag("resize", false)?, center, o))
+        }
+        "frt2" => many(skimage.frt2(c.f("a")?)),
+        "ifrt2" => many(skimage.ifrt2(c.f("a")?)),
+        "warp_polar" => {
+            let o = resample_of(c, "constant")?
+            let a = source(c, o.order)?
+            let center: Option<(f64, f64)> = if c.has("center") { .Some(pair_of(c.get("center")?)?) } else { .None }
+            many(skimage.warp_polar(a, center, maybe(c, "radius")?, size_of(c, "output_shape")?, c.text("scaling", "linear")? == "log", o))
+        }
+        "swirl" => {
+            let o = resample_of(c, "reflect")?
+            let s = skimage.Swirl { center: if c.has("center") { .Some(pair_of(c.get("center")?)?) } else { .None }, strength: c.num("strength", 1.0)?, radius: c.num("radius", 100.0)?, rotation: c.num("rotation", 0.0)? }
+            many(skimage.swirl(source(c, o.order)?, s, o))
+        }
+        "warp" => {
+            let o = resample_of(c, "constant")?
+            let a = source(c, o.order)?
+            let m = c.f("inverse_map")?
+            if m.shape == [3, 3] { return many(skimage.warp(a, m, size_of(c, "output_shape")? ?? (a.shape[0], a.shape[1]), o)) }
+            many(skimage.warp_places(a, m, o))
+        }
+        "matrix_transform" => many(skimage.matrix_transform(c.f("coords")?, c.f("matrix")?)),
+        "downscale_local_mean" => many(skimage.downscale_local_mean(c.f("image")?, c.get("factors")?.shape()?)),
+        "resize_local_mean" => {
+            let a = source(c, 1)?
+            let shape = c.get("output_shape")?.shape()?
+            let own = c.int("channel_axis", -1)?
+            if c.has("channel_axis") {
+                a = a.moveaxis(own, -1)
+                let k = a.shape[a.shape.len() - 1]
+                if shape.len() == a.shape.len() { fail .Skip }
+                shape.push(k)
+            } else {
+                while shape.len() > a.shape.len() { a = a.expand_dims(-1) }
+                if shape.len() + 1 == a.shape.len() { shape.push(a.shape[a.shape.len() - 1]) }
+            }
+            many(skimage.resize_local_mean(a, shape, c.flag("grid_mode", true)?).moveaxis(-1, own))
+        }
+        "pyramid_reduce" => {
+            let o = resample_of(c, "reflect")?
+            o.order = c.int("order", 1)?.to_u64()
+            many(skimage.pyramid_reduce(source(c, 1)?, c.num("downscale", 2.0)?, maybe(c, "sigma")?, axis_given(c)?, o))
+        }
+        "pyramid_expand" => {
+            let o = resample_of(c, "reflect")?
+            many(skimage.pyramid_expand(source(c, 1)?, c.num("upscale", 2.0)?, maybe(c, "sigma")?, axis_given(c)?, o))
+        }
+        "integral_image" => many(skimage.integral_image(c.f("image")?)),
+        "integrate" => {
+            let from = c.get("start")?.ints()?.atleast_2d()
+            let to = c.get("end")?.ints()?.atleast_2d()
+            let a = c.f("ii")?
+            let out = Vec.new<f64>()
+            let k = from.shape[1]
+            for i in 0..from.shape[0] { out.push(skimage.integrate(a, from.data[i * k..(i + 1) * k], to.data[i * k..(i + 1) * k])) }
+            nd_check.vl(out)
+        }
+        "radon" => many(skimage.radon(source(c, 1)?, if c.has("theta") { c.f("theta")?.data } else { nd.arange(0.0, 180.0, 1.0).data }, c.flag("circle", true)?)),
+        "iradon" => {
+            let a = if c.flag("preserve_range", true)? { c.f("radon_image")? } else { floats(c, "radon_image")? }
+            let f: skimage.RampFilter = if c.has("filter_name") { match c.get("filter_name")? {
+                .Text(t) => match t {
+                    "ramp" => .Ramp,
+                    "shepp-logan" => .SheppLogan,
+                    "cosine" => .Cosine,
+                    "hamming" => .Hamming,
+                    "hann" => .Hann,
+                    _ => fail .Skip,
+                },
+                _ => .None,
+            } } else { .Ramp }
+            let theta = if c.has("theta") { c.f("theta")?.data } else { nd.linspace(0.0, 180.0, a.shape[1], endpoint: false).data }
+            many(skimage.iradon(a, theta, maybe_count(c, "output_size")?, f, match c.text("interpolation", "linear")? {
+                "linear" => .Linear,
+                "nearest" => .Nearest,
+                _ => .Cubic,
+            }, c.flag("circle", true)?))
+        }
+        "iradon_sart" => {
+            let a = c.f("radon_image")?
+            let k = a.shape[1]
+            let theta = if c.has("theta") { c.f("theta")?.data } else { nd.linspace(0.0, 180.0, k, endpoint: false).data }
+            let start = if c.has("image") { c.f("image")? } else { nd.zeros([a.shape[0], a.shape[0]]) }
+            let clip: Option<(f64, f64)> = if c.has("clip") { .Some(pair_of(c.get("clip")?)?) } else { .None }
+            many(skimage.iradon_sart(a, theta, start, if c.has("projection_shifts") { c.f("projection_shifts")?.data } else { std.Vec.filled(k, 0.0f64) }, c.num("relaxation", 0.15)?, clip))
+        }
+        "hough_line" => {
+            let theta = if c.has("theta") { c.f("theta")?.data } else { skimage.hough_angles() }
+            let (h, d) = skimage.hough_line(c.get("image")?.flags()?, theta)
+            .List([nd_check.vi(h), nd_check.vl(theta), many(d)])
+        }
+        "hough_line_peaks" => {
+            let l = skimage.hough_line_peaks(c.f("hspace")?, c.f("angles")?.data, c.f("dists")?.data, c.int("min_distance", 9)?.to_u64(), c.int("min_angle", 10)?.to_u64(), maybe(c, "threshold")?, maybe_count(c, "num_peaks")?)
+            .List([nd_check.vl(l.counts), nd_check.vl(l.angles), nd_check.vl(l.distances)])
+        }
+        "probabilistic_hough_line" => {
+            let g = nprand.default_rng(c.int("rng", 0)?.to_u64())
+            let out = Vec.new<nd_check.Val>()
+            for l in skimage.probabilistic_hough_line(c.get("image")?.flags()?, c.int("threshold", 10)?, c.int("line_length", 50)?, c.int("line_gap", 10)?, skimage.hough_angles(), mut g) { out.push(.List([numbers_of([l[0], l[1]]), numbers_of([l[2], l[3]])])) }
+            .List(out)
+        }
+        _ => fail .Skip,
+    }
+}

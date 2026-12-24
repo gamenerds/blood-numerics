@@ -1,0 +1,424 @@
+namespace nd
+
+// The rarer half of numpy's options.
+
+/// What kind of numbers an array holds, by the names of the array API (`isdtype`).
+@derive(Copy, Eq)
+pub enum Kind { Bool, SignedInteger, Integral, RealFloating, ComplexFloating, Numeric }
+pub fn Any.is_a(a: Any, kind: Kind) -> bool {
+    match a {
+        .Bool(_) => kind is .Bool,
+        .I64(_) => kind is .SignedInteger || kind is .Integral || kind is .Numeric,
+        .F64(_) => kind is .RealFloating || kind is .Numeric,
+        .Complex(_) => kind is .ComplexFloating || kind is .Numeric,
+    }
+}
+/// True where the imaginary part is 0.
+pub fn Array.is_real(a: Array<fourier.Complex>) -> Array<bool> { a.map { z => z.im == 0.0 } }
+/// The real parts, when no imaginary part reaches `tol` (up to 1), or `tol` times the smallest step from 1 (above 1).
+pub fn Array.real_if_close(a: Array<fourier.Complex>, tol: f64) -> Option<Array<f64>> {
+    let most = if tol > 1.0 { tol * TINY } else { tol }
+    for z in a.data { if !(std.f64.abs(z.im) < most) { return .None } }
+    .Some(a.re())
+}
+/// `is_close` with a tolerance of its own for every number.
+pub fn Array.is_close_each(a: Array<f64>, b: Array<f64>, rtol: Array<f64>, atol: Array<f64>, equal_nan: bool) -> Array<bool> {
+    let far = a.sub(b).abs()
+    let most = atol.add(rtol.mul(b.abs()))
+    let same = a.zip(b) { x, y => x == y || (equal_nan && std.f64.is_nan(x) && std.f64.is_nan(y)) }
+    far.zip(most.zip(b) { m, y => if std.f64.is_finite(y) { m } else { -1.0 } }) { d, m => d <= m }.zip(same) { p, q => p || q }
+}
+/// The number that belongs to the last of the masks that is true, or `other`.
+pub fn piecewise<T: Copy>(masks: [Array<bool>], values: [T], other: T) -> Array<T> requires masks.len() > 0 && masks.len() == values.len() {
+    let out = full(masks[0].shape, other)
+    for i in 0..masks.len() { out.set_where(masks[i], values[i].clone()) }
+    out
+}
+/// New dimensions of length 1, so that they end up at the places `axes`.
+pub fn Array.expand_axes<T: Copy>(a: Array<T>, axes: [i64]) -> Array<T> {
+    let rank = a.shape.len() + axes.len()
+    let new = std.Vec.filled(rank, false)
+    for d in axes { new[axis_of(d, rank)] = true }
+    let shape = Vec.with_capacity<u64>(rank)
+    let next: u64 = 0
+    for d in 0..rank {
+        if new[d] { shape.push(1) } else {
+            shape.push(a.shape[next])
+            next += 1
+        }
+    }
+    of(shape, a.data.clone())
+}
+/// Like `pad_with` for .Reflect and .Symmetric, but the mirror also turns the numbers over at the edge, so that a slope goes on.
+pub fn Array.pad_odd<T: Num + Field + Copy>(a: Array<T>, by: [(u64, u64)], edge: Edge) -> Array<T> requires by.len() == a.shape.len() && (edge == Edge.Reflect || edge == Edge.Symmetric) {
+    let out = a.slice([])
+    let skip: u64 = if edge is .Reflect { 1 } else { 0 }
+    for d in 0..by.len() {
+        let (before, after) = by[d]
+        let from = lanes(out, d.to_i64())
+        let n = from.shape[from.shape.len() - 1]
+        assert n > skip
+        let line = Vec.with_capacity<T>(from.data.len() / n * (before + n + after))
+        for k in 0..from.data.len() / n {
+            let row = from.data[k * n..(k + 1) * n].to_vec()
+            // front numbers are made in the turned row, where they are at the end
+            for _ in 0..2 {
+                row.reverse()
+                let more = if row.len() == n { before } else { after }
+                let most = row.len()
+                let made: u64 = 0
+                while made < more {
+                    let end = row[most + made - 1].clone()
+                    let step = std.num.min(most - skip, more - made)
+                    for i in 0..step { row.push(Num.plus(Field.grown(end.clone(), 2.0), Field.grown(row[most + made - 1 - skip - i].clone(), -1.0))) }
+                    made += step
+                }
+            }
+            for x in row { line.push(x.clone()) }
+        }
+        out = from_lanes(out, d.to_i64(), line)
+    }
+    out
+}
+/// -1 is the last place, unless `outside` has its own rule for what lies outside.
+priv fn flat_place(i: i64, n: u64, outside: Outside) -> u64 { if outside == Outside.Stop { axis_of(i, n) } else { outside.index(i, n) } }
+/// Writes the numbers of `b`, again and again, on the k-th places of `a.data`.
+pub fn Array.put_flat<T: Copy>(mut a: Array<T>, at: [i64], b: [T], outside: Outside) {
+    if at.len() == 0 || b.len() == 0 { return }
+    for i in 0..at.len() {
+        let k = flat_place(at[i], a.data.len(), outside)
+        a.data[k] = b[i % b.len()].clone()
+    }
+}
+/// Writes the numbers of `b`, again and again, where the mask is true, one after another (`place`).
+pub fn Array.put_where<T: Copy>(mut a: Array<T>, mask: Array<bool>, b: [T]) {
+    let next: u64 = 0
+    for i in 0..a.data.len() {
+        if !mask.data[i] { continue }
+        a.data[i] = b[next % b.len()].clone()
+        next += 1
+    }
+}
+/// Writes the numbers of `b`, again and again, on the places whose indexes are all the same. With `wrap` a tall matrix gets a new
+/// diagonal below the first one, after a free row.
+pub fn Array.fill_diagonal<T: Copy>(mut a: Array<T>, b: [T], wrap: bool) requires a.shape.len() >= 2 && b.len() > 0 {
+    let step: u64 = 0
+    for s in strides(a.shape) { step += s }
+    let end = a.data.len()
+    if a.shape.len() == 2 && !wrap { end = std.num.min(end, a.shape[1] * a.shape[1]) }
+    let i: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        a.data[at] = b[i % b.len()].clone()
+        i += 1
+        at += step
+    }
+}
+
+/// The plan of `einsum` for lists of numbers in place of letters; -1 stands for `...`.
+pub fn plan_of(terms: [Vec<i64>], goal: Option<Vec<i64>>) -> str {
+    let out = ""
+    for i in 0..terms.len() { out = if i == 0 { letters_for(terms[i]) } else { "$out,${letters_for(terms[i])}" } }
+    if goal is .Some(g) { "$out->${letters_for(g)}" } else { out }
+}
+priv fn letters_for(term: [i64]) -> str {
+    let all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    for k in term { out = if k < 0 { "$out..." } else { "$out${all[k.to_u64()..k.to_u64() + 1]}" } }
+    out
+}
+/// How `einsum_path` looks for an order.
+@derive(Copy, Eq)
+pub enum Search {
+    /// All at once.
+    Not
+    /// Always the pair that frees most space.
+    Greedy
+    /// Every order there is.
+    Optimal
+}
+/// Which parts to multiply together step by step, each time counted among those left, with the result behind them; and what that costs.
+pub struct Path { pub steps: Vec<Vec<u64>>, pub report: str }
+priv struct Joined { new: u64, left: Vec<u64>, gone: u64, all: u64 }
+priv fn has_part(at: [u64], i: u64) -> bool {
+    for x in at { if x == i { return true } }
+    false
+}
+/// The parts are sets of letters, one bit each.
+priv fn join_parts(at: [u64], parts: [u64], goal: u64) -> Joined {
+    let all: u64 = 0
+    let stay = goal
+    let left = Vec.new<u64>()
+    for i in 0..parts.len() {
+        if has_part(at, i) { all = all | parts[i] } else {
+            left.push(parts[i])
+            stay = stay | parts[i]
+        }
+    }
+    let new = stay & all
+    left.push(new)
+    Joined { new, left, gone: all & ~new, all }
+}
+priv fn size_of_set(set: u64, sizes: [f64]) -> f64 {
+    let out: f64 = 1.0
+    for i in 0..sizes.len() { if (set >> i) & 1 == 1 { out *= sizes[i] } }
+    out
+}
+priv fn steps_of(j: Joined, many: u64, sizes: [f64]) -> f64 { size_of_set(j.all, sizes) * (std.num.max(many - 1, 1) + (if j.gone != 0 { 1 } else { 0 })).to_f64() }
+priv struct Try { freed: f64, cost: f64, x: u64, y: u64, left: Vec<u64> }
+priv fn try_pair(x: u64, y: u64, parts: [u64], goal: u64, sizes: [f64], most: f64, spent: f64, naive: f64) -> Option<Try> {
+    let j = join_parts([x, y], parts, goal)
+    let size = size_of_set(j.new, sizes)
+    let cost = steps_of(j, 2, sizes)
+    if size > most || spent + cost > naive { return .None }
+    .Some(Try { freed: size_of_set(parts[x], sizes) + size_of_set(parts[y], sizes) - size, cost, x, y, left: j.left })
+}
+priv fn all_of(n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..n { out.push(i) }
+    out
+}
+priv fn at_once(n: u64) -> Vec<Vec<u64>> { [all_of(n)] }
+priv fn greedy(start: [u64], goal: u64, sizes: [f64], most: f64) -> Vec<Vec<u64>> {
+    let parts = start.to_vec()
+    let naive = steps_of(join_parts(all_of(parts.len()), parts, goal), parts.len(), sizes)
+    let known = Vec.new<Try>()
+    let spent: f64 = 0.0
+    let out = Vec.new<Vec<u64>>()
+    for turn in 0..start.len() - 1 {
+        let n = parts.len()
+        // later only pairs with the newest part are new
+        for x in 0..n { for y in x + 1..n {
+            if turn > 0 && y != n - 1 { continue }
+            if parts[x] & parts[y] == 0 { continue }
+            if try_pair(x, y, parts, goal, sizes, most, spent, naive) is .Some(t) { known.push(t) }
+        } }
+        if known.len() == 0 { for x in 0..n { for y in x + 1..n { if try_pair(x, y, parts, goal, sizes, most, spent, naive) is .Some(t) { known.push(t) } } } }
+        if known.len() == 0 {
+            out.push(all_of(n))
+            break
+        }
+        let best: u64 = 0
+        for i in 1..known.len() { if known[i].freed > known[best].freed || (known[i].freed == known[best].freed && known[i].cost < known[best].cost) { best = i } }
+        let bx = known[best].x
+        let by = known[best].y
+        parts = known[best].left.clone()
+        spent += known[best].cost
+        out.push([bx, by])
+        let next = Vec.new<Try>()
+        for t in known {
+            if t.x == bx || t.x == by || t.y == bx || t.y == by { continue }
+            // the two parts that are gone, and before the last place the one made of them
+            let old_y = by - (if by > t.x { 1 } else { 0 }) - (if by > t.y { 1 } else { 0 })
+            let old_x = bx - (if bx > t.x { 1 } else { 0 }) - (if bx > t.y { 1 } else { 0 })
+            let left = Vec.new<u64>()
+            for i in 0..t.left.len() { if i != old_x && i != old_y { left.push(t.left[i]) } }
+            left.push(left[left.len() - 1])
+            left[left.len() - 2] = parts[parts.len() - 1]
+            let x = t.x - (if t.x > bx { 1 } else { 0 }) - (if t.x > by { 1 } else { 0 })
+            let y = t.y - (if t.y > bx { 1 } else { 0 }) - (if t.y > by { 1 } else { 0 })
+            next.push(Try { freed: t.freed, cost: t.cost, x, y, left })
+        }
+        known = next
+    }
+    out
+}
+priv struct Way { cost: f64, steps: Vec<Vec<u64>>, left: Vec<u64> }
+priv fn cheapest(ways: [Way]) -> u64 {
+    let best: u64 = 0
+    for i in 1..ways.len() { if ways[i].cost < ways[best].cost { best = i } }
+    best
+}
+priv fn optimal(start: [u64], goal: u64, sizes: [f64], most: f64) -> Vec<Vec<u64>> {
+    let ways: Vec<Way> = [Way { cost: 0.0, steps: [], left: start.to_vec() }]
+    for turn in 0..start.len() - 1 {
+        let next = Vec.new<Way>()
+        let n = start.len() - turn
+        for w in ways { for x in 0..n { for y in x + 1..n {
+            let j = join_parts([x, y], w.left, goal)
+            if size_of_set(j.new, sizes) > most { continue }
+            let steps = w.steps.clone()
+            steps.push([x, y])
+            next.push(Way { cost: w.cost + steps_of(j, 2, sizes), steps, left: j.left })
+        } } }
+        if next.len() == 0 {
+            let out = ways[cheapest(ways)].steps.clone()
+            out.push(all_of(n))
+            return out
+        }
+        ways = next
+    }
+    ways[cheapest(ways)].steps.clone()
+}
+priv fn taken_out<T: Clone>(mut from: Vec<T>, i: u64) -> T { from.remove(i) ?? from[i].clone() }
+priv fn fill_left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while std.text.len(out) < width { out = " $out" }
+    out
+}
+/// As Python's `.3e` and `.3f`.
+priv fn three_e(x: f64) -> str {
+    let e: i64 = 0
+    let y = x
+    while y >= 10.0 {
+        y /= 10.0
+        e += 1
+    }
+    // the last digit may round up to the next power of ten
+    if std.f64.round_ties_even(x / int_power(10, e).to_f64() * 1000.0) >= 10000.0 { e += 1 }
+    let digits = std.f64.round_ties_even(x / int_power(10, e).to_f64() * 1000.0).to_i64()
+    "${digits / 1000}.${three_digits(digits % 1000)}e+${if e < 10 { "0" } else { "" }}$e"
+}
+priv fn three_f(x: f64) -> str {
+    let y = std.f64.round_ties_even(x * 1000.0).to_i64()
+    "${y / 1000}.${three_digits(y % 1000)}"
+}
+priv fn three_digits(x: i64) -> str { if x < 10 { "00$x" } else if x < 100 { "0$x" } else { "$x" } }
+/// An order for `einsum` over many parts, given their shapes. `most` is the largest array allowed on the way; without it that of the
+/// largest part or the answer. `given` takes an order as it is and only reports on it.
+pub fn einsum_path(plan: str, shapes: [Vec<u64>], how: Search, most: Option<f64>, given: Option<Vec<Vec<u64>>>) -> Path {
+    let sides = plan.replace(" ", "").split("->")
+    let names = sides[0].split(",")
+    assert names.len() == shapes.len()
+    // letters for `...`, counted from the last dimension
+    let free = ""
+    for i in 0..52 {
+        let letter = letters_for([i.to_i64()])
+        if !plan.contains(letter) { free = "$free$letter" }
+    }
+    let hidden: u64 = 0
+    let terms = Vec.new<str>()
+    for i in 0..names.len() {
+        let n = shapes[i].len() + (if names[i].contains("...") { 3 } else { 0 }) - std.text.len(names[i])
+        hidden = std.num.max(hidden, n)
+        terms.push(names[i].replace("...", free[std.text.len(free) - n..std.text.len(free)]))
+    }
+    let dots = free[std.text.len(free) - hidden..std.text.len(free)].clone()
+    let letters = Vec.new<str>()
+    let sizes = Vec.new<f64>()
+    let parts = Vec.new<u64>()
+    let times = Vec.new<u64>()
+    for i in 0..terms.len() {
+        let set: u64 = 0
+        for j in 0..std.text.len(terms[i]) {
+            let c = terms[i][j..j + 1].clone()
+            let k = place_of(letters, c)
+            if k == letters.len() {
+                letters.push(c)
+                sizes.push(1.0)
+                times.push(0)
+            }
+            if sizes[k] == 1.0 { sizes[k] = shapes[i][j].to_f64() }
+            times[k] += 1
+            set = set | (1u64 << k)
+        }
+        parts.push(set)
+    }
+    let goal_text = if sides.len() > 1 { sides[1].replace("...", dots) } else {
+        let once = Vec.new<str>()
+        for k in 0..letters.len() { if times[k] == 1 && !dots.contains(letters[k]) { once.push(letters[k].clone()) } }
+        std.slice.sort(mut once)
+        "$dots${std.text.join(once, "")}"
+    }
+    let goal: u64 = 0
+    for j in 0..std.text.len(goal_text) { goal = goal | (1u64 << place_of(letters, goal_text[j..j + 1])) }
+    let whole: u64 = 0
+    let widest = size_of_set(goal, sizes)
+    let written: u64 = 0
+    for p in parts {
+        whole = whole | p
+        widest = std.f64.max(widest, size_of_set(p, sizes))
+        written += p.popcount()
+    }
+    let limit = most ?? widest
+    let steps = if given is .Some(g) { g.clone() } else if how is .Not || parts.len() <= 2 || whole == goal { at_once(parts.len()) } else if how is .Greedy { greedy(parts, goal, sizes, limit) } else { optimal(parts, goal, sizes, limit) }
+
+    // the report, line by line as numpy's
+    let spent: f64 = 1.0
+    let deepest: u64 = 0
+    let largest: f64 = 0.0
+    let lines = ""
+    let sets = parts.clone()
+    for s in 0..steps.len() {
+        let j = join_parts(steps[s], sets, goal)
+        sets = j.left.clone()
+        spent += steps_of(j, steps[s].len(), sizes)
+        let deep = j.all.popcount()
+        deepest = std.num.max(deepest, deep)
+        largest = std.f64.max(largest, size_of_set(j.new, sizes))
+        let taken = Vec.new<str>()
+        let order = Vec.new<i64>()
+        for i in steps[s] { order.push(i.to_i64()) }
+        std.slice.sort_i64(mut order)
+        order.reverse()
+        for i in order { taken.push(taken_out(mut terms, i.to_u64())) }
+        let name = goal_text.clone()
+        if s + 1 < steps.len() {
+            // the smallest dimensions first
+            let have = Vec.new<str>()
+            for k in 0..letters.len() { if (j.new >> k) & 1 == 1 { have.push(letters[k].clone()) } }
+            std.slice.sort(mut have)
+            let sorted_by = Vec.new<f64>()
+            for h in have { sorted_by.push(sizes[place_of(letters, h)]) }
+            name = ""
+            for i in order_of(sorted_by) { name = "$name${have[i]}" }
+        }
+        terms.push(name.clone())
+        lines = "$lines\n${fill_left("$deep", 4)}    ${fill_left("${std.text.join(taken, ",")}->$name", 24)} ${fill_left("${std.text.join(terms, ",")}->$goal_text", 40)}"
+    }
+    let naive = size_of_set(whole, sizes) * (std.num.max(parts.len() - 1, 1) + (if written > letters.len() { 1 } else { 0 })).to_f64()
+    let rule = ""
+    for _ in 0..74 { rule = "$rule-" }
+    let shown = ""
+    for i in 0..names.len() { shown = if i == 0 { with_dots(names[i], shapes[i].len(), free) } else { "$shown,${with_dots(names[i], shapes[i].len(), free)}" } }
+    let report = "  Complete contraction:  $shown->$goal_text\n         Naive scaling:  ${letters.len()}\n     Optimized scaling:  $deepest\n      Naive FLOP count:  ${three_e(naive)}\n  Optimized FLOP count:  ${three_e(spent)}\n   Theoretical speedup:  ${three_f(naive / spent)}\n  Largest intermediate:  ${three_e(largest)} elements\n$rule\nscaling                  current                                remaining\n$rule$lines"
+    Path { steps, report }
+}
+priv fn with_dots(name: str, rank: u64, free: str) -> str {
+    let n = rank + (if name.contains("...") { 3 } else { 0 }) - std.text.len(name)
+    name.replace("...", free[std.text.len(free) - n..std.text.len(free)])
+}
+priv fn place_of(letters: [str], c: str) -> u64 {
+    for i in 0..letters.len() { if letters[i] == c { return i } }
+    letters.len()
+}
+/// `einsum` that multiplies its parts in the order of a path.
+pub fn einsum_along<T: Num + Copy>(plan: str, parts: [Array<T>], path: Path) -> Array<T> {
+    let text = plan.replace(" ", "")
+    let sides = text.split("->")
+    let names = sides[0].split(",")
+    let goal = if sides.len() > 1 { sides[1].clone() } else { einsum_goal(text) }
+    let have = Vec.new<Array<T>>()
+    for p in parts { have.push(p.slice([])) }
+    for step in path.steps {
+        let order = Vec.new<i64>()
+        for i in step { order.push(i.to_i64()) }
+        std.slice.sort_i64(mut order)
+        order.reverse()
+        let terms = Vec.new<str>()
+        let now = Vec.new<Array<T>>()
+        for i in order {
+            terms.push(taken_out(mut names, i.to_u64()))
+            now.push(taken_out(mut have, i.to_u64()))
+        }
+        // what a later part or the answer needs stays
+        let stay = ""
+        let later = "$goal${std.text.join(names, "")}"
+        if have.len() == 0 { stay = goal.clone() } else { for t in terms { for j in 0..std.text.len(t) {
+            let c = t[j..j + 1]
+            if later.contains(c) && !stay.contains(c) { stay = "$stay$c" }
+        } } }
+        have.push(einsum("${std.text.join(terms, ",")}->$stay", now))
+        names.push(stay)
+    }
+    have[0].slice([])
+}
+priv fn einsum_goal(text: str) -> str {
+    let once = Vec.new<str>()
+    for j in 0..std.text.len(text) {
+        let c = text[j..j + 1].clone()
+        if c != "," && c != "." && text.split(c).len() == 2 { once.push(c) }
+    }
+    std.slice.sort(mut once)
+    "${if text.contains("...") { "..." } else { "" }}${std.text.join(once, "")}"
+}

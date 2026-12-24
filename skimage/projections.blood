@@ -1,0 +1,476 @@
+namespace skimage
+
+/// What an X-ray sees through an image from each angle (degrees), one column for each. With `circle` only the round middle of the image counts.
+pub fn radon(a: nd.Array<f64>, angles: [f64], circle: bool) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let from = a.slice([])
+    if circle {
+        let least = std.num.min(a.shape[0], a.shape[1])
+        let cuts = Vec.new<nd.Cut>()
+        for d in 0..2u64 {
+            let start = ((a.shape[d] - least + 1) / 2).to_i64()
+            cuts.push(.Span(start, start + least.to_i64()))
+        }
+        from = a.slice(cuts)
+    } else {
+        let long = std.f64.sqrt(2.0) * std.num.max(a.shape[0], a.shape[1]).to_f64()
+        let by = Vec.new<(u64, u64)>()
+        for s in a.shape {
+            let pad = std.f64.ceil(long - s.to_f64()).to_u64()
+            let before = (s + pad) / 2 - s / 2
+            by.push((before, pad - before))
+        }
+        from = a.pad(by, 0.0)
+    }
+    let n = from.shape[0]
+    let w = from.shape[1]
+    let c = (n / 2).to_f64()
+    let out = nd.zeros([n, angles.len()])
+    for i in 0..angles.len() {
+        let t = angles[i] * (std.f64.PI / 180.0)
+        let cos = std.f64.cos(t)
+        let sin = std.f64.sin(t)
+        let m = nd.array([3, 3], [cos, sin, -c * (cos + sin - 1.0), -sin, cos, -c * (cos - sin - 1.0), 0.0, 0.0, 1.0])
+        let turned = warp(from, m, (n, w), Resample { clip: false })
+        for k in 0..n {
+            let sum: f64 = 0.0
+            for r in 0..n { sum += turned.data[r * w + k] }
+            out.data[k * angles.len() + i] = sum
+        }
+    }
+    out
+}
+pub enum RampFilter { Ramp, SheppLogan, Cosine, Hamming, Hann, None }
+fn RampFilter.weights(f: RampFilter, size: u64) -> Vec<f64> {
+    if f is .None { return std.Vec.filled(size, 1.0f64) }
+    let x = nd.zeros([size])
+    x.data[0] = 0.25
+    let i: u64 = 1
+    while i < size {
+        let k = std.num.min(i, size - i).to_f64()
+        x.data[i] = -1.0 / sq(std.f64.PI * k)
+        i += 2
+    }
+    let out = nd.fft(x.to_complex()).re().with(.Mul, 2.0)
+    let by = match f {
+        .SheppLogan => {
+            let w = nd.fftfreq(size, 1.0).with(.Mul, std.f64.PI)
+            w.map { y => if y == 0.0 { 1.0 } else { std.f64.sin(y) / y } }
+        }
+        .Cosine => nd.fftshift(nd.linspace(0.0, std.f64.PI, size, endpoint: false).sin(), [0]),
+        .Hamming => nd.fftshift(nd.hamming(size), [0]),
+        .Hann => nd.fftshift(nd.hanning(size), [0]),
+        _ => nd.ones([size]),
+    }
+    out.mul(by).data
+}
+pub enum Between { Linear, Nearest, Cubic }
+/// A smooth curve through numbers at 0, 1, 2 …: how much it bends at each.
+priv fn bends(y: [f64]) -> Vec<f64> {
+    let n = y.len()
+    let m = std.Vec.filled(n, 0.0f64)
+    assert n >= 4
+    // the first two pieces are one curve, and so are the last two
+    let r = std.Vec.filled(n, 0.0f64)
+    for i in 1..n - 1 { r[i] = 6.0 * (y[i - 1] - 2.0 * y[i] + y[i + 1]) }
+    m[1] = r[1] / 6.0
+    m[n - 2] = r[n - 2] / 6.0
+    if n > 4 {
+        let c = std.Vec.filled(n, 0.0f64)
+        let d = std.Vec.filled(n, 0.0f64)
+        d[1] = m[1]
+        for i in 2..n - 2 {
+            let by = 4.0 - c[i - 1]
+            c[i] = 1.0 / by
+            d[i] = (r[i] - d[i - 1]) / by
+        }
+        let i = n - 3
+        while i >= 2 {
+            m[i] = d[i] - c[i] * m[i + 1]
+            i -= 1
+        }
+    }
+    m[0] = 2.0 * m[1] - m[2]
+    m[n - 1] = 2.0 * m[n - 2] - m[n - 3]
+    m
+}
+/// The image whose projections these are (filtered back projection). Without a size it is as large as the projections allow.
+pub fn iradon(a: nd.Array<f64>, angles: [f64], size: Option<u64>, filter: RampFilter, how: Between, circle: bool) -> nd.Array<f64> requires a.shape.len() == 2 && a.shape[1] == angles.len() {
+    let n = a.shape[0]
+    let out_size = size ?? (if circle { n } else { std.f64.floor(std.f64.sqrt(sq(n.to_f64()) / 2.0)).to_u64() })
+    let from = a.slice([])
+    if circle {
+        let wide = std.f64.ceil(std.f64.sqrt(2.0) * n.to_f64()).to_u64()
+        let before = wide / 2 - n / 2
+        from = a.pad([(before, wide - n - before), (0, 0)], 0.0)
+        n = wide
+    }
+    let padded = std.num.max(64, std.f64.pow(2.0, std.f64.ceil(std.f64.log2(2.0 * n.to_f64()))).to_u64())
+    let w = filter.weights(padded)
+    let out = nd.zeros([out_size, out_size])
+    let radius = (out_size / 2).to_i64()
+    let middle = (n / 2).to_f64()
+    let last = (n - 1).to_f64()
+    for k in 0..angles.len() {
+        let line = std.Vec.filled(padded, 0.0f64)
+        for i in 0..n { line[i] = from.data[i * angles.len() + k] }
+        let f = nd.fft(nd.list(line).to_complex())
+        for i in 0..padded { f.data[i] = fourier.complex(f.data[i].re * w[i], f.data[i].im * w[i]) }
+        let y = nd.ifft(f).re().data[0..n].to_vec()
+        let m = if how is .Cubic { bends(y) } else { [] }
+        let t = angles[k] * (std.f64.PI / 180.0)
+        let cos = std.f64.cos(t)
+        let sin = std.f64.sin(t)
+        for i in 0..out.data.len() {
+            let r = (i / out_size).to_i64() - radius
+            let c = (i % out_size).to_i64() - radius
+            // from the middle, so that a place halfway between two numbers stays there
+            let x = c.to_f64() * cos - r.to_f64() * sin
+            if !(x >= -middle && x <= last - middle) { continue }
+            let j = std.num.min((std.f64.floor(x) + middle).to_u64(), n - 2)
+            let p = x - (j.to_f64() - middle)
+            out.data[i] += match how {
+                .Linear => (y[j + 1] - y[j]) * p + y[j],
+                .Nearest => if p <= 0.5 { y[j] } else { y[j + 1] },
+                .Cubic => (1.0 - p) * y[j] + p * y[j + 1] - p * (1.0 - p) * ((2.0 - p) * m[j] + (1.0 + p) * m[j + 1]) / 6.0,
+            }
+        }
+    }
+    let by = std.f64.PI / (2.0 * angles.len().to_f64())
+    for i in 0..out.data.len() {
+        let r = (i / out_size).to_i64() - radius
+        let c = (i % out_size).to_i64() - radius
+        out.data[i] = if circle && r * r + c * c > radius * radius { 0.0 } else { out.data[i] * by }
+    }
+    out
+}
+/// The places of the angles, in degrees, in an order in which each is far from those before.
+pub fn golden_order(angles: [f64]) -> Vec<u64> {
+    let left = nd.order_of(angles)
+    let out = Vec.new<u64>()
+    if left.len() == 0 { return out }
+    let golden = (1.0 + std.f64.sqrt(5.0)) / 2.0
+    let angle = angles[left[0]]
+    out.push(left.remove(0) ?? 0)
+    while left.len() > 0 {
+        angle = nd.modulo(angle + 180.0 / sq(golden), 180.0)
+        let above: u64 = 0
+        while above < left.len() && angles[left[above]] < angle { above += 1 }
+        let below = if above == 0 { left.len() - 1 } else { above - 1 }
+        if above == left.len() { above = 0 }
+        let to_below = off_by(angle - angles[left[below]])
+        let to_above = off_by(angle - angles[left[above]])
+        out.push(left.remove(if to_below < to_above { below } else { above }) ?? 0)
+    }
+    out
+}
+priv fn off_by(x: f64) -> f64 {
+    let y = std.f64.abs(x)
+    std.f64.min(nd.modulo(y, 180.0), nd.modulo(y, -180.0))
+}
+/// The places that a ray passes and the share of each step that falls on the four pixels around.
+@inline
+priv fn along_ray(n: u64, degrees: f64, ray: f64, f: |u64, f64, f64| -> () from {}) {
+    let t = degrees / 180.0 * std.f64.PI
+    let radius = (n / 2).to_f64() - 1.0
+    let c = (n / 2).to_f64()
+    let off = ray - c
+    let half = if radius * radius >= off * off { std.f64.sqrt(radius * radius - off * off) } else { 0.0 }
+    let steps = 2 * std.f64.ceil(2.0 * half).to_u64()
+    if steps > 0 {
+        let ds = 2.0 * half / steps.to_f64()
+        let cos = std.f64.cos(t)
+        let sin = std.f64.sin(t)
+        for k in 0..steps + 1 {
+            let x = half * cos - off * sin - k.to_f64() * ds * cos + c
+            let y = half * sin + off * cos - k.to_f64() * ds * sin + c
+            let i = std.f64.floor(x)
+            let j = std.f64.floor(y)
+            let di = x - i
+            let dj = y - j
+            let window = 1.0 - 0.46164 - 0.46164 * std.f64.cos(2.0 * std.f64.PI * k.to_f64() / (steps.to_f64() - 1.0))
+            let last = n.to_f64() - 1.0
+            for q in 0..4u64 {
+                let down = q >= 2
+                let right = q % 2 == 1
+                if (if down { i >= last } else { i <= 0.0 }) || (if right { j >= last } else { j <= 0.0 }) { continue }
+                let at = (i.to_i64() + (if down { 1 } else { 0 })) * n.to_i64() + j.to_i64() + (if right { 1 } else { 0 })
+                f(at.to_u64(), (if down { di } else { 1.0 - di }) * (if right { dj } else { 1.0 - dj }) * ds, window)
+            }
+        }
+    }
+}
+/// One round of corrections of an image after its projections (SART). Another round on the result makes it sharper, and noisier.
+pub fn iradon_sart(a: nd.Array<f64>, angles: [f64], start: nd.Array<f64>, shifts: [f64], relaxation: f64, clip: Option<(f64, f64)>) -> nd.Array<f64> {
+    let n = a.shape[0]
+    assert start.shape == [n, n] && a.shape[1] == angles.len() && shifts.len() == angles.len()
+    let out = start.slice([])
+    for k in golden_order(angles) {
+        let change = std.Vec.filled(n * n, 0.0f64)
+        for i in 0..n {
+            let ray = i.to_f64() + shifts[k]
+            let sum: f64 = 0.0
+            let norm: f64 = 0.0
+            along_ray(n, angles[k], ray) { at, w, _ =>
+                sum += w * out.data[at]
+                norm += w * w
+            }
+            if !(norm > 0.0) { continue }
+            let by = (a.data[i * a.shape[1] + k] - sum) / norm
+            along_ray(n, angles[k], ray) { at, w, window => change[at] += by * w * window }
+        }
+        for i in 0..n * n { out.data[i] += relaxation * change[i] }
+        if clip is .Some(c) { out = out.clip(c.0, c.1) }
+    }
+    out
+}
+fn half_away(x: f64) -> i64 { if x > 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() } }
+/// The angles that lines are looked for at: 180 of them.
+pub fn hough_angles() -> Vec<f64> { nd.linspace(-std.f64.PI / 2.0, std.f64.PI / 2.0, 180, endpoint: false).data }
+/// For each distance from the corner (down) and angle, how many marked pixels lie on that line; and the distances.
+pub fn hough_line(a: nd.Array<bool>, angles: [f64]) -> (nd.Array<i64>, nd.Array<f64>) requires a.shape.len() == 2 {
+    let w = a.shape[1]
+    let far = std.f64.ceil(std.f64.sqrt(sq(a.shape[0].to_f64()) + sq(w.to_f64()))).to_i64()
+    let rows = (2 * far + 1).to_u64()
+    let n = angles.len()
+    let sin = nd.list(angles).sin()
+    let cos = nd.list(angles).cos()
+    let out = nd.full([rows, n], 0i64)
+    for i in 0..a.data.len() {
+        if !a.data[i] { continue }
+        let x = (i % w).to_f64()
+        let y = (i / w).to_f64()
+        for j in 0..n { out.data[(half_away(cos.data[j] * x + sin.data[j] * y) + far).to_u64() * n + j] += 1 }
+    }
+    (out, nd.linspace(-far.to_f64(), far.to_f64(), rows))
+}
+pub struct Lines { pub counts: Vec<f64>, pub angles: Vec<f64>, pub distances: Vec<f64> }
+/// The lines that most pixels lie on, the clearest first.
+pub fn hough_line_peaks(counts: nd.Array<f64>, angles: [f64], distances: [f64], min_distance: u64 = 9, min_angle: u64 = 10, threshold: Option<f64> = .None, most: Option<u64> = .None) -> Lines {
+    let p = prominent_peaks(counts, std.num.min(min_angle, counts.shape[1]), min_distance, threshold, most)
+    let a = Vec.new<f64>()
+    let d = Vec.new<f64>()
+    for i in 0..p.rows.len() {
+        a.push(angles[p.cols[i].to_u64()])
+        d.push(distances[p.rows[i].to_u64()])
+    }
+    Lines { counts: p.heights.clone(), angles: a, distances: d }
+}
+/// For each radius and each middle, how much of the circle is marked. With `full` middles outside count too, as far out as the greatest radius.
+pub fn hough_circle(a: nd.Array<bool>, radii: [i64], normalize: bool, full: bool) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let off = if full { nd.list(radii).max() } else { 0 }
+    let h = a.shape[0] + 2 * off.to_u64()
+    let w = a.shape[1] + 2 * off.to_u64()
+    let out = nd.zeros([radii.len(), h, w])
+    for k in 0..radii.len() {
+        let ring = circle_perimeter(0, 0, radii[k], false)
+        let by = if normalize { 1.0 / ring.r.len().to_f64() } else { 1.0 }
+        for i in 0..a.data.len() {
+            if !a.data[i] { continue }
+            let y = (i / a.shape[1]).to_i64() + off
+            let x = (i % a.shape[1]).to_i64() + off
+            for c in 0..ring.r.len() { if on_image(y + ring.r[c], x + ring.c[c], h, w) { out.data[(k * h + (y + ring.r[c]).to_u64()) * w + (x + ring.c[c]).to_u64()] += by } }
+        }
+    }
+    out
+}
+pub struct Circle { pub counts: f64, pub row: i64, pub col: i64, pub radius: i64 }
+pub struct CirclePeaks {
+    pub apart_x: u64 = 1
+    pub apart_y: u64 = 1
+    pub threshold: Option<f64> = .None
+    /// The most for each radius, and for all together.
+    pub per_radius: Option<u64> = .None
+    pub most: Option<u64> = .None
+    pub normalize: bool = false
+}
+/// The clearest circles of a `hough_circle` result.
+pub fn hough_circle_peaks(counts: nd.Array<f64>, radii: [i64], o: CirclePeaks = CirclePeaks {}) -> Vec<Circle> {
+    let all = Vec.new<Circle>()
+    let keys = Vec.new<f64>()
+    for k in 0..radii.len() {
+        let p = prominent_peaks(counts.slice([.At(k.to_i64())]), o.apart_x, o.apart_y, o.threshold, o.per_radius)
+        for i in 0..p.rows.len() {
+            all.push(Circle { counts: p.heights[i], row: p.rows[i], col: p.cols[i], radius: radii[k] })
+            keys.push(if o.normalize { p.heights[i] / radii[k].to_f64() } else { p.heights[i] })
+        }
+    }
+    let order = nd.order_of(keys)
+    let out = Vec.new<Circle>()
+    let free = o.apart_x == 1 && o.apart_y == 1
+    // scikit-image asks for this distance too, whose rounding decides on circles that are apart by just both limits
+    let far = std.f64.hypot(o.apart_x.to_f64(), o.apart_y.to_f64())
+    for i in 0..order.len() {
+        if o.most is .Some(m) { if out.len() >= m { break } }
+        let c = all[order[order.len() - 1 - i]].clone()
+        let taken = false
+        if !free {
+            for d in out {
+                let x = std.i64.abs(d.col - c.col)
+                let y = std.i64.abs(d.row - c.row)
+                if x <= o.apart_x.to_i64() && y <= o.apart_y.to_i64() && (x * x + y * y).to_f64() <= far * far { taken = true }
+            }
+        }
+        if !taken { out.push(c) }
+    }
+    out
+}
+pub struct Ellipse { pub counts: u64, pub row: f64, pub col: f64, pub a: f64, pub b: f64, pub orientation: f64 }
+/// Ellipses through the marked pixels: every pair of pixels is tried as the ends of the long axis. Slow for more than a few hundred pixels.
+pub fn hough_ellipse(a: nd.Array<bool>, threshold: u64, accuracy: f64, min_size: f64, max_size: Option<f64>) -> Vec<Ellipse> requires a.shape.len() == 2 {
+    let at = nd.argwhere(a)
+    let n = at.shape[0]
+    let bin = accuracy * accuracy
+    let most = sq(max_size ?? std.f64.round_ties_even(0.5 * std.num.min(a.shape[0], a.shape[1]).to_f64()))
+    let out = Vec.new<Ellipse>()
+    let y = Vec.new<f64>()
+    let x = Vec.new<f64>()
+    for i in 0..n {
+        y.push(at.data[i * 2].to_f64())
+        x.push(at.data[i * 2 + 1].to_f64())
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let long = 0.5 * std.f64.sqrt(sq(x[i] - x[j]) + sq(y[i] - y[j]))
+            if !(long > 0.5 * min_size) { continue }
+            let xc = 0.5 * (x[i] + x[j])
+            let yc = 0.5 * (y[i] + y[j])
+            let found = Vec.new<f64>()
+            for k in 0..n {
+                let d = std.f64.sqrt(sq(x[k] - xc) + sq(y[k] - yc))
+                if !(d > min_size) { continue }
+                let c = sq((long * long + d * d - sq(x[k] - x[i]) - sq(y[k] - y[i])) / (2.0 * long * d))
+                let by = long * long - d * d * c
+                if by > 0.0 && c < 1.0 {
+                    let b = long * long * d * d * (1.0 - c) / by
+                    if b <= most { found.push(b) }
+                }
+            }
+            if found.len() == 0 { continue }
+            let edges = nd.arange(0.0, nd.list(found).max() + bin, bin)
+            if edges.data.len() < 2 { continue }
+            let h = nd.histogram(nd.list(found), edges)
+            let best = h.argmax()
+            if h.data[best] <= threshold.to_i64() { continue }
+            let turn = std.f64.atan2(x[i] - x[j], y[i] - y[j])
+            let one = long
+            let two = std.f64.sqrt(edges.data[best])
+            if turn != 0.0 {
+                turn = std.f64.PI - turn
+                if turn > std.f64.PI {
+                    turn -= std.f64.PI / 2.0
+                    one = two
+                    two = long
+                }
+            }
+            out.push(Ellipse { counts: h.data[best].to_u64(), row: yc, col: xc, a: one, b: two, orientation: turn })
+        }
+    }
+    out
+}
+/// Line pieces as their two ends (x, y, x, y), found by following lines that a few random pixels vote for.
+pub fn probabilistic_hough_line(a: nd.Array<bool>, threshold: i64, length: i64, gap: i64, angles: [f64], mut g: nprand.Generator) -> Vec<[i64; 4]> requires a.shape.len() == 2 {
+    let h = a.shape[0].to_i64()
+    let w = a.shape[1].to_i64()
+    let n = angles.len()
+    let far = std.f64.ceil(std.f64.sqrt((h * h + w * w).to_f64())).to_i64()
+    let sin = nd.list(angles).sin()
+    let cos = nd.list(angles).cos()
+    let votes = std.Vec.filled((2 * far + 1).to_u64() * n, 0i64)
+    let mask = a.slice([])
+    let points = nd.flatnonzero(a).data
+    let out = Vec.new<[i64; 4]>()
+    let order = Vec.with_capacity<u64>(points.len())
+    for i in 0..points.len() { order.push(i) }
+    g.shuffle(mut order)
+    let left = points.len()
+    while left > 0 {
+        left -= 1
+        let p = points[order[left]]
+        if !mask.data[p.to_u64()] { continue }
+        let x = p % w
+        let y = p / w
+        let best = threshold - 1
+        let who: i64 = -1
+        for j in 0..n {
+            let k = (half_away(cos.data[j] * x.to_f64() + sin.data[j] * y.to_f64()) + far).to_u64() * n + j
+            votes[k] += 1
+            if votes[k] > best {
+                best = votes[k]
+                who = j.to_i64()
+            }
+        }
+        if best < threshold { continue }
+        let s = -sin.data[who.to_u64()]
+        let c = cos.data[who.to_u64()]
+        let flat = std.f64.abs(s) > std.f64.abs(c)
+        let one: i64 = 65536
+        let x0 = x
+        let y0 = y
+        let dx: i64 = if s > 0.0 { 1 } else { -1 }
+        let dy: i64 = if c > 0.0 { 1 } else { -1 }
+        if flat {
+            dy = half_away(c * 65536.0 / std.f64.abs(s))
+            y0 = y * one + one / 2
+        } else {
+            dx = half_away(s * 65536.0 / std.f64.abs(c))
+            x0 = x * one + one / 2
+        }
+        let ends: [i64; 4] = [x, y, x, y]
+        for side in 0..2u64 {
+            let sign: i64 = if side == 0 { 1 } else { -1 }
+            let empty: i64 = 0
+            let k: i64 = 0
+            loop {
+                let px = x0 + sign * k * dx
+                let py = y0 + sign * k * dy
+                if flat { py = py.div_floor(one) } else { px = px.div_floor(one) }
+                if px < 0 || px >= w || py < 0 || py >= h { break }
+                empty += 1
+                if mask.data[(py * w + px).to_u64()] {
+                    empty = 0
+                    ends[2 * side] = px
+                    ends[2 * side + 1] = py
+                } else if empty > gap { break }
+                k += 1
+            }
+        }
+        if std.i64.abs(ends[3] - ends[1]) < length && std.i64.abs(ends[2] - ends[0]) < length { continue }
+        for side in 0..2u64 {
+            let sign: i64 = if side == 0 { 1 } else { -1 }
+            let k: i64 = 0
+            loop {
+                let px = x0 + sign * k * dx
+                let py = y0 + sign * k * dy
+                if flat { py = py.div_floor(one) } else { px = px.div_floor(one) }
+                if mask.data[(py * w + px).to_u64()] {
+                    mask.data[(py * w + px).to_u64()] = false
+                    for j in 0..n { votes[(half_away(cos.data[j] * px.to_f64() + sin.data[j] * py.to_f64()) + far).to_u64() * n + j] -= 1 }
+                }
+                if px == ends[2 * side] && py == ends[2 * side + 1] { break }
+                k += 1
+            }
+        }
+        out.push(ends)
+        if out.len() >= 32768 { break }
+    }
+    out
+}
+/// The sums along all lines of a square image whose side is a prime, the lines going on at the other side (finite Radon transform).
+pub fn frt2(a: nd.Array<f64>) -> nd.Array<f64> requires a.shape.len() == 2 && a.shape[0] == a.shape[1] {
+    let n = a.shape[0]
+    let out = nd.zeros([n + 1, n])
+    for m in 0..n { for r in 0..n { for c in 0..n { out.data[m * n + c] += a.data[r * n + (c + m * r) % n] } } }
+    for r in 0..n { for c in 0..n { out.data[n * n + r] += a.data[r * n + c] } }
+    out
+}
+pub fn ifrt2(a: nd.Array<f64>) -> nd.Array<f64> requires a.shape.len() == 2 && a.shape[0] == a.shape[1] + 1 {
+    let n = a.shape[1]
+    let all: f64 = 0.0
+    for c in 0..n { all += a.data[c] }
+    let out = nd.zeros([n, n])
+    for m in 0..n {
+        for r in 0..n { for c in 0..n { out.data[m * n + c] += a.data[r * n + (c + n * n - m * r % n) % n] } }
+        for c in 0..n { out.data[m * n + c] = (out.data[m * n + c] + a.data[n * n + m] - all) / n.to_f64() }
+    }
+    out
+}

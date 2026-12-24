@@ -1,0 +1,234 @@
+namespace skimage
+
+/// What a step from one pixel to the next costs
+@derive(Eq, Copy)
+pub enum Toll {
+    /// The cost of the pixel it leads to; the first pixel costs too
+    Arrive
+    /// The mean of both costs times the way between them
+    Between
+    /// How much the costs differ
+    Change
+}
+/// The cheapest ways from some pixels to all others.
+pub struct Paths {
+    /// What it costs to come to each pixel; infinity where no way leads
+    pub cost: nd.Array<f64>
+    /// The pixel before each one, or itself for the first
+    pub from: Vec<u64>
+}
+pub struct Travel {
+    pub toll: Toll = .Between
+    /// Steps along the diagonals too
+    pub diagonal: bool = true
+    /// Which steps can be taken instead, each with a number for every dimension
+    pub steps: Vec<Vec<i64>> = []
+    /// Stops when one of these pixels is reached
+    pub until: Vec<u64> = []
+    /// Stops when all of them are, not only one
+    pub all: bool = true
+}
+/// Finds the cheapest ways from some pixels, given by their places in the data. Nothing goes over a pixel with a cost below 0 or infinity.
+pub fn cheapest_paths(cost: nd.Array<f64>, starts: [u64], o: Travel = Travel {}) -> Paths {
+    let rank = cost.shape.len()
+    let far = nd.strides(cost.shape)
+    let steps = Vec.new<Vec<i64>>()
+    if o.steps.len() > 0 { for s in o.steps { steps.push(s.clone()) } } else {
+        let box = std.Vec.filled(rank, 3u64)
+        let by = nd.strides(box)
+        for i in 0..nd.count(box) {
+            let s = Vec.new<i64>()
+            let sides: u64 = 0
+            for d in 0..rank {
+                let x = (i / by[d] % 3).to_i64() - 1
+                if x != 0 { sides += 1 }
+                s.push(x)
+            }
+            if sides == 1 || (sides > 1 && o.diagonal) { steps.push(s) }
+        }
+    }
+    let long = Vec.new<f64>()
+    for s in steps {
+        let sum: f64 = 0.0
+        for x in s { sum += sq(x.to_f64()) }
+        long.push(std.f64.sqrt(sum))
+    }
+    let n = cost.data.len()
+    let out = std.Vec.filled(n, std.f64.INFINITY)
+    let best = out.clone()
+    let from = Vec.with_capacity<u64>(n)
+    for i in 0..n { from.push(i) }
+    let queue = Heap.new()
+    let age: u64 = 0
+    for i in starts {
+        best[i] = if o.toll == .Arrive { cost.data[i] } else { 0.0 }
+        queue.push(Entry { key: best[i], age, at: i })
+        age += 1
+    }
+    let found: u64 = 0
+    while queue.pop() is .Some(e) {
+        let i = e.at
+        if out[i] != std.f64.INFINITY { continue }
+        out[i] = e.key
+        for u in o.until { if u == i { found += 1 } }
+        if found > 0 && (!o.all || found >= o.until.len()) { break }
+        for k in 0..steps.len() {
+            let j: i64 = 0
+            let inside = true
+            for d in 0..rank {
+                let p = (i / far[d] % cost.shape[d]).to_i64() + steps[k][d]
+                if p < 0 || p >= cost.shape[d].to_i64() { inside = false }
+                j += p * far[d].to_i64()
+            }
+            if !inside { continue }
+            let j = j.to_u64()
+            let x = cost.data[j]
+            if out[j] != std.f64.INFINITY || !(x >= 0.0) || x == std.f64.INFINITY { continue }
+            let c = e.key + (match o.toll {
+                .Arrive => x,
+                .Between => long[k] * 0.5 * (cost.data[i] + x),
+                .Change => std.f64.abs(cost.data[i] - x),
+            })
+            if c < best[j] {
+                best[j] = c
+                from[j] = i
+                queue.push(Entry { key: c, age, at: j })
+                age += 1
+            }
+        }
+    }
+    Paths { cost: nd.of(cost.shape, out), from }
+}
+/// The pixels on the way to one, from the first on; none when no way leads there.
+pub fn Paths.to(p: Paths, end: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if p.cost.data[end] == std.f64.INFINITY { return out }
+    out.push(end)
+    let i = end
+    while p.from[i] != i {
+        i = p.from[i]
+        out.push(i)
+    }
+    out.reverse()
+    out
+}
+/// The cheapest way through an image from one place to another, and its cost.
+pub fn route_through_array(cost: nd.Array<f64>, start: [u64], end: [u64], o: Travel = Travel {}) -> (Vec<Vec<u64>>, f64) {
+    let far = nd.strides(cost.shape)
+    let first: u64 = 0
+    let last: u64 = 0
+    for d in 0..far.len() {
+        first += start[d] * far[d]
+        last += end[d] * far[d]
+    }
+    let stop = Vec.new<u64>()
+    stop.push(last)
+    let steps = Vec.new<Vec<i64>>()
+    for s in o.steps { steps.push(s.clone()) }
+    let p = cheapest_paths(cost, [first], Travel { toll: o.toll, diagonal: o.diagonal, steps, until: stop })
+    let out = Vec.new<Vec<u64>>()
+    for i in p.to(last) { out.push(place_in(i, far, cost.shape)) }
+    (out, p.cost.data[last])
+}
+priv fn place_in(i: u64, far: [u64], shape: [u64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for d in 0..far.len() { out.push(i / far[d] % shape[d]) }
+    out
+}
+/// The way from one side of an image to the other over which its numbers change least. Each step goes one on along `axis` and up to `reach` to the sides.
+pub fn shortest_path(a: nd.Array<f64>, reach: u64, axis: u64) -> (Vec<Vec<u64>>, f64) requires axis < a.shape.len() {
+    let rank = a.shape.len()
+    let far = nd.strides(a.shape)
+    let side = std.Vec.filled(rank, 2 * reach + 1)
+    side[axis] = 1
+    let by = nd.strides(side)
+    let steps = Vec.new<Vec<i64>>()
+    for i in 0..nd.count(side) {
+        let s = Vec.new<i64>()
+        for d in 0..rank { s.push(if d == axis { 1 } else { (i / by[d] % side[d]).to_i64() - reach.to_i64() }) }
+        steps.push(s)
+    }
+    let starts = Vec.new<u64>()
+    let ends = Vec.new<u64>()
+    for i in 0..a.data.len() {
+        let p = i / far[axis] % a.shape[axis]
+        if p == 0 { starts.push(i) }
+        if p + 1 == a.shape[axis] { ends.push(i) }
+    }
+    let stop = ends.clone()
+    let p = cheapest_paths(a, starts, Travel { toll: .Change, steps, until: stop, all: false })
+    let out = Vec.new<Vec<u64>>()
+    for i in ends {
+        if p.cost.data[i] == std.f64.INFINITY { continue }
+        for j in p.to(i) { out.push(place_in(j, far, a.shape)) }
+        return (out, p.cost.data[i])
+    }
+    (out, std.f64.INFINITY)
+}
+/// The pixels of a mask, and for each the others beside it (their places in the list) with the way to them: how far apart they lie, times how much the image differs there when there is one.
+pub fn pixel_graph(mask: nd.Array<bool>, a: Option<nd.Array<f64>>, connectivity: u64) -> (Vec<u64>, Vec<Vec<(u64, f64)>>) {
+    let rank = mask.shape.len()
+    let far = nd.strides(mask.shape)
+    let nodes = Vec.new<u64>()
+    let number = std.Vec.filled(mask.data.len(), 0u64)
+    for i in 0..mask.data.len() {
+        if !mask.data[i] { continue }
+        number[i] = nodes.len()
+        nodes.push(i)
+    }
+    let box = std.Vec.filled(rank, 3u64)
+    let by = nd.strides(box)
+    let out = Vec.new<Vec<(u64, f64)>>()
+    for i in nodes {
+        let near = Vec.new<(u64, f64)>()
+        for q in 0..nd.count(box) {
+            let j: i64 = 0
+            let sides: u64 = 0
+            let inside = true
+            for d in 0..rank {
+                let s = (q / by[d] % 3).to_i64() - 1
+                if s != 0 { sides += 1 }
+                let p = (i / far[d] % mask.shape[d]).to_i64() + s
+                if p < 0 || p >= mask.shape[d].to_i64() { inside = false }
+                j += p * far[d].to_i64()
+            }
+            if !inside || sides == 0 || sides > connectivity { continue }
+            let j = j.to_u64()
+            if !mask.data[j] { continue }
+            let w = std.f64.sqrt(sides.to_f64())
+            if a is .Some(x) { w *= std.f64.abs(x.data[i] - x.data[j]) }
+            near.push((number[j], w))
+        }
+        out.push(near)
+    }
+    (nodes, out)
+}
+/// The node of a graph from which all others are nearest in sum, and that sum for every node: infinity when it cannot reach them all.
+pub fn central_pixel(graph: [Vec<(u64, f64)>]) -> (u64, Vec<f64>) {
+    let n = graph.len()
+    let sums = Vec.with_capacity<f64>(n)
+    for start in 0..n {
+        let done = std.Vec.filled(n, false)
+        let queue = Heap.new()
+        queue.push(Entry { key: 0.0, age: 0, at: start })
+        let sum: f64 = 0.0
+        let met: u64 = 0
+        while queue.pop() is .Some(e) {
+            if done[e.at] { continue }
+            done[e.at] = true
+            met += 1
+            sum += e.key
+            for (j, w) in graph[e.at] { if !done[j] { queue.push(Entry { key: e.key + w, age: 0, at: j }) } }
+        }
+        sums.push(if met < n { std.f64.INFINITY } else { sum })
+    }
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for i in 0..n {
+        if sums[i] != 0.0 && sums[i] < least {
+            least = sums[i]
+            best = i
+        }
+    }
+    (best, sums)
+}

@@ -1,0 +1,152 @@
+namespace fourier
+
+/// Parallel batched FFT over `rows` rows using `std.tasks.Tasks`.
+@overflow(wrap)
+pub fn Plan.par_run_batch(p: Plan, x: [Complex], in_cols: u64, mut out: [Complex], rows: u64, backwards: bool) needs { std.tasks.Tasks } {
+    let n = p.n
+    assert out.len() == rows * n
+    if rows < 8 || rows * n < 16384 {
+        p.run_batch(x, in_cols, mut out, rows, backwards)
+        return
+    }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let raw = (rows + workers * 2 - 1) / (workers * 2)
+    let chunk_rows = std.num.max(((raw + 3) / 4) * 4, 4u64)
+    std.tasks.par_for_chunks_mut(mut out, chunk_rows * n) { ci, mut dst =>
+        let r0 = ci * chunk_rows
+        let rc = dst.len() / n
+        p.run_batch(x[r0 * in_cols..(r0 + rc) * in_cols], in_cols, mut dst, rc, backwards)
+    }
+}
+
+/// Parallel 1D FFT using 3-phase parallel Bailey 4-step decomposition for large composite sizes (n >= 65536).
+@overflow(wrap)
+pub fn Plan.par_run(p: Plan, x: [Complex], backwards: bool) -> Vec<Complex> needs { std.tasks.Tasks } {
+    assert x.len() == p.n
+    let n = p.n
+    if p.n1 == 0 { return p.run(x, backwards) }
+    let n1 = p.n1
+    let n2 = p.n2
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let c_chunk = std.num.max(((n2 + workers * 2 - 1) / (workers * 2) + 3) / 4 * 4, 4u64)
+    let k_chunk = std.num.max(((n1 + workers * 2 - 1) / (workers * 2) + 3) / 4 * 4, 4u64)
+    // Phase 1: parallel transpose x(n1 x n2) -> t(n2 x n1) + batched length-n1 FFT on each worker's chunk!
+    let t_buf = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    std.tasks.par_for_chunks_mut(mut t_buf, c_chunk * n1) { ci, mut dst =>
+        let c0 = ci * c_chunk
+        let rc = dst.len() / n1
+        let tmp = std.Vec.filled(rc * n1, Complex { re: 0.0, im: 0.0 })
+        if backwards {
+            for r in 0..n1 {
+                let sb = r * n2 + c0
+                for dc in 0..rc {
+                    let z = x[sb + dc]
+                    tmp[dc * n1 + r] = Complex { re: z.im, im: z.re }
+                }
+            }
+        } else {
+            for r in 0..n1 {
+                let sb = r * n2 + c0
+                for dc in 0..rc {
+                    tmp[dc * n1 + r] = x[sb + dc]
+                }
+            }
+        }
+        p.p1[0].run_batch(tmp, n1, mut dst, rc, false)
+    }
+    // Phase 2: parallel fused twiddle W_n^{c * k1} + transpose t(n2 x n1) -> u(n1 x n2) + batched length-n2 FFT!
+    let u_buf = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    let step_ang = TAU / n.to_f64()
+    std.tasks.par_for_chunks_mut(mut u_buf, k_chunk * n2) { ki, mut dst =>
+        let k0 = ki * k_chunk
+        let rk = dst.len() / n2
+        let tmp = std.Vec.filled(rk * n2, Complex { re: 0.0, im: 0.0 })
+        for dk in 0..rk {
+            let k1 = k0 + dk
+            let sr = p.rr[k1]; let si = p.ri[k1]
+            let wr = 1.0; let wi = 0.0
+            let db = dk * n2
+            for c in 0..n2 {
+                if c % 64 == 0 && c > 0 {
+                    let ang = (c.to_f64() * k1.to_f64()) * step_ang
+                    wr = std.f64.cos(ang); wi = -std.f64.sin(ang)
+                }
+                let z = t_buf[c * n1 + k1]
+                tmp[db + c] = Complex { re: z.re * wr - z.im * wi, im: z.re * wi + z.im * wr }
+                let nwr = wr * sr - wi * si
+                wi = wr * si + wi * sr
+                wr = nwr
+            }
+        }
+        p.p2[0].run_batch(tmp, n2, mut dst, rk, false)
+    }
+    // Phase 3: parallel transpose u(n1 x n2) -> out(n2 x n1)
+    let out = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    let inv_n = 1.0 / n.to_f64()
+    std.tasks.par_for_chunks_mut(mut out, c_chunk * n1) { ci, mut dst =>
+        let k2_0 = ci * c_chunk
+        let rk2 = dst.len() / n1
+        if backwards {
+            for k1 in 0..n1 {
+                let sb = k1 * n2 + k2_0
+                for dk2 in 0..rk2 {
+                    let z = u_buf[sb + dk2]
+                    dst[dk2 * n1 + k1] = Complex { re: z.im * inv_n, im: z.re * inv_n }
+                }
+            }
+        } else {
+            for k1 in 0..n1 {
+                let sb = k1 * n2 + k2_0
+                for dk2 in 0..rk2 {
+                    dst[dk2 * n1 + k1] = u_buf[sb + dk2]
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parallel batched real-to-complex FFT over `rows` rows (or parallel 1D Bailey RFFT when rows == 1 and n >= 131072).
+@overflow(wrap)
+pub fn RealPlan.par_rfft_batch(p: RealPlan, x: [f64], in_cols: u64, mut out: [Complex], rows: u64) needs { std.tasks.Tasks } {
+    let n = p.n
+    let m = n / 2
+    let out_cols = m + 1
+    assert out.len() == rows * out_cols
+    if rows == 1 && p.half.n1 > 0 && in_cols == n {
+        // Pack real pairs into complex and run parallel Bailey FFT on length m = n / 2
+        let packed = std.Vec.filled(m, Complex { re: 0.0, im: 0.0 })
+        for j in 0..m { packed[j] = Complex { re: x[2 * j], im: x[2 * j + 1] } }
+        let z = p.half.par_run(packed, false)
+        let z0 = z[0]
+        out[0] = Complex { re: z0.re + z0.im, im: 0.0 }
+        out[m] = Complex { re: z0.re - z0.im, im: 0.0 }
+        let half_m = m / 2
+        let twr = p.tw_r[0..half_m + 1]
+        let twi = p.tw_i[0..half_m + 1]
+        for k in 1..half_m + 1 {
+            let ak = z[k]
+            let mk = m - k
+            let amk = z[mk]
+            let er = 0.5 * (ak.re + amk.re); let ei = 0.5 * (ak.im - amk.im)
+            let or_ = 0.5 * (ak.im + amk.im); let oi = 0.5 * (amk.re - ak.re)
+            let wr = twr[k]; let wi = twi[k]
+            let vr = wr * or_ - wi * oi; let vi = wr * oi + wi * or_
+            out[k] = Complex { re: er + vr, im: ei + vi }
+            out[mk] = Complex { re: er - vr, im: vi - ei }
+        }
+        return
+    }
+    if rows < 8 || rows * n < 16384 {
+        p.rfft_batch(x, in_cols, mut out, rows)
+        return
+    }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let raw = (rows + workers * 2 - 1) / (workers * 2)
+    let chunk_rows = std.num.max(((raw + 3) / 4) * 4, 4u64)
+    std.tasks.par_for_chunks_mut(mut out, chunk_rows * out_cols) { ci, mut dst =>
+        let r0 = ci * chunk_rows
+        let rc = dst.len() / out_cols
+        p.rfft_batch(x[r0 * in_cols..(r0 + rc) * in_cols], in_cols, mut dst, rc)
+    }
+}

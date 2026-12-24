@@ -1,0 +1,130 @@
+namespace skimage
+
+/// A matrix with few numbers: the columns and the numbers of row i lie from `start[i]` to `start[i + 1]`.
+struct Sparse { start: Vec<u64>, cols: Vec<u64>, x: Vec<f64> }
+fn Sparse.times(m: Sparse, v: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(v.len())
+    for i in 0..m.start.len() - 1 {
+        let sum: f64 = 0.0
+        for k in m.start[i]..m.start[i + 1] { sum += m.x[k] * v[m.cols[k]] }
+        out.push(sum)
+    }
+    out
+}
+fn Sparse.diagonal(m: Sparse) -> Vec<f64> {
+    let out = std.Vec.filled(m.start.len() - 1, 0.0f64)
+    for i in 0..out.len() { for k in m.start[i]..m.start[i + 1] { if m.cols[k] == i { out[i] += m.x[k] } } }
+    out
+}
+/// Solves a symmetric matrix by conjugate gradients, until the rest is this much smaller than b.
+fn Sparse.solve(m: Sparse, b: [f64], tolerance: f64) -> Vec<f64> {
+    let n = b.len()
+    let x = std.Vec.filled(n, 0.0f64)
+    let limit = tolerance * std.f64.sqrt(linalg.dot(b, b))
+    if limit == 0.0 { return x }
+    let by = m.diagonal()
+    for v in mut by { v = 1.0 / v }
+    let r = nd.list(b).data.clone()
+    let p = Vec.new<f64>()
+    let before: f64 = 0.0
+    for round in 0..10 * n {
+        if std.f64.sqrt(linalg.dot(r, r)) < limit { break }
+        let z = Vec.with_capacity<f64>(n)
+        for i in 0..n { z.push(by[i] * r[i]) }
+        let now = linalg.dot(r, z)
+        if round == 0 { p = z } else { for i in 0..n { p[i] = p[i] * (now / before) + z[i] } }
+        let q = m.times(p)
+        let step = now / linalg.dot(p, q)
+        for i in 0..n {
+            x[i] += step * p[i]
+            r[i] -= step * q[i]
+        }
+        before = now
+    }
+    x
+}
+pub struct Walk {
+    /// More makes it harder to cross edges.
+    pub beta: f64 = 130.0
+    pub tolerance: f64 = 1e-3
+    /// How far the pixels lie from each other along each dimension; 1 when empty
+    pub apart: Vec<f64> = []
+}
+/// For each pixel how likely a random walk from it, that avoids edges, comes first to a seed of each label: an image for each label in front. Seeds have labels from 1 on, other pixels 0, and pixels that do not take part less than 0. Channels lie last. Pixels that no seed can reach are 0 in all.
+pub fn random_walker_shares(a: nd.Array<f64>, seeds: nd.Array<i64>, channels: bool, o: Walk = Walk {}) -> nd.Array<f64> {
+    let shape = seeds.shape.clone()
+    let rank = shape.len()
+    let n = seeds.data.len()
+    let k: u64 = if channels { a.shape[rank] } else { 1 }
+    let far = nd.strides(shape)
+    let labels = Vec.new<i64>()
+    for l in nd.unique(seeds).data { if l > 0 { labels.push(l) } }
+    // only the pixels that a seed can reach
+    let mark = ndimage.generate_binary_structure(rank, 1)
+    let inside = seeds.map { l => l >= 0 }
+    let reached = ndimage.binary_propagation(seeds.map { l => l > 0 }, mark, mask: .Some(inside))
+    let number = std.Vec.filled(n, 0u64)
+    let free = Vec.new<u64>()
+    for i in 0..n {
+        if seeds.data[i] == 0 && reached.data[i] {
+            number[i] = free.len()
+            free.push(i)
+        }
+    }
+    let by = -o.beta / (10.0 * a.std(0)) / (if channels { std.f64.sqrt(k.to_f64()) } else { 1.0 })
+    let m = Sparse { start: [0], cols: [], x: [] }
+    let right = std.Vec.filled(labels.len() * free.len(), 0.0f64)
+    for r in 0..free.len() {
+        let i = free[r]
+        let sum: f64 = 0.0
+        for d in 0..rank {
+            let at = i / far[d] % shape[d]
+            for up in [false, true] {
+                if up && at + 1 == shape[d] || !up && at == 0 { continue }
+                let j = if up { i + far[d] } else { i - far[d] }
+                if seeds.data[j] < 0 || !reached.data[j] { continue }
+                let steep: f64 = 0.0
+                for c in 0..k { steep += sq((a.data[i * k + c] - a.data[j * k + c]) / (if o.apart.len() == rank { o.apart[d] } else { 1.0 })) }
+                let w = std.f64.exp(by * steep) + 1e-10
+                sum += w
+                if seeds.data[j] == 0 {
+                    m.cols.push(number[j])
+                    m.x.push(-w)
+                } else { for l in 0..labels.len() { if labels[l] == seeds.data[j] { right[l * free.len() + r] += w } } }
+            }
+        }
+        m.cols.push(r)
+        m.x.push(sum)
+        m.start.push(m.cols.len())
+    }
+    let out_shape = Vec.new<u64>()
+    out_shape.push(labels.len())
+    for s in shape { out_shape.push(s) }
+    let out = nd.zeros(out_shape)
+    for l in 0..labels.len() {
+        let x = m.solve(right[l * free.len()..(l + 1) * free.len()], o.tolerance)
+        for r in 0..free.len() { out.data[l * n + free[r]] = x[r] }
+        for i in 0..n { if seeds.data[i] == labels[l] { out.data[l * n + i] = 1.0 } }
+    }
+    out
+}
+/// The most likely label of each pixel; -1 where no seed can reach.
+pub fn random_walker(a: nd.Array<f64>, seeds: nd.Array<i64>, channels: bool, o: Walk = Walk {}) -> nd.Array<i64> {
+    let share = random_walker_shares(a, seeds, channels, o)
+    let labels = Vec.new<i64>()
+    for l in nd.unique(seeds).data { if l > 0 { labels.push(l) } }
+    let n = seeds.data.len()
+    let out = seeds.slice([])
+    for i in 0..n {
+        if out.data[i] != 0 { continue }
+        let best: f64 = 0.0
+        out.data[i] = -1
+        for l in 0..labels.len() {
+            if share.data[l * n + i] > best {
+                best = share.data[l * n + i]
+                out.data[i] = labels[l]
+            }
+        }
+    }
+    out
+}

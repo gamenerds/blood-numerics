@@ -1,0 +1,142 @@
+namespace skimage
+
+pub struct Blobs {
+    /// One width for all dimensions, or one for each of them; the blobs come out with as many.
+    pub min_sigma: Vec<f64> = [1.0]
+    pub max_sigma: Vec<f64> = [50.0]
+    /// For `blob_dog`: how much wider each next blur is
+    pub ratio: f64 = 1.6
+    /// For the others: how many widths are tried
+    pub count: u64 = 10
+    pub log_scale: bool = false
+    pub threshold: Option<f64> = .None
+    pub threshold_rel: Option<f64> = .None
+    /// Of two blobs that cover more than this share of each other the smaller one goes.
+    pub overlap: f64 = 0.5
+    /// How wide a border has no blobs, for each dimension; none when empty
+    pub border: Vec<u64> = []
+}
+priv fn spread_to(x: [f64], rank: u64) -> Vec<f64> { if x.len() == rank { nd.list(x).data.clone() } else { std.Vec.filled(rank, x[0]) } }
+/// How much of the smaller of two blobs lies in the other: rows of a place and `k` widths.
+priv fn blob_overlap(a: [f64], b: [f64], k: u64) -> f64 {
+    let rank = a.len() - k
+    if rank > 3 { return 0.0 }
+    let sa = a[a.len() - 1]
+    let sb = b[b.len() - 1]
+    if sa == 0.0 && sb == 0.0 { return 0.0 }
+    let first = sa > sb
+    let r1 = if first { 1.0 } else { sa / sb }
+    let r2 = if first { sb / sa } else { 1.0 }
+    let sum: f64 = 0.0
+    for d in 0..rank {
+        let at = rank + (if k == 1 { 0 } else { d })
+        let most = if first { a[at] } else { b[at] }
+        sum += sq((b[d] - a[d]) / (most * std.f64.sqrt(rank.to_f64())))
+    }
+    let d = std.f64.sqrt(sum)
+    if d > r1 + r2 { return 0.0 }
+    if d <= std.f64.abs(r1 - r2) { return 1.0 }
+    let small = std.f64.min(r1, r2)
+    if rank == 2 {
+        let c1 = std.f64.acos(std.f64.clamp((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1), -1.0, 1.0))
+        let c2 = std.f64.acos(std.f64.clamp((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2), -1.0, 1.0))
+        let area = r1 * r1 * c1 + r2 * r2 * c2 - 0.5 * std.f64.sqrt(std.f64.abs((-d + r2 + r1) * (d - r2 + r1) * (d + r2 - r1) * (d + r2 + r1)))
+        return area / (std.f64.PI * small * small)
+    }
+    let vol = std.f64.PI / (12.0 * d) * sq(r1 + r2 - d) * (d * d + 2.0 * d * (r1 + r2) - 3.0 * (r1 * r1 + r2 * r2) + 6.0 * r1 * r2)
+    vol / (4.0 / 3.0 * std.f64.PI * small * small * small)
+}
+/// The peaks of a stack of images, one for each width, without those that another covers.
+priv fn blobs_of(layers: [nd.Array<f64>], sigmas: [Vec<f64>], k: u64, o: Blobs) -> nd.Array<f64> {
+    let cube = nd.stack(layers, -1)
+    let rank = cube.shape.len()
+    let border = o.border.clone()
+    while border.len() < rank { border.push(0) }
+    let at = peak_local_max(cube, threshold: o.threshold, threshold_rel: o.threshold_rel, border: .Some(border), footprint: .Some(nd.full(std.Vec.filled(rank, 3u64), true)))
+    let n = at.shape[0]
+    let wide = rank - 1 + k
+    let rows = Vec.with_capacity<f64>(n * wide)
+    let most: f64 = 0.0
+    for i in 0..n {
+        for d in 0..rank - 1 { rows.push(at.data[i * rank + d].to_f64()) }
+        let s = sigmas[at.data[i * rank + rank - 1].to_u64()]
+        for j in 0..k { rows.push(s[j]) }
+        most = std.f64.max(most, rows[rows.len() - 1])
+        for j in 0..k { most = std.f64.max(most, s[j]) }
+    }
+    if n == 0 { return nd.zeros([0, wide]) }
+    let places = Vec.new<f64>()
+    for i in 0..n { for d in 0..rank - 1 { places.push(rows[i * wide + d]) } }
+    let tree = Points.new(places, rank - 1)
+    let far = 2.0 * most * std.f64.sqrt((rank - 1).to_f64())
+    for i in 0..n {
+        let near = tree.within(places[i * (rank - 1)..(i + 1) * (rank - 1)], far, false)
+        for j in nd.sorted(near.map { x => x.to_i64() }) {
+            let j = j.to_u64()
+            if j <= i { continue }
+            if blob_overlap(rows[i * wide..(i + 1) * wide], rows[j * wide..(j + 1) * wide], k) > o.overlap {
+                if rows[(i + 1) * wide - 1] > rows[(j + 1) * wide - 1] { rows[(j + 1) * wide - 1] = 0.0 } else { rows[(i + 1) * wide - 1] = 0.0 }
+            }
+        }
+    }
+    let out = Vec.new<f64>()
+    for i in 0..n { if rows[(i + 1) * wide - 1] > 0.0 { for d in 0..wide { out.push(rows[i * wide + d]) } } }
+    nd.of([out.len() / wide, wide], out)
+}
+priv fn Blobs.widths(o: Blobs, rank: u64) -> Vec<Vec<f64>> {
+    let low = spread_to(o.min_sigma, rank)
+    let high = spread_to(o.max_sigma, rank)
+    let out = Vec.new<Vec<f64>>()
+    for i in 0..o.count {
+        let t = if o.count == 1 { 0.0 } else { i.to_f64() / (o.count - 1).to_f64() }
+        let s = Vec.new<f64>()
+        for d in 0..rank {
+            s.push(if o.log_scale { std.f64.pow(10.0, std.f64.log10(low[d]) + t * (std.f64.log10(high[d]) - std.f64.log10(low[d]))) } else { low[d] + t * (high[d] - low[d]) })
+        }
+        out.push(s)
+    }
+    out
+}
+fn Blobs.sizes(o: Blobs, rank: u64) -> u64 { if o.min_sigma.len() == 1 && o.max_sigma.len() == 1 { 1 } else { rank } }
+/// Bright blobs, found by the differences between ever wider blurs. A row for each: its place, then its width. The threshold is usually about 0.5.
+pub fn blob_dog(a: nd.Array<f64>, o: Blobs = Blobs { threshold: .Some(0.5) }) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let low = spread_to(o.min_sigma, rank)
+    let high = spread_to(o.max_sigma, rank)
+    let mean: f64 = 0.0
+    for d in 0..rank { mean += std.f64.ln(high[d] / low[d]) / std.f64.ln(o.ratio) + 1.0 }
+    let k = (mean / rank.to_f64()).to_u64()
+    let sigmas = Vec.new<Vec<f64>>()
+    for i in 0..k + 1 {
+        let s = Vec.new<f64>()
+        for x in low { s.push(x * std.f64.pow(o.ratio, i.to_f64())) }
+        sigmas.push(s)
+    }
+    let layers = Vec.new<nd.Array<f64>>()
+    let last = ndimage.gaussian_filter(a, sigmas[0])
+    for i in 0..k {
+        let next = ndimage.gaussian_filter(a, sigmas[i + 1])
+        layers.push(last.zip(next) { x, y => (x - y) * (1.0 / (o.ratio - 1.0)) })
+        last = next
+    }
+    blobs_of(layers, sigmas, o.sizes(rank), o)
+}
+/// Bright blobs, found by the Laplacian of ever wider blurs: slower and more exact. The threshold is usually about 0.2.
+pub fn blob_log(a: nd.Array<f64>, o: Blobs = Blobs { threshold: .Some(0.2) }) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let sigmas = o.widths(rank)
+    let layers = Vec.new<nd.Array<f64>>()
+    for s in sigmas {
+        let by = sq(nd.mean_of(s))
+        layers.push(ndimage.gaussian_laplace(a, s, all_axes(rank)).map { x => -x * by })
+    }
+    blobs_of(layers, sigmas, o.sizes(rank), o)
+}
+/// Bright and dark blobs of an image with two dimensions, found by the determinant of the Hessian: the fastest. The threshold is usually about 0.01.
+pub fn blob_doh(a: nd.Array<f64>, o: Blobs = Blobs { max_sigma: [30.0], threshold: .Some(0.01) }) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let sums = integral_image(a)
+    let sigmas = o.widths(1)
+    let layers = Vec.new<nd.Array<f64>>()
+    for s in sigmas { layers.push(hessian_det_of_integral(sums, s[0])) }
+    blobs_of(layers, sigmas, 1, o)
+}

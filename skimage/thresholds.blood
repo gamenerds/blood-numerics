@@ -1,0 +1,265 @@
+namespace skimage
+
+/// The histogram without the empty bins at its ends.
+pub fn Counts.trimmed(h: Counts) -> Counts {
+    let from: u64 = 0
+    let to = h.counts.data.len()
+    while from < to && h.counts.data[from] == 0.0 { from += 1 }
+    while to > from && h.counts.data[to - 1] == 0.0 { to -= 1 }
+    Counts { counts: nd.list(h.counts.data[from..to]), centers: nd.list(h.centers.data[from..to]) }
+}
+priv fn best_of(x: [f64]) -> u64 {
+    let at: u64 = 0
+    for i in 1..x.len() { if x[i] > x[at] || (std.f64.is_nan(x[i]) && !std.f64.is_nan(x[at])) { at = i } }
+    at
+}
+/// Where the numbers fall into two groups that lie as far apart as possible.
+pub fn threshold_otsu(h: Counts) -> f64 {
+    let c = h.counts.data
+    let n = c.len()
+    if n == 1 { return h.centers.data[0] }
+    let total: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..n {
+        total += c[i]
+        sum += c[i] * h.centers.data[i]
+    }
+    let out = Vec.with_capacity<f64>(n - 1)
+    let w1: f64 = 0.0
+    let s1: f64 = 0.0
+    for i in 0..n - 1 {
+        w1 += c[i]
+        s1 += c[i] * h.centers.data[i]
+        out.push(w1 * (total - w1) * sq(s1 / w1 - (sum - s1) / (total - w1)))
+    }
+    h.centers.data[best_of(out)]
+}
+pub fn threshold_yen(h: Counts) -> f64 {
+    let c = h.counts.data
+    let n = c.len()
+    if n == 1 { return h.centers.data[0] }
+    let total = nd.Num.total(c)
+    let after: f64 = 0.0
+    for x in c { after += sq(x / total) }
+    let before: f64 = 0.0
+    let p: f64 = 0.0
+    let out = Vec.with_capacity<f64>(n - 1)
+    for i in 0..n - 1 {
+        p += c[i] / total
+        before += sq(c[i] / total)
+        after -= sq(c[i] / total)
+        out.push(std.f64.ln(sq(p * (1.0 - p)) / (before * after)))
+    }
+    h.centers.data[best_of(out)]
+}
+/// Every number that lies halfway between the mean of those below and the mean of those above.
+pub fn thresholds_isodata(h: Counts) -> Vec<f64> {
+    let c = h.counts.data
+    let x = h.centers.data
+    let n = c.len()
+    if n == 1 { return [x[0]] }
+    let total: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..n {
+        total += c[i]
+        sum += c[i] * x[i]
+    }
+    let out = Vec.new<f64>()
+    let w: f64 = 0.0
+    let s: f64 = 0.0
+    for i in 0..n - 1 {
+        w += c[i]
+        s += c[i] * x[i]
+        let off = (s / w + (sum - s) / (total - w)) / 2.0 - x[i]
+        if off >= 0.0 && off < x[1] - x[0] { out.push(x[i]) }
+    }
+    out
+}
+pub struct Li {
+    /// When to stop; half the least difference between two numbers of the image by default, or a half for whole numbers.
+    pub tolerance: Option<f64> = .None
+    /// The mean by default
+    pub start: Option<f64> = .None
+}
+/// The threshold that keeps the most of what the image tells, found step by step.
+pub fn threshold_li(a: nd.Array<f64>, k: Kind, o: Li = Li {}) -> f64 {
+    let x = Vec.with_capacity<f64>(a.data.len())
+    let numbers = false
+    let one = std.f64.NAN
+    let same = true
+    for v in a.data {
+        if std.f64.is_nan(v) { continue }
+        if !numbers { one = v }
+        numbers = true
+        if v != one { same = false }
+        if std.f64.is_finite(v) { x.push(v) }
+    }
+    if !numbers { return std.f64.NAN }
+    if same { return one }
+    if x.len() == 0 { return 0.0 }
+    let sorted = nd.sorted(x)
+    let low = sorted[0]
+    let whole = k != .Float && k != .Bool
+    let tolerance = o.tolerance ?? 0.0
+    if tolerance == 0.0 {
+        tolerance = 0.5
+        if !whole {
+            let least = std.f64.INFINITY
+            for i in 1..sorted.len() { if sorted[i] > sorted[i - 1] { least = std.f64.min(least, (sorted[i] - low) - (sorted[i - 1] - low)) } }
+            tolerance = least / 2.0
+        }
+    }
+    let next = if o.start is .Some(s) { s - low } else { nd.Num.total(x) / x.len().to_f64() - low }
+    let now = -2.0 * tolerance
+    while std.f64.abs(next - now) > tolerance {
+        now = next
+        let above: f64 = 0.0
+        let below: f64 = 0.0
+        let count: f64 = 0.0
+        for v in x {
+            if v - low > now {
+                above += v - low
+                count += 1.0
+            } else { below += v - low }
+        }
+        above /= count
+        below /= x.len().to_f64() - count
+        if below == 0.0 { break }
+        next = (below - above) / (std.f64.ln(below) - std.f64.ln(above))
+    }
+    next + low
+}
+/// Smooths the histogram until two peaks are left and takes the lowest place between them. None when that does not come about.
+pub fn threshold_minimum(h: Counts, most: u64) -> Option<f64> {
+    let s = h.counts.clone()
+    let peaks = Vec.new<u64>()
+    for _ in 0..most {
+        s = ndimage.uniform_filter1d(s, 3, 0)
+        peaks = []
+        let up = true
+        for i in 0..s.data.len() - 1 {
+            if up {
+                if s.data[i + 1] < s.data[i] {
+                    up = false
+                    peaks.push(i)
+                }
+            } else if s.data[i + 1] > s.data[i] { up = true }
+        }
+        if peaks.len() < 3 { break }
+    }
+    if peaks.len() != 2 { return .None }
+    let at = peaks[0]
+    for i in peaks[0]..peaks[1] + 1 { if s.data[i] < s.data[at] { at = i } }
+    .Some(h.centers.data[at])
+}
+/// Draws a line from the peak of the histogram to its far end and takes the bin that lies the furthest below it.
+pub fn threshold_triangle(h: Counts) -> f64 {
+    let n = h.counts.data.len()
+    let c = h.counts.data.clone()
+    let peak = best_of(c)
+    let low: u64 = 0
+    while c[low] == 0.0 { low += 1 }
+    let high = n - 1
+    while c[high] == 0.0 { high -= 1 }
+    if low == high { return h.centers.data[low] }
+    let flip = peak - low < high - peak
+    if flip {
+        c = h.counts.flip(0).data.clone()
+        low = n - high - 1
+        peak = n - peak - 1
+    }
+    let width = peak - low
+    let height = c[peak]
+    let norm = std.f64.sqrt(sq(height) + sq(width.to_f64()))
+    let far = Vec.with_capacity<f64>(width)
+    for i in 0..width { far.push(height / norm * i.to_f64() - width.to_f64() / norm * c[low + i]) }
+    let at = best_of(far) + low
+    h.centers.data[if flip { n - at - 1 } else { at }]
+}
+priv fn apart_from(zero: [f64], one: [f64], i: u64, j: u64) -> f64 {
+    let w = zero[j + 1] - zero[i]
+    if w > 0.0 { sq(one[j + 1] - one[i]) / w } else { 0.0 }
+}
+/// The places that split a histogram into `classes` groups as far apart as possible. It needs that many different numbers.
+pub fn threshold_multiotsu(h: Counts, classes: u64) -> Vec<f64> requires classes >= 2 {
+    let p = h.counts.data
+    let n = p.len()
+    let used = Vec.new<u64>()
+    for i in 0..n { if p[i] > 0.0 { used.push(i) } }
+    assert used.len() >= classes
+    let out = Vec.new<f64>()
+    if used.len() == classes {
+        for i in 0..classes - 1 { out.push(h.centers.data[used[i]]) }
+        return out
+    }
+    // sums up to each bin; the first bin counts as 1, not 0, in the first moment, as in scikit-image
+    let zero: Vec<f64> = [0.0, p[0]]
+    let one: Vec<f64> = [0.0, p[0]]
+    for i in 1..n {
+        zero.push(zero[i] + p[i])
+        one.push(one[i] + i.to_f64() * p[i])
+    }
+    let k = classes - 1
+    // best[i]: how good the bins from i on can be with the thresholds still to come
+    let best = std.Vec.filled(n + 1, 0.0f64)
+    for i in 0..n { best[i] = apart_from(zero, one, i, n - 1) }
+    let choice = std.Vec.filled(k * n, 0u64)
+    for left in 1..k + 1 {
+        let t = k - left
+        let next = std.Vec.filled(n + 1, -std.f64.INFINITY)
+        for i in t..n - k + t {
+            for j in i..n - k + t {
+                let s = apart_from(zero, one, i, j) + best[j + 1]
+                if s > next[i] * (1.0 + 1e-12) || next[i] == -std.f64.INFINITY {
+                    next[i] = s
+                    choice[t * n + i] = j
+                }
+            }
+        }
+        best = next
+    }
+    let at: u64 = 0
+    for t in 0..k {
+        let j = choice[t * n + at]
+        out.push(h.centers.data[j])
+        at = j + 1
+    }
+    out
+}
+pub enum Around { Gaussian(Vec<f64>), Mean, Median }
+/// A threshold for each pixel from those in the block around it.
+pub fn threshold_local(a: nd.Array<f64>, block: [u64], how: Around, offset: f64, o: ndimage.Filter = ndimage.Filter {}) -> nd.Array<f64> {
+    let t = match how {
+        .Gaussian(sigma) => {
+            let s = sigma.clone()
+            if s.len() == 0 { for b in block { s.push((b.to_f64() - 1.0) / 6.0) } }
+            ndimage.gaussian_filter(a, s, o)
+        }
+        .Mean => ndimage.uniform_filter(a, block, o),
+        .Median => ndimage.median_filter(a, nd.full(block, true), o),
+    }
+    t.map { x => x - offset }
+}
+priv fn mean_and_spread(a: nd.Array<f64>, size: [u64]) -> (nd.Array<f64>, nd.Array<f64>) {
+    for n in size { assert n % 2 == 1 }
+    let mean = ndimage.uniform_filter(a, size, mode: .Mirror)
+    let squares = ndimage.uniform_filter(a.square(), size, mode: .Mirror)
+    (mean.clone(), squares.zip(mean) { g, m => std.f64.sqrt(std.f64.max(g - m * m, 0.0)) })
+}
+pub fn threshold_niblack(a: nd.Array<f64>, size: [u64], k: f64) -> nd.Array<f64> {
+    let (m, s) = mean_and_spread(a, size)
+    m.zip(s) { m, s => m - k * s }
+}
+/// `r` is half the range of the numbers.
+pub fn threshold_sauvola(a: nd.Array<f64>, size: [u64], k: f64, r: f64) -> nd.Array<f64> {
+    let (m, s) = mean_and_spread(a, size)
+    m.zip(s) { m, s => m * (1.0 + k * (s / r - 1.0)) }
+}
+/// What is above `high`, and what is above `low` and touches it.
+pub fn apply_hysteresis_threshold(a: nd.Array<f64>, low: f64, high: f64) -> nd.Array<bool> {
+    let least = std.f64.min(low, high)
+    let (labels, n) = ndimage.label(a.map { x => x > least }, ndimage.generate_binary_structure(a.shape.len(), 1))
+    let keep = std.Vec.filled(n + 1, false)
+    for i in 0..a.data.len() { if a.data[i] > high { keep[labels.data[i].to_u64()] = true } }
+    labels.map { l => l > 0 && keep[l.to_u64()] }
+}

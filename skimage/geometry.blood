@@ -1,0 +1,207 @@
+namespace skimage
+
+// A transform is a matrix that takes x, y, 1 to where the point goes (one row and column more than there are dimensions).
+// Points come one a row, x first. The transform of `a` and then `b` is nd.matmul(b, a).
+
+pub enum Unfit { Unfit }
+
+/// Turned by an angle, made larger, then moved.
+pub fn similarity(scale: f64, rotation: f64, move_x: f64, move_y: f64) -> nd.Array<f64> {
+    let c = std.f64.cos(rotation) * scale
+    let s = std.f64.sin(rotation) * scale
+    nd.array([3, 3], [c, -s, move_x, s, c, move_y, 0.0, 0.0, 1.0])
+}
+/// Pulled along each axis, sheared, turned, then moved.
+pub fn affine(scale: (f64, f64), shear: (f64, f64), rotation: f64, by: (f64, f64)) -> nd.Array<f64> {
+    let c = std.f64.cos(rotation)
+    let s = std.f64.sin(rotation)
+    let tx = std.f64.tan(shear.0)
+    let ty = std.f64.tan(shear.1)
+    nd.array([3, 3], [scale.0 * (c + ty * s), -scale.1 * (tx * c + s), by.0, scale.0 * (s - ty * c), -scale.1 * (tx * s - c), by.1, 0.0, 0.0, 1.0])
+}
+/// Where the points go.
+pub fn matrix_transform(points: nd.Array<f64>, m: nd.Array<f64>) -> nd.Array<f64> requires points.shape.len() == 2 && m.shape.len() == 2 {
+    let d = points.shape[1]
+    assert m.shape[0] == d + 1 && m.shape[1] == d + 1
+    let out = Vec.with_capacity<f64>(points.data.len())
+    for i in 0..points.shape[0] {
+        let by = homogeneous(points, i, m, d)
+        if by == 0.0 { by = std.f64.EPSILON }
+        for r in 0..d { out.push(homogeneous(points, i, m, r) / by) }
+    }
+    nd.of(points.shape, out)
+}
+priv fn homogeneous(points: nd.Array<f64>, i: u64, m: nd.Array<f64>, r: u64) -> f64 {
+    let d = points.shape[1]
+    let sum = m.data[r * (d + 1) + d]
+    for k in 0..d { sum += points.data[i * d + k] * m.data[r * (d + 1) + k] }
+    sum
+}
+/// How far each point is from its partner once it has been transformed.
+pub fn residuals(m: nd.Array<f64>, from: nd.Array<f64>, to: nd.Array<f64>) -> nd.Array<f64> { matrix_transform(from, m).sub(to).square().sum_axis(1).sqrt() }
+/// The matrix that puts the points around zero at a distance of about 1.
+priv fn normalizer(p: nd.Array<f64>) -> nd.Array<f64> fails { Unfit } {
+    let d = p.shape[1]
+    let mean = p.mean_axis(0)
+    let by = std.f64.sqrt(p.sub(mean).square().mean())
+    if !(by > 0.0) { fail .Unfit }
+    let out = nd.eye(d + 1, d + 1, 0)
+    for r in 0..d {
+        out.data[r * (d + 1) + r] = 1.0 / by
+        out.data[r * (d + 1) + d] = -mean.data[r] / by
+    }
+    out
+}
+/// The last row of V: the unknowns that bring all the equations nearest to zero.
+priv fn least_vector(a: nd.Array<f64>) -> Vec<f64> fails { Unfit } {
+    let n = a.shape[1]
+    let (_, _, v) = nd.svd(a, complete: true) ?? fail .Unfit
+    v.data[(n - 1) * n..n * n].to_vec()
+}
+priv fn fit_plane(from: nd.Array<f64>, to: nd.Array<f64>, weights: [f64], projective: bool) -> nd.Array<f64> fails { Unfit } {
+    assert from.shape == to.shape
+    let n = from.shape[0]
+    let d = from.shape[1]
+    let own = normalizer(from)?
+    let other = normalizer(to)?
+    let p = matrix_transform(from, own)
+    let q = matrix_transform(to, other)
+    let free = if projective { (d + 1) * (d + 1) - 1 } else { d * (d + 1) }
+    let a = nd.zeros([n * d, free + 1])
+    let top = if weights.len() == 0 { 1.0 } else { nd.list(weights).max() }
+    for k in 0..d {
+        for i in 0..n {
+            let row = (k * n + i) * (free + 1)
+            let by = if weights.len() == 0 { 1.0 } else { std.f64.sqrt(weights[i] / top) }
+            let goal = q.data[i * d + k]
+            for c in 0..d {
+                a.data[row + k * (d + 1) + c] = p.data[i * d + c] * by
+                if projective { a.data[row + d * (d + 1) + c] = -goal * p.data[i * d + c] * by }
+            }
+            a.data[row + k * (d + 1) + d] = by
+            a.data[row + free] = goal * by
+        }
+    }
+    let v = least_vector(a)?
+    if std.f64.abs(v[free]) <= 1e-8 { fail .Unfit }
+    let h = nd.zeros([d + 1, d + 1])
+    for i in 0..free { h.data[i] = -v[i] / v[free] }
+    h.data[h.data.len() - 1] = 1.0
+    let back = nd.inv(other) ?? fail .Unfit
+    let out = nd.matmul(nd.matmul(back, h), own)
+    let last = out.data[out.data.len() - 1]
+    out.map { x => x / last }
+}
+/// The plane transform (with perspective) that brings the points of one image onto those of another. Greater weights count more; none are all the same.
+pub fn estimate_projective(from: nd.Array<f64>, to: nd.Array<f64>, weights: Vec<f64> = []) -> nd.Array<f64> fails { Unfit } { fit_plane(from, to, weights, true)? }
+pub fn estimate_affine(from: nd.Array<f64>, to: nd.Array<f64>, weights: Vec<f64> = []) -> nd.Array<f64> fails { Unfit } { fit_plane(from, to, weights, false)? }
+/// The best turn and move (Umeyama), and also the best size with `scale`.
+pub fn estimate_similarity(from: nd.Array<f64>, to: nd.Array<f64>, scale: bool) -> nd.Array<f64> fails { Unfit } {
+    assert from.shape == to.shape
+    let n = from.shape[0].to_f64()
+    let d = from.shape[1]
+    let m0 = from.mean_axis(0)
+    let m1 = to.mean_axis(0)
+    let p = from.sub(m0)
+    let a = nd.matmul(to.sub(m1).t(), p).with(.Div, n)
+    let (u, s, v) = nd.svd(a) ?? fail .Unfit
+    let sign = std.Vec.filled(d, 1.0f64)
+    if nd.det(a).item() < 0.0 { sign[d - 1] = -1.0 }
+    let slack = s.max() * d.to_f64() * std.f64.EPSILON
+    let rank: u64 = 0
+    for x in s.data { if x > slack { rank += 1 } }
+    if rank == 0 { fail .Unfit }
+    let turn = sign.clone()
+    if rank == d - 1 { turn = std.Vec.filled(d, 1.0f64); if nd.det(u).item() * nd.det(v).item() <= 0.0 { turn[d - 1] = -1.0 } }
+    let r = nd.matmul(u.mul(nd.list(turn)), v)
+    let by: f64 = 1.0
+    if scale {
+        let sum: f64 = 0.0
+        for i in 0..d { sum += s.data[i] * sign[i] }
+        by = sum / p.square().mean_axis(0).sum()
+    }
+    let out = nd.eye(d + 1, d + 1, 0)
+    let shift = m1.sub(nd.matmul(r, m0).with(.Mul, by))
+    for i in 0..d {
+        for j in 0..d { out.data[i * (d + 1) + j] = r.data[i * d + j] * by }
+        out.data[i * (d + 1) + d] = shift.data[i]
+    }
+    out
+}
+/// The matrix F with q F p = 0 for the same points seen in two images. With `calibrated` it is an essential matrix.
+pub fn estimate_fundamental(from: nd.Array<f64>, to: nd.Array<f64>, calibrated: bool) -> nd.Array<f64> fails { Unfit } {
+    let own = normalizer(from)?
+    let other = normalizer(to)?
+    let p = matrix_transform(from, own)
+    let q = matrix_transform(to, other)
+    let a = nd.zeros([from.shape[0], 9])
+    for i in 0..from.shape[0] {
+        let x = [p.data[i * 2], p.data[i * 2 + 1], 1.0]
+        let y = [q.data[i * 2], q.data[i * 2 + 1], 1.0]
+        for r in 0..3u64 { for c in 0..3u64 { a.data[i * 9 + r * 3 + c] = y[r] * x[c] } }
+    }
+    let (u, s, v) = nd.svd(nd.of([3, 3], least_vector(a)?)) ?? fail .Unfit
+    s.data[2] = 0.0
+    if calibrated {
+        s.data[0] = (s.data[0] + s.data[1]) / 2.0
+        s.data[1] = s.data[0]
+    }
+    nd.matmul(nd.matmul(other.t(), nd.matmul(u.mul(s), v)), own)
+}
+/// How far points are from where a fundamental matrix wants them (Sampson).
+pub fn fundamental_residuals(f: nd.Array<f64>, from: nd.Array<f64>, to: nd.Array<f64>) -> nd.Array<f64> {
+    let out = Vec.new<f64>()
+    for i in 0..from.shape[0] {
+        let p = [from.data[i * 2], from.data[i * 2 + 1], 1.0]
+        let q = [to.data[i * 2], to.data[i * 2 + 1], 1.0]
+        let a: [f64; 3] = [0.0, 0.0, 0.0]
+        let b: [f64; 3] = [0.0, 0.0, 0.0]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                a[r] += f.data[r * 3 + c] * p[c]
+                b[r] += f.data[c * 3 + r] * q[c]
+            }
+        }
+        out.push(std.f64.abs(q[0] * a[0] + q[1] * a[1] + q[2] * a[2]) / std.f64.sqrt(sq(a[0]) + sq(a[1]) + sq(b[0]) + sq(b[1])))
+    }
+    nd.list(out)
+}
+/// Two rows of factors for 1, x, y, x², xy, y² … that bring the points onto their partners.
+pub fn estimate_polynomial(from: nd.Array<f64>, to: nd.Array<f64>, order: u64) -> nd.Array<f64> fails { Unfit } {
+    let n = from.shape[0]
+    let half = (order + 1) * (order + 2) / 2
+    let a = nd.zeros([2 * n, 2 * half + 1])
+    for i in 0..n {
+        let p = powers(from.data[i * 2], from.data[i * 2 + 1], order)
+        for k in 0..half {
+            a.data[i * (2 * half + 1) + k] = p[k]
+            a.data[(n + i) * (2 * half + 1) + half + k] = p[k]
+        }
+        a.data[i * (2 * half + 1) + 2 * half] = to.data[i * 2]
+        a.data[(n + i) * (2 * half + 1) + 2 * half] = to.data[i * 2 + 1]
+    }
+    let v = least_vector(a)?
+    let out = Vec.new<f64>()
+    for i in 0..2 * half { out.push(-v[i] / v[2 * half]) }
+    nd.of([2, half], out)
+}
+priv fn powers(x: f64, y: f64, order: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for j in 0..order + 1 { for i in 0..j + 1 { out.push(std.f64.pow(x, (j - i).to_f64()) * std.f64.pow(y, i.to_f64())) } }
+    out
+}
+pub fn polynomial_transform(points: nd.Array<f64>, factors: nd.Array<f64>) -> nd.Array<f64> {
+    let half = factors.shape[1]
+    let order: u64 = 0
+    while (order + 1) * (order + 2) / 2 < half { order += 1 }
+    let out = Vec.new<f64>()
+    for i in 0..points.shape[0] {
+        let p = powers(points.data[i * 2], points.data[i * 2 + 1], order)
+        for r in 0..2u64 {
+            let sum: f64 = 0.0
+            for k in 0..half { sum += p[k] * factors.data[r * half + k] }
+            out.push(sum)
+        }
+    }
+    nd.of(points.shape, out)
+}

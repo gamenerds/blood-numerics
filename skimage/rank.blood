@@ -1,0 +1,342 @@
+namespace skimage
+
+/// What is said about the numbers around a pixel. `Between` counts only those whose place in order lies between two shares of them, `Alike` only those within `below` and `above` of the pixel itself.
+pub enum Rank {
+    Autolevel
+    Equalize
+    Gradient
+    Maximum
+    Mean
+    GeometricMean
+    SubtractMean
+    Median
+    Minimum
+    Modal
+    EnhanceContrast
+    Pop
+    Sum
+    Threshold
+    NoiseFilter
+    /// In bits
+    Entropy
+    Otsu
+    Majority
+    Percentile(f64)
+    /// The highest number where the pixel reaches this percentile, else 0
+    ThresholdPercentile(f64)
+    AutolevelBetween(f64, f64)
+    GradientBetween(f64, f64)
+    MeanBetween(f64, f64)
+    SumBetween(f64, f64)
+    SubtractMeanBetween(f64, f64)
+    EnhanceContrastBetween(f64, f64)
+    PopBetween(f64, f64)
+    MeanAlike { below: i64, above: i64 }
+    PopAlike { below: i64, above: i64 }
+    SumAlike { below: i64, above: i64 }
+}
+pub struct Ranked {
+    /// Only these pixels are counted.
+    pub mask: Option<nd.Array<bool>> = .None
+    /// How far the middle of the footprint is moved along each dimension; not at all when empty
+    pub shift: Vec<i64> = []
+    /// The image holds whole numbers below this.
+    pub bins: u64 = 256
+}
+/// The numbers below a footprint, as how often each occurs, while the footprint moves over an image.
+@inline
+priv fn sweep(a: nd.Array<i64>, f: nd.Array<bool>, o: Ranked, seen: |u64, [i64], i64| -> () from {}) {
+    let rank = a.shape.len()
+    assert rank > 0 && f.shape.len() == rank
+    if a.data.len() == 0 { return }
+    for x in a.data { assert x >= 0 && x < o.bins.to_i64() }
+    let last = rank - 1
+    let middle = Vec.new<i64>()
+    for d in 0..rank {
+        let m = (f.shape[d] / 2).to_i64() + (if o.shift.len() > 0 { o.shift[d] } else { 0 })
+        assert m >= 0 && m < f.shape[d].to_i64()
+        middle.push(m)
+    }
+    let far = nd.strides(a.shape)
+    let near = nd.strides(f.shape)
+    // one entry for each marked place, and those where a run of marks begins or ends
+    let whole = Vec.new<u64>()
+    let first = Vec.new<u64>()
+    let final = Vec.new<u64>()
+    let wide = f.shape[last]
+    for i in 0..f.data.len() {
+        if !f.data[i] { continue }
+        whole.push(i)
+        if i % wide == 0 || !f.data[i - 1] { first.push(i) }
+        if i % wide + 1 == wide || !f.data[i + 1] { final.push(i) }
+    }
+    let counts = std.Vec.filled(o.bins, 0i64)
+    let pop: i64 = 0
+    let cols = a.shape[last]
+    for start in 0..a.data.len() / cols {
+        for v in mut counts { v = 0 }
+        pop = 0
+        for c in 0..cols {
+            for step in 0..2u64 {
+                // the first pixel of a line takes all, later ones what comes in on the right and what goes out on the left
+                if c == 0 && step == 1 { continue }
+                let by: i64 = if step == 0 { 1 } else { -1 }
+                let places = if c == 0 { whole.len() } else if step == 0 { final.len() } else { first.len() }
+                for k in 0..places {
+                    let i = if c == 0 { whole[k] } else if step == 0 { final[k] } else { first[k] }
+                    let x = c.to_i64() + (i % wide).to_i64() - middle[last] - step.to_i64()
+                    if x < 0 || x >= cols.to_i64() { continue }
+                    let at = x.to_u64()
+                    let inside = true
+                    for d in 0..last {
+                        let y = (start * cols / far[d] % a.shape[d]).to_i64() + (i / near[d] % f.shape[d]).to_i64() - middle[d]
+                        if y < 0 || y >= a.shape[d].to_i64() {
+                            inside = false
+                            break
+                        }
+                        at += y.to_u64() * far[d]
+                    }
+                    if !inside { continue }
+                    if o.mask is .Some(m) { if !m.data[at] { continue } }
+                    counts[a.data[at].to_u64()] += by
+                    pop += by
+                }
+            }
+            seen(start * cols + c, counts, pop)
+        }
+    }
+}
+/// Filters by how often each number occurs below the footprint. The image holds whole numbers from 0 to `bins - 1`.
+pub fn rank(a: nd.Array<i64>, footprint: nd.Array<bool>, what: Rank, o: Ranked = Ranked {}) -> nd.Array<f64> {
+    let out = nd.zeros(a.shape)
+    if what is .NoiseFilter {
+        let f = footprint.slice([])
+        let at: u64 = 0
+        let near = nd.strides(f.shape)
+        for d in 0..f.shape.len() { at += ((f.shape[d] / 2).to_i64() + (if o.shift.len() > 0 { o.shift[d] } else { 0 })).to_u64() * near[d] }
+        f.data[at] = false
+        sweep(a, f, o) { i, counts, _ => out.data[i] = to_nearest(counts, a.data[i].to_u64()).to_f64() }
+        return out
+    }
+    sweep(a, footprint, o) { i, counts, pop => out.data[i] = if pop > 0 { said(counts, pop, a.data[i], what) } else { 0.0 } }
+    out
+}
+/// How often each number occurs around each pixel, as shares of 1: one more dimension.
+pub fn windowed_histogram(a: nd.Array<i64>, footprint: nd.Array<bool>, o: Ranked = Ranked {}) -> nd.Array<f64> {
+    let shape = a.shape.clone()
+    shape.push(o.bins)
+    let out = nd.zeros(shape)
+    sweep(a, footprint, o) { i, counts, pop =>
+        if pop > 0 {
+            let part = 1.0 / pop.to_f64()
+            for k in 0..o.bins { out.data[i * o.bins + k] = counts[k].to_f64() * part }
+        }
+    }
+    out
+}
+priv fn first_seen(h: [i64]) -> i64 {
+    for i in 0..h.len() { if h[i] > 0 { return i.to_i64() } }
+    0
+}
+priv fn last_seen(h: [i64]) -> i64 {
+    for k in 0..h.len() { if h[h.len() - 1 - k] > 0 { return (h.len() - 1 - k).to_i64() } }
+    0
+}
+priv fn weighed(h: [i64]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..h.len() { sum += h[i] * i.to_i64() }
+    sum
+}
+priv fn to_nearest(h: [i64], g: u64) -> i64 {
+    if h[g] > 0 { return 0 }
+    let below = g.to_i64()
+    for k in 0..g + 1 {
+        if h[g - k] > 0 {
+            below = k.to_i64()
+            break
+        }
+    }
+    let above = (h.len() - 1 - g).to_i64()
+    for i in g..h.len() {
+        if h[i] > 0 {
+            above = (i - g).to_i64()
+            break
+        }
+    }
+    std.num.min(below, above)
+}
+/// The numbers where the count from below and from above passes the shares; `reach` lets it only come up to them.
+priv fn ends(h: [i64], pop: f64, low: f64, high: f64, reach: bool) -> (i64, i64) {
+    let left: i64 = 0
+    let right: i64 = 0
+    let sum: i64 = 0
+    for i in 0..h.len() {
+        sum += h[i]
+        if sum.to_f64() > low * pop || reach && sum.to_f64() == low * pop {
+            left = i.to_i64()
+            break
+        }
+    }
+    sum = 0
+    let rest = 1.0 - high
+    for k in 0..h.len() {
+        let i = h.len() - 1 - k
+        sum += h[i]
+        if sum.to_f64() > rest * pop || reach && sum.to_f64() == rest * pop {
+            right = i.to_i64()
+            break
+        }
+    }
+    (left, right)
+}
+/// How many numbers lie between the shares, and their sum.
+priv fn between_shares(h: [i64], pop: f64, low: f64, high: f64) -> (i64, i64) {
+    let seen: i64 = 0
+    let n: i64 = 0
+    let sum: i64 = 0
+    for i in 0..h.len() {
+        seen += h[i]
+        if seen.to_f64() >= low * pop && seen.to_f64() <= high * pop {
+            n += h[i]
+            sum += h[i] * i.to_i64()
+        }
+    }
+    (n, sum)
+}
+priv fn alike_to(h: [i64], g: i64, below: i64, above: i64) -> (i64, i64) {
+    let n: i64 = 0
+    let sum: i64 = 0
+    for k in 0..h.len() {
+        let i = k.to_i64()
+        if g > i - below && g < i + above {
+            n += h[k]
+            sum += h[k] * i
+        }
+    }
+    (n, sum)
+}
+priv fn split_best(h: [i64], pop: i64) -> i64 {
+    let all = weighed(h)
+    let best: i64 = 0
+    let most: f64 = 0.0
+    let q = h[0]
+    let left: i64 = 0
+    for i in 1..h.len() {
+        if h[i] == 0 { continue }
+        q += h[i]
+        if q == pop { break }
+        left += i.to_i64() * h[i]
+        let t = ((pop - q) * left - (all - left) * q).to_f64()
+        let apart = t * t / (q * (pop - q)).to_f64()
+        if apart > most {
+            most = apart
+            best = i.to_i64()
+        }
+    }
+    best
+}
+priv fn said(h: [i64], count: i64, g: i64, what: Rank) -> f64 {
+    let pop = count.to_f64()
+    let top = h.len().to_i64() - 1
+    let half = (h.len() / 2).to_f64()
+    match what {
+        .Autolevel => {
+            let low = first_seen(h)
+            let wide = last_seen(h) - low
+            if wide > 0 { (top * (g - low) / wide).to_f64() } else { 0.0 }
+        }
+        .Equalize => {
+            let sum: i64 = 0
+            for i in 0..g.to_u64() + 1 { sum += h[i] }
+            std.f64.trunc((top * sum).to_f64() / pop)
+        }
+        .Gradient => (last_seen(h) - first_seen(h)).to_f64(),
+        .Maximum => last_seen(h).to_f64(),
+        .Mean => std.f64.trunc(weighed(h).to_f64() / pop),
+        .GeometricMean => {
+            let sum: f64 = 0.0
+            for i in 0..h.len() { if h[i] > 0 { sum += h[i].to_f64() * std.f64.ln((i + 1).to_f64()) } }
+            std.f64.round(std.f64.exp(sum / pop) - 1.0)
+        }
+        .SubtractMean => std.f64.trunc((g.to_f64() - weighed(h).to_f64() / pop) / 2.0 + half - 1.0),
+        .Median => {
+            let left = pop / 2.0
+            for i in 0..h.len() {
+                left -= h[i].to_f64()
+                if left < 0.0 { return i.to_f64() }
+            }
+            0.0
+        }
+        .Minimum => first_seen(h).to_f64(),
+        .Modal | .Majority => {
+            let best: u64 = 0
+            for i in 1..h.len() { if h[i] > h[best] { best = i } }
+            best.to_f64()
+        }
+        .EnhanceContrast => {
+            let low = first_seen(h)
+            let high = last_seen(h)
+            (if high - g < g - low { high } else { low }).to_f64()
+        }
+        .Pop | .NoiseFilter => pop,
+        .Sum => weighed(h).to_f64(),
+        .Threshold => if g.to_f64() > weighed(h).to_f64() / pop { 1.0 } else { 0.0 },
+        .Entropy => {
+            let sum: f64 = 0.0
+            for n in h {
+                if n > 0 {
+                    let p = n.to_f64() / pop
+                    sum -= p * std.f64.ln(p) / 0.6931471805599453
+                }
+            }
+            sum
+        }
+        .Otsu => split_best(h, count).to_f64(),
+        .Percentile(p) => {
+            if p == 1.0 { return last_seen(h).to_f64() }
+            let sum: i64 = 0
+            for i in 0..h.len() {
+                sum += h[i]
+                if sum.to_f64() > p * pop { return i.to_f64() }
+            }
+            top.to_f64()
+        }
+        .ThresholdPercentile(p) => {
+            let sum: i64 = 0
+            for i in 0..h.len() {
+                sum += h[i]
+                if sum.to_f64() >= p * pop { return if g >= i.to_i64() { top.to_f64() } else { 0.0 } }
+            }
+            if g >= top { top.to_f64() } else { 0.0 }
+        }
+        .AutolevelBetween(p, q) => {
+            let (low, high) = ends(h, pop, p, q, false)
+            if high <= low { return (high - low).to_f64() }
+            (top * (std.num.min(std.num.max(low, g), high) - low) / (high - low)).to_f64()
+        }
+        .GradientBetween(p, q) => {
+            let (low, high) = ends(h, pop, p, q, true)
+            (high - low).to_f64()
+        }
+        .EnhanceContrastBetween(p, q) => {
+            let (low, high) = ends(h, pop, p, q, false)
+            (if high - g < g - low { high } else { low }).to_f64()
+        }
+        .MeanBetween(p, q) => {
+            let (n, sum) = between_shares(h, pop, p, q)
+            if n > 0 { (sum / n).to_f64() } else { 0.0 }
+        }
+        .SumBetween(p, q) => between_shares(h, pop, p, q).1.to_f64(),
+        .PopBetween(p, q) => between_shares(h, pop, p, q).0.to_f64(),
+        .SubtractMeanBetween(p, q) => {
+            let (n, sum) = between_shares(h, pop, p, q)
+            if n > 0 { std.f64.trunc((g - sum / n).to_f64() * 0.5 + half) } else { 0.0 }
+        }
+        .MeanAlike { below, above } => {
+            let (n, sum) = alike_to(h, g, below, above)
+            if n > 0 { (sum / n).to_f64() } else { 0.0 }
+        }
+        .PopAlike { below, above } => alike_to(h, g, below, above).0.to_f64(),
+        .SumAlike { below, above } => alike_to(h, g, below, above).1.to_f64(),
+    }
+}

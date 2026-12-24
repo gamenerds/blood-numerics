@@ -1,0 +1,364 @@
+namespace skimage
+
+/// Joins pixels to regions as long as the step between two regions is no larger than those inside of them. A larger `scale` makes larger regions. Channels lie last.
+pub fn felzenszwalb(a: nd.Array<f64>, scale: f64, sigma: f64, min_size: u64) -> nd.Array<i64> requires a.shape.len() == 3 {
+    let h = a.shape[0]
+    let w = a.shape[1]
+    let k = a.shape[2]
+    let scale = scale / 255.0
+    let x = gaussian(a, [sigma, sigma, 0.0], mode: .Reflect).data
+    let cost = Vec.new<f64>()
+    let from = Vec.new<u64>()
+    let to = Vec.new<u64>()
+    // to the right, down, down to the right, up to the right
+    for (dr, dc) in [(0u64, 1u64), (1u64, 0u64), (1u64, 1u64), (2u64, 1u64)] {
+        for r in 0..h - std.num.min(std.num.min(dr, 1u64), h) {
+            for c in 0..w - std.num.min(dc, w) {
+                let (p, q) = if dr == 2 { ((r + 1) * w + c, r * w + c + 1) } else { ((r + dr) * w + c + dc, r * w + c) }
+                let sum: f64 = 0.0
+                for i in 0..k { sum += sq(x[p * k + i] - x[q * k + i]) }
+                cost.push(std.f64.sqrt(sum))
+                from.push(if dr == 2 { q } else { p })
+                to.push(if dr == 2 { p } else { q })
+            }
+        }
+    }
+    let order = quick_order(cost)
+    let forest = Vec.with_capacity<u64>(h * w)
+    for i in 0..h * w { forest.push(i) }
+    let size = std.Vec.filled(h * w, 1u64)
+    let inner = std.Vec.filled(h * w, 0.0f64)
+    for e in order {
+        let p = root_of(forest, from[e])
+        let q = root_of(forest, to[e])
+        if p == q { continue }
+        let one = (inner[p] + scale / size[p].to_f64()).to_f32().to_f64()
+        let two = (inner[q] + scale / size[q].to_f64()).to_f32().to_f64()
+        if cost[e] < std.f64.min(one, two) {
+            let both = size[p] + size[q]
+            let r = join_groups(mut forest, p, q)
+            size[r] = both
+            inner[r] = cost[e]
+        }
+    }
+    for e in order {
+        let p = root_of(forest, from[e])
+        let q = root_of(forest, to[e])
+        if p != q && (size[p] < min_size || size[q] < min_size) {
+            let both = size[p] + size[q]
+            let r = join_groups(mut forest, p, q)
+            size[r] = both
+        }
+    }
+    numbered_groups(forest, [h, w])
+}
+pub struct Quickshift {
+    /// More counts colour more than place.
+    pub ratio: f64 = 1.0
+    pub kernel_size: f64 = 5.0
+    /// Pixels farther apart than this are not joined.
+    pub max_dist: f64 = 10.0
+    pub sigma: f64 = 0.0
+}
+/// Joins each pixel to the nearest one, in place and colour, that has more pixels like it around. Channels lie last; for photos give `rgb2lab` of them.
+pub fn quickshift(a: nd.Array<f64>, mut chance: nprand.Generator, o: Quickshift = Quickshift {}) -> nd.Array<i64> requires a.shape.len() == 3 {
+    let h = a.shape[0]
+    let w = a.shape[1]
+    let k = a.shape[2]
+    let x = gaussian(a, [o.sigma, o.sigma, 0.0], mode: .Reflect).with(.Mul, o.ratio).data
+    let by = -0.5 / (o.kernel_size * o.kernel_size)
+    let reach = std.f64.ceil(3.0 * o.kernel_size).to_u64()
+    let dense = Vec.with_capacity<f64>(h * w)
+    // a little noise, so that no two are the same
+    for _ in 0..h * w { dense.push(0.00001 * chance.standard_normal()) }
+    for r in 0..h {
+        for c in 0..w {
+            let i = r * w + c
+            for y in r - std.num.min(r, reach)..std.num.min(r + reach + 1, h) { for z in c - std.num.min(c, reach)..std.num.min(c + reach + 1, w) { dense[i] += std.f64.exp(apart_in(x, k, w, i, y * w + z) * by) } }
+        }
+    }
+    let parent = Vec.with_capacity<u64>(h * w)
+    for r in 0..h {
+        for c in 0..w {
+            let i = r * w + c
+            let best = i
+            let least = std.f64.INFINITY
+            for y in r - std.num.min(r, reach)..std.num.min(r + reach + 1, h) {
+                for z in c - std.num.min(c, reach)..std.num.min(c + reach + 1, w) {
+                    let j = y * w + z
+                    if dense[j] <= dense[i] { continue }
+                    let d = apart_in(x, k, w, i, j)
+                    if d < least {
+                        least = d
+                        best = j
+                    }
+                }
+            }
+            parent.push(if std.f64.sqrt(least) > o.max_dist { i } else { best })
+        }
+    }
+    numbered_groups(parent, [h, w])
+}
+/// How far two pixels are apart in colour and in place, squared.
+@inline
+priv fn apart_in(x: [f64], k: u64, w: u64, i: u64, j: u64) -> f64 {
+    let sum: f64 = 0.0
+    for c in 0..k { sum += sq(x[i * k + c] - x[j * k + c]) }
+    sum + sq((i / w).to_f64() - (j / w).to_f64()) + sq((i % w).to_f64() - (j % w).to_f64())
+}
+pub struct Slic {
+    pub segments: u64 = 100
+    /// More counts place more than colour.
+    pub compactness: f64 = 10.0
+    pub rounds: u64 = 10
+    /// How far the image is blurred along each dimension; one number for all, or one for each
+    pub sigma: Vec<f64> = [0.0]
+    /// How far the pixels lie from each other along each dimension; 1 when empty
+    pub apart: Vec<f64> = []
+    /// Makes one piece of each region
+    pub connected: bool = true
+    pub min_size: f64 = 0.5
+    pub max_size: f64 = 3.0
+    /// Finds the compactness for each region
+    pub zero: bool = false
+    pub first_label: i64 = 1
+}
+/// Regions of about the same size and with one colour each, by k-means. The image has channels last and two or three other dimensions; for photos `slic_scaled` and `rgb2lab` come before.
+pub fn slic(a: nd.Array<f64>, o: Slic = Slic {}) -> nd.Array<i64> requires a.shape.len() == 3 || a.shape.len() == 4 {
+    let flat = a.shape.len() == 3
+    let size: [u64; 3] = if flat { [1, a.shape[0], a.shape[1]] } else { [a.shape[0], a.shape[1], a.shape[2]] }
+    let grid = regular_grid(size, o.segments.to_f64())
+    let centers = Vec.new<f64>()
+    let step: [u64; 3] = [1, 1, 1]
+    for d in 0..3u64 { if grid[d].1 > 0 { step[d] = grid[d].1 } }
+    for z in grid_line(grid[0], size[0]) { for y in grid_line(grid[1], size[1]) { for x in grid_line(grid[2], size[2]) { for v in [z, y, x] { centers.push(v) } } } }
+    slic_from(a, centers, [step[0].to_f64(), step[1].to_f64(), step[2].to_f64()], .None, o)
+}
+priv fn grid_line(g: (u64, u64), n: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let i = g.0
+    while i < n {
+        out.push(i.to_f64())
+        i += std.num.max(g.1, 1u64)
+    }
+    out
+}
+/// An image between 0 and 1, by its numbers inside a mask if there is one.
+pub fn slic_scaled(a: nd.Array<f64>, mask: Option<nd.Array<bool>>) -> nd.Array<f64> {
+    let low = a.min()
+    let high = a.max()
+    if mask is .Some(m) {
+        let k = a.data.len() / m.data.len()
+        low = std.f64.INFINITY
+        high = -low
+        for i in 0..a.data.len() {
+            if !m.data[i / k] { continue }
+            low = std.f64.min(low, a.data[i])
+            high = std.f64.max(high, a.data[i])
+        }
+    }
+    let wide = high - low
+    a.map { x => if wide == 0.0 { x - low } else { (x - low) / wide } }
+}
+/// Centers for `slic_masked`: some pixels of a mask, moved to the middle of those near them, and how far apart they lie. `channels` says whether the image has any, which only changes which pixels are drawn.
+pub fn mask_centers(mask: nd.Array<bool>, n: u64, channels: bool) -> (Vec<f64>, [f64; 3]) requires mask.shape.len() == 2 || mask.shape.len() == 3 {
+    let rank = mask.shape.len()
+    let far = nd.strides(mask.shape)
+    let at = Vec.new<[f64; 3]>()
+    for i in 0..mask.data.len() {
+        if !mask.data[i] { continue }
+        let x: [f64; 3] = [0.0, 0.0, 0.0]
+        for d in 0..rank { x[d + 3 - rank] = (i / far[d] % mask.shape[d]).to_f64() }
+        at.push(x)
+    }
+    let chance = nprand.RandomState.new(123)
+    let first = chance.sample(at.len(), std.num.min(n, at.len()))
+    first.sort()
+    let centers = Vec.new<[f64; 3]>()
+    for i in first { centers.push(at[i]) }
+    let dense: u64 = if channels { 100 * n } else { 1000 * n }
+    let some = Vec.new<[f64; 3]>()
+    if at.len() > dense {
+        let drawn = chance.sample(at.len(), dense)
+        drawn.sort()
+        for i in drawn { some.push(at[i]) }
+    } else { some = at }
+    for _ in 0..5 {
+        let sums = std.Vec.filled(centers.len(), [0.0f64, 0.0, 0.0, 0.0])
+        for p in some {
+            let best: u64 = 0
+            let least = std.f64.INFINITY
+            for k in 0..centers.len() {
+                let c = centers[k]
+                let away = sq(p[0] - c[0]) + sq(p[1] - c[1]) + sq(p[2] - c[2])
+                if away < least {
+                    least = away
+                    best = k
+                }
+            }
+            for d in 0..3u64 { sums[best][d] += p[d] }
+            sums[best][3] += 1.0
+        }
+        for k in 0..centers.len() { if sums[k][3] > 0.0 { for d in 0..3u64 { centers[k][d] = sums[k][d] / sums[k][3] } } }
+    }
+    let step: [f64; 3] = [0.0, 0.0, 0.0]
+    let out = Vec.new<f64>()
+    for k in 0..centers.len() {
+        let c = centers[k]
+        let best: u64 = 0
+        let least = std.f64.INFINITY
+        for j in 0..centers.len() {
+            let o = centers[j]
+            let away = std.f64.sqrt(sq(o[0] - c[0]) + sq(o[1] - c[1]) + sq(o[2] - c[2]))
+            if j != k && away < least {
+                least = away
+                best = j
+            }
+        }
+        for d in 0..3u64 {
+            step[d] += std.f64.abs(c[d] - centers[best][d]) / centers.len().to_f64()
+            out.push(c[d])
+        }
+    }
+    (out, step)
+}
+/// The same with first centers of one's own (layer, row, column) and only for the pixels of a mask. The first rounds move them by place alone.
+pub fn slic_masked(a: nd.Array<f64>, mask: nd.Array<bool>, centers: [f64], steps: [f64; 3], o: Slic = Slic {}) -> nd.Array<i64> { slic_from(a, centers, steps, .Some(mask.slice([])), o) }
+priv fn slic_from(a: nd.Array<f64>, first: [f64], steps: [f64; 3], mask: Option<nd.Array<bool>>, o: Slic) -> nd.Array<i64> {
+    let flat = a.shape.len() == 3
+    let k = a.shape[a.shape.len() - 1]
+    let size: [u64; 3] = if flat { [1, a.shape[0], a.shape[1]] } else { [a.shape[0], a.shape[1], a.shape[2]] }
+    let gap: [f64; 3] = [1.0, 1.0, 1.0]
+    let blur: [f64; 3] = [0.0, 0.0, 0.0]
+    let skip: u64 = if flat { 1 } else { 0 }
+    for d in 0..o.apart.len() { gap[d + skip] = o.apart[d] }
+    for d in 0..3u64 { if o.sigma.len() == 1 { blur[d] = o.sigma[0] / gap[d] } else if d >= skip { blur[d] = o.sigma[d - skip] } }
+    let x = nd.of([size[0], size[1], size[2], k], a.data.clone())
+    if blur[0] > 0.0 || blur[1] > 0.0 || blur[2] > 0.0 { x = gaussian(x, [blur[0], blur[1], blur[2], 0.0], mode: .Reflect) }
+    let x = x.with(.Mul, 1.0 / o.compactness).data
+    let n = first.len() / 3
+    let wide = 3 + k
+    let centers = std.Vec.filled(n * wide, 0.0f64)
+    for i in 0..n { for d in 0..3u64 { centers[i * wide + d] = first[3 * i + d] } }
+    let step = std.f64.max(std.f64.max(steps[0], steps[1]), steps[2]).to_f32()
+    let weight = 1.0 / (step * step).to_f64()
+    let reach: [f64; 3] = [1.0, 1.0, 1.0]
+    let grid = regular_grid(size, n.to_f64())
+    for d in 0..3u64 { if grid[d].1 > 0 { reach[d] = grid[d].1.to_f64() } }
+    let open: Vec<bool> = if mask is .Some(m) { m.data.clone() } else { std.Vec.filled(size[0] * size[1] * size[2], true) }
+    let labels = std.Vec.filled(open.len(), -1i64)
+    if !(mask is .None) { labels = slic_rounds(x, open, size, mut centers, wide, reach, weight, gap, o, true) }
+    labels = slic_rounds(x, open, size, mut centers, wide, reach, weight, gap, o, false)
+    if o.connected {
+        let each = nd.count_true(nd.list(open)).to_f64() / n.to_f64()
+        labels = slic_connected(labels, size, (o.min_size * each).to_u64(), (o.max_size * each).to_u64())
+    }
+    let out = Vec.with_capacity<i64>(labels.len())
+    for l in labels { out.push(l + o.first_label) }
+    nd.of(a.shape[0..a.shape.len() - 1], out)
+}
+/// The number of the nearest center for each pixel, -1 where there is none.
+priv fn slic_rounds(x: [f64], open: [bool], size: [u64; 3], mut centers: Vec<f64>, wide: u64, reach: [f64; 3], weight: f64, gap: [f64; 3], o: Slic, only_place: bool) -> Vec<i64> {
+    let n = centers.len() / wide
+    let k = wide - 3
+    let count = open.len()
+    let near = std.Vec.filled(count, -1i64)
+    let most = std.Vec.filled(n, 1.0f64)
+    for _ in 0..o.rounds {
+        let least = std.Vec.filled(count, std.f64.MAX)
+        let any = false
+        for c in 0..n {
+            let low: [u64; 3] = [0, 0, 0]
+            let high: [u64; 3] = [0, 0, 0]
+            let lost = false
+            for d in 0..3u64 {
+                let m = centers[c * wide + d]
+                if std.f64.is_nan(m) { lost = true; break }
+                low[d] = std.f64.max(m - 2.0 * reach[d], 0.0).to_u64()
+                high[d] = std.f64.min(m + 2.0 * reach[d] + 1.0, size[d].to_f64()).to_u64()
+            }
+            if lost { continue }
+            for z in low[0]..std.num.max(low[0], high[0]) {
+                let dz = sq(gap[0] * (centers[c * wide] - z.to_f64()))
+                for y in low[1]..std.num.max(low[1], high[1]) {
+                    let dy = sq(gap[1] * (centers[c * wide + 1] - y.to_f64()))
+                    for i in low[2]..std.num.max(low[2], high[2]) {
+                        let at = (z * size[1] + y) * size[2] + i
+                        if !open[at] { continue }
+                        let far = (dz + dy + sq(gap[2] * (centers[c * wide + 2] - i.to_f64()))) * weight
+                        if !only_place {
+                            let sum: f64 = 0.0
+                            for j in 0..k { sum += sq(x[at * k + j] - centers[c * wide + 3 + j]) }
+                            far += if o.zero { sum / most[c] } else { sum }
+                        }
+                        if least[at] > far {
+                            least[at] = far
+                            near[at] = c.to_i64()
+                            any = true
+                        }
+                    }
+                }
+            }
+        }
+        if !any { break }
+        let own = std.Vec.filled(n, 0u64)
+        for v in mut centers { v = 0.0 }
+        for at in 0..count {
+            if !open[at] || near[at] < 0 { continue }
+            let c = near[at].to_u64()
+            own[c] += 1
+            centers[c * wide] += (at / (size[1] * size[2])).to_f64()
+            centers[c * wide + 1] += (at / size[2] % size[1]).to_f64()
+            centers[c * wide + 2] += (at % size[2]).to_f64()
+            for j in 0..k { centers[c * wide + 3 + j] += x[at * k + j] }
+        }
+        for c in 0..n { for j in 0..wide { centers[c * wide + j] /= own[c].to_f64() } }
+        if o.zero {
+            for at in 0..count {
+                if !open[at] || near[at] < 0 { continue }
+                let c = near[at].to_u64()
+                let sum: f64 = 0.0
+                for j in 0..k { sum += sq(x[at * k + j] - centers[c * wide + 3 + j]) }
+                most[c] = std.f64.max(most[c], sum)
+            }
+        }
+    }
+    near
+}
+priv fn slic_connected(labels: [i64], size: [u64; 3], least: u64, most: u64) -> Vec<i64> {
+    let out = std.Vec.filled(labels.len(), -1i64)
+    let next: i64 = 0
+    for start in 0..labels.len() {
+        if labels[start] < 0 || out[start] >= 0 { continue }
+        let beside = next
+        out[start] = next
+        let piece = Vec.new<u64>()
+        piece.push(start)
+        let i: u64 = 0
+        while i < piece.len() && piece.len() < most {
+            let at = piece[i]
+            let x = at % size[2]
+            let y = at / size[2] % size[1]
+            let z = at / (size[1] * size[2])
+            for side in 0..6u64 {
+                let (inside, to) = match side {
+                    0 => (x + 1 < size[2], at + 1),
+                    1 => (x > 0, at - std.num.min(at, 1u64)),
+                    2 => (y + 1 < size[1], at + size[2]),
+                    3 => (y > 0, at - std.num.min(at, size[2])),
+                    4 => (z + 1 < size[0], at + size[1] * size[2]),
+                    _ => (z > 0, at - std.num.min(at, size[1] * size[2])),
+                }
+                if !inside { continue }
+                if labels[to] == labels[start] && out[to] < 0 {
+                    out[to] = next
+                    piece.push(to)
+                    if piece.len() >= most { break }
+                } else if out[to] >= 0 && out[to] != next { beside = out[to] }
+            }
+            i += 1
+        }
+        if piece.len() < least { for p in piece { out[p] = beside } } else { next += 1 }
+    }
+    out
+}

@@ -1,0 +1,228 @@
+namespace nd
+
+@derive(Copy, Eq)
+pub enum Size {
+    /// Every place where the two lists touch.
+    Full
+    /// As long as the longer one, from the middle.
+    Same
+    /// Only where they overlap whole.
+    Valid
+}
+pub fn convolve(a: [f64], b: [f64], size: Size) -> Vec<f64> requires a.len() > 0 && b.len() > 0 {
+    if b.len() > a.len() { return convolve(b, a, size) }
+    let turned = b.to_vec()
+    turned.reverse()
+    slide(a, turned, size)
+}
+/// Sums a[i + k] * b[i] for every shift k.
+pub fn correlate(a: [f64], b: [f64], size: Size) -> Vec<f64> requires a.len() > 0 && b.len() > 0 {
+    if b.len() > a.len() {
+        let out = slide(b, a, size)
+        out.reverse()
+        return out
+    }
+    slide(a, b, size)
+}
+@overflow(wrap)
+priv fn slide(a: [f64], b: [f64], size: Size) -> Vec<f64> {
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+    let (from, many): (i64, i64) = match size {
+        .Full => (1 - m, n + m - 1),
+        .Same => (-(m / 2), n),
+        .Valid => (0, n - m + 1),
+    }
+    let out_len = many.to_u64()
+    let out = std.Vec.filled(out_len, 0.0f64)
+    let mu = b.len()
+    let nu = a.len()
+    let end_k = from + many
+    let k = from
+    // Left boundary where k < 0
+    while k < 0 && k < end_k {
+        let skip = (-k).to_u64()
+        let long = std.num.min(mu - skip, nu)
+        out[(k - from).to_u64()] = linalg.dot(a[0..long], b[skip..skip + long])
+        k += 1
+    }
+    // Interior valid region: 0 <= k and k + mu <= nu; compute 16 outputs at a time with 4 SIMD FMA chains.
+    let valid_end = std.num.min(end_k, n - m + 1)
+    let bs = b[0..mu]
+    while k + 16 <= valid_end {
+        let ku = k.to_u64()
+        let aw = a[ku..ku + mu + 15]
+        let acc0 = std.simd.f64x4.splat(0.0)
+        let acc1 = acc0
+        let acc2 = acc0
+        let acc3 = acc0
+        for j in 0..mu {
+            let bj = std.simd.f64x4.splat(bs[j])
+            acc0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(aw, j), bj, acc0)
+            acc1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(aw, j + 4), bj, acc1)
+            acc2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(aw, j + 8), bj, acc2)
+            acc3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(aw, j + 12), bj, acc3)
+        }
+        let dst = (k - from).to_u64()
+        std.simd.f64x4.store_slice(acc0, mut out, dst)
+        std.simd.f64x4.store_slice(acc1, mut out, dst + 4)
+        std.simd.f64x4.store_slice(acc2, mut out, dst + 8)
+        std.simd.f64x4.store_slice(acc3, mut out, dst + 12)
+        k += 16
+    }
+    // Remainder + right boundary
+    while k < end_k {
+        let skip = std.num.max(-k, 0).to_u64()
+        let start = std.num.max(k, 0).to_u64()
+        let long = std.num.min(mu - skip, nu - start)
+        out[(k - from).to_u64()] = linalg.dot(a[start..start + long], b[skip..skip + long])
+        k += 1
+    }
+    out
+}
+/// What `interp` gives before the first point and behind the last, and the length after which all repeats.
+pub struct Ends { pub left: Option<f64> = .None, pub right: Option<f64> = .None, pub period: Option<f64> = .None }
+/// Straight lines through the points (xp, fp), whose xp go up; the ends stay level unless `left` and `right` say otherwise.
+pub fn interp(x: Array<f64>, xp: [f64], fp: [f64], o: Ends = Ends {}) -> Array<f64> requires xp.len() == fp.len() && (xp.len() > 0 || x.data.len() == 0) {
+    if x.data.len() == 0 { return x.slice([]) }
+    if o.period is .Some(p) {
+        // one point more at either end closes the round
+        let long = std.f64.abs(p)
+        let at = list(xp).map { v => modulo(v, long) }
+        let order = at.argsort(-1)
+        let from = at.take(order.data, 0)
+        let to = list(fp).take(order.data, 0)
+        let n = xp.len().to_i64()
+        let xs = concat([from.slice([.From(n - 1)]).map { v => v - long }, from.slice([]), from.slice([.To(1)]).map { v => v + long }], 0)
+        let ys = concat([to.slice([.From(n - 1)]), to.slice([]), to.slice([.To(1)])], 0)
+        return interp(x.map { v => modulo(v, long) }, xs.data, ys.data)
+    }
+    let n = xp.len()
+    let left = o.left ?? fp[0]
+    let right = o.right ?? fp[n - 1]
+    x.map { v =>
+        if std.f64.is_nan(v) { v } else {
+            let i = left_of(xp, v)
+            if i == 0 { left } else if xp[i - 1] == v { fp[i - 1] } else if i == n { right } else {
+                let slope = (fp[i] - fp[i - 1]) / (xp[i] - xp[i - 1])
+                let y = std.f64.fma(slope, v - xp[i - 1], fp[i - 1])
+                let z = if std.f64.is_nan(y) { std.f64.fma(slope, v - xp[i], fp[i]) } else { y }
+                if std.f64.is_nan(z) && fp[i] == fp[i - 1] { fp[i] } else { z }
+            }
+        }
+    }
+}
+/// How many places from the start are not after v. A short list is read from its front, so that a nan in it does as with numpy.
+priv fn left_of(xp: [f64], v: f64) -> u64 {
+    if xp.len() > 4 || v < xp[0] { return search(xp, v, true) }
+    let i: u64 = 1
+    while i < xp.len() && v >= xp[i] { i += 1 }
+    i
+}
+/// Differences to both neighbours along a dimension, for numbers `step` apart; at the ends to one neighbour.
+/// With `smooth_ends` the ends take two neighbours (`edge_order=2`).
+pub fn gradient(a: Array<f64>, step: f64, axis: i64, smooth_ends: bool) -> Array<f64> {
+    let least: u64 = if smooth_ends { 3 } else { 2 }
+    assert a.shape[axis_of(axis, a.shape.len())] >= least
+    a.along(axis) { y =>
+        let n = y.len()
+        let out = Vec.with_capacity<f64>(n)
+        out.push(if smooth_ends { -1.5 / step * y[0] + 2.0 / step * y[1] + -0.5 / step * y[2] } else { (y[1] - y[0]) / step })
+        for i in 1..n - 1 { out.push((y[i + 1] - y[i - 1]) / (2.0 * step)) }
+        out.push(if smooth_ends { 0.5 / step * y[n - 3] + -2.0 / step * y[n - 2] + 1.5 / step * y[n - 1] } else { (y[n - 1] - y[n - 2]) / step })
+        out
+    }
+}
+/// The same for numbers at the places `x`.
+pub fn gradient_at(a: Array<f64>, x: [f64], axis: i64, smooth_ends: bool) -> Array<f64> {
+    assert a.shape[axis_of(axis, a.shape.len())] == x.len() && x.len() >= 2
+    a.along(axis) { y =>
+        let n = y.len()
+        let out = Vec.with_capacity<f64>(n)
+        let p = x[1] - x[0]
+        let q = if smooth_ends { x[2] - x[1] } else { 1.0 }
+        out.push(if smooth_ends { -(2.0 * p + q) / (p * (p + q)) * y[0] + (p + q) / (p * q) * y[1] - p / (q * (p + q)) * y[2] } else { (y[1] - y[0]) / p })
+        for i in 1..n - 1 {
+            let l = x[i] - x[i - 1]
+            let r = x[i + 1] - x[i]
+            out.push(-r / (l * (l + r)) * y[i - 1] + (r - l) / (l * r) * y[i] + l / (r * (l + r)) * y[i + 1])
+        }
+        q = x[n - 1] - x[n - 2]
+        p = if smooth_ends { x[n - 2] - x[n - 3] } else { 1.0 }
+        out.push(if smooth_ends { q / (p * (p + q)) * y[n - 3] - (q + p) / (p * q) * y[n - 2] + (2.0 * q + p) / (q * (p + q)) * y[n - 1] } else { (y[n - 1] - y[n - 2]) / q })
+        out
+    }
+}
+/// The area under straight lines through numbers `step` apart.
+pub fn trapezoid(a: Array<f64>, step: f64, axis: i64) -> Array<f64> {
+    a.fold(axis, false) { y =>
+        let parts = Vec.new<f64>()
+        for i in 1..y.len() { parts.push(step * (y[i] + y[i - 1]) / 2.0) }
+        list(parts).sum()
+    }
+}
+pub fn trapezoid_at(a: Array<f64>, x: [f64], axis: i64) -> Array<f64> {
+    a.fold(axis, false) { y =>
+        let parts = Vec.new<f64>()
+        for i in 1..y.len() { parts.push((x[i] - x[i - 1]) * (y[i] + y[i - 1]) / 2.0) }
+        list(parts).sum()
+    }
+}
+/// `trapezoid_at` where every lane has places of its own; `x` spreads over `a`.
+pub fn trapezoid_over(a: Array<f64>, x: Array<f64>, axis: i64) -> Array<f64> {
+    let wide = x.broadcast_to(a.shape).diff(1, axis)
+    let n = a.shape[axis_of(axis, a.shape.len())].to_i64()
+    let both = a.take(range(1, n, 1).data, axis).add(a.take(range(0, n - 1, 1).data, axis))
+    wide.mul(both).with(.Div, 2.0).sum_axis(axis)
+}
+/// A jump smaller than `least` stays; without it that is half a period.
+pub struct Jump { pub least: Option<f64> = .None }
+/// Takes out the jumps of more than half a `period` between neighbours.
+pub fn unwrap(a: Array<f64>, period: f64, axis: i64, o: Jump = Jump {}) -> Array<f64> {
+    let half = period / 2.0
+    let least = std.f64.max(o.least ?? half, half)
+    a.along(axis) { y =>
+        let out = y.to_vec()
+        let shift: f64 = 0.0
+        for i in 1..y.len() {
+            let d = y[i] - y[i - 1]
+            let m = modulo(d + half, period) - half
+            if m == -half && d > 0.0 { m = half }
+            if std.f64.abs(d) >= least { shift += m - d }
+            out[i] = y[i] + shift
+        }
+        out
+    }
+}
+@inline
+priv fn window(n: u64, f: |f64| -> f64 from {}) -> Array<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(f(if n == 1 { std.f64.NAN } else { 2.0 * i.to_f64() - (n.to_f64() - 1.0) })) }
+    if n == 1 { out[0] = 1.0 }
+    list(out)
+}
+pub fn bartlett(n: u64) -> Array<f64> {
+    let m = n.to_f64() - 1.0
+    window(n) { k => if k <= 0.0 { 1.0 + k / m } else { 1.0 - k / m } }
+}
+pub fn hanning(n: u64) -> Array<f64> {
+    let m = n.to_f64() - 1.0
+    window(n) { k => 0.5 + 0.5 * std.f64.cos(std.f64.PI * k / m) }
+}
+pub fn hamming(n: u64) -> Array<f64> {
+    let m = n.to_f64() - 1.0
+    window(n) { k => 0.54 + 0.46 * std.f64.cos(std.f64.PI * k / m) }
+}
+pub fn blackman(n: u64) -> Array<f64> {
+    let m = n.to_f64() - 1.0
+    window(n) { k => 0.42 + 0.5 * std.f64.cos(std.f64.PI * k / m) + 0.08 * std.f64.cos(2.0 * std.f64.PI * k / m) }
+}
+pub fn kaiser(n: u64, beta: f64) -> Array<f64> {
+    let half = (n.to_f64() - 1.0) / 2.0
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let r = (i.to_f64() - half) / half
+        out.push(if n == 1 { 1.0 } else { i0(beta * std.f64.sqrt(1.0 - r * r)) / i0(beta) })
+    }
+    list(out)
+}

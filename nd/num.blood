@@ -1,0 +1,967 @@
+namespace nd
+
+@derive(Copy, Eq)
+pub enum Op { Add, Sub, Mul, Div, FloorDiv, Mod, Pow, Max, Min, Fmax, Fmin }
+
+/// What can be added and multiplied: f64, f32, complex numbers and whole numbers of every width.
+pub trait Num {
+    fn zero() -> Self from {};
+    fn one() -> Self from {};
+    fn plus(a: Self, b: Self) -> Self from {};
+    fn times(a: Self, b: Self) -> Self from {};
+    /// out[i] = a[i] op b[i]
+    fn run(op: Op, a: [Self], b: [Self], mut out: [Self]);
+    fn total(a: [Self]) -> Self from {};
+    /// The largest or the smallest; not a number when one of them is not.
+    fn peak(a: [Self], largest: bool) -> Self from {};
+    /// Adds the m by k matrix a times the k by n matrix b to `out`, all row after row.
+    fn mat(mut out: [Self], a: [Self], b: [Self], m: u64, k: u64, n: u64);
+}
+@inline
+priv fn plain_mat<T: Copy>(mut out: [T], a: [T], b: [T], m: u64, k: u64, n: u64, step: |T, T, T| -> T from {}) {
+    for i in 0..m {
+        for j in 0..k {
+            let x = a[i * k + j]
+            let from = b[j * n..(j + 1) * n]
+            let at = i * n
+            for c in 0..n { out[at + c] = step(out[at + c], x, from[c]) }
+        }
+    }
+}
+@inline
+priv fn each<T: Copy>(a: [T], b: [T], mut out: [T], f: |T, T| -> T from {}) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    for i in 0..n { out[i] = f(a[i], b[i]) }
+}
+/// The remainder with the sign of y, as Python's `%`.
+pub fn modulo(x: f64, y: f64) -> f64 {
+    let m = x % y
+    if y == 0.0 { return m }
+    if m == 0.0 { return std.f64.copysign(0.0, y) }
+    if (y < 0.0) != (m < 0.0) { m + y } else { m }
+}
+pub fn floor_div(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return x / y }
+    let m = x % y
+    let d = (x - m) / y
+    if m != 0.0 && (y < 0.0) != (m < 0.0) { d -= 1.0 }
+    if d == 0.0 { return std.f64.copysign(0.0, x / y) }
+    let f = std.f64.floor(d)
+    if d - f > 0.5 { f + 1.0 } else { f }
+}
+/// As numpy: 0 for a division by 0, and the smallest number divided by -1 stays itself.
+pub fn whole_div(x: i64, y: i64) -> i64 { if y == 0 { 0 } else if y == -1 { 0i64.wrapping_sub(x) } else { x.div_floor(y) } }
+pub fn int_power(x: i64, power: i64) -> i64 requires power >= 0 {
+    let out: i64 = 1
+    let by = x
+    let n = power
+    while n > 0 {
+        if n % 2 == 1 { out = out.wrapping_mul(by) }
+        by = by.wrapping_mul(by)
+        n /= 2
+    }
+    out
+}
+@overflow(wrap)
+priv fn simd_max_f64(a: [f64], b: [f64], mut out: [f64], propagate_nan: bool) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    if propagate_nan {
+        if n >= 8 {
+            let s0 = std.simd.f64x4.splat(0.0)
+            let s1 = std.simd.f64x4.splat(0.0)
+            let z0 = std.simd.f64x4.splat(1.0)
+            let z1 = std.simd.f64x4.splat(1.0)
+            while i + 8 <= n {
+                let x0 = std.simd.f64x4.load_slice(a, i)
+                let y0 = std.simd.f64x4.load_slice(b, i)
+                let x1 = std.simd.f64x4.load_slice(a, i + 4)
+                let y1 = std.simd.f64x4.load_slice(b, i + 4)
+                let m0 = std.simd.f64x4.max(x0, y0)
+                let m1 = std.simd.f64x4.max(x1, y1)
+                std.simd.f64x4.store_slice(m0, mut out, i)
+                std.simd.f64x4.store_slice(m1, mut out, i + 4)
+                s0 = s0 + x0
+                s1 = s1 + x1
+                z0 = std.simd.f64x4.min(z0, x0 * x0)
+                z1 = std.simd.f64x4.min(z1, x1 * x1)
+                i += 8
+            }
+            let sum = std.simd.f64x4.reduce_add(s0 + s1)
+            let min_sq = std.simd.f64x4.reduce_min(std.simd.f64x4.min(z0, z1))
+            if std.f64.is_nan(sum) || min_sq == 0.0 || std.f64.is_nan(min_sq) {
+                i = 0
+            }
+        }
+        while i < n {
+            out[i] = std.f64.maximum(a[i], b[i])
+            i += 1
+        }
+    } else {
+        let z = std.simd.f64x4.splat(0.0)
+        while i + 4 <= n {
+            let x = std.simd.f64x4.load_slice(a, i)
+            let y = std.simd.f64x4.load_slice(b, i)
+            let m = std.simd.f64x4.max(x, y)
+            let nv = std.simd.f64x4.select(y == y, m, x)
+            let r = std.simd.f64x4.select((x == z) & (y == z), x + y, nv)
+            std.simd.f64x4.store_slice(r, mut out, i)
+            i += 4
+        }
+        while i < n {
+            out[i] = std.f64.max(a[i], b[i])
+            i += 1
+        }
+    }
+}
+@overflow(wrap)
+priv fn simd_min_f64(a: [f64], b: [f64], mut out: [f64], propagate_nan: bool) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    if propagate_nan {
+        if n >= 8 {
+            let s0 = std.simd.f64x4.splat(0.0)
+            let s1 = std.simd.f64x4.splat(0.0)
+            let z0 = std.simd.f64x4.splat(1.0)
+            let z1 = std.simd.f64x4.splat(1.0)
+            while i + 8 <= n {
+                let x0 = std.simd.f64x4.load_slice(a, i)
+                let y0 = std.simd.f64x4.load_slice(b, i)
+                let x1 = std.simd.f64x4.load_slice(a, i + 4)
+                let y1 = std.simd.f64x4.load_slice(b, i + 4)
+                let m0 = std.simd.f64x4.min(x0, y0)
+                let m1 = std.simd.f64x4.min(x1, y1)
+                std.simd.f64x4.store_slice(m0, mut out, i)
+                std.simd.f64x4.store_slice(m1, mut out, i + 4)
+                s0 = s0 + x0
+                s1 = s1 + x1
+                z0 = std.simd.f64x4.min(z0, x0 * x0)
+                z1 = std.simd.f64x4.min(z1, x1 * x1)
+                i += 8
+            }
+            let sum = std.simd.f64x4.reduce_add(s0 + s1)
+            let min_sq = std.simd.f64x4.reduce_min(std.simd.f64x4.min(z0, z1))
+            if std.f64.is_nan(sum) || min_sq == 0.0 || std.f64.is_nan(min_sq) {
+                i = 0
+            }
+        }
+        while i < n {
+            out[i] = std.f64.minimum(a[i], b[i])
+            i += 1
+        }
+    } else {
+        let z = std.simd.f64x4.splat(0.0)
+        while i + 4 <= n {
+            let x = std.simd.f64x4.load_slice(a, i)
+            let y = std.simd.f64x4.load_slice(b, i)
+            let m = std.simd.f64x4.min(x, y)
+            let nv = std.simd.f64x4.select(y == y, m, x)
+            let r = std.simd.f64x4.select((x == z) & (y == z), -((-x) + (-y)), nv)
+            std.simd.f64x4.store_slice(r, mut out, i)
+            i += 4
+        }
+        while i < n {
+            out[i] = std.f64.min(a[i], b[i])
+            i += 1
+        }
+    }
+}
+@overflow(wrap)
+priv fn simd_add_f64(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x0 = std.simd.f64x4.load_slice(a, i)
+        let y0 = std.simd.f64x4.load_slice(b, i)
+        let x1 = std.simd.f64x4.load_slice(a, i + 4)
+        let y1 = std.simd.f64x4.load_slice(b, i + 4)
+        std.simd.f64x4.store_slice(x0 + y0, mut out, i)
+        std.simd.f64x4.store_slice(x1 + y1, mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, i) + std.simd.f64x4.load_slice(b, i), mut out, i)
+        i += 4
+    }
+    while i < n { out[i] = a[i] + b[i]; i += 1 }
+}
+@overflow(wrap)
+priv fn simd_sub_f64(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x0 = std.simd.f64x4.load_slice(a, i)
+        let y0 = std.simd.f64x4.load_slice(b, i)
+        let x1 = std.simd.f64x4.load_slice(a, i + 4)
+        let y1 = std.simd.f64x4.load_slice(b, i + 4)
+        std.simd.f64x4.store_slice(x0 - y0, mut out, i)
+        std.simd.f64x4.store_slice(x1 - y1, mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, i) - std.simd.f64x4.load_slice(b, i), mut out, i)
+        i += 4
+    }
+    while i < n { out[i] = a[i] - b[i]; i += 1 }
+}
+@overflow(wrap)
+priv fn simd_mul_f64(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x0 = std.simd.f64x4.load_slice(a, i)
+        let y0 = std.simd.f64x4.load_slice(b, i)
+        let x1 = std.simd.f64x4.load_slice(a, i + 4)
+        let y1 = std.simd.f64x4.load_slice(b, i + 4)
+        std.simd.f64x4.store_slice(x0 * y0, mut out, i)
+        std.simd.f64x4.store_slice(x1 * y1, mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, i) * std.simd.f64x4.load_slice(b, i), mut out, i)
+        i += 4
+    }
+    while i < n { out[i] = a[i] * b[i]; i += 1 }
+}
+@overflow(wrap)
+priv fn simd_div_f64(a: [f64], b: [f64], mut out: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x0 = std.simd.f64x4.load_slice(a, i)
+        let y0 = std.simd.f64x4.load_slice(b, i)
+        let x1 = std.simd.f64x4.load_slice(a, i + 4)
+        let y1 = std.simd.f64x4.load_slice(b, i + 4)
+        std.simd.f64x4.store_slice(x0 / y0, mut out, i)
+        std.simd.f64x4.store_slice(x1 / y1, mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, i) / std.simd.f64x4.load_slice(b, i), mut out, i)
+        i += 4
+    }
+    while i < n { out[i] = a[i] / b[i]; i += 1 }
+}
+impl Num for f64 {
+    @inline fn zero() -> Self { 0.0 }
+    @inline fn one() -> Self { 1.0 }
+    @inline fn plus(a: Self, b: Self) -> Self { a + b }
+    @inline fn times(a: Self, b: Self) -> Self { a * b }
+    fn run(op: Op, a: [Self], b: [Self], mut out: [Self]) {
+        match op {
+            .Add => simd_add_f64(a, b, mut out),
+            .Sub => simd_sub_f64(a, b, mut out),
+            .Mul => simd_mul_f64(a, b, mut out),
+            .Div => simd_div_f64(a, b, mut out),
+            .FloorDiv => each(a, b, mut out) { x, y => floor_div(x, y) },
+            .Mod => each(a, b, mut out) { x, y => modulo(x, y) },
+            .Pow => each(a, b, mut out) { x, y => std.f64.pow(x, y) },
+            .Max => simd_max_f64(a, b, mut out, true),
+            .Min => simd_min_f64(a, b, mut out, true),
+            .Fmax => simd_max_f64(a, b, mut out, false),
+            .Fmin => simd_min_f64(a, b, mut out, false),
+        }
+    }
+    /// In numpy's order: halves down to 128 numbers, those in eight sums.
+    fn total(a: [Self]) -> Self {
+        let n = a.len()
+        if n > 128 {
+            let half = n / 2
+            half -= half % 8
+            return Num.total(a[0..half]) + Num.total(a[half..n])
+        }
+        let sum: f64 = 0.0
+        let i: u64 = 0
+        if n >= 8 {
+            let x = std.simd.f64x4.load_slice(a, 0)
+            let y = std.simd.f64x4.load_slice(a, 4)
+            i = 8
+            while i + 8 <= n {
+                x = x + std.simd.f64x4.load_slice(a, i)
+                y = y + std.simd.f64x4.load_slice(a, i + 4)
+                i += 8
+            }
+            let p = std.simd.f64x4.to_array(x)
+            let q = std.simd.f64x4.to_array(y)
+            sum = ((p[0] + p[1]) + (p[2] + p[3])) + ((q[0] + q[1]) + (q[2] + q[3]))
+        }
+        while i < n {
+            sum += a[i]
+            i += 1
+        }
+        sum
+    }
+    @overflow(wrap)
+    fn peak(a: [Self], largest: bool) -> Self {
+        let n = a.len()
+        let best = a[0]
+        let i: u64 = 0
+        if n >= 16 {
+            let x0 = std.simd.f64x4.load_slice(a, 0)
+            let x1 = std.simd.f64x4.load_slice(a, 4)
+            let x2 = std.simd.f64x4.load_slice(a, 8)
+            let x3 = std.simd.f64x4.load_slice(a, 12)
+            let s0 = x0
+            let s1 = x1
+            let s2 = x2
+            let s3 = x3
+            i = 16
+            if largest {
+                while i + 16 <= n {
+                    let u0 = std.simd.f64x4.load_slice(a, i)
+                    let u1 = std.simd.f64x4.load_slice(a, i + 4)
+                    let u2 = std.simd.f64x4.load_slice(a, i + 8)
+                    let u3 = std.simd.f64x4.load_slice(a, i + 12)
+                    x0 = std.simd.f64x4.max(x0, u0)
+                    x1 = std.simd.f64x4.max(x1, u1)
+                    x2 = std.simd.f64x4.max(x2, u2)
+                    x3 = std.simd.f64x4.max(x3, u3)
+                    s0 = s0 + u0
+                    s1 = s1 + u1
+                    s2 = s2 + u2
+                    s3 = s3 + u3
+                    i += 16
+                }
+                x0 = std.simd.f64x4.max(std.simd.f64x4.max(x0, x1), std.simd.f64x4.max(x2, x3))
+            } else {
+                while i + 16 <= n {
+                    let u0 = std.simd.f64x4.load_slice(a, i)
+                    let u1 = std.simd.f64x4.load_slice(a, i + 4)
+                    let u2 = std.simd.f64x4.load_slice(a, i + 8)
+                    let u3 = std.simd.f64x4.load_slice(a, i + 12)
+                    x0 = std.simd.f64x4.min(x0, u0)
+                    x1 = std.simd.f64x4.min(x1, u1)
+                    x2 = std.simd.f64x4.min(x2, u2)
+                    x3 = std.simd.f64x4.min(x3, u3)
+                    s0 = s0 + u0
+                    s1 = s1 + u1
+                    s2 = s2 + u2
+                    s3 = s3 + u3
+                    i += 16
+                }
+                x0 = std.simd.f64x4.min(std.simd.f64x4.min(x0, x1), std.simd.f64x4.min(x2, x3))
+            }
+            let sum = std.simd.f64x4.reduce_add((s0 + s1) + (s2 + s3))
+            if std.f64.is_nan(sum) {
+                i = 0
+            } else {
+                for z in std.simd.f64x4.to_array(x0) { best = if largest { std.f64.maximum(best, z) } else { std.f64.minimum(best, z) } }
+                if best == 0.0 { i = 0 }
+            }
+        }
+        while i < n {
+            best = if largest { std.f64.maximum(best, a[i]) } else { std.f64.minimum(best, a[i]) }
+            i += 1
+        }
+        best
+    }
+    fn mat(mut out: [Self], a: [Self], b: [Self], m: u64, k: u64, n: u64) { linalg.add_product(mut out, 0, n, 1.0, linalg.grid(a, k), linalg.grid(b, n), m, k, n) }
+}
+impl Num for f32 {
+    @inline fn zero() -> Self { 0.0 }
+    @inline fn one() -> Self { 1.0 }
+    @inline fn plus(a: Self, b: Self) -> Self { a + b }
+    @inline fn times(a: Self, b: Self) -> Self { a * b }
+    fn run(op: Op, a: [Self], b: [Self], mut out: [Self]) {
+        match op {
+            .Add => each(a, b, mut out) { x, y => x + y },
+            .Sub => each(a, b, mut out) { x, y => x - y },
+            .Mul => each(a, b, mut out) { x, y => x * y },
+            .Div => each(a, b, mut out) { x, y => x / y },
+            .FloorDiv => each(a, b, mut out) { x, y => floor_div(x.to_f64(), y.to_f64()).to_f32() },
+            .Mod => each(a, b, mut out) { x, y => modulo(x.to_f64(), y.to_f64()).to_f32() },
+            .Pow => each(a, b, mut out) { x, y => std.f32.pow(x, y) },
+            .Max => each(a, b, mut out) { x, y => std.f32.maximum(x, y) },
+            .Min => each(a, b, mut out) { x, y => std.f32.minimum(x, y) },
+            .Fmax => each(a, b, mut out) { x, y => std.f32.max(x, y) },
+            .Fmin => each(a, b, mut out) { x, y => std.f32.min(x, y) },
+        }
+    }
+    fn total(a: [Self]) -> Self {
+        let n = a.len()
+        if n > 128 {
+            let half = n / 2
+            half -= half % 8
+            return Num.total(a[0..half]) + Num.total(a[half..n])
+        }
+        let sum: f32 = 0.0
+        let i: u64 = 0
+        if n >= 8 {
+            let x = std.simd.f32x8.load_slice(a, 0)
+            i = 8
+            while i + 8 <= n {
+                x = x + std.simd.f32x8.load_slice(a, i)
+                i += 8
+            }
+            let p = std.simd.f32x8.to_array(x)
+            sum = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))
+        }
+        while i < n {
+            sum += a[i]
+            i += 1
+        }
+        sum
+    }
+    fn peak(a: [Self], largest: bool) -> Self {
+        let n = a.len()
+        let best = a[0]
+        let i: u64 = 0
+        if n >= 16 {
+            let x = std.simd.f32x8.load_slice(a, 0)
+            let y = std.simd.f32x8.load_slice(a, 8)
+            // x - x is 0, or not a number for nan and the infinite
+            let odd = (x - x) + (y - y)
+            i = 16
+            while i + 16 <= n {
+                let u = std.simd.f32x8.load_slice(a, i)
+                let v = std.simd.f32x8.load_slice(a, i + 8)
+                if largest {
+                    x = std.simd.f32x8.max(x, u)
+                    y = std.simd.f32x8.max(y, v)
+                } else {
+                    x = std.simd.f32x8.min(x, u)
+                    y = std.simd.f32x8.min(y, v)
+                }
+                odd = odd + (u - u) + (v - v)
+                i += 16
+            }
+            let sum: f32 = 0.0
+            for z in std.simd.f32x8.to_array(odd) { sum += z }
+            if std.f32.is_nan(sum) { i = 0 } else {
+                for z in std.simd.f32x8.to_array(x) { best = if largest { std.f32.maximum(best, z) } else { std.f32.minimum(best, z) } }
+                for z in std.simd.f32x8.to_array(y) { best = if largest { std.f32.maximum(best, z) } else { std.f32.minimum(best, z) } }
+            }
+        }
+        while i < n {
+            best = if largest { std.f32.maximum(best, a[i]) } else { std.f32.minimum(best, a[i]) }
+            i += 1
+        }
+        best
+    }
+    fn mat(mut out: [Self], a: [Self], b: [Self], m: u64, k: u64, n: u64) { plain_mat(mut out, a, b, m, k, n) { s, x, y => s + x * y } }
+}
+/// Whole numbers go round when they get too big, as numpy's do; `Div` rounds down.
+impl Num for i64 {
+    @inline fn zero() -> Self { 0 }
+    @inline fn one() -> Self { 1 }
+    @inline fn plus(a: Self, b: Self) -> Self { a.wrapping_add(b) }
+    @inline fn times(a: Self, b: Self) -> Self { a.wrapping_mul(b) }
+    fn run(op: Op, a: [Self], b: [Self], mut out: [Self]) {
+        match op {
+            .Add => each(a, b, mut out) { x, y => x.wrapping_add(y) },
+            .Sub => each(a, b, mut out) { x, y => x.wrapping_sub(y) },
+            .Mul => each(a, b, mut out) { x, y => x.wrapping_mul(y) },
+            .Div => each(a, b, mut out) { x, y => whole_div(x, y) },
+            .FloorDiv => each(a, b, mut out) { x, y => whole_div(x, y) },
+            .Mod => each(a, b, mut out) { x, y => if y == 0 || y == -1 { 0 } else { x.rem_floor(y) } },
+            .Pow => each(a, b, mut out) { x, y => int_power(x, y) },
+            .Max => each(a, b, mut out) { x, y => if x > y { x } else { y } },
+            .Min => each(a, b, mut out) { x, y => if x < y { x } else { y } },
+            .Fmax => each(a, b, mut out) { x, y => if x > y { x } else { y } },
+            .Fmin => each(a, b, mut out) { x, y => if x < y { x } else { y } },
+        }
+    }
+    fn total(a: [Self]) -> Self {
+        let sum: i64 = 0
+        for x in a { sum = sum.wrapping_add(x) }
+        sum
+    }
+    @overflow(wrap)
+    fn peak(a: [Self], largest: bool) -> Self {
+        let best = a[0]
+        if largest {
+            for x in a { if x > best { best = x } }
+        } else {
+            for x in a { if x < best { best = x } }
+        }
+        best
+    }
+    fn mat(mut out: [Self], a: [Self], b: [Self], m: u64, k: u64, n: u64) { plain_mat(mut out, a, b, m, k, n) { s, x, y => s.wrapping_add(x.wrapping_mul(y)) } }
+}
+
+priv const PART: u64 = 1024
+/// Adds a[0], a[da], a[2 * da]... op b[0], b[db]... to the list, where da and db are 0 or 1.
+priv fn join_run<T: Num + Copy>(op: Op, a: [T], da: u64, b: [T], db: u64, n: u64, mut out: [T]) {
+    if da == 1 && db == 1 {
+        Num.run(op, a[0..n], b[0..n], mut out)
+        return
+    }
+    let xs = std.Vec.filled(if da == 0 { std.num.min(n, PART) } else { 0 }, a[0].clone())
+    let ys = std.Vec.filled(if db == 0 { std.num.min(n, PART) } else { 0 }, b[0].clone())
+    let from: u64 = 0
+    while from < n {
+        let m = std.num.min(n - from, PART)
+        let x = if da == 0 { xs[0..m] } else { a[from..from + m] }
+        let y = if db == 0 { ys[0..m] } else { b[from..from + m] }
+        Num.run(op, x, y, mut out[from..from + m])
+        from += m
+    }
+}
+pub fn Array.op<T: Num + Copy>(a: Array<T>, op: Op, b: Array<T>) -> Array<T> {
+    let shape = broadcast_shapes(a.shape, b.shape)
+    let n = count(shape)
+    let zero: T = Num.zero()
+    let out = std.Vec.filled(n, zero)
+    if n == 0 { return Array { data: out, shape } }
+    let la = a.data.len()
+    let lb = b.data.len()
+    if (la == n || la == 1) && (lb == n || lb == 1) {
+        join_run(op, a.data, if la == n { 1 } else { 0 }, b.data, if lb == n { 1 } else { 0 }, n, mut out)
+        return Array { data: out, shape }
+    }
+    // Fast path for contiguous trailing-axis broadcast (e.g. matrix + row or row + matrix).
+    if la == n && lb > 1 && b.shape.len() <= shape.len() && shape[shape.len() - b.shape.len()..shape.len()] == b.shape[..] {
+        let rows = n / lb
+        for r in 0..rows {
+            let at = r * lb
+            Num.run(op, a.data[at..at + lb], b.data, mut out.slice_mut(at, at + lb))
+        }
+        return Array { data: out, shape }
+    }
+    if lb == n && la > 1 && a.shape.len() <= shape.len() && shape[shape.len() - a.shape.len()..shape.len()] == a.shape[..] {
+        let rows = n / la
+        for r in 0..rows {
+            let at = r * la
+            Num.run(op, a.data, b.data[at..at + la], mut out.slice_mut(at, at + la))
+        }
+        return Array { data: out, shape }
+    }
+    let last = shape.len() - 1
+    let fa = spread(a.shape, shape)
+    let fb = spread(b.shape, shape)
+    let sa = starts(shape, fa)
+    let sb = starts(shape, fb)
+    let run = shape[last]
+    for k in 0..sa.len() { join_run(op, a.data[sa[k]..la], fa[last], b.data[sb[k]..lb], fb[last], run, mut out.slice_mut(k * run, (k + 1) * run)) }
+    Array { data: out, shape }
+}
+priv fn joined<T: Num + Copy>(op: Op, a: [T], b: [T]) -> Vec<T> {
+    let zero: T = Num.zero()
+    let out = std.Vec.filled(a.len(), zero)
+    Num.run(op, a, b, mut out)
+    out
+}
+pub fn Array.add<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Add, b) }
+pub fn Array.sub<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Sub, b) }
+pub fn Array.mul<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Mul, b) }
+pub fn Array.div<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Div, b) }
+/// `//`
+pub fn Array.floor_div<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.FloorDiv, b) }
+/// `%`
+pub fn Array.modulo<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Mod, b) }
+/// `**`
+pub fn Array.pow<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Pow, b) }
+/// The larger of two; not a number when one of them is not.
+pub fn Array.maximum<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Max, b) }
+pub fn Array.minimum<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Min, b) }
+/// The larger of two; the other one when one is not a number.
+pub fn Array.fmax<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Fmax, b) }
+pub fn Array.fmin<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.op(.Fmin, b) }
+/// The same with one number on the right: `a.with(.Mul, 2.0)`.
+pub fn Array.with<T: Num + Copy>(a: Array<T>, op: Op, x: T) -> Array<T> {
+    let n = a.data.len()
+    let zero: T = Num.zero()
+    let out = std.Vec.filled(n, zero)
+    if n == 0 { return Array { data: out, shape: a.shape.clone() } }
+    let chunk = std.num.min(n, PART)
+    let ys = std.Vec.filled(chunk, x.clone())
+    let from: u64 = 0
+    while from < n {
+        let m = std.num.min(n - from, chunk)
+        Num.run(op, a.data[from..from + m], ys[0..m], mut out.slice_mut(from, from + m))
+        from += m
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+/// Fused `a * scale + bias` in one pass with SIMD FMA.
+@overflow(wrap)
+pub fn Array.mul_add(a: Array<f64>, scale: f64, bias: f64) -> Array<f64> {
+    let n = a.data.len()
+    let out = std.Vec.filled(n, 0.0f64)
+    let src = a.data[0..n]
+    let vs = std.simd.f64x4.splat(scale)
+    let vb = std.simd.f64x4.splat(bias)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x0 = std.simd.f64x4.load_slice(src, i)
+        let x1 = std.simd.f64x4.load_slice(src, i + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(x0, vs, vb), mut out, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(x1, vs, vb), mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        let x0 = std.simd.f64x4.load_slice(src, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(x0, vs, vb), mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = std.f64.fma(src[i], scale, bias)
+        i += 1
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+/// Consuming `with` for f64: reuses `a`'s buffer in place without a second allocation.
+@overflow(wrap)
+pub fn Array.into_with(move a: Array<f64>, op: Op, x: f64) -> Array<f64> {
+    let n = a.data.len()
+    if n == 0 { return a }
+    let vx = std.simd.f64x4.splat(x)
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i) + vx, mut a.data, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i + 4) + vx, mut a.data, i + 4)
+                i += 8
+            }
+            while i < n { a.data[i] = a.data[i] + x; i += 1 }
+        }
+        .Sub => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i) - vx, mut a.data, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i + 4) - vx, mut a.data, i + 4)
+                i += 8
+            }
+            while i < n { a.data[i] = a.data[i] - x; i += 1 }
+        }
+        .Mul => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i) * vx, mut a.data, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i + 4) * vx, mut a.data, i + 4)
+                i += 8
+            }
+            while i < n { a.data[i] = a.data[i] * x; i += 1 }
+        }
+        .Div => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i) / vx, mut a.data, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a.data, i + 4) / vx, mut a.data, i + 4)
+                i += 8
+            }
+            while i < n { a.data[i] = a.data[i] / x; i += 1 }
+        }
+        _ => return a.with(op, x),
+    }
+    a
+}
+
+pub struct Keep { pub keepdims: bool = false }
+
+/// The shape without dimension d, or with 1 there.
+priv fn without(shape: [u64], d: u64, keep: bool) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(shape.len())
+    for i in 0..shape.len() { if i != d { out.push(shape[i]) } else if keep { out.push(1) } }
+    out
+}
+pub fn Array.sum<T: Num + Copy>(a: Array<T>) -> T { Num.total(a.data) }
+pub fn Array.prod<T: Num + Copy>(a: Array<T>) -> T {
+    let out: T = Num.one()
+    for x in a.data { out = Num.times(out, x) }
+    out
+}
+/// Joins the layers along one dimension two by two. Without `first` there has to be a layer.
+@overflow(wrap)
+priv fn fold_layers<T: Num + Copy>(a: Array<T>, axis: i64, op: Op, first: Option<T>, keep: bool) -> Array<T> {
+    let d = axis_of(axis, a.shape.len())
+    let n = a.shape[d]
+    let after = count(a.shape[d + 1..a.shape.len()])
+    let before = count(a.shape[0..d])
+    let start: T = Num.zero()
+    if first is .Some(x) { start = x.clone() } else { assert n > 0 }
+    let out = std.Vec.filled(before * after, start)
+    if after == 0 || before == 0 { return Array { data: out, shape: without(a.shape, d, keep) } }
+    if after == 1 && (op is .Max || op is .Min) {
+        for b in 0..before { out[b] = Num.peak(a.data[b * n..(b + 1) * n], op is .Max) }
+        return Array { data: out, shape: without(a.shape, d, keep) }
+    }
+    if op is .Add {
+        for b in 0..before {
+            let dst = b * after
+            let k: u64 = 0
+            while k + 4 <= n {
+                let r0 = a.data[(b * n + k) * after..(b * n + k + 1) * after]
+                let r1 = a.data[(b * n + k + 1) * after..(b * n + k + 2) * after]
+                let r2 = a.data[(b * n + k + 2) * after..(b * n + k + 3) * after]
+                let r3 = a.data[(b * n + k + 3) * after..(b * n + k + 4) * after]
+                for i in 0..after {
+                    out[dst + i] = Num.plus(Num.plus(Num.plus(Num.plus(out[dst + i], r0[i]), r1[i]), r2[i]), r3[i])
+                }
+                k += 4
+            }
+            while k < n {
+                let r = a.data[(b * n + k) * after..(b * n + k + 1) * after]
+                for i in 0..after { out[dst + i] = Num.plus(out[dst + i], r[i]) }
+                k += 1
+            }
+        }
+        return Array { data: out, shape: without(a.shape, d, keep) }
+    }
+    if op is .Mul {
+        for b in 0..before {
+            let dst = b * after
+            let k: u64 = 0
+            while k + 4 <= n {
+                let r0 = a.data[(b * n + k) * after..(b * n + k + 1) * after]
+                let r1 = a.data[(b * n + k + 1) * after..(b * n + k + 2) * after]
+                let r2 = a.data[(b * n + k + 2) * after..(b * n + k + 3) * after]
+                let r3 = a.data[(b * n + k + 3) * after..(b * n + k + 4) * after]
+                for i in 0..after {
+                    out[dst + i] = Num.times(Num.times(Num.times(Num.times(out[dst + i], r0[i]), r1[i]), r2[i]), r3[i])
+                }
+                k += 4
+            }
+            while k < n {
+                let r = a.data[(b * n + k) * after..(b * n + k + 1) * after]
+                for i in 0..after { out[dst + i] = Num.times(out[dst + i], r[i]) }
+                k += 1
+            }
+        }
+        return Array { data: out, shape: without(a.shape, d, keep) }
+    }
+    let empty: T = Num.zero()
+    let layer = std.Vec.filled(after, empty)
+    let next = std.Vec.filled(after, empty)
+    for b in 0..before {
+        let from: u64 = 0
+        if first is .None {
+            for i in 0..after { layer[i] = a.data[b * n * after + i].clone() }
+            from = 1
+        } else { for i in 0..after { layer[i] = start.clone() } }
+        for k in from..n {
+            let at = (b * n + k) * after
+            Num.run(op, layer, a.data[at..at + after], mut next)
+            for i in 0..after { layer[i] = next[i].clone() }
+        }
+        for i in 0..after { out[b * after + i] = layer[i].clone() }
+    }
+    Array { data: out, shape: without(a.shape, d, keep) }
+}
+pub fn Array.sum_axis<T: Num + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<T> {
+    let d = axis_of(axis, a.shape.len())
+    let n = a.shape[d]
+    if d + 1 < a.shape.len() && count(a.shape[d + 1..a.shape.len()]) != 1 { return fold_layers(a, axis, .Add, .Some(Num.zero()), o.keepdims) }
+    let shape = without(a.shape, d, o.keepdims)
+    let m = count(shape)
+    let out = Vec.with_capacity<T>(m)
+    for i in 0..m { out.push(Num.total(a.data[i * n..(i + 1) * n])) }
+    Array { data: out, shape }
+}
+pub fn Array.prod_axis<T: Num + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<T> { fold_layers(a, axis, .Mul, .Some(Num.one()), o.keepdims) }
+pub fn Array.max_axis<T: Num + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<T> { fold_layers(a, axis, .Max, .None, o.keepdims) }
+pub fn Array.min_axis<T: Num + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<T> { fold_layers(a, axis, .Min, .None, o.keepdims) }
+pub fn Array.max<T: Num + Copy>(a: Array<T>) -> T {
+    assert a.data.len() > 0
+    Num.peak(a.data, true)
+}
+pub fn Array.min<T: Num + Copy>(a: Array<T>) -> T {
+    assert a.data.len() > 0
+    Num.peak(a.data, false)
+}
+/// The largest less the smallest.
+pub fn Array.ptp<T: Num + Copy>(a: Array<T>) -> T { scalar(a.max()).sub(scalar(a.min())).item() }
+
+/// Joins every number with what came before it along a dimension.
+@overflow(wrap)
+priv fn running<T: Num + Copy>(a: Array<T>, axis: i64, op: Op) -> Array<T> {
+    let d = axis_of(axis, a.shape.len())
+    let n = a.shape[d]
+    let total = a.data.len()
+    let zero: T = Num.zero()
+    let out = std.Vec.filled(total, zero)
+    if total == 0 { return of(a.shape, out) }
+    let after = count(a.shape[d + 1..a.shape.len()])
+    let before = count(a.shape[0..d])
+    let src = a.data[0..total]
+    if after == 1 {
+        if op is .Mul {
+            for b in 0..before {
+                let base = b * n
+                let acc = src[base].clone()
+                out[base] = acc.clone()
+                for k in 1..n {
+                    acc = Num.times(acc, src[base + k].clone())
+                    out[base + k] = acc.clone()
+                }
+            }
+        } else {
+            for b in 0..before {
+                let base = b * n
+                let acc = src[base].clone()
+                out[base] = acc.clone()
+                for k in 1..n {
+                    acc = Num.plus(acc, src[base + k].clone())
+                    out[base + k] = acc.clone()
+                }
+            }
+        }
+        return of(a.shape, out)
+    }
+    for b in 0..before {
+        let base = b * n * after
+        for i in 0..after { out[base + i] = src[base + i].clone() }
+        for k in 1..n {
+            let prev = base + (k - 1) * after
+            let cur = base + k * after
+            if op is .Mul {
+                for i in 0..after { out[cur + i] = Num.times(out[prev + i].clone(), src[cur + i].clone()) }
+            } else {
+                for i in 0..after { out[cur + i] = Num.plus(out[prev + i].clone(), src[cur + i].clone()) }
+            }
+        }
+    }
+    of(a.shape, out)
+}
+pub fn Array.cumsum<T: Num + Copy>(a: Array<T>, axis: i64) -> Array<T> { running(a, axis, .Add) }
+pub fn Array.cumprod<T: Num + Copy>(a: Array<T>, axis: i64) -> Array<T> { running(a, axis, .Mul) }
+/// One step of finite difference along dimension `d`.
+@overflow(wrap)
+priv fn diff_once<T: Num + Copy>(a: Array<T>, d: u64) -> Array<T> {
+    let n = a.shape[d]
+    let shape = a.shape.clone()
+    if n <= 1 {
+        shape[d] = 0
+        return of(shape, Vec.new<T>())
+    }
+    shape[d] = n - 1
+    let before = count(a.shape[0..d])
+    let after = count(a.shape[d + 1..a.shape.len()])
+    let out_len = before * (n - 1) * after
+    let zero: T = Num.zero()
+    let out = std.Vec.filled(out_len, zero)
+    if out_len == 0 { return of(shape, out) }
+    let src_block = n * after
+    let dst_block = (n - 1) * after
+    for b in 0..before {
+        let sb = b * src_block
+        let db = b * dst_block
+        Num.run(.Sub, a.data[sb + after..sb + src_block], a.data[sb..sb + dst_block], mut out.slice_mut(db, db + dst_block))
+    }
+    of(shape, out)
+}
+/// Neighbours along a dimension subtracted, `n` times over.
+pub fn Array.diff<T: Num + Copy>(a: Array<T>, n: u64, axis: i64) -> Array<T> {
+    let d = axis_of(axis, a.shape.len())
+    if n == 0 { return a.slice([]) }
+    if a.shape[d] == 0 { return a.slice([]) }
+    let out = diff_once(a, d)
+    for _ in 1..n {
+        if out.shape[d] == 0 { return out }
+        out = diff_once(out, d)
+    }
+    out
+}
+pub fn dot<T: Num + Copy>(a: [T], b: [T]) -> T {
+    assert a.len() == b.len()
+    if a.len() == 0 { return Num.zero() }
+    let out = [Num.zero<T>()]
+    Num.mat(mut out, a, b, 1, a.len(), 1)
+    out[0]
+}
+
+/// What can be turned into other kinds of numbers.
+pub trait Real {
+    fn as_f64(x: Self) -> f64 from {};
+    fn as_i64(x: Self) -> i64 from {};
+    fn from_f64(x: f64) -> Self from {};
+    fn from_i64(x: i64) -> Self from {};
+}
+impl Real for f64 {
+    @inline fn as_f64(x: Self) -> f64 { x }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x }
+    @inline fn from_i64(x: i64) -> Self { x.to_f64() }
+}
+impl Real for bool {
+    @inline fn as_f64(x: Self) -> f64 { if x { 1.0 } else { 0.0 } }
+    @inline fn as_i64(x: Self) -> i64 { if x { 1 } else { 0 } }
+    @inline fn from_f64(x: f64) -> Self { x != 0.0 }
+    @inline fn from_i64(x: i64) -> Self { x != 0 }
+}
+impl Real for i64 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x }
+    @inline fn from_f64(x: f64) -> Self { x.to_i64() }
+    @inline fn from_i64(x: i64) -> Self { x }
+}
+impl Real for f32 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_f32() }
+    @inline fn from_i64(x: i64) -> Self { x.to_f32() }
+}
+impl Real for u8 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_u8() }
+    @inline fn from_i64(x: i64) -> Self { x.to_u8() }
+}
+impl Real for u16 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_u16() }
+    @inline fn from_i64(x: i64) -> Self { x.to_u16() }
+}
+impl Real for u32 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_u32() }
+    @inline fn from_i64(x: i64) -> Self { x.to_u32() }
+}
+impl Real for u64 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_u64() }
+    @inline fn from_i64(x: i64) -> Self { x.to_u64() }
+}
+impl Real for i8 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_i8() }
+    @inline fn from_i64(x: i64) -> Self { x.to_i8() }
+}
+impl Real for i16 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_i16() }
+    @inline fn from_i64(x: i64) -> Self { x.to_i16() }
+}
+impl Real for i32 {
+    @inline fn as_f64(x: Self) -> f64 { x.to_f64() }
+    @inline fn as_i64(x: Self) -> i64 { x.to_i64() }
+    @inline fn from_f64(x: f64) -> Self { x.to_i32() }
+    @inline fn from_i64(x: i64) -> Self { x.to_i32() }
+}
+pub fn Array.to_f64<T: Real + Copy>(a: Array<T>) -> Array<f64> {
+    let out = Vec.with_capacity<f64>(a.data.len())
+    for x in a.data { out.push(Real.as_f64(x)) }
+    of(a.shape, out)
+}
+/// Fractions lose what is behind the point.
+pub fn Array.to_i64<T: Real + Copy>(a: Array<T>) -> Array<i64> {
+    let out = Vec.with_capacity<i64>(a.data.len())
+    for x in a.data { out.push(Real.as_i64(x)) }
+    of(a.shape, out)
+}
+/// Any kind of number from f64, as in `let b: nd.Array<u8> = a.cast()`.
+pub fn Array.cast<V: Real>(a: Array<f64>) -> Array<V> {
+    let out = Vec.with_capacity<V>(a.data.len())
+    for x in a.data { out.push(Real.from_f64(x)) }
+    of(a.shape, out)
+}

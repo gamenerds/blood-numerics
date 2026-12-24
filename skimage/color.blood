@@ -1,0 +1,393 @@
+namespace skimage
+
+// Colour images have their channels along the last dimension; `moveaxis` puts them there.
+// The numbers are floats: white is 1, 1, 1.
+
+/// A new pixel for every pixel.
+@inline
+fn each_pixel(a: nd.Array<f64>, f: |[f64; 3]| -> [f64; 3] from {}) -> nd.Array<f64> {
+    assert a.shape.len() > 0 && a.shape[a.shape.len() - 1] == 3
+    let out = a.slice([])
+    let i: u64 = 0
+    while i + 2 < out.data.len() {
+        let p = f([out.data[i], out.data[i + 1], out.data[i + 2]])
+        out.data[i] = p[0]
+        out.data[i + 1] = p[1]
+        out.data[i + 2] = p[2]
+        i += 3
+    }
+    out
+}
+/// A number for every pair of pixels.
+@inline
+fn each_pair(a: nd.Array<f64>, b: nd.Array<f64>, f: |[f64; 3], [f64; 3]| -> f64 from {}) -> nd.Array<f64> {
+    let last = a.shape.len() - 1
+    assert a.shape == b.shape && a.shape[last] >= 3
+    let n = a.shape[last]
+    let out = Vec.with_capacity<f64>(nd.count(a.shape[0..last]))
+    for i in 0..nd.count(a.shape[0..last]) {
+        let k = i * n
+        out.push(f([a.data[k], a.data[k + 1], a.data[k + 2]], [b.data[k], b.data[k + 1], b.data[k + 2]]))
+    }
+    nd.of(a.shape[0..last], out)
+}
+
+/// A matrix of 3 rows of 3 that turns one kind of colour into another.
+@derive(Copy)
+pub struct Matrix { pub m: [f64; 9] }
+pub fn Matrix.inverse(a: Matrix) -> Matrix {
+    let m = a.m
+    let x = linalg.inv(m.to_vec(), 3) ?? std.Vec.filled(9, std.f64.NAN)
+    Matrix { m: [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]] }
+}
+pub fn Matrix.times(a: Matrix, b: Matrix) -> Matrix {
+    let x = linalg.matmul(a.m.to_vec(), b.m.to_vec(), 3, 3, 3)
+    Matrix { m: [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]] }
+}
+pub fn Matrix.apply(a: Matrix, p: [f64; 3]) -> [f64; 3] {
+    let m = a.m
+    [m[0] * p[0] + m[1] * p[1] + m[2] * p[2], m[3] * p[0] + m[4] * p[1] + m[5] * p[2], m[6] * p[0] + m[7] * p[1] + m[8] * p[2]]
+}
+fn Matrix.turned(a: Matrix) -> Matrix { Matrix { m: [a.m[0], a.m[3], a.m[6], a.m[1], a.m[4], a.m[7], a.m[2], a.m[5], a.m[8]] } }
+fn through(a: nd.Array<f64>, m: Matrix) -> nd.Array<f64> { each_pixel(a) { p => m.apply(p) } }
+
+priv const XYZ_FROM_RGB: Matrix = Matrix { m: [0.412453, 0.35758, 0.180423, 0.212671, 0.71516, 0.072169, 0.019334, 0.119193, 0.950227] }
+priv const YUV: Matrix = Matrix { m: [0.299, 0.587, 0.114, -0.14714119, -0.28886916, 0.43601035, 0.61497538, -0.51496512, -0.10001026] }
+priv const YIQ: Matrix = Matrix { m: [0.299, 0.587, 0.114, 0.59590059, -0.27455667, -0.32134392, 0.21153661, -0.52273617, 0.31119955] }
+priv const YPBPR: Matrix = Matrix { m: [0.299, 0.587, 0.114, -0.168736, -0.331264, 0.5, 0.5, -0.418688, -0.081312] }
+priv const YCBCR: Matrix = Matrix { m: [65.481, 128.553, 24.966, -37.797, -74.203, 112.0, 112.0, -93.786, -18.214] }
+priv const YDBDR: Matrix = Matrix { m: [0.299, 0.587, 0.114, -0.45, -0.883, 1.333, -1.333, 1.116, 0.217] }
+fn xyz_from_rgbcie() -> Matrix {
+    let k = 0.17697f64
+    Matrix { m: [0.49 / k, 0.31 / k, 0.2 / k, 0.17697 / k, 0.8124 / k, 0.01063 / k, 0.0, 0.01 / k, 0.99 / k] }
+}
+
+pub enum Space { Rgb, Hsv, RgbCie, Xyz, Yuv, Yiq, Ypbpr, Ycbcr, Ydbdr }
+/// From one kind of colour to another, by way of RGB.
+pub fn convert_colorspace(a: nd.Array<f64>, from: Space, to: Space) -> nd.Array<f64> {
+    let rgb = match from {
+        .Rgb => a.slice([]),
+        .Hsv => hsv2rgb(a),
+        .RgbCie => rgbcie2rgb(a),
+        .Xyz => xyz2rgb(a),
+        .Yuv => yuv2rgb(a),
+        .Yiq => yiq2rgb(a),
+        .Ypbpr => ypbpr2rgb(a),
+        .Ycbcr => ycbcr2rgb(a),
+        .Ydbdr => ydbdr2rgb(a),
+    }
+    match to {
+        .Rgb => rgb,
+        .Hsv => rgb2hsv(rgb),
+        .RgbCie => rgb2rgbcie(rgb),
+        .Xyz => rgb2xyz(rgb),
+        .Yuv => rgb2yuv(rgb),
+        .Yiq => rgb2yiq(rgb),
+        .Ypbpr => rgb2ypbpr(rgb),
+        .Ycbcr => rgb2ycbcr(rgb),
+        .Ydbdr => rgb2ydbdr(rgb),
+    }
+}
+pub fn rgb2hsv(a: nd.Array<f64>) -> nd.Array<f64> {
+    each_pixel(a) { p =>
+        let top = std.f64.max(std.f64.max(p[0], p[1]), p[2])
+        let span = top - std.f64.min(std.f64.min(p[0], p[1]), p[2])
+        if span == 0.0 { [0.0, 0.0, top] } else {
+            let h = if p[2] == top { 4.0 + (p[0] - p[1]) / span } else if p[1] == top { 2.0 + (p[2] - p[0]) / span } else { (p[1] - p[2]) / span }
+            let s = span / top
+            [nd.modulo(h / 6.0, 1.0), if std.f64.is_nan(s) { 0.0 } else { s }, top]
+        }
+    }
+}
+pub fn hsv2rgb(a: nd.Array<f64>) -> nd.Array<f64> {
+    each_pixel(a) { x =>
+        let whole = std.f64.floor(x[0] * 6.0)
+        let f = x[0] * 6.0 - whole
+        let v = x[2]
+        let p = v * (1.0 - x[1])
+        let q = v * (1.0 - f * x[1])
+        let t = v * (1.0 - (1.0 - f) * x[1])
+        match whole.to_i64().rem_floor(256) % 6 {
+            0 => [v, t, p],
+            1 => [q, v, p],
+            2 => [p, v, t],
+            3 => [p, q, v],
+            4 => [t, p, v],
+            _ => [v, p, q],
+        }
+    }
+}
+/// Colours with an opacity as a fourth channel, laid over a background.
+pub fn rgba2rgb(a: nd.Array<f64>, back: [f64; 3]) -> nd.Array<f64> {
+    let last = a.shape.len() - 1
+    assert a.shape[last] == 4
+    let shape = a.shape.clone()
+    shape[last] = 3
+    let out = Vec.with_capacity<f64>(nd.count(shape))
+    for i in 0..a.data.len() / 4 {
+        let alpha = a.data[i * 4 + 3]
+        for c in 0..3u64 { out.push(std.f64.min(std.f64.max((1.0 - alpha) * back[c] + alpha * a.data[i * 4 + c], 0.0), 1.0)) }
+    }
+    nd.of(shape, out)
+}
+pub fn rgb2xyz(a: nd.Array<f64>) -> nd.Array<f64> {
+    let m = XYZ_FROM_RGB
+    each_pixel(a) { p => m.apply([linear(p[0]), linear(p[1]), linear(p[2])]) }
+}
+fn linear(x: f64) -> f64 { if x > 0.04045 { std.f64.pow((x + 0.055) / 1.055, 2.4) } else { x / 12.92 } }
+fn unlinear(x: f64) -> f64 {
+    let y = if x > 0.0031308 { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } else { x * 12.92 }
+    std.f64.min(std.f64.max(y, 0.0), 1.0)
+}
+pub fn xyz2rgb(a: nd.Array<f64>) -> nd.Array<f64> {
+    let m = XYZ_FROM_RGB.inverse()
+    each_pixel(a) { p =>
+        let q = m.apply(p)
+        [unlinear(q[0]), unlinear(q[1]), unlinear(q[2])]
+    }
+}
+pub fn rgb2rgbcie(a: nd.Array<f64>) -> nd.Array<f64> { through(a, xyz_from_rgbcie().inverse().times(XYZ_FROM_RGB)) }
+pub fn rgbcie2rgb(a: nd.Array<f64>) -> nd.Array<f64> { through(a, XYZ_FROM_RGB.inverse().times(xyz_from_rgbcie())) }
+pub fn rgb2yuv(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YUV) }
+pub fn yuv2rgb(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YUV.inverse()) }
+pub fn rgb2yiq(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YIQ) }
+pub fn yiq2rgb(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YIQ.inverse()) }
+pub fn rgb2ypbpr(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YPBPR) }
+pub fn ypbpr2rgb(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YPBPR.inverse()) }
+pub fn rgb2ydbdr(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YDBDR) }
+pub fn ydbdr2rgb(a: nd.Array<f64>) -> nd.Array<f64> { through(a, YDBDR.inverse()) }
+pub fn rgb2ycbcr(a: nd.Array<f64>) -> nd.Array<f64> {
+    let m = YCBCR
+    each_pixel(a) { p =>
+        let q = m.apply(p)
+        [q[0] + 16.0, q[1] + 128.0, q[2] + 128.0]
+    }
+}
+pub fn ycbcr2rgb(a: nd.Array<f64>) -> nd.Array<f64> {
+    let m = YCBCR.inverse()
+    each_pixel(a) { p => m.apply([p[0] - 16.0, p[1] - 128.0, p[2] - 128.0]) }
+}
+pub fn rgb2gray(a: nd.Array<f64>) -> nd.Array<f64> { each_pair(a, a) { p, _ => 0.2125 * p[0] + 0.7154 * p[1] + 0.0721 * p[2] } }
+pub fn gray2rgb<T: Copy>(a: nd.Array<T>) -> nd.Array<T> { nd.stack([a.slice([]), a.slice([]), a.slice([])], -1) }
+/// The opacity is one number or one for each pixel.
+pub fn gray2rgba(a: nd.Array<f64>, alpha: nd.Array<f64>) -> nd.Array<f64> { nd.stack([a.slice([]), a.slice([]), a.slice([]), alpha.broadcast_to(a.shape)], -1) }
+
+/// The light that counts as white.
+pub enum Illuminant { A, B, C, D50, D55, D65, D75, E }
+/// How wide a field the eye sees: 2 or 10 degrees, or 2 as the language R has it.
+pub enum Observer { Two, Ten, R }
+pub fn tristimulus(i: Illuminant, o: Observer) -> [f64; 3] {
+    match i {
+        .A => match o {
+            .Ten => [1.111420406956693, 1.0, 0.3519978321919493],
+            _ => [1.098466069456375, 1.0, 0.3558228003436005],
+        },
+        .B => match o {
+            .Ten => [0.9917777147717607, 1.0, 0.8434930535866175],
+            _ => [0.9909274480248003, 1.0, 0.8531327322886154],
+        },
+        .C => match o {
+            .Ten => [0.9728569189782166, 1.0, 1.1614480488951577],
+            _ => [0.980705971659919, 1.0, 1.1822494939271255],
+        },
+        .D50 => match o {
+            .Two => [0.9642119944211994, 1.0, 0.8251882845188288],
+            .Ten => [0.9672062750333777, 1.0, 0.8142801513128616],
+            .R => [0.9639501491621826, 1.0, 0.8241280285499208],
+        },
+        .D55 => match o {
+            .Two => [0.956797052643698, 1.0, 0.9214805860173273],
+            .Ten => [0.9579665682254781, 1.0, 0.9092525159847462],
+            .R => [0.9565317453467969, 1.0, 0.9202554587037198],
+        },
+        .D65 => match o {
+            .Two => [0.95047, 1.0, 1.08883],
+            .Ten => [0.94809667673716, 1.0, 1.0730513595166162],
+            .R => [0.9532057125493769, 1.0, 1.0853843816469158],
+        },
+        .D75 => match o {
+            .Ten => [0.9441713925645873, 1.0, 1.2064272211720228],
+            _ => [0.9497220898840717, 1.0, 1.226393520724154],
+        },
+        .E => [1.0, 1.0, 1.0],
+    }
+}
+pub fn xyz2lab(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> {
+    each_pixel(a) { p =>
+        let x = bent(p[0] / white[0])
+        let y = bent(p[1] / white[1])
+        let z = bent(p[2] / white[2])
+        [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+    }
+}
+fn bent(x: f64) -> f64 { if x > 0.008856 { std.f64.cbrt(x) } else { 7.787 * x + 16.0 / 116.0 } }
+fn unbent(x: f64) -> f64 { if x > 0.2068966 { x * x * x } else { (x - 16.0 / 116.0) / 7.787 } }
+/// Colours that would need less than no blue light get none.
+pub fn lab2xyz(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> {
+    each_pixel(a) { p =>
+        let y = (p[0] + 16.0) / 116.0
+        [unbent(p[1] / 500.0 + y) * white[0], unbent(y) * white[1], unbent(std.f64.max(y - p[2] / 200.0, 0.0)) * white[2]]
+    }
+}
+pub fn rgb2lab(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> { xyz2lab(rgb2xyz(a), white) }
+pub fn lab2rgb(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> { xyz2rgb(lab2xyz(a, white)) }
+pub fn xyz2luv(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> {
+    let w = white[0] + 15.0 * white[1] + 3.0 * white[2]
+    let u0 = 4.0 * white[0] / w
+    let v0 = 9.0 * white[1] / w
+    each_pixel(a) { p =>
+        let l = p[1] / white[1]
+        let light = if l > 0.008856 { 116.0 * std.f64.cbrt(l) - 16.0 } else { 903.3 * l }
+        let sum = p[0] + 15.0 * p[1] + 3.0 * p[2] + std.f64.EPSILON
+        [light, 13.0 * light * (4.0 * p[0] / sum - u0), 13.0 * light * (9.0 * p[1] / sum - v0)]
+    }
+}
+pub fn luv2xyz(a: nd.Array<f64>, white: [f64; 3] = [0.95047, 1.0, 1.08883]) -> nd.Array<f64> {
+    let w = white[0] + 15.0 * white[1] + 3.0 * white[2]
+    let u0 = 4.0 * white[0] / w
+    let v0 = 9.0 * white[1] / w
+    each_pixel(a) { p =>
+        let l = p[0]
+        let k = (l + 16.0) / 116.0
+        let y = (if l > 7.999625 { k * k * k } else { l / 903.3 }) * white[1]
+        let s = u0 + p[1] / (13.0 * l + std.f64.EPSILON)
+        let t = v0 + p[2] / (13.0 * l + std.f64.EPSILON)
+        let c = 3.0 * y * (5.0 * t - 3.0)
+        let z = ((s - 4.0) * c - 15.0 * s * t * y) / (12.0 * t)
+        [-(c / t + 3.0 * z), y, z]
+    }
+}
+pub fn rgb2luv(a: nd.Array<f64>) -> nd.Array<f64> { xyz2luv(rgb2xyz(a)) }
+pub fn luv2rgb(a: nd.Array<f64>) -> nd.Array<f64> { xyz2rgb(luv2xyz(a)) }
+
+/// The dyes of a microscope slide: how each of three lets red, green and blue through.
+pub enum Stains { Hed, Hdx, Fgx, Bex, Rbd, Gdx, Hax, Bro, Bpx, Ahx, Hpx }
+/// What `combine_stains` takes; its inverse is for `separate_stains`.
+pub fn Stains.rgb(s: Stains) -> Matrix {
+    let m: [f64; 9] = match s {
+        .Hed => return Matrix { m: [0.65, 0.7, 0.29, 0.07, 0.99, 0.11, 0.27, 0.57, 0.78] },
+        .Rbd => return Matrix { m: [0.21393921, 0.85112669, 0.47794022, 0.74890292, 0.60624161, 0.26731082, 0.268, 0.57, 0.776] },
+        .Bro => return Matrix { m: [0.853033, 0.508733, 0.112656, 0.09289875, 0.8662008, 0.49098468, 0.10732849, 0.36765403, 0.9237484] },
+        .Hdx => [0.65, 0.704, 0.286, 0.268, 0.57, 0.776, 0.0, 0.0, 0.0],
+        .Fgx => [0.46420921, 0.83008335, 0.30827187, 0.94705542, 0.25373821, 0.19650764, 0.0, 0.0, 0.0],
+        .Bex => [0.834750233, 0.513556283, 0.196330403, 0.092789, 0.954111, 0.283111, 0.0, 0.0, 0.0],
+        .Gdx => [0.98003, 0.144316, 0.133146, 0.268, 0.57, 0.776, 0.0, 0.0, 0.0],
+        .Hax => [0.65, 0.704, 0.286, 0.2743, 0.6796, 0.6803, 0.0, 0.0, 0.0],
+        .Bpx => [0.7995107, 0.5913521, 0.10528667, 0.09997159, 0.73738605, 0.6680326, 0.0, 0.0, 0.0],
+        .Ahx => [0.874622, 0.457711, 0.158256, 0.552556, 0.7544, 0.353744, 0.0, 0.0, 0.0],
+        .Hpx => [0.644211, 0.716556, 0.266844, 0.175411, 0.972178, 0.154589, 0.0, 0.0, 0.0],
+    }
+    // the third stands across the other two
+    Matrix { m: [m[0], m[1], m[2], m[3], m[4], m[5], m[1] * m[5] - m[2] * m[4], m[2] * m[3] - m[0] * m[5], m[0] * m[4] - m[1] * m[3]] }
+}
+pub fn separate_stains(a: nd.Array<f64>, m: Matrix) -> nd.Array<f64> {
+    let t = m.turned()
+    let by = std.f64.ln(1e-6)
+    each_pixel(a) { p =>
+        let q = t.apply([std.f64.ln(std.f64.max(p[0], 1e-6)) / by, std.f64.ln(std.f64.max(p[1], 1e-6)) / by, std.f64.ln(std.f64.max(p[2], 1e-6)) / by])
+        [std.f64.max(q[0], 0.0), std.f64.max(q[1], 0.0), std.f64.max(q[2], 0.0)]
+    }
+}
+pub fn combine_stains(a: nd.Array<f64>, m: Matrix) -> nd.Array<f64> {
+    let t = m.turned()
+    let by = std.f64.ln(1e-6)
+    each_pixel(a) { p =>
+        let q = t.apply([p[0] * by, p[1] * by, p[2] * by])
+        [std.f64.min(std.f64.exp(q[0]), 1.0), std.f64.min(std.f64.exp(q[1]), 1.0), std.f64.min(std.f64.exp(q[2]), 1.0)]
+    }
+}
+pub fn rgb2hed(a: nd.Array<f64>) -> nd.Array<f64> { separate_stains(a, Stains.Hed.rgb().inverse()) }
+pub fn hed2rgb(a: nd.Array<f64>) -> nd.Array<f64> { combine_stains(a, Stains.Hed.rgb()) }
+
+/// The angle of a colour from 0 to 2 pi.
+fn hue(a: f64, b: f64) -> f64 {
+    let t = std.f64.atan2(b, a)
+    if t < 0.0 { t + 2.0 * std.f64.PI } else { t }
+}
+/// Lightness, strength and hue of Lab colours. What lies behind the third channel stays.
+pub fn lab2lch(a: nd.Array<f64>) -> nd.Array<f64> {
+    let out = a.slice([])
+    let n = a.shape[a.shape.len() - 1]
+    assert n >= 3
+    for i in 0..a.data.len() / n {
+        out.data[i * n + 1] = std.f64.hypot(a.data[i * n + 1], a.data[i * n + 2])
+        out.data[i * n + 2] = hue(a.data[i * n + 1], a.data[i * n + 2])
+    }
+    out
+}
+pub fn lch2lab(a: nd.Array<f64>) -> nd.Array<f64> {
+    let out = a.slice([])
+    let n = a.shape[a.shape.len() - 1]
+    assert n >= 3
+    for i in 0..a.data.len() / n {
+        out.data[i * n + 1] = a.data[i * n + 1] * std.f64.cos(a.data[i * n + 2])
+        out.data[i * n + 2] = a.data[i * n + 1] * std.f64.sin(a.data[i * n + 2])
+    }
+    out
+}
+pub fn deltaE_cie76(a: nd.Array<f64>, b: nd.Array<f64>) -> nd.Array<f64> {
+    each_pair(a, b) { p, q => std.f64.sqrt((q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]) + (q[2] - p[2]) * (q[2] - p[2])) }
+}
+/// The square of the difference in hue.
+/// Twice the product of the strengths, less the part along each other. 0 for the same colour.
+fn hue_apart(p: [f64; 3], q: [f64; 3]) -> f64 {
+    let size = std.f64.hypot(p[1], p[2]) * std.f64.hypot(q[1], q[2])
+    let along = p[1] * q[1] + p[2] * q[2]
+    // the difference of two numbers nearly alike would be rounding noise
+    if along > 0.0 { 2.0 * sq(p[1] * q[2] - p[2] * q[1]) / (size + along) } else { 2.0 * (size - along) }
+}
+fn sq(x: f64) -> f64 { x * x }
+/// How much lightness, strength and hue count.
+pub struct Weights { pub l: f64 = 1.0, pub c: f64 = 1.0, pub h: f64 = 1.0, pub k1: f64 = 0.045, pub k2: f64 = 0.015 }
+pub fn deltaE_ciede94(a: nd.Array<f64>, b: nd.Array<f64>, k: Weights = Weights {}) -> nd.Array<f64> {
+    each_pair(a, b) { p, q =>
+        let c1 = std.f64.hypot(p[1], p[2])
+        let c2 = std.f64.hypot(q[1], q[2])
+        let sum = sq((p[0] - q[0]) / k.l) + sq((c1 - c2) / (k.c * (1.0 + k.k1 * c1))) + hue_apart(p, q) / sq(k.h * (1.0 + k.k2 * c1))
+        std.f64.sqrt(std.f64.max(sum, 0.0))
+    }
+}
+pub fn deltaE_ciede2000(a: nd.Array<f64>, b: nd.Array<f64>, k: Weights = Weights {}) -> nd.Array<f64> { each_pair(a, b) { p, q => ciede2000(p, q, k) } }
+priv fn ciede2000(p: [f64; 3], q: [f64; 3], k: Weights) -> f64 {
+    let pi = std.f64.PI
+    let far = 6103515625.0f64
+    let mean = 0.5 * (std.f64.hypot(p[1], p[2]) + std.f64.hypot(q[1], q[2]))
+    let m7 = std.f64.pow(mean, 7.0)
+    let scale = 1.0 + 0.5 * (1.0 - std.f64.sqrt(m7 / (m7 + far)))
+    let c1 = std.f64.hypot(p[1] * scale, p[2])
+    let h1 = hue(p[1] * scale, p[2])
+    let c2 = std.f64.hypot(q[1] * scale, q[2])
+    let h2 = hue(q[1] * scale, q[2])
+    let off = sq(0.5 * (p[0] + q[0]) - 50.0)
+    let l = (q[0] - p[0]) / (k.l * (1.0 + 0.015 * off / std.f64.sqrt(20.0 + off)))
+    let cbar = 0.5 * (c1 + c2)
+    let c = (c2 - c1) / (k.c * (1.0 + 0.045 * cbar))
+    let turn = h2 - h1
+    let sum = h1 + h2
+    // hues right across from each other are half a turn apart, whatever the last bit says
+    let half = pi * (1.0 + 1e-14)
+    let cc = c1 * c2
+    let dh = if cc == 0.0 { 0.0 } else if turn > half { turn - 2.0 * pi } else if turn < -half { turn + 2.0 * pi } else { turn }
+    let mid = 0.5 * (if cc == 0.0 { 2.0 * sum } else if std.f64.abs(turn) > half { if sum < 2.0 * pi { sum + 2.0 * pi } else { sum - 2.0 * pi } } else { sum })
+    let one = pi / 180.0
+    let t = 1.0 - 0.17 * std.f64.cos(mid - 30.0 * one) + 0.24 * std.f64.cos(2.0 * mid) + 0.32 * std.f64.cos(3.0 * mid + 6.0 * one) - 0.2 * std.f64.cos(4.0 * mid - 63.0 * one)
+    let h = 2.0 * std.f64.sqrt(cc) * std.f64.sin(dh / 2.0) / (k.h * (1.0 + 0.015 * cbar * t))
+    let c7 = std.f64.pow(cbar, 7.0)
+    let rc = 2.0 * std.f64.sqrt(c7 / (c7 + far))
+    let bend = 30.0 * one * std.f64.exp(-sq((mid / one - 275.0) / 25.0))
+    std.f64.sqrt(std.f64.max(l * l + c * c + h * h - std.f64.sin(2.0 * bend) * rc * c * h, 0.0))
+}
+pub fn deltaE_cmc(a: nd.Array<f64>, b: nd.Array<f64>, k: Weights = Weights {}) -> nd.Array<f64> {
+    let one = std.f64.PI / 180.0
+    each_pair(a, b) { p, q =>
+        let c1 = std.f64.hypot(p[1], p[2])
+        let c2 = std.f64.hypot(q[1], q[2])
+        let h = hue(p[1], p[2])
+        let t = if h / one >= 164.0 && h / one <= 345.0 { 0.56 + 0.2 * std.f64.abs(std.f64.cos(h + 168.0 * one)) } else { 0.36 + 0.4 * std.f64.abs(std.f64.cos(h + 35.0 * one)) }
+        let f = std.f64.sqrt(sq(sq(c1)) / (sq(sq(c1)) + 1900.0))
+        let sl = if p[0] < 16.0 { 0.511 } else { 0.040975 * p[0] / (1.0 + 0.01765 * p[0]) }
+        let sc = 0.638 + 0.0638 * c1 / (1.0 + 0.0131 * c1)
+        let sum = sq((p[0] - q[0]) / (k.l * sl)) + sq((c1 - c2) / (k.c * sc)) + hue_apart(p, q) / sq(sc * (f * t + 1.0 - f))
+        std.f64.sqrt(std.f64.max(sum, 0.0))
+    }
+}

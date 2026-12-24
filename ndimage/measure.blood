@@ -1,0 +1,271 @@
+namespace ndimage
+
+/// The steps from a number to those of its neighbours that come before it in the list, for a box of 3 along each dimension.
+priv fn earlier(s: nd.Array<bool>) -> Vec<Vec<i64>> {
+    let own = nd.strides(s.shape)
+    let out = Vec.new<Vec<i64>>()
+    for k in 0..s.data.len() / 2 {
+        if !s.data[k] { continue }
+        let step = Vec.new<i64>()
+        for d in 0..own.len() { step.push((k / own[d] % 3).to_i64() - 1) }
+        out.push(step)
+    }
+    out
+}
+fn root(mut up: [u64], i: u64) -> u64 {
+    let r = i
+    while up[r] != r { r = up[r] }
+    let x = i
+    while up[x] != r {
+        let next = up[x]
+        up[x] = r
+        x = next
+    }
+    r
+}
+/// Numbers the connected parts of the marked places from 1 on, and says how many there are.
+/// `s` marks the neighbours that count as connected, in a box of 3 numbers along each dimension.
+pub fn label(a: nd.Array<bool>, s: nd.Array<bool>) -> (nd.Array<i64>, u64) requires s.shape.len() == a.shape.len() {
+    label_same(a.map { x => if x { 1i64 } else { 0i64 } }, s)
+}
+/// Numbers the connected parts of equal numbers from 1 on; places with 0 stay 0.
+pub fn label_same(a: nd.Array<i64>, s: nd.Array<bool>) -> (nd.Array<i64>, u64) requires s.shape.len() == a.shape.len() {
+    for n in s.shape { assert n == 3 }
+    let n = a.data.len()
+    let rank = a.shape.len()
+    let own = nd.strides(a.shape)
+    let near = earlier(s)
+    let jumps = Vec.new<i64>()
+    for step in near {
+        let sum: i64 = 0
+        for d in 0..rank { sum += step[d] * own[d].to_i64() }
+        jumps.push(sum)
+    }
+    let up = Vec.with_capacity<u64>(n)
+    let place = std.Vec.filled(rank, 0u64)
+    for i in 0..n {
+        up.push(i)
+        if a.data[i] != 0 {
+            for k in 0..near.len() {
+                let inside = true
+                for d in 0..rank {
+                    if near[k][d] < 0 && place[d] == 0 { inside = false }
+                    if near[k][d] > 0 && place[d] + 1 == a.shape[d] { inside = false }
+                }
+                if !inside { continue }
+                let j = (i.to_i64() + jumps[k]).to_u64()
+                if a.data[j] != a.data[i] { continue }
+                let p = root(mut up, i)
+                let q = root(mut up, j)
+                // the first place of a part is its root
+                if p < q { up[q] = p } else { up[p] = q }
+            }
+        }
+        let d = rank
+        while d > 0 {
+            d -= 1
+            place[d] += 1
+            if place[d] < a.shape[d] { break }
+            place[d] = 0
+        }
+    }
+    let count: i64 = 0
+    let out = std.Vec.filled(n, 0i64)
+    for i in 0..n {
+        if a.data[i] == 0 { continue }
+        let r = root(mut up, i)
+        if r == i {
+            count += 1
+            out[i] = count
+        } else { out[i] = out[r] }
+    }
+    (nd.of(a.shape, out), count.to_u64())
+}
+/// The box around each label from 1 to `most`, as where it begins and ends along each dimension; none for a label that is not there.
+pub fn find_objects(labels: nd.Array<i64>, most: u64) -> Vec<Option<Vec<(u64, u64)>>> {
+    let rank = labels.shape.len()
+    let own = nd.strides(labels.shape)
+    let out = Vec.new<Option<Vec<(u64, u64)>>>()
+    for _ in 0..most { out.push(.None) }
+    for i in 0..labels.data.len() {
+        let l = labels.data[i]
+        if l < 1 || l > most.to_i64() { continue }
+        let k = l.to_u64() - 1
+        let box = match out[k] {
+            .Some(b) => b.clone(),
+            .None => std.Vec.filled(rank, (18446744073709551615u64, 0u64)),
+        }
+        for d in 0..rank {
+            let x = i / own[d] % labels.shape[d]
+            box[d] = (std.num.min(box[d].0, x), std.num.max(box[d].1, x + 1))
+        }
+        out[k] = .Some(box)
+    }
+    out
+}
+/// The places of each label in `index`, as indices into the list of numbers.
+pub fn places_of(labels: nd.Array<i64>, index: [i64]) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    for _ in index { out.push(Vec.new<u64>()) }
+    let order = nd.order_of(index)
+    let sorted = Vec.new<i64>()
+    for i in order { sorted.push(index[i]) }
+    for i in 0..labels.data.len() {
+        let at = nd.search(sorted, labels.data[i], false)
+        while at < sorted.len() && sorted[at] == labels.data[i] {
+            out[order[at]].push(i)
+            at += 1
+        }
+    }
+    out
+}
+/// Every value there is, except `ignored`, with the places that hold it: a row of indices for each place.
+pub fn value_indices(a: nd.Array<i64>, ignored: Option<i64>) -> Vec<(i64, nd.Array<i64>)> {
+    let values = Vec.new<i64>()
+    for v in nd.unique(a).data { if !(ignored is .Some(x) && x == v) { values.push(v) } }
+    let far = nd.strides(a.shape)
+    let out = Vec.new<(i64, nd.Array<i64>)>()
+    let places = places_of(a, values)
+    for i in 0..values.len() {
+        let at = Vec.with_capacity<i64>(places[i].len() * far.len())
+        for p in places[i] { for d in 0..far.len() { at.push((p / far[d] % a.shape[d]).to_i64()) } }
+        out.push((values[i], nd.of([places[i].len(), far.len()], at)))
+    }
+    out
+}
+/// What `f` makes of the numbers under each label in `index`; `none` for a label that is not there.
+@inline
+pub fn labeled(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64], none: f64, f: |[f64]| -> f64 from {}) -> nd.Array<f64> {
+    let labels = labels.broadcast_to(a.shape)
+    let out = Vec.new<f64>()
+    for places in places_of(labels, index) {
+        let x = Vec.with_capacity<f64>(places.len())
+        for i in places { x.push(a.data[i]) }
+        out.push(if x.len() == 0 { none } else { f(x) })
+    }
+    nd.list(out)
+}
+pub fn sum_labels(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, 0.0) { x => nd.list(x).cumsum(0).data[x.len() - 1] } }
+pub fn mean(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, std.f64.NAN) { x => nd.Num.total(x) / x.len().to_f64() } }
+pub fn variance(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, std.f64.NAN) { x => nd.variance(x, 0) } }
+pub fn standard_deviation(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { variance(a, labels, index).sqrt() }
+pub fn minimum(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, 0.0) { x => nd.Num.peak(x, false) } }
+pub fn maximum(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, 0.0) { x => nd.Num.peak(x, true) } }
+pub fn median(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> { labeled(a, labels, index, 0.0) { x => nd.median_of(x) } }
+priv fn extreme_position(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64], largest: bool) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for places in places_of(labels.broadcast_to(a.shape), index) {
+        let best: u64 = 0
+        for k in 0..places.len() {
+            let x = a.data[places[k]]
+            let y = a.data[places[best]]
+            if (largest && x > y) || (!largest && x < y) { best = k }
+        }
+        out.push(if places.len() == 0 { 0 } else { places[best] })
+    }
+    out
+}
+/// Where the smallest number under each label is first, as an index into the list of numbers.
+pub fn minimum_position(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> Vec<u64> { extreme_position(a, labels, index, false) }
+pub fn maximum_position(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> Vec<u64> { extreme_position(a, labels, index, true) }
+/// The mean place of the numbers under each label, each place counted as much as its number: a row for each label.
+pub fn center_of_mass(a: nd.Array<f64>, labels: nd.Array<i64>, index: [i64]) -> nd.Array<f64> {
+    let own = nd.strides(a.shape)
+    let out = Vec.new<f64>()
+    for places in places_of(labels.broadcast_to(a.shape), index) {
+        let all: f64 = 0.0
+        for i in places { all += a.data[i] }
+        for d in 0..own.len() {
+            let sum: f64 = 0.0
+            for i in places { sum += a.data[i] * (i / own[d] % a.shape[d]).to_f64() }
+            out.push(sum / all)
+        }
+    }
+    nd.of([index.len(), own.len()], out)
+}
+/// How many of the numbers under each label lie in each of `bins` equal steps from `low` to `high`: a row for each label.
+pub fn histogram(a: nd.Array<f64>, low: f64, high: f64, bins: u64, labels: nd.Array<i64>, index: [i64]) -> nd.Array<i64> {
+    let edges = nd.linspace(low, high, bins + 1)
+    let out = Vec.new<i64>()
+    for places in places_of(labels.broadcast_to(a.shape), index) {
+        let x = Vec.new<f64>()
+        for i in places { x.push(a.data[i]) }
+        for c in nd.histogram(nd.list(x), edges).data { out.push(c) }
+    }
+    nd.of([index.len(), bins], out)
+}
+
+/// Lists of places, one for each cost, that a place can be taken out of.
+priv struct Queue {
+    first: Vec<u64>
+    last: Vec<u64>
+    next: Vec<u64>
+    prev: Vec<u64>
+}
+priv const NONE: u64 = 18446744073709551615
+priv fn Queue.put_first(mut q: Queue, cost: u64, p: u64) {
+    q.prev[p] = NONE
+    q.next[p] = q.first[cost]
+    if q.first[cost] != NONE { q.prev[q.first[cost]] = p } else { q.last[cost] = p }
+    q.first[cost] = p
+}
+priv fn Queue.put_last(mut q: Queue, cost: u64, p: u64) {
+    q.next[p] = NONE
+    q.prev[p] = q.last[cost]
+    if q.last[cost] != NONE { q.next[q.last[cost]] = p } else { q.first[cost] = p }
+    q.last[cost] = p
+}
+priv fn Queue.take(mut q: Queue, cost: u64, p: u64) {
+    if q.prev[p] == NONE { q.first[cost] = q.next[p] } else { q.next[q.prev[p]] = q.next[p] }
+    if q.next[p] == NONE { q.last[cost] = q.prev[p] } else { q.prev[q.next[p]] = q.prev[p] }
+    q.next[p] = NONE
+    q.prev[p] = NONE
+}
+/// Grows the markers over the image, across the smallest steps first (the image foresting transform).
+/// The image has whole numbers from 0 on; markers below 0 are background and give way to the others.
+pub fn watershed_ift(a: nd.Array<i64>, markers: nd.Array<i64>, s: nd.Array<bool>) -> nd.Array<i64> {
+    assert markers.shape == a.shape && s.shape.len() == a.shape.len()
+    let n = a.data.len()
+    if n == 0 { return markers.slice([]) }
+    let rank = a.shape.len()
+    let own = nd.strides(a.shape)
+    let most = a.max().to_u64()
+    let q = Queue { first: std.Vec.filled(most + 2, NONE), last: std.Vec.filled(most + 2, NONE), next: std.Vec.filled(n, NONE), prev: std.Vec.filled(n, NONE) }
+    let cost = std.Vec.filled(n, most + 1)
+    let done = std.Vec.filled(n, false)
+    let out = markers.data.clone()
+    for i in 0..n {
+        if out[i] == 0 { continue }
+        cost[i] = 0
+        if out[i] > 0 { q.put_first(0, i) } else { q.put_last(0, i) }
+    }
+    let jumps = Vec.new<i64>()
+    let steps = nd.strides(s.shape)
+    for k in 0..s.data.len() {
+        if !s.data[k] || k == s.data.len() / 2 { continue }
+        let sum: i64 = 0
+        for d in 0..rank { sum += ((k / steps[d] % 3).to_i64() - 1) * own[d].to_i64() }
+        if sum != 0 { jumps.push(sum) }
+    }
+    for c in 0..most + 1 {
+        while q.first[c] != NONE {
+            let v = q.first[c]
+            q.take(c, v)
+            done[v] = true
+            for jump in jumps {
+                let to = v.to_i64() + jump
+                if to < 0 || to >= n.to_i64() { continue }
+                let p = to.to_u64()
+                if done[p] { continue }
+                let step = (a.data[p] - a.data[v]).unsigned_abs()
+                let high = std.num.max(cost[v], step)
+                if high >= cost[p] { continue }
+                if cost[p] <= most { q.take(cost[p], p) }
+                cost[p] = high
+                out[p] = out[v]
+                if out[v] < 0 { q.put_last(high, p) } else { q.put_first(high, p) }
+            }
+        }
+    }
+    nd.of(a.shape, out)
+}

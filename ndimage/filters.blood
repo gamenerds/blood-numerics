@@ -1,0 +1,495 @@
+namespace ndimage
+
+/// out[i] += w * a[i]
+fn add_times(mut out: [f64], w: f64, a: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let by = std.simd.f64x4.splat(w)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out, i) + by * std.simd.f64x4.load_slice(a, i), mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] += w * a[i]
+        i += 1
+    }
+}
+/// out[i] += w * (a[i] + sign * b[i])
+fn add_pair(mut out: [f64], w: f64, a: [f64], sign: f64, b: [f64]) {
+    let n = out.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let by = std.simd.f64x4.splat(w)
+    let s = std.simd.f64x4.splat(sign)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out, i) + (std.simd.f64x4.load_slice(a, i) + s * std.simd.f64x4.load_slice(b, i)) * by, mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] += (a[i] + sign * b[i]) * w
+        i += 1
+    }
+}
+
+/// What one pass makes of the numbers in a window along one dimension.
+priv enum Pass {
+    /// Their sum, each times its weight
+    Weigh(Vec<f64>)
+    Mean(u64)
+    Least(u64)
+    Most(u64)
+}
+/// One pass over every line along dimension d.
+priv fn run(a: nd.Array<f64>, d: u64, pass: Pass, o: Filter) -> nd.Array<f64> {
+    let size = match pass {
+        .Weigh(w) => w.len(),
+        .Mean(n) | .Least(n) | .Most(n) => n,
+    }
+    let from = (size / 2).to_i64() + o.origin(d)
+    assert size > 0 && from >= 0 && from < size.to_i64()
+    let (outer, n, inner) = split(a.shape, d)
+    if a.data.len() == 0 { return a.slice([]) }
+    let by = std.Vec.filled(1, (from.to_u64(), size - 1 - from.to_u64()))
+    let out = std.Vec.filled(a.data.len(), 0.0f64)
+    let step = n * inner
+    let one = Filter { mode: o.at(d), cval: o.cval }
+    for b in 0..outer {
+        let wide = widen(nd.array([n, inner], a.data[b * step..(b + 1) * step]), by, one).data
+        match pass {
+            .Weigh(w) => weigh(wide, w, inner, mut out[b * step..(b + 1) * step]),
+            .Mean(_) => {
+                let sum = std.Vec.filled(inner, 0.0f64)
+                let by = size.to_f64()
+                for i in 0..size { for j in 0..inner { sum[j] += wide[i * inner + j] } }
+                for i in 0..n {
+                    if i > 0 { for j in 0..inner { sum[j] += wide[(i + size - 1) * inner + j] - wide[(i - 1) * inner + j] } }
+                    for j in 0..inner { out[b * step + i * inner + j] = sum[j] / by }
+                }
+            }
+            .Least(_) | .Most(_) => {
+                let best = peaks(wide, size, inner, pass is .Most(_))
+                for i in 0..step { out[b * step + i] = best[i] }
+            }
+        }
+    }
+    cut(mut out, o.cells)
+    nd.of(a.shape, out)
+}
+/// The sum of the rows of `wide`, `inner` numbers each, times their weights, for every place of the window.
+priv fn weigh(wide: [f64], w: [f64], inner: u64, mut out: [f64]) {
+    let size = w.len()
+    let half = size / 2
+    let even = size % 2 == 1
+    let odd = even
+    for k in 1..half + 1 {
+        if size % 2 == 0 { break }
+        if std.f64.abs(w[half + k] - w[half - k]) > std.f64.EPSILON { even = false }
+        if std.f64.abs(w[half + k] + w[half - k]) > std.f64.EPSILON { odd = false }
+    }
+    let at: u64 = 0
+    while at < out.len() {
+        let to = std.num.min(at + 2048, out.len())
+        if even || odd {
+            add_times(mut out[at..to], w[half], wide[at + half * inner..to + half * inner])
+            for k in 0..half {
+                add_pair(mut out[at..to], w[k], wide[at + k * inner..to + k * inner], if even { 1.0 } else { -1.0 }, wide[at + (size - 1 - k) * inner..to + (size - 1 - k) * inner])
+            }
+        } else {
+            for k in 0..size { add_times(mut out[at..to], w[k], wide[at + k * inner..to + k * inner]) }
+        }
+        at = to
+    }
+}
+/// The largest or smallest of each `size` rows on end: first of 2, then of 4 and so on, and of two that overlap in the end.
+priv fn peaks(wide: [f64], size: u64, inner: u64, largest: bool) -> Vec<f64> {
+    let now = wide.to_vec()
+    let have: u64 = 1
+    let op: nd.Op = if largest { .Max } else { .Min }
+    while have < size {
+        let more = std.num.min(have, size - have)
+        let n = now.len() - more * inner
+        let next = std.Vec.filled(n, 0.0f64)
+        nd.Num.run(op, now[0..n], now[more * inner..now.len()], mut next)
+        now = next
+        have += more
+    }
+    now
+}
+
+/// Every number becomes the sum of those around it along one dimension, each times its weight.
+pub fn correlate1d(a: nd.Array<f64>, weights: [f64], axis: i64, o: Filter = Filter {}) -> nd.Array<f64> {
+    run(a, nd.axis_of(axis, a.shape.len()), .Weigh(weights.to_vec()), o)
+}
+/// As `correlate1d`, with the weights turned round.
+pub fn convolve1d(a: nd.Array<f64>, weights: [f64], axis: i64, o: Filter = Filter {}) -> nd.Array<f64> {
+    let _ = nd.axis_of(axis, a.shape.len())
+    correlate1d(a, reversed(weights), axis, turned_filter(o, a.shape.len()) { _ => weights.len() })
+}
+pub fn uniform_filter1d(a: nd.Array<f64>, size: u64, axis: i64, o: Filter = Filter {}) -> nd.Array<f64> { run(a, nd.axis_of(axis, a.shape.len()), .Mean(size), o) }
+pub fn minimum_filter1d(a: nd.Array<f64>, size: u64, axis: i64, o: Filter = Filter {}) -> nd.Array<f64> { run(a, nd.axis_of(axis, a.shape.len()), .Least(size), o) }
+pub fn maximum_filter1d(a: nd.Array<f64>, size: u64, axis: i64, o: Filter = Filter {}) -> nd.Array<f64> { run(a, nd.axis_of(axis, a.shape.len()), .Most(size), o) }
+
+fn reversed(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() { out.push(x[x.len() - 1 - i]) }
+    out
+}
+/// The window's place after it is turned round.
+@inline
+fn turned_filter(o: Filter, rank: u64, size: |u64| -> u64 from {}) -> Filter {
+    let out = o.clone()
+    let origins = Vec.with_capacity<i64>(rank)
+    for d in 0..rank { origins.push(-o.origin(d) - (if size(d) % 2 == 0 { 1 } else { 0 })) }
+    out.origins = origins
+    out
+}
+fn flipped<T: Copy>(a: nd.Array<T>) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(a.data.len())
+    for i in 0..a.data.len() { out.push(a.data[a.data.len() - 1 - i].clone()) }
+    nd.of(a.shape, out)
+}
+
+/// The mean over a box; `size` has the length of the box along each dimension.
+pub fn uniform_filter(a: nd.Array<f64>, size: [u64], o: Filter = Filter {}) -> nd.Array<f64> requires size.len() == a.shape.len() {
+    let out = a.slice([])
+    for d in 0..size.len() { if size[d] > 1 { out = run(out, d, .Mean(size[d]), o) } }
+    out
+}
+
+pub struct Blur {
+    /// How many derivatives to take along each dimension; none when empty.
+    pub order: Vec<u64> = []
+    /// Where the bell curve ends, in sigmas.
+    pub truncate: f64 = 4.0
+    /// Where it ends, in numbers, for each dimension.
+    pub radius: Vec<u64> = []
+}
+/// The bell curve or its derivative at the whole numbers from -radius to radius.
+pub fn gaussian_weights(sigma: f64, order: u64, radius: u64) -> Vec<f64> {
+    let s = sigma * sigma
+    let phi = Vec.with_capacity<f64>(2 * radius + 1)
+    for i in 0..2 * radius + 1 {
+        let x = i.to_f64() - radius.to_f64()
+        phi.push(std.f64.exp(-0.5 / s * (x * x)))
+    }
+    let sum = nd.Num.total(phi)
+    for p in mut phi { p /= sum }
+    if order == 0 { return phi }
+    // the derivative is a polynomial q times phi: q becomes q' - q x / s
+    let q = std.Vec.filled(order + 1, 0.0f64)
+    q[0] = 1.0
+    for _ in 0..order {
+        let next = std.Vec.filled(order + 1, 0.0f64)
+        for i in 0..order + 1 {
+            if i < order { next[i] += q[i + 1] * (i + 1).to_f64() }
+            if i > 0 { next[i] += q[i - 1] / -s }
+        }
+        q = next
+    }
+    for i in 0..phi.len() {
+        let x = i.to_f64() - radius.to_f64()
+        let sum: f64 = 0.0
+        let power: f64 = 1.0
+        for c in q {
+            sum += power * c
+            power *= x
+        }
+        phi[i] *= sum
+    }
+    phi
+}
+/// Blurs with a bell curve; `sigma` has its width along each dimension, 0 for none.
+pub fn gaussian_filter(a: nd.Array<f64>, sigma: [f64], o: Filter = Filter {}, blur: Blur = Blur {}) -> nd.Array<f64> requires sigma.len() == a.shape.len() {
+    let out = a.slice([])
+    for d in 0..sigma.len() {
+        if sigma[d] <= 1e-15 { continue }
+        let radius = if blur.radius.len() > 0 { blur.radius[d] } else { (blur.truncate * sigma[d] + 0.5).to_u64() }
+        let w = gaussian_weights(sigma[d], if blur.order.len() > 0 { blur.order[d] } else { 0 }, radius)
+        out = run(out, d, .Weigh(reversed(w)), o)
+    }
+    out
+}
+priv fn slope(a: nd.Array<f64>, axis: i64, across: [f64], o: Filter) -> nd.Array<f64> {
+    let d = nd.axis_of(axis, a.shape.len())
+    let out = run(a, d, .Weigh([-1.0, 0.0, 1.0]), o)
+    for i in 0..a.shape.len() { if i != d { out = run(out, i, .Weigh(across.to_vec()), o) } }
+    out
+}
+pub fn prewitt(a: nd.Array<f64>, axis: i64, o: Filter = Filter {}) -> nd.Array<f64> { slope(a, axis, [1.0, 1.0, 1.0], o) }
+pub fn sobel(a: nd.Array<f64>, axis: i64, o: Filter = Filter {}) -> nd.Array<f64> { slope(a, axis, [1.0, 2.0, 1.0], o) }
+/// The sum of the second differences along the given dimensions.
+pub fn laplace(a: nd.Array<f64>, axes: [i64], o: Filter = Filter {}) -> nd.Array<f64> {
+    if axes.len() == 0 { return a.slice([]) }
+    let out = nd.zeros(a.shape)
+    for axis in axes { out = out.add(correlate1d(a, [1.0, -2.0, 1.0], axis, o)) }
+    out
+}
+priv fn blurred_slope(a: nd.Array<f64>, sigma: [f64], d: u64, order: u64, o: Filter, blur: Blur) -> nd.Array<f64> {
+    let orders = std.Vec.filled(sigma.len(), 0u64)
+    orders[d] = order
+    // the mode of dimension d goes for all of them here, as in scipy
+    let same = Filter { mode: o.at(d), cval: o.cval, origins: o.origins.clone(), cells: o.cells }
+    gaussian_filter(a, sigma, same, Blur { order: orders, truncate: blur.truncate, radius: blur.radius.clone() })
+}
+/// The laplacian of the blurred image.
+pub fn gaussian_laplace(a: nd.Array<f64>, sigma: [f64], axes: [i64], o: Filter = Filter {}, blur: Blur = Blur {}) -> nd.Array<f64> {
+    if axes.len() == 0 { return a.slice([]) }
+    let out = nd.zeros(a.shape)
+    for axis in axes { out = out.add(blurred_slope(a, sigma, nd.axis_of(axis, a.shape.len()), 2, o, blur)) }
+    cut(mut out.data, o.cells)
+    out
+}
+/// How steep the blurred image is.
+pub fn gaussian_gradient_magnitude(a: nd.Array<f64>, sigma: [f64], axes: [i64], o: Filter = Filter {}, blur: Blur = Blur {}) -> nd.Array<f64> {
+    if axes.len() == 0 { return a.slice([]) }
+    let out = nd.zeros(a.shape)
+    for axis in axes {
+        let g = blurred_slope(a, sigma, nd.axis_of(axis, a.shape.len()), 1, o, blur)
+        out = out.add(g.mul(g))
+    }
+    let out = out.sqrt()
+    if o.cells == .Float { out } else { out.trunc() }
+}
+
+/// The places of a window, as steps through a widened image.
+priv struct Steps {
+    wide: nd.Array<f64>
+    /// How far each place of the window lies from the first.
+    at: Vec<u64>
+    /// The number of the window that belongs to each place.
+    which: Vec<u64>
+}
+priv fn steps(a: nd.Array<f64>, window: nd.Array<bool>, o: Filter) -> Steps {
+    assert window.shape.len() == a.shape.len()
+    let by = Vec.new<(u64, u64)>()
+    for d in 0..a.shape.len() {
+        let size = window.shape[d]
+        let from = (size / 2).to_i64() + o.origin(d)
+        assert from >= 0 && from < size.to_i64()
+        by.push((from.to_u64(), size - 1 - from.to_u64()))
+    }
+    let wide = widen(a, by, o)
+    let apart = nd.strides(wide.shape)
+    let own = nd.strides(window.shape)
+    let at = Vec.new<u64>()
+    let which = Vec.new<u64>()
+    for i in 0..window.data.len() {
+        if !window.data[i] { continue }
+        let sum: u64 = 0
+        for d in 0..own.len() { sum += i / own[d] % window.shape[d] * apart[d] }
+        at.push(sum)
+        which.push(i)
+    }
+    Steps { wide, at, which }
+}
+/// Where the rows of an image begin in the widened image.
+priv fn row_starts(shape: [u64], wide: [u64]) -> Vec<u64> {
+    let rank = shape.len()
+    let apart = nd.strides(wide)
+    let own = nd.strides(shape)
+    let rows = if rank == 0 { 1 } else { nd.count(shape[0..rank - 1]) }
+    let out = Vec.with_capacity<u64>(rows)
+    for r in 0..rows {
+        let sum: u64 = 0
+        for d in 1..rank { sum += r * shape[rank - 1] / own[d - 1] % shape[d - 1] * apart[d - 1] }
+        out.push(sum)
+    }
+    out
+}
+/// Every number becomes the sum of those around it, each times its weight.
+pub fn correlate(a: nd.Array<f64>, weights: nd.Array<f64>, o: Filter = Filter {}) -> nd.Array<f64> {
+    if a.data.len() == 0 { return a.slice([]) }
+    let s = steps(a, weights.map { w => std.f64.abs(w) > std.f64.EPSILON }, o)
+    let n = if a.shape.len() == 0 { 1 } else { a.shape[a.shape.len() - 1] }
+    let out = std.Vec.filled(a.data.len(), 0.0f64)
+    let starts = row_starts(a.shape, s.wide.shape)
+    for r in 0..starts.len() {
+        let c: u64 = 0
+        while c < n {
+            let to = std.num.min(n, c + 512)
+            for k in 0..s.at.len() {
+                let from = starts[r] + s.at[k]
+                add_times(mut out[r * n + c..r * n + to], weights.data[s.which[k]], s.wide.data[from + c..from + to])
+            }
+            c = to
+        }
+    }
+    cut(mut out, o.cells)
+    nd.of(a.shape, out)
+}
+/// As `correlate`, with the weights turned round.
+pub fn convolve(a: nd.Array<f64>, weights: nd.Array<f64>, o: Filter = Filter {}) -> nd.Array<f64> {
+    correlate(a, flipped(weights), turned_filter(o, a.shape.len()) { d => weights.shape[d] })
+}
+
+/// Which numbers around a place count.
+pub enum Window {
+    /// A box with these lengths
+    Size(Vec<u64>)
+    /// Those marked
+    Marked(nd.Array<bool>)
+    /// Every one of a box, raised or lowered by these heights
+    Heights(nd.Array<f64>)
+    /// Those marked, raised or lowered by the heights
+    Both(nd.Array<bool>, nd.Array<f64>)
+}
+pub fn Window.shape(w: Window) -> Vec<u64> {
+    match w {
+        .Size(n) => n.clone(),
+        .Marked(m) => m.shape.clone(),
+        .Heights(h) => h.shape.clone(),
+        .Both(m, _) => m.shape.clone(),
+    }
+}
+fn Window.turned(w: Window) -> Window {
+    match w {
+        .Size(n) => .Size(n.clone()),
+        .Marked(m) => .Marked(flipped(m)),
+        .Heights(h) => .Heights(flipped(h)),
+        .Both(m, h) => .Both(flipped(m), flipped(h)),
+    }
+}
+priv fn extreme(a: nd.Array<f64>, w: Window, largest: bool, o: Filter) -> nd.Array<f64> {
+    if a.data.len() == 0 { return a.slice([]) }
+    let marked = match w {
+        .Size(n) => {
+            let out = a.slice([])
+            for d in 0..n.len() { if n[d] > 1 { out = run(out, d, if largest { .Most(n[d]) } else { .Least(n[d]) }, o) } }
+            return out
+        }
+        .Marked(m) => m.clone(),
+        .Heights(h) => nd.full(h.shape, true),
+        .Both(m, _) => m.clone(),
+    }
+    let plain = w is .Marked(_)
+    if plain && nd.all(marked) { return extreme(a, .Size(marked.shape.clone()), largest, o) }
+    let heights = match w {
+        .Heights(h) => h.data.clone(),
+        .Both(_, h) => h.data.clone(),
+        _ => Vec.new<f64>(),
+    }
+    let s = steps(a, marked, o)
+    assert s.at.len() > 0
+    let op: nd.Op = if largest { .Max } else { .Min }
+    let n = if a.shape.len() == 0 { 1 } else { a.shape[a.shape.len() - 1] }
+    let out = std.Vec.filled(a.data.len(), 0.0f64)
+    let starts = row_starts(a.shape, s.wide.shape)
+    let now = std.Vec.filled(n, 0.0f64)
+    let next = std.Vec.filled(n, 0.0f64)
+    let row = std.Vec.filled(n, 0.0f64)
+    for r in 0..starts.len() {
+        for k in 0..s.at.len() {
+            let from = starts[r] + s.at[k]
+            let up = if plain { 0.0 } else if largest { heights[s.which[k]] } else { -heights[s.which[k]] }
+            for i in 0..n { row[i] = s.wide.data[from + i] + up }
+            if k == 0 { for i in 0..n { now[i] = row[i] } } else {
+                nd.Num.run(op, now, row, mut next)
+                std.mem.swap(mut now, mut next)
+            }
+        }
+        for i in 0..n { out[r * n + i] = now[i] }
+    }
+    cut(mut out, o.cells)
+    nd.of(a.shape, out)
+}
+pub fn minimum_filter(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { extreme(a, w, false, o) }
+pub fn maximum_filter(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { extreme(a, w, true, o) }
+
+/// The k-th smallest number of a list; the list changes order.
+fn pick(mut x: [f64], k: u64) -> f64 {
+    let low: u64 = 0
+    let high = x.len() - 1
+    while high > low + 12 {
+        let middle = x[low + (high - low) / 2]
+        let i = low
+        let j = high
+        while true {
+            while x[i] < middle { i += 1 }
+            while middle < x[j] { j -= 1 }
+            if i >= j { break }
+            let t = x[i]
+            x[i] = x[j]
+            x[j] = t
+            i += 1
+            j -= 1
+        }
+        // everything up to j is no larger, everything from j + 1 no smaller
+        if k <= j { high = j } else { low = j + 1 }
+    }
+    for i in low + 1..high + 1 {
+        let v = x[i]
+        let j = i
+        while j > low && v < x[j - 1] {
+            x[j] = x[j - 1]
+            j -= 1
+        }
+        x[j] = v
+    }
+    x[k]
+}
+/// Every number becomes the one with the given rank among those around it; -1 is the largest.
+pub fn rank_filter(a: nd.Array<f64>, rank: i64, window: nd.Array<bool>, o: Filter = Filter {}) -> nd.Array<f64> {
+    let n = nd.count_true(window)
+    let k = if rank < 0 { rank + n.to_i64() } else { rank }
+    assert k >= 0 && k < n.to_i64()
+    if k == 0 { return minimum_filter(a, .Marked(window.slice([])), o) }
+    if k + 1 == n.to_i64() { return maximum_filter(a, .Marked(window.slice([])), o) }
+    generic_filter(a, window, o) { x => pick(mut x, k.to_u64()) }
+}
+pub fn median_filter(a: nd.Array<f64>, window: nd.Array<bool>, o: Filter = Filter {}) -> nd.Array<f64> { rank_filter(a, (nd.count_true(window) / 2).to_i64(), window, o) }
+pub fn percentile_filter(a: nd.Array<f64>, percent: f64, window: nd.Array<bool>, o: Filter = Filter {}) -> nd.Array<f64> {
+    let p = if percent < 0.0 { percent + 100.0 } else { percent }
+    assert p >= 0.0 && p <= 100.0
+    let n = nd.count_true(window)
+    rank_filter(a, if p == 100.0 { n.to_i64() - 1 } else { (n.to_f64() * p / 100.0).to_i64() }, window, o)
+}
+/// Every number becomes what `f` makes of the marked ones around it.
+@inline
+pub fn generic_filter(a: nd.Array<f64>, window: nd.Array<bool>, o: Filter, f: |mut [f64]| -> f64 from {}) -> nd.Array<f64> {
+    let s = steps(a, window, o)
+    let n = if a.shape.len() == 0 { 1 } else { a.shape[a.shape.len() - 1] }
+    let out = std.Vec.filled(a.data.len(), 0.0f64)
+    let x = std.Vec.filled(s.at.len(), 0.0f64)
+    let starts = row_starts(a.shape, s.wide.shape)
+    for i in 0..a.data.len() {
+        let from = starts[i / n] + i % n
+        for k in 0..x.len() { x[k] = s.wide.data[from + s.at[k]] }
+        out[i] = f(mut x)
+    }
+    nd.of(a.shape, out)
+}
+/// Every line along a dimension becomes what `f` makes of it. `f` gets the line with `size` - 1 numbers more around it, and gives as many as the line has.
+@inline
+pub fn generic_filter1d(a: nd.Array<f64>, size: u64, axis: i64, o: Filter, f: |[f64]| -> Vec<f64> from {}) -> nd.Array<f64> requires size > 0 {
+    let d = nd.axis_of(axis, a.shape.len())
+    let before = (size / 2).to_i64() + o.origin(d)
+    assert before >= 0 && before < size.to_i64()
+    let by = std.Vec.filled(a.shape.len(), (0u64, 0u64))
+    by[d] = (before.to_u64(), size - 1 - before.to_u64())
+    let wide = widen(a, by, o).moveaxis(axis, -1)
+    let long = a.shape[d] + size - 1
+    let out = Vec.with_capacity<f64>(a.data.len())
+    for k in 0..wide.data.len() / long {
+        let got = f(wide.data[k * long..(k + 1) * long])
+        assert got.len() == a.shape[d]
+        for x in got { out.push(x) }
+    }
+    wide.shape[a.shape.len() - 1] = a.shape[d]
+    nd.of(wide.shape, out).moveaxis(-1, axis)
+}
+/// The sum of a second difference of your own along the given dimensions.
+@inline
+pub fn generic_laplace(a: nd.Array<f64>, axes: [i64], f: |nd.Array<f64>, i64| -> nd.Array<f64> from {}) -> nd.Array<f64> requires axes.len() > 0 {
+    let out = nd.zeros(a.shape)
+    for d in axes { out = out.add(f(a, d)) }
+    out
+}
+/// How steep an image is, by a slope of your own along the given dimensions.
+@inline
+pub fn generic_gradient_magnitude(a: nd.Array<f64>, axes: [i64], f: |nd.Array<f64>, i64| -> nd.Array<f64> from {}) -> nd.Array<f64> requires axes.len() > 0 {
+    let out = nd.zeros(a.shape)
+    for d in axes { out = out.add(f(a, d).square()) }
+    out.sqrt()
+}

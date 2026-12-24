@@ -1,0 +1,194 @@
+namespace skimage
+
+@derive(Eq, Copy)
+pub enum Boundary {
+    /// Every pixel with another label beside it
+    Thick
+    /// Those of them that belong to objects
+    Inner
+    /// Those around objects, and where two objects touch
+    Outer
+    /// An image with twice as many pixels, less one, that has the boundaries between those of the labels
+    Subpixel
+}
+pub fn find_boundaries(labels: nd.Array<i64>, connectivity: u64, how: Boundary, background: i64) -> nd.Array<bool> {
+    let rank = labels.shape.len()
+    if how == .Subpixel { return boundaries_between(labels) }
+    let a = labels.to_f64()
+    let f = footprint(ndimage.generate_binary_structure(rank, connectivity))
+    let edge = dilation(a, f).zip(erosion(a, f)) { x, y => x != y }
+    if how == .Thick { return edge }
+    if how == .Inner { return edge.zip(labels) { e, l => e && l != background } }
+    let all = footprint(ndimage.generate_binary_structure(rank, rank))
+    let lifted = labels.map { l => if l == background { std.f64.INFINITY } else { l.to_f64() } }
+    let touch = dilation(a, all).zip(erosion(lifted, all)) { x, y => x != y }
+    for i in 0..edge.data.len() { edge.data[i] = edge.data[i] && (labels.data[i] == background || touch.data[i]) }
+    edge
+}
+priv fn boundaries_between(labels: nd.Array<i64>) -> nd.Array<bool> {
+    let shape = Vec.new<u64>()
+    for n in labels.shape { shape.push(2 * n - 1) }
+    let far = nd.strides(labels.shape)
+    let rank = shape.len()
+    nd.from_fn(shape) { at =>
+        let between = false
+        for x in at { if x % 2 == 1 { between = true } }
+        let out = false
+        if between {
+            // the labels among the pixels around it
+            let first: Option<i64> = .None
+            for k in 0..(1u64 << rank) {
+                let i: u64 = 0
+                let own = true
+                for d in 0..rank {
+                    let up = (k >> d) & 1
+                    if at[d] % 2 == 0 && up == 1 { own = false }
+                    i += (at[d] / 2 + (at[d] % 2) * up) * far[d]
+                }
+                if !own { continue }
+                let l = labels.data[i]
+                if first is .Some(x) { if x != l { out = true } } else { first = .Some(l) }
+            }
+        }
+        out
+    }
+}
+/// An image, gray or with colours last, with the boundaries of labels in a colour, and in another one the pixels around them.
+pub fn mark_boundaries(a: nd.Array<f64>, labels: nd.Array<i64>, color: [f64; 3], around: Option<[f64; 3]>, how: Boundary, background: i64) -> nd.Array<f64> {
+    let rgb = if a.shape.len() == labels.shape.len() { gray2rgb(a) } else { a.slice([]) }
+    if how == .Subpixel {
+        let by = Vec.new<f64>()
+        for d in 0..labels.shape.len() { by.push(2.0 - 1.0 / rgb.shape[d].to_f64()) }
+        by.push(1.0)
+        rgb = ndimage.zoom(rgb, by, false, mode: .Mirror)
+    }
+    let edge = find_boundaries(labels, 1, how, background)
+    if around is .Some(c) {
+        let wide = dilation(edge.map { x => if x { 1.0 } else { 0.0 } }, footprint(nd.full(std.Vec.filled(edge.shape.len(), 3u64), true)))
+        for i in 0..wide.data.len() { if wide.data[i] > 0.0 { for k in 0..3u64 { rgb.data[3 * i + k] = c[k] } } }
+    }
+    for i in 0..edge.data.len() { if edge.data[i] { for k in 0..3u64 { rgb.data[3 * i + k] = color[k] } } }
+    rgb
+}
+/// Takes away the objects that come nearer to the border than this many pixels, or that reach out of a mask.
+pub fn clear_border(labels: nd.Array<i64>, width: u64, other: i64, mask: Option<nd.Array<bool>>) -> nd.Array<i64> {
+    let (groups, n) = label(labels, 0, labels.shape.len())
+    let edge = match mask {
+        .Some(m) => m.map { x => !x }.data.clone(),
+        .None => border_of(labels.shape, std.Vec.filled(labels.shape.len(), width + 1)),
+    }
+    let gone = std.Vec.filled(n + 1, false)
+    for i in 0..edge.len() { if edge[i] { gone[groups.data[i].to_u64()] = true } }
+    labels.zip(groups) { l, g => if gone[g.to_u64()] { other } else { l } }
+}
+/// Lets labels grow by this distance where they do not run into each other.
+pub fn expand_labels(labels: nd.Array<i64>, distance: f64, apart: [f64]) -> nd.Array<i64> {
+    let free = labels.map { l => l == 0 }
+    if nd.count_true(free) == free.data.len() { return labels.slice([]) }
+    let far = ndimage.distance_transform_edt(free, apart)
+    let near = ndimage.nearest_unmarked(free, apart)
+    let out = labels.slice([])
+    let step = nd.strides(labels.shape)
+    let n = out.data.len()
+    for i in 0..n {
+        if far.data[i] > distance { continue }
+        let at: u64 = 0
+        for d in 0..step.len() { at += near.data[d * n + i].to_u64() * step[d] }
+        out.data[i] = labels.data[at]
+    }
+    out
+}
+/// Labels that follow each other without gaps from `first` on, and the old label of each new one. 0 stays 0.
+pub fn relabel_sequential(labels: nd.Array<i64>, first: i64) -> (nd.Array<i64>, Vec<(i64, i64)>) requires first > 0 {
+    let u = nd.unique_all(labels)
+    let old = u.values.data
+    let zero = old.len() > 0 && old[0] == 0
+    let map = Vec.new<(i64, i64)>()
+    for i in 0..old.len() { map.push((if zero { if i == 0 { 0 } else { first + i.to_i64() - 1 } } else { first + i.to_i64() }, old[i])) }
+    let out = Vec.with_capacity<i64>(labels.data.len())
+    for k in u.inverse.data { out.push(map[k.to_u64()].0) }
+    (nd.of(labels.shape, out), map)
+}
+/// A label of its own for each pair of labels, and for each of them the pair.
+pub fn join_segmentations(a: nd.Array<i64>, b: nd.Array<i64>) -> (nd.Array<i64>, Vec<(i64, i64)>) {
+    assert a.shape == b.shape
+    let by = b.max() + 1
+    let both = relabel_sequential(a, 1).0.zip(relabel_sequential(b, 1).0) { x, y => by * x + y }
+    let (out, _) = relabel_sequential(both, 1)
+    let pairs = std.Vec.filled(out.max().to_u64() + 1, (0i64, 0i64))
+    for i in 0..out.data.len() { pairs[out.data[i].to_u64()] = (a.data[i], b.data[i]) }
+    (out, pairs)
+}
+pub struct Watershed {
+    /// Only these pixels get a label
+    pub mask: Option<nd.Array<bool>> = .None
+    /// More than 0 makes regions of about the same size and shape
+    pub compactness: f64 = 0.0
+    /// Leaves a line of 0 between the regions
+    pub line: bool = false
+    /// Which place of the footprint is its middle; the center when empty
+    pub middle: Vec<u64> = []
+}
+/// Floods an image from markers, low places first, until the regions meet. A footprint 3 wide says which pixels are neighbours.
+pub fn watershed(a: nd.Array<f64>, markers: nd.Array<i64>, near: nd.Array<bool>, o: Watershed = Watershed {}) -> nd.Array<i64> requires a.shape.len() == near.shape.len() {
+    assert a.shape == markers.shape
+    let rank = a.shape.len()
+    let by = Vec.new<(u64, u64)>()
+    let middle = Vec.new<u64>()
+    for d in 0..rank {
+        let m = if o.middle.len() == rank { o.middle[d] } else { near.shape[d] / 2 }
+        middle.push(m)
+        by.push((std.num.max(m, near.shape[d] - 1 - m), std.num.max(m, near.shape[d] - 1 - m)))
+    }
+    let height = a.pad(by, 0.0)
+    let open = (if o.mask is .Some(m) { m.slice([]) } else { nd.full(a.shape, true) }).pad(by, false)
+    let out = markers.pad(by, 0)
+    for i in 0..out.data.len() { if !open.data[i] { out.data[i] = 0 } }
+    let steps = neighbours_from(near, height.shape, middle)
+    let far = nd.strides(height.shape)
+    let compact = o.compactness > 0.0
+    let heap = Heap.new()
+    for i in 0..out.data.len() { if out.data[i] != 0 { heap.push(Entry { key: height.data[i], age: 0, at: i, from: i }) } }
+    let age: u64 = 1
+    loop {
+        let e = heap.pop() ?? break
+        if compact || o.line {
+            if out.data[e.at] != 0 && e.at != e.from { continue }
+            let own = out.data[e.from]
+            if !compact {
+                let border = !open.data[e.at]
+                if !border {
+                    for d in steps {
+                        let j = (e.at.to_i64() + d).to_u64()
+                        if open.data[j] && out.data[j] != 0 && out.data[j] != own {
+                            border = true
+                            open.data[e.at] = false
+                            break
+                        }
+                    }
+                }
+                if border { continue }
+            }
+            out.data[e.at] = own
+        }
+        for d in steps {
+            let j = (e.at.to_i64() + d).to_u64()
+            if !open.data[j] || out.data[j] != 0 { continue }
+            age += 1
+            let x = height.data[j]
+            if compact {
+                let sum: f64 = 0.0
+                let p = j
+                let q = e.from
+                for s in far {
+                    sum += sq((p / s).to_f64() - (q / s).to_f64())
+                    p = p % s
+                    q = q % s
+                }
+                x += o.compactness * std.f64.sqrt(sum)
+            } else if !o.line { out.data[j] = out.data[e.at] }
+            heap.push(Entry { key: std.f64.max(x, e.key), age, at: j, from: e.from })
+        }
+    }
+    crop(out, by)
+}

@@ -1,0 +1,183 @@
+namespace image_check
+
+fn rim_of(c: nd_check.Case) -> skimage.Rim fails { nd_check.Skip } {
+    let mode = c.text("mode", "reflect")?
+    let (low, high) = match kind_of(c, "image") {
+        .Float => (-std.f64.INFINITY, std.f64.INFINITY),
+        k => skimage.dtype_limits(k, false),
+    }
+    match mode {
+        "ignore" => .Ignore,
+        "max" => .As(ndimage.Filter { mode: .Constant, cval: high }),
+        "min" => .As(ndimage.Filter { mode: .Constant, cval: low }),
+        _ => .As(border_of(c, "reflect")?),
+    }
+}
+/// A mark or a sequence of marks.
+fn footprint_of(v: nd_check.Val) -> skimage.Footprint fails { nd_check.Skip } {
+    if v is .List(l) {
+        if l.len() > 0 && l[0] is .List(_) {
+            let out = skimage.Footprint { parts: [] }
+            for p in l {
+                if p is .List(q) { if q.len() == 2 && q[0] is .Arr(_) { out.parts.push(skimage.Part { mark: q[0].flags()?, times: q[1].int()?.to_u64() }); continue } }
+                return skimage.footprint(v.flags()?)
+            }
+            return out
+        }
+    }
+    skimage.footprint(v.flags()?)
+}
+fn mark_of(c: nd_check.Case, rank: u64) -> skimage.Footprint fails { nd_check.Skip } {
+    if c.has("footprint") { return footprint_of(c.get("footprint")?)? }
+    skimage.footprint(ndimage.generate_binary_structure(rank, 1))
+}
+/// Which neighbours count, by a footprint or by a connectivity.
+fn joined_of(c: nd_check.Case, rank: u64, other: u64) -> nd.Array<bool> fails { nd_check.Skip } {
+    if c.has("footprint") { return c.get("footprint")?.flags()? }
+    ndimage.generate_binary_structure(rank, c.int("connectivity", other.to_i64())?.to_u64())
+}
+fn mark_val(a: nd.Array<bool>) -> nd_check.Val { nd_check.vi(a.map { x => if x { 1i64 } else { 0i64 } }) }
+fn parts_val(f: skimage.Footprint) -> nd_check.Val {
+    let out = Vec.new<nd_check.Val>()
+    for p in f.parts { out.push(.List([mark_val(p.mark), .Int(p.times.to_i64())])) }
+    .List(out)
+}
+fn call_footprints(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    let how = c.text("decomposition", "")?
+    let radius = c.int("radius", 0)?.to_u64()
+    let strict = c.flag("strict_radius", true)?
+    match n {
+        "footprint_rectangle" => {
+            let shape = c.get("shape")?.shape()?
+            match how {
+                "sequence" => parts_val(skimage.rectangle_sequence(shape)),
+                "separable" => parts_val(skimage.rectangle_lines(shape)),
+                _ => mark_val(skimage.footprint_rectangle(shape)),
+            }
+        }
+        "diamond" => if how == "sequence" { parts_val(skimage.diamond_sequence(radius)) } else { mark_val(skimage.diamond(radius)) },
+        "octahedron" => if how == "sequence" { parts_val(skimage.octahedron_sequence(radius)) } else { mark_val(skimage.octahedron(radius)) },
+        "disk" => match how {
+            "sequence" => parts_val(skimage.disk_sequence(radius)),
+            "crosses" => parts_val(skimage.crosses(skimage.disk(radius, strict))),
+            _ => mark_val(skimage.disk(radius, strict)),
+        },
+        "ball" => if how == "sequence" { parts_val(skimage.ball_sequence(radius)) } else { mark_val(skimage.ball(radius, strict)) },
+        "ellipse" => {
+            let e = skimage.ellipse(c.int("width", 0)?.to_u64(), c.int("height", 0)?.to_u64())
+            if how == "crosses" { parts_val(skimage.crosses(e)) } else { mark_val(e) }
+        }
+        "octagon" => {
+            let m = c.int("m", 0)?.to_u64()
+            let k = c.int("n", 0)?.to_u64()
+            if how == "sequence" { parts_val(skimage.octagon_sequence(m, k)) } else { mark_val(skimage.octagon(m, k)) }
+        }
+        "star" => mark_val(skimage.star(c.int("a", 0)?.to_u64())),
+        "footprint_from_sequence" => mark_val(footprint_of(c.get("footprints")?)?.whole()),
+        "mirror_footprint" | "pad_footprint" => {
+            let v = c.get("footprint")?
+            let f = footprint_of(v)?
+            let g = if n == "mirror_footprint" { f.mirrored() } else { f.padded(c.flag("pad_end", true)?) }
+            if v is .List(_) { parts_val(g) } else { mark_val(g.parts[0].mark) }
+        }
+        _ => fail .Skip,
+    }
+}
+fn places_of(a: nd.Array<bool>, indices: bool) -> nd_check.Val {
+    if !indices { return nd_check.vb(a) }
+    let at = nd.argwhere(a)
+    let out = Vec.new<nd_check.Val>()
+    for d in 0..a.shape.len() { out.push(nd_check.vi(at.slice([.All, .At(d.to_i64())]))) }
+    .List(out)
+}
+fn tree_of(c: nd_check.Case, a: nd.Array<f64>, join: u64) -> skimage.MaxTree fails { nd_check.Skip } {
+    if !c.has("parent") || !c.has("tree_traverser") { return skimage.max_tree(a, join) }
+    skimage.MaxTree { image: a.slice([]), parent: c.get("parent")?.shape()?, order: c.get("tree_traverser")?.shape()? }
+}
+fn call_morphology(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "reconstruction" => {
+            let seed = c.f("seed")?
+            let mark = if c.has("footprint") { c.get("footprint")?.flags()? } else { nd.full(std.Vec.filled(seed.shape.len(), 3u64), true) }
+            let offset: Option<Vec<u64>> = if c.has("offset") { .Some(c.get("offset")?.shape()?) } else { .None }
+            if c.text("method", "dilation")? == "erosion" { return many(skimage.reconstruction_down(seed, c.f("mask")?, mark, offset)) }
+            return many(skimage.reconstruction(seed, c.f("mask")?, mark, offset))
+        }
+        "medial_axis" => {
+            let a = c.get("image")?.flags()?
+            let m = if c.has("mask") { c.get("mask")?.flags()? } else { nd.full(a.shape, true) }
+            let chance = nprand.default_rng(c.int("rng", 0)?.to_u64())
+            let (thin, far) = skimage.medial_axis(a.zip(m) { x, k => x && k }, mut chance)
+            // outside the mask the image stays as it is
+            for i in 0..a.data.len() { if !m.data[i] { thin.data[i] = a.data[i] } }
+            return if c.flag("return_distance", false)? { .List([nd_check.vb(thin), many(far)]) } else { nd_check.vb(thin) }
+        }
+        "remove_small_objects" | "remove_small_holes" => {
+            let v = c.get("ar")?
+            let join = c.int("connectivity", 1)?.to_u64()
+            let most = if c.has("max_size") { c.int("max_size", 0)?.to_u64() } else {
+                let k = c.int(if n == "remove_small_objects" { "min_size" } else { "area_threshold" }, 64)?.to_u64()
+                if k == 0 { 0 } else { k - 1 }
+            }
+            if n == "remove_small_holes" { return nd_check.vb(skimage.remove_small_holes(v.flags()?, most, join)) }
+            let to = c.text("out", "")?
+            if kind_of(c, "ar") == .Bool && to == "" || to == "bool" { return nd_check.vb(skimage.remove_small_objects(v.flags()?, most, join)) }
+            return nd_check.vi(skimage.remove_small_labels(v.ints()?, most))
+        }
+        "remove_objects_by_distance" => {
+            let l = c.get("label_image")?.ints()?
+            let own: Option<Vec<f64>> = if c.has("priority") { .Some(c.f("priority")?.data.clone()) } else { .None }
+            let p = c.num("p_norm", 2.0)?
+            return nd_check.vi(skimage.remove_objects_by_distance(l, c.num("min_distance", 0.0)?, own, if p == std.f64.INFINITY { .Chess } else if p == 2.0 { .Straight } else { .Power(p) }, each_of(c, "spacing", l.shape.len(), 1.0)?))
+        }
+        "ball" | "diamond" | "disk" | "ellipse" | "footprint_from_sequence" | "footprint_rectangle" | "mirror_footprint" | "octagon" | "octahedron" | "pad_footprint" | "star" => return call_footprints(c, n)?,
+        _ => {}
+    }
+    let a = c.f("image")?
+    let rank = a.shape.len()
+    let kind = kind_of(c, "image")
+    let join = c.int("connectivity", 1)?.to_u64()
+    let marked = a.map { x => x != 0.0 }
+    match n {
+        "erosion" => many(skimage.erosion(a, mark_of(c, rank)?, rim_of(c)?)),
+        "dilation" => many(skimage.dilation(a, mark_of(c, rank)?, rim_of(c)?)),
+        "opening" => many(skimage.opening(a, mark_of(c, rank)?, rim_of(c)?)),
+        "closing" => many(skimage.closing(a, mark_of(c, rank)?, rim_of(c)?)),
+        "white_tophat" => many(skimage.white_tophat(a, mark_of(c, rank)?, rim_of(c)?)),
+        "black_tophat" => many(skimage.black_tophat(a, mark_of(c, rank)?, rim_of(c)?)),
+        "area_opening" => {
+            let t = tree_of(c, a, join)?
+            many(t.filtered(t.areas(), c.num("area_threshold", 64.0)?))
+        }
+        "area_closing" => many(skimage.area_closing(a, c.num("area_threshold", 64.0)?, join)),
+        "diameter_opening" => {
+            let t = tree_of(c, a, join)?
+            many(t.filtered(t.extents(), c.num("diameter_threshold", 8.0)?))
+        }
+        "diameter_closing" => many(skimage.diameter_closing(a, c.num("diameter_threshold", 8.0)?, join)),
+        "max_tree" => {
+            let t = tree_of(c, a, join)?
+            .List([nd_check.vi(nd.of(a.shape, t.parent.clone()).map { x => x.to_i64() }), whole_list(t.order)])
+        }
+        "max_tree_local_maxima" => nd_check.vi(tree_of(c, a, join)?.local_maxima()),
+        "convex_hull_image" => nd_check.vb(skimage.hull_image(marked, c.flag("offset_coordinates", true)?, c.flag("include_borders", true)?)),
+        "convex_hull_object" => nd_check.vb(skimage.convex_hull_object(marked, c.int("connectivity", 2)?.to_u64())),
+        "flood" | "flood_fill" => {
+            let mark = joined_of(c, rank, rank)?
+            let seed = c.get("seed_point")?.list()?
+            let slack = if c.has("tolerance") { std.f64.abs(c.num("tolerance", 0.0)?) } else { 0.0 }
+            if n == "flood" { nd_check.vb(skimage.flood(a, seed, mark, slack)) } else { many(skimage.flood_fill(a, seed, c.num("new_value", 0.0)?, mark, slack)) }
+        }
+        "h_maxima" => mark_val(skimage.h_maxima(a, c.num("h", 0.0)?, kind, if c.has("footprint") { c.get("footprint")?.flags()? } else { ndimage.generate_binary_structure(rank, rank) })),
+        "h_minima" => mark_val(skimage.h_minima(a, c.num("h", 0.0)?, kind, if c.has("footprint") { c.get("footprint")?.flags()? } else { ndimage.generate_binary_structure(rank, rank) })),
+        "local_maxima" => places_of(skimage.local_maxima(a, joined_of(c, rank, rank)?, c.flag("allow_borders", true)?), c.flag("indices", false)?),
+        "local_minima" => places_of(skimage.local_minima(a, joined_of(c, rank, rank)?, c.flag("allow_borders", true)?), c.flag("indices", false)?),
+        "isotropic_erosion" => nd_check.vb(skimage.isotropic_erosion(marked, c.num("radius", 0.0)?, each_of(c, "spacing", rank, 1.0)?)),
+        "isotropic_dilation" => nd_check.vb(skimage.isotropic_dilation(marked, c.num("radius", 0.0)?, each_of(c, "spacing", rank, 1.0)?)),
+        "isotropic_opening" => nd_check.vb(skimage.isotropic_opening(marked, c.num("radius", 0.0)?, each_of(c, "spacing", rank, 1.0)?)),
+        "isotropic_closing" => nd_check.vb(skimage.isotropic_closing(marked, c.num("radius", 0.0)?, each_of(c, "spacing", rank, 1.0)?)),
+        "thin" => nd_check.vb(skimage.thin(marked, maybe_count(c, "max_num_iter")?)),
+        "skeletonize" => nd_check.vb(if rank == 3 || c.text("method", "zhang")? == "lee" { skimage.skeletonize_lee(marked) } else { skimage.skeletonize(marked) }),
+        _ => fail .Skip,
+    }
+}

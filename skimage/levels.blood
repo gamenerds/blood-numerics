@@ -1,0 +1,236 @@
+namespace skimage
+
+// ---- active contours without edges ----
+
+pub struct ChanVese {
+    /// More makes smoother edges.
+    pub mu: f64 = 0.25
+    /// How much differences inside and outside count
+    pub inside: f64 = 1.0
+    pub outside: f64 = 1.0
+    /// Stops when the levels change by less than this.
+    pub tolerance: f64 = 1e-3
+    pub rounds: u64 = 500
+    pub step: f64 = 0.5
+}
+pub struct ChanVeseFit { pub inside: nd.Array<bool>, pub levels: nd.Array<f64>, pub energies: Vec<f64> }
+priv struct Beside { left: f64, right: f64, up: f64, down: f64 }
+priv fn beside_at(x: [f64], rows: u64, cols: u64, i: u64) -> Beside {
+    let r = i / cols
+    let c = i % cols
+    Beside { left: x[if c > 0 { i - 1 } else { i }], right: x[if c + 1 < cols { i + 1 } else { i }], up: x[if r > 0 { i - cols } else { i }], down: x[if r + 1 < rows { i + cols } else { i }] }
+}
+/// The mean numbers where the share is 1 and where it is 0.
+priv fn two_means(a: [f64], share: [f64]) -> (f64, f64) {
+    let s1: f64 = 0.0
+    let s0: f64 = 0.0
+    let n1: f64 = 0.0
+    for i in 0..a.len() {
+        s1 += a[i] * share[i]
+        s0 += a[i] * (1.0 - share[i])
+        n1 += share[i]
+    }
+    let n0 = a.len().to_f64() - n1
+    (if n1 != 0.0 { s1 / n1 } else { s1 }, if n0 != 0.0 { s0 / n0 } else { s0 })
+}
+priv fn vese_energy(a: nd.Array<f64>, x: [f64], o: ChanVese) -> f64 {
+    let share = Vec.with_capacity<f64>(x.len())
+    for v in x { share.push(0.5 * (1.0 + 2.0 / std.f64.PI * std.f64.atan(v))) }
+    let (c1, c2) = two_means(a.data, share)
+    let sum: f64 = 0.0
+    for i in 0..x.len() {
+        let n = beside_at(x, a.shape[0], a.shape[1], i)
+        sum += o.inside * sq(a.data[i] - c1) * share[i] + o.outside * sq(a.data[i] - c2) * (1.0 - share[i])
+        sum += o.mu / (1.0 + x[i] * x[i]) * std.f64.sqrt(sq((n.right - n.left) / 2.0) + sq((n.down - n.up) / 2.0))
+    }
+    sum
+}
+/// Splits an image into two parts, each with about one brightness. `start` is above 0 where the first part may be.
+pub fn chan_vese(a: nd.Array<f64>, start: nd.Array<f64>, o: ChanVese = ChanVese {}) -> ChanVeseFit requires a.shape.len() == 2 {
+    assert a.shape == start.shape
+    let low = a.min()
+    let most = a.max() - low
+    let a = a.map { x => if most != 0.0 { (x - low) / most } else { x - low } }
+    let x = start.data.clone()
+    let energies = Vec.new<f64>()
+    let old = vese_energy(a, x, o)
+    let change = o.tolerance + 1.0
+    let round: u64 = 0
+    let e: f64 = 1e-16
+    while change > o.tolerance && round < o.rounds {
+        let share = Vec.with_capacity<f64>(x.len())
+        for v in x { share.push(if v > 0.0 { 1.0 } else { 0.0 }) }
+        let (c1, c2) = two_means(a.data, share)
+        let next = Vec.with_capacity<f64>(x.len())
+        let sum: f64 = 0.0
+        for i in 0..x.len() {
+            let v = x[i]
+            let n = beside_at(x, a.shape[0], a.shape[1], i)
+            let across = sq((n.right - n.left) / 2.0)
+            let along = sq((n.down - n.up) / 2.0)
+            let w1 = 1.0 / std.f64.sqrt(e + sq(n.right - v) + along)
+            let w2 = 1.0 / std.f64.sqrt(e + sq(v - n.left) + along)
+            let w3 = 1.0 / std.f64.sqrt(e + across + sq(n.down - v))
+            let w4 = 1.0 / std.f64.sqrt(e + across + sq(v - n.up))
+            let k = n.right * w1 + n.left * w2 + n.down * w3 + n.up * w4
+            let near = 1.0 / (1.0 + v * v)
+            let y = v + o.step * near * (o.mu * k - o.inside * sq(a.data[i] - c1) + o.outside * sq(a.data[i] - c2))
+            let y = y / (1.0 + o.mu * o.step * near * (w1 + w2 + w3 + w4))
+            sum += sq(y - v)
+            next.push(y)
+        }
+        x = next
+        change = std.f64.sqrt(sum / x.len().to_f64())
+        energies.push(old)
+        old = vese_energy(a, x, o)
+        round += 1
+    }
+    let levels = nd.of(a.shape, x)
+    ChanVeseFit { inside: levels.map { v => v > 0.0 }, levels, energies }
+}
+/// Waves, a good start when nothing is known.
+pub fn wave_levels(rows: u64, cols: u64) -> nd.Array<f64> {
+    let by = std.f64.PI / 5.0
+    nd.from_fn([rows, cols]) { at => std.f64.sin(at[0].to_f64() * by) * std.f64.sin(at[1].to_f64() * by) }
+}
+/// A cone in the middle, that reaches the border or half as far.
+pub fn cone_levels(rows: u64, cols: u64, small: bool) -> nd.Array<f64> requires rows > 2 && cols > 2 {
+    let y = (rows - 1) / 2
+    let x = (cols - 1) / 2
+    let r = std.num.min(y, x).to_f64() / (if small { 2.0 } else { 1.0 })
+    nd.from_fn([rows, cols]) { at => (r - std.f64.sqrt(sq(at[0].to_f64() - y.to_f64()) + sq(at[1].to_f64() - x.to_f64()))) / (r * (if small { 3.0 } else { 1.0 })) }
+}
+
+// ---- the same by growing and shrinking ----
+
+/// The lines, or in three dimensions the planes, through the middle of a small box.
+priv fn line_marks(rank: u64) -> Vec<nd.Array<bool>> {
+    let out = Vec.new<nd.Array<bool>>()
+    if rank == 2 {
+        for k in 0..4u64 {
+            out.push(nd.from_fn([3u64, 3]) { at => match k {
+                0 => at[0] == at[1],
+                1 => at[1] == 1,
+                2 => at[0] + at[1] == 2,
+                _ => at[0] == 1,
+            } })
+        }
+        return out
+    }
+    for k in 0..9u64 {
+        out.push(nd.from_fn([3u64, 3, 3]) { at => match k {
+            0 => at[2] == 1,
+            1 => at[1] == 1,
+            2 => at[0] == 1,
+            3 => at[1] == at[2],
+            4 => at[1] + at[2] == 2,
+            5 => at[0] == at[2],
+            6 => at[0] + at[2] == 2,
+            7 => at[0] == at[1],
+            _ => at[0] + at[1] == 2,
+        } })
+    }
+    out
+}
+/// Smooths the edge of a shape: keeps what some line through each pixel lies inside of, or with `grow` what every line touches.
+priv fn evened(u: nd.Array<bool>, grow: bool) -> nd.Array<bool> {
+    let out = nd.full(u.shape, grow)
+    for m in line_marks(u.shape.len()) {
+        let x = if grow { ndimage.binary_dilation(u, m) } else { ndimage.binary_erosion(u, m) }
+        for i in 0..x.data.len() { out.data[i] = if grow { out.data[i] && x.data[i] } else { out.data[i] || x.data[i] } }
+    }
+    out
+}
+priv fn curved(u: nd.Array<bool>, times: u64, mut turn: bool) -> nd.Array<bool> {
+    let out = u.slice([])
+    for _ in 0..times {
+        out = evened(evened(out, !turn), turn)
+        turn = !turn
+    }
+    out
+}
+priv fn numbers_from(u: nd.Array<bool>) -> nd.Array<f64> { u.map { x => if x { 1.0 } else { 0.0 } } }
+/// Splits an image into two parts, by steps that only grow, shrink and smooth the first one.
+pub fn morphological_chan_vese(a: nd.Array<f64>, start: nd.Array<bool>, rounds: u64, smoothing: u64 = 1, inside: f64 = 1.0, outside: f64 = 1.0) -> nd.Array<bool> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let u = start.slice([])
+    let turn = false
+    for _ in 0..rounds {
+        let x = numbers_from(u)
+        let s0: f64 = 0.0
+        let s1: f64 = 0.0
+        let n1: f64 = 0.0
+        for i in 0..x.data.len() {
+            s1 += a.data[i] * x.data[i]
+            s0 += a.data[i] * (1.0 - x.data[i])
+            n1 += x.data[i]
+        }
+        let c0 = s0 / (x.data.len().to_f64() - n1 + 1e-8)
+        let c1 = s1 / (n1 + 1e-8)
+        let steep = nd.zeros(a.shape)
+        for d in 0..a.shape.len() { steep = steep.add(nd.gradient(x, 1.0, d.to_i64(), false).abs()) }
+        for i in 0..x.data.len() {
+            let v = steep.data[i] * (inside * sq(a.data[i] - c1) - outside * sq(a.data[i] - c0))
+            if v < 0.0 { u.data[i] = true }
+            if v > 0.0 { u.data[i] = false }
+        }
+        u = curved(u, smoothing, mut turn)
+    }
+    u
+}
+pub struct Geodesic {
+    pub smoothing: u64 = 1
+    /// Where an image is below this there is an edge; by default two fifths of its numbers are.
+    pub threshold: Option<f64> = .None
+    /// Above 0 the shape grows where there is no edge, below 0 it shrinks.
+    pub balloon: f64 = 0.0
+}
+/// Moves the edge of a shape to edges of an image, which `inverse_gaussian_gradient` makes dark.
+pub fn morphological_geodesic_active_contour(a: nd.Array<f64>, start: nd.Array<bool>, rounds: u64, o: Geodesic = Geodesic {}) -> nd.Array<bool> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let rank = a.shape.len()
+    let limit = (o.threshold ?? a.quantile(0.4, .Linear)) / std.f64.abs(o.balloon)
+    let slopes = Vec.new<nd.Array<f64>>()
+    for d in 0..rank { slopes.push(nd.gradient(a, 1.0, d.to_i64(), false)) }
+    let all = nd.full(std.Vec.filled(rank, 3u64), true)
+    let u = start.slice([])
+    let turn = false
+    for _ in 0..rounds {
+        if o.balloon != 0.0 {
+            let moved = if o.balloon > 0.0 { ndimage.binary_dilation(u, all) } else { ndimage.binary_erosion(u, all) }
+            for i in 0..u.data.len() { if a.data[i] > limit { u.data[i] = moved.data[i] } }
+        }
+        let x = numbers_from(u)
+        let pull = nd.zeros(a.shape)
+        for d in 0..rank { pull = pull.add(slopes[d].mul(nd.gradient(x, 1.0, d.to_i64(), false))) }
+        for i in 0..u.data.len() {
+            if pull.data[i] > 0.0 { u.data[i] = true }
+            if pull.data[i] < 0.0 { u.data[i] = false }
+        }
+        u = curved(u, o.smoothing, mut turn)
+    }
+    u
+}
+/// Close to 1 where an image is even, close to 0 at its edges.
+pub fn inverse_gaussian_gradient(a: nd.Array<f64>, alpha: f64, sigma: f64) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    ndimage.gaussian_gradient_magnitude(a, std.Vec.filled(rank, sigma), all_axes(rank), mode: .Nearest).map { x => 1.0 / std.f64.sqrt(1.0 + alpha * x) }
+}
+/// Everything nearer to the center than this.
+pub fn disk_level_set(shape: [u64], center: Option<Vec<f64>>, radius: Option<f64>) -> nd.Array<bool> {
+    let least = shape[0]
+    for n in shape { least = std.num.min(least, n) }
+    let r = radius ?? least.to_f64() * 3.0 / 8.0
+    let c = Vec.new<f64>()
+    for d in 0..shape.len() { c.push(if center is .Some(m) { m[d] } else { (shape[d] / 2).to_f64() }) }
+    nd.from_fn(shape) { at =>
+        let sum: f64 = 0.0
+        for d in 0..at.len() { sum += sq(at[d].to_f64() - c[d]) }
+        r - std.f64.sqrt(sum) > 0.0
+    }
+}
+pub fn checkerboard_level_set(shape: [u64], square: u64) -> nd.Array<bool> requires square > 0 {
+    nd.from_fn(shape) { at =>
+        let sum: u64 = 0
+        for x in at { sum += x / square }
+        sum % 2 == 1
+    }
+}

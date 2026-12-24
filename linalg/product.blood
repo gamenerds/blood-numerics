@@ -1,0 +1,311 @@
+namespace linalg
+
+/// A matrix inside a list: the number in row i and column j is at `start + i * down + j * along`.
+/// A transposed matrix has `down` and `along` swapped, and a list of numbers one of them.
+pub struct Grid {
+    pub data: [f64]
+    pub start: u64
+    pub down: u64
+    pub along: u64
+}
+pub fn grid(data: [f64], cols: u64) -> Grid { Grid { data, start: 0, down: cols, along: 1 } }
+pub fn turned(data: [f64], cols: u64) -> Grid { Grid { data, start: 0, down: 1, along: cols } }
+
+priv const DEEP: u64 = 256
+priv const HIGH: u64 = 96
+priv const WIDE: u64 = 1536
+
+/// The product of a (m by k) and b (k by n).
+pub fn matmul(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> requires a.len() == m * k && b.len() == k * n {
+    let out = std.Vec.filled(m * n, 0.0f64)
+    add_product(mut out, 0, n, 1.0, grid(a, k), grid(b, n), m, k, n)
+    out
+}
+
+/// Zero-allocation SIMD small-matrix multiply-accumulate for row-major b (b.along == 1).
+@overflow(wrap)
+priv fn add_product_small(mut c: [f64], to: u64, row: u64, by: f64, a: Grid, b: Grid, m: u64, k: u64, n: u64) {
+    let a_data = a.data
+    let b_data = b.data
+    for i in 0..m {
+        let ci = to + i * row
+        let ai_base = a.start + i * a.down
+        for q in 0..k {
+            let av = by * a_data[ai_base + q * a.along]
+            if av == 0.0 { continue }
+            let bq = b.start + q * b.down
+            let vs = std.simd.f64x4.splat(av)
+            let j: u64 = 0
+            while j + 8 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, std.simd.f64x4.load_slice(b_data, bq + j), std.simd.f64x4.load_slice(c, ci + j)), mut c, ci + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, std.simd.f64x4.load_slice(b_data, bq + j + 4), std.simd.f64x4.load_slice(c, ci + j + 4)), mut c, ci + j + 4)
+                j += 8
+            }
+            while j + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, std.simd.f64x4.load_slice(b_data, bq + j), std.simd.f64x4.load_slice(c, ci + j)), mut c, ci + j)
+                j += 4
+            }
+            while j < n {
+                c[ci + j] = std.f64.fma(av, b_data[bq + j], c[ci + j])
+                j += 1
+            }
+        }
+    }
+}
+
+/// Adds `by` times the product of a (m by k) and b (k by n) to the matrix at `to`, whose rows are `row` apart.
+@overflow(wrap)
+pub fn add_product(mut c: [f64], to: u64, row: u64, by: f64, a: Grid, b: Grid, m: u64, k: u64, n: u64) {
+    if m == 0 || k == 0 || n == 0 { return }
+    assert to + (m - 1) * row + n <= c.len()
+    if m == 1 && n == 1 && a.along == 1 && b.down == 1 {
+        c[to] += by * run_dot(a.data, a.start, b.data, b.start, k)
+        return
+    }
+    if m * k * n <= 8192 {
+        if b.along == 1 {
+            add_product_small(mut c, to, row, by, a, b, m, k, n)
+            return
+        }
+        if m * k * n < 2048 {
+            for i in 0..m {
+                for j in 0..n {
+                    let sum: f64 = 0.0
+                    for q in 0..k { sum = std.f64.fma(a.data[a.start + i * a.down + q * a.along], b.data[b.start + q * b.down + j * b.along], sum) }
+                    c[to + i * row + j] += by * sum
+                }
+            }
+            return
+        }
+    }
+    let pa = std.Vec.filled(HIGH * std.num.min(k, DEEP), 0.0f64)
+    let pb = std.Vec.filled((std.num.min(n, WIDE) + 11) / 12 * 12 * std.num.min(k, DEEP), 0.0f64)
+    let j0: u64 = 0
+    while j0 < n {
+        let nn = std.num.min(WIDE, n - j0)
+        let q0: u64 = 0
+        while q0 < k {
+            let kk = std.num.min(DEEP, k - q0)
+            pack12(mut pb, b.data, b.start + q0 * b.down + j0 * b.along, b.down, b.along, kk, nn)
+            let i0: u64 = 0
+            while i0 < m {
+                let mm = std.num.min(HIGH, m - i0)
+                pack4(mut pa, a.data, a.start + i0 * a.down + q0 * a.along, a.along, a.down, kk, mm)
+                let j: u64 = 0
+                while j < nn {
+                    let i: u64 = 0
+                    while i < mm {
+                        let at = to + (i0 + i) * row + j0 + j
+                        if i + 4 <= mm && j + 12 <= nn {
+                            tile(mut c, at, row, by, pa, i * kk, pb, j * kk, kk)
+                        } else {
+                            let edge = [0.0f64; 48]
+                            tile(mut edge, 0, 12, by, pa, i * kk, pb, j * kk, kk)
+                            for y in 0u64..std.num.min(4, mm - i) { for x in 0u64..std.num.min(12, nn - j) { c[at + y * row + x] += edge[y * 12 + x] } }
+                        }
+                        i += 4
+                    }
+                    j += 12
+                }
+                i0 += mm
+            }
+            q0 += kk
+        }
+        j0 += nn
+    }
+}
+
+/// Fast 12-wide panel packer for B.
+@overflow(wrap)
+priv fn pack12(mut out: [f64], data: [f64], start: u64, step: u64, next: u64, long: u64, count: u64) {
+    let o: u64 = 0
+    let g: u64 = 0
+    if next == 1 {
+        while g + 12 <= count {
+            for q in 0..long {
+                let at = start + q * step + g
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(data, at), mut out, o)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(data, at + 4), mut out, o + 4)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(data, at + 8), mut out, o + 8)
+                o += 12
+            }
+            g += 12
+        }
+    } else {
+        while g + 12 <= count {
+            let gn = g * next
+            for q in 0..long {
+                let at = start + q * step + gn
+                for x in 0u64..12 { out[o + x] = data[at + x * next] }
+                o += 12
+            }
+            g += 12
+        }
+    }
+    if g < count {
+        let have = count - g
+        let gn = g * next
+        for q in 0..long {
+            let at = start + q * step + gn
+            for x in 0..have { out[o + x] = data[at + x * next] }
+            for x in have..12 { out[o + x] = 0.0 }
+            o += 12
+        }
+    }
+}
+
+/// Fast 4-wide panel packer for A.
+@overflow(wrap)
+priv fn pack4(mut out: [f64], data: [f64], start: u64, step: u64, next: u64, long: u64, count: u64) {
+    let o: u64 = 0
+    let g: u64 = 0
+    while g + 4 <= count {
+        let a0 = start + g * next
+        let a1 = a0 + next
+        let a2 = a1 + next
+        let a3 = a2 + next
+        for q in 0..long {
+            let qs = q * step
+            out[o] = data[a0 + qs]
+            out[o + 1] = data[a1 + qs]
+            out[o + 2] = data[a2 + qs]
+            out[o + 3] = data[a3 + qs]
+            o += 4
+        }
+        g += 4
+    }
+    if g < count {
+        let have = count - g
+        let gn = g * next
+        for q in 0..long {
+            let at = start + q * step + gn
+            for x in 0..have { out[o + x] = data[at + x * next] }
+            for x in have..4 { out[o + x] = 0.0 }
+            o += 4
+        }
+    }
+}
+
+/// 4 rows and 12 columns of the product at once (2x k-unrolled, wrap arithmetic, zero bounds checks in loop).
+@overflow(wrap)
+priv fn tile(mut c: [f64], at: u64, row: u64, by: f64, pa: [f64], pi: u64, pb: [f64], pj: u64, k: u64) {
+    let z = std.simd.f64x4.splat(0.0)
+    let a0 = z; let a1 = z; let a2 = z
+    let b0 = z; let b1 = z; let b2 = z
+    let c0 = z; let c1 = z; let c2 = z
+    let d0 = z; let d1 = z; let d2 = z
+    let pa = pa[pi..pi + 4 * k]
+    let pb = pb[pj..pj + 12 * k]
+    let q: u64 = 0
+    while q + 2 <= k {
+        let bq0 = 12 * q
+        let aq0 = 4 * q
+        let x0 = std.simd.f64x4.load_slice(pb, bq0)
+        let x1 = std.simd.f64x4.load_slice(pb, bq0 + 4)
+        let x2 = std.simd.f64x4.load_slice(pb, bq0 + 8)
+        let r0 = std.simd.f64x4.splat(pa[aq0])
+        a0 = std.simd.f64x4.fma(r0, x0, a0); a1 = std.simd.f64x4.fma(r0, x1, a1); a2 = std.simd.f64x4.fma(r0, x2, a2)
+        let r1 = std.simd.f64x4.splat(pa[aq0 + 1])
+        b0 = std.simd.f64x4.fma(r1, x0, b0); b1 = std.simd.f64x4.fma(r1, x1, b1); b2 = std.simd.f64x4.fma(r1, x2, b2)
+        let r2 = std.simd.f64x4.splat(pa[aq0 + 2])
+        c0 = std.simd.f64x4.fma(r2, x0, c0); c1 = std.simd.f64x4.fma(r2, x1, c1); c2 = std.simd.f64x4.fma(r2, x2, c2)
+        let r3 = std.simd.f64x4.splat(pa[aq0 + 3])
+        d0 = std.simd.f64x4.fma(r3, x0, d0); d1 = std.simd.f64x4.fma(r3, x1, d1); d2 = std.simd.f64x4.fma(r3, x2, d2)
+
+        let y0 = std.simd.f64x4.load_slice(pb, bq0 + 12)
+        let y1 = std.simd.f64x4.load_slice(pb, bq0 + 16)
+        let y2 = std.simd.f64x4.load_slice(pb, bq0 + 20)
+        let s0 = std.simd.f64x4.splat(pa[aq0 + 4])
+        a0 = std.simd.f64x4.fma(s0, y0, a0); a1 = std.simd.f64x4.fma(s0, y1, a1); a2 = std.simd.f64x4.fma(s0, y2, a2)
+        let s1 = std.simd.f64x4.splat(pa[aq0 + 5])
+        b0 = std.simd.f64x4.fma(s1, y0, b0); b1 = std.simd.f64x4.fma(s1, y1, b1); b2 = std.simd.f64x4.fma(s1, y2, b2)
+        let s2 = std.simd.f64x4.splat(pa[aq0 + 6])
+        c0 = std.simd.f64x4.fma(s2, y0, c0); c1 = std.simd.f64x4.fma(s2, y1, c1); c2 = std.simd.f64x4.fma(s2, y2, c2)
+        let s3 = std.simd.f64x4.splat(pa[aq0 + 7])
+        d0 = std.simd.f64x4.fma(s3, y0, d0); d1 = std.simd.f64x4.fma(s3, y1, d1); d2 = std.simd.f64x4.fma(s3, y2, d2)
+        q += 2
+    }
+    if q < k {
+        let bq0 = 12 * q
+        let aq0 = 4 * q
+        let x0 = std.simd.f64x4.load_slice(pb, bq0)
+        let x1 = std.simd.f64x4.load_slice(pb, bq0 + 4)
+        let x2 = std.simd.f64x4.load_slice(pb, bq0 + 8)
+        let r0 = std.simd.f64x4.splat(pa[aq0])
+        a0 = std.simd.f64x4.fma(r0, x0, a0); a1 = std.simd.f64x4.fma(r0, x1, a1); a2 = std.simd.f64x4.fma(r0, x2, a2)
+        let r1 = std.simd.f64x4.splat(pa[aq0 + 1])
+        b0 = std.simd.f64x4.fma(r1, x0, b0); b1 = std.simd.f64x4.fma(r1, x1, b1); b2 = std.simd.f64x4.fma(r1, x2, b2)
+        let r2 = std.simd.f64x4.splat(pa[aq0 + 2])
+        c0 = std.simd.f64x4.fma(r2, x0, c0); c1 = std.simd.f64x4.fma(r2, x1, c1); c2 = std.simd.f64x4.fma(r2, x2, c2)
+        let r3 = std.simd.f64x4.splat(pa[aq0 + 3])
+        d0 = std.simd.f64x4.fma(r3, x0, d0); d1 = std.simd.f64x4.fma(r3, x1, d1); d2 = std.simd.f64x4.fma(r3, x2, d2)
+    }
+    let s = std.simd.f64x4.splat(by)
+    add3(mut c, at, s, a0, a1, a2)
+    add3(mut c, at + row, s, b0, b1, b2)
+    add3(mut c, at + 2 * row, s, c0, c1, c2)
+    add3(mut c, at + 3 * row, s, d0, d1, d2)
+}
+@inline
+priv fn add3(mut c: [f64], at: u64, s: simd<f64, 4>, x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) {
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, x, std.simd.f64x4.load_slice(c, at)), mut c, at)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, y, std.simd.f64x4.load_slice(c, at + 4)), mut c, at + 4)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, z, std.simd.f64x4.load_slice(c, at + 8)), mut c, at + 8)
+}
+
+/// a (m by n) times the list x — 4-row unrolled SIMD sharing x loads across 4 rows.
+@overflow(wrap)
+pub fn matvec(a: [f64], x: [f64], m: u64, n: u64) -> Vec<f64> requires a.len() == m * n && x.len() == n {
+    let out = std.Vec.filled(m, 0.0f64)
+    let i: u64 = 0
+    while i + 4 <= m {
+        let r0 = a[i * n..(i + 1) * n]
+        let r1 = a[(i + 1) * n..(i + 2) * n]
+        let r2 = a[(i + 2) * n..(i + 3) * n]
+        let r3 = a[(i + 3) * n..(i + 4) * n]
+        let a0 = std.simd.f64x4.splat(0.0)
+        let a1 = a0; let a2 = a0; let a3 = a0
+        let b0 = a0; let b1 = a0; let b2 = a0; let b3 = a0
+        let k: u64 = 0
+        while k + 8 <= n {
+            let x0 = std.simd.f64x4.load_slice(x, k)
+            let x1 = std.simd.f64x4.load_slice(x, k + 4)
+            a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r0, k), x0, a0)
+            a1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r1, k), x0, a1)
+            a2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r2, k), x0, a2)
+            a3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r3, k), x0, a3)
+            b0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r0, k + 4), x1, b0)
+            b1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r1, k + 4), x1, b1)
+            b2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r2, k + 4), x1, b2)
+            b3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r3, k + 4), x1, b3)
+            k += 8
+        }
+        while k + 4 <= n {
+            let x0 = std.simd.f64x4.load_slice(x, k)
+            a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r0, k), x0, a0)
+            a1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r1, k), x0, a1)
+            a2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r2, k), x0, a2)
+            a3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r3, k), x0, a3)
+            k += 4
+        }
+        let s0 = std.simd.f64x4.reduce_add(a0 + b0)
+        let s1 = std.simd.f64x4.reduce_add(a1 + b1)
+        let s2 = std.simd.f64x4.reduce_add(a2 + b2)
+        let s3 = std.simd.f64x4.reduce_add(a3 + b3)
+        while k < n {
+            let xv = x[k]
+            s0 = std.f64.fma(r0[k], xv, s0)
+            s1 = std.f64.fma(r1[k], xv, s1)
+            s2 = std.f64.fma(r2[k], xv, s2)
+            s3 = std.f64.fma(r3[k], xv, s3)
+            k += 1
+        }
+        out[i] = s0; out[i + 1] = s1; out[i + 2] = s2; out[i + 3] = s3
+        i += 4
+    }
+    while i < m {
+        out[i] = run_dot(a, i * n, x, 0, n)
+        i += 1
+    }
+    out
+}

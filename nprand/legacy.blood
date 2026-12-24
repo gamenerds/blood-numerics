@@ -1,0 +1,153 @@
+namespace nprand
+
+/// The generator behind `numpy.random.seed` and `RandomState`: MT19937, with the draws that numpy keeps the same for ever.
+pub struct RandomState {
+    priv key: Vec<u32>
+    priv at: u64
+    /// Normal numbers are made in pairs; this is the second one.
+    priv spare: Option<f64>
+}
+@overflow(wrap)
+pub fn RandomState.new(seed: u32) -> RandomState {
+    let key = Vec.with_capacity<u32>(624)
+    let x = seed
+    for i in 0..624u32 {
+        key.push(x)
+        x = 1812433253 * (x ^ (x >> 30)) + i + 1
+    }
+    RandomState { key, at: 624, spare: .None }
+}
+/// The state for a seed of several numbers.
+@overflow(wrap)
+pub fn RandomState.from_list(seed: [u32]) -> RandomState requires seed.len() > 0 {
+    let r = RandomState.new(19650218)
+    let i: u64 = 1
+    let j: u64 = 0
+    for _ in 0..std.num.max(624u64, seed.len()) {
+        let x = r.key[i - 1]
+        r.key[i] = (r.key[i] ^ ((x ^ (x >> 30)) * 1664525)) + seed[j] + j.to_u32()
+        i += 1
+        j += 1
+        if i >= 624 {
+            r.key[0] = r.key[623]
+            i = 1
+        }
+        if j >= seed.len() { j = 0 }
+    }
+    for _ in 0..623u64 {
+        let x = r.key[i - 1]
+        r.key[i] = (r.key[i] ^ ((x ^ (x >> 30)) * 1566083941)) - i.to_u32()
+        i += 1
+        if i >= 624 {
+            r.key[0] = r.key[623]
+            i = 1
+        }
+    }
+    r.key[0] = 0x8000_0000
+    r
+}
+priv fn RandomState.refill(mut r: RandomState) {
+    for i in 0..624u64 {
+        let y = (r.key[i] & 0x8000_0000) | (r.key[(i + 1) % 624] & 0x7fff_ffff)
+        r.key[i] = r.key[(i + 397) % 624] ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908_b0df } else { 0 })
+    }
+    r.at = 0
+}
+pub fn RandomState.next_u32(mut r: RandomState) -> u32 {
+    if r.at == 624 { r.refill() }
+    let y = r.key[r.at]
+    r.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c_5680)
+    y = y ^ ((y << 15) & 0xefc6_0000)
+    y ^ (y >> 18)
+}
+pub fn RandomState.next_u64(mut r: RandomState) -> u64 {
+    let high = r.next_u32().to_u64()
+    (high << 32) | r.next_u32().to_u64()
+}
+/// From 0 up to 1, without 1.
+pub fn RandomState.random(mut r: RandomState) -> f64 {
+    let a = (r.next_u32() >> 5).to_f64()
+    let b = (r.next_u32() >> 6).to_f64()
+    (a * 67108864.0 + b) / 9007199254740992.0
+}
+pub fn RandomState.uniform(mut r: RandomState, low: f64, high: f64) -> f64 { low + (high - low) * r.random() }
+pub fn RandomState.standard_normal(mut r: RandomState) -> f64 {
+    if r.spare is .Some(x) {
+        r.spare = .None
+        return x
+    }
+    loop {
+        let x = 2.0 * r.random() - 1.0
+        let y = 2.0 * r.random() - 1.0
+        let s = x * x + y * y
+        if s >= 1.0 || s == 0.0 { continue }
+        let f = std.f64.sqrt(-2.0 * std.f64.ln(s) / s)
+        r.spare = .Some(f * x)
+        return f * y
+    }
+}
+pub fn RandomState.normal(mut r: RandomState, mean: f64, spread: f64) -> f64 { mean + spread * r.standard_normal() }
+pub fn RandomState.exponential(mut r: RandomState, scale: f64) -> f64 { -std.f64.ln(1.0 - r.random()) * scale }
+pub fn RandomState.standard_gamma(mut r: RandomState, shape: f64) -> f64 requires shape >= 0.0 {
+    if shape == 1.0 { return r.exponential(1.0) }
+    if shape == 0.0 { return 0.0 }
+    if shape < 1.0 {
+        loop {
+            let u = r.random()
+            let v = r.exponential(1.0)
+            if u <= 1.0 - shape {
+                let x = std.f64.pow(u, 1.0 / shape)
+                if x <= v { return x }
+            } else {
+                let y = -std.f64.ln((1.0 - u) / shape)
+                let x = std.f64.pow(1.0 - shape + shape * y, 1.0 / shape)
+                if x <= v + y { return x }
+            }
+        }
+    }
+    let b = shape - 1.0 / 3.0
+    let c = 1.0 / std.f64.sqrt(9.0 * b)
+    loop {
+        let x = r.standard_normal()
+        let v = 1.0 + c * x
+        if v <= 0.0 { continue }
+        let v = v * v * v
+        let u = r.random()
+        if u < 1.0 - 0.0331 * (x * x) * (x * x) || std.f64.ln(u) < 0.5 * x * x + b * (1.0 - v + std.f64.ln(v)) { return b * v }
+    }
+}
+pub fn RandomState.gamma(mut r: RandomState, shape: f64, scale: f64) -> f64 requires shape >= 0.0 && scale >= 0.0 { scale * r.standard_gamma(shape) }
+/// From 0 to `most`, with it.
+priv fn RandomState.up_to(mut r: RandomState, most: u64) -> u64 {
+    if most == 0 { return 0 }
+    let mask = 0xffff_ffff_ffff_ffffu64 >> most.leading_zeros()
+    loop {
+        let x = if most <= 0xffff_ffff { r.next_u32().to_u64() & mask } else { r.next_u64() & mask }
+        if x <= most { return x }
+    }
+}
+/// From `low` up to `high`, without it.
+pub fn RandomState.randint(mut r: RandomState, low: i64, high: i64) -> i64 requires low < high { low + r.up_to((high - low - 1).to_u64()).to_i64() }
+pub fn RandomState.shuffle<T>(mut r: RandomState, mut x: [T]) {
+    let i = x.len()
+    while i > 1 {
+        i -= 1
+        let j = r.up_to(i)
+        x.swap(i, j)
+    }
+}
+/// The numbers below n in any order.
+pub fn RandomState.permutation(mut r: RandomState, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    r.shuffle(mut out)
+    out
+}
+/// Some of the numbers below n, none twice: `choice` with `replace=False`.
+pub fn RandomState.sample(mut r: RandomState, n: u64, count: u64) -> Vec<u64> requires count <= n {
+    let out = r.permutation(n)
+    out.truncate(count)
+    out
+}

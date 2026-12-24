@@ -1,0 +1,408 @@
+namespace ndimage
+
+pub struct Warp {
+    /// The degree of the splines between the numbers: 0 takes the nearest, 1 goes straight, up to 5.
+    pub order: u64 = 3
+    pub mode: Mode = .Constant
+    pub cval: f64 = 0.0
+    /// Off when the image has been through `spline_filter` already.
+    pub prefilter: bool = true
+}
+priv fn poles(order: u64) -> Vec<f64> {
+    match order {
+        2 => [-0.171572875253809902396622551580603843],
+        3 => [-0.267949192431122706472553658494127633],
+        4 => [-0.361341225900220177092212841325675255, -0.013725429297339121360331226939128204],
+        5 => [-0.430575347099973791851434783493520110, -0.043096288203264653822712376822550182],
+        _ => [],
+    }
+}
+/// Turns one line into the weights of the splines that go through it.
+priv fn spline_line(mut c: [f64], poles: [f64], mode: Mode) {
+    let n = c.len()
+    if n < 2 { return }
+    let gain: f64 = 1.0
+    for z in poles { gain *= (1.0 - z) * (1.0 - 1.0 / z) }
+    for x in mut c { x *= gain }
+    for z in poles {
+        let power = z
+        match mode {
+            .GridWrap => {
+                for i in 1..n {
+                    c[0] += power * c[n - i]
+                    power *= z
+                }
+                c[0] /= 1.0 - power
+            }
+            .Nearest | .Reflect => {
+                let zn = std.f64.pow(z, n.to_f64())
+                let sum = c[0] + zn * c[n - 1]
+                for i in 1..n {
+                    sum += power * (c[i] + zn * c[n - 1 - i])
+                    power *= z
+                }
+                c[0] += sum * z / (1.0 - zn * zn)
+            }
+            _ => {
+                let zn = std.f64.pow(z, (n - 1).to_f64())
+                c[0] += zn * c[n - 1]
+                for i in 1..n - 1 {
+                    c[0] += power * (c[i] + zn * c[n - 1 - i])
+                    power *= z
+                }
+                c[0] /= 1.0 - zn * zn
+            }
+        }
+        for i in 1..n { c[i] += z * c[i - 1] }
+        match mode {
+            .GridWrap => {
+                let power = z
+                for i in 0..n - 1 {
+                    c[n - 1] += power * c[i]
+                    power *= z
+                }
+                c[n - 1] *= z / (power - 1.0)
+            }
+            .Nearest | .Reflect => { c[n - 1] *= z / (z - 1.0) }
+            _ => { c[n - 1] = (z * c[n - 2] + c[n - 1]) * z / (z * z - 1.0) }
+        }
+        for back in 1..n {
+            let i = n - 1 - back
+            c[i] = z * (c[i + 1] - c[i])
+        }
+    }
+}
+pub fn spline_filter1d(a: nd.Array<f64>, order: u64, axis: i64, mode: Mode) -> nd.Array<f64> requires order <= 5 {
+    let zs = poles(order)
+    if zs.len() == 0 { return a.slice([]) }
+    let (outer, n, inner) = split(a.shape, nd.axis_of(axis, a.shape.len()))
+    let out = a.data.clone()
+    let line = std.Vec.filled(n, 0.0f64)
+    for b in 0..outer {
+        for j in 0..inner {
+            for i in 0..n { line[i] = out[(b * n + i) * inner + j] }
+            spline_line(mut line, zs, mode)
+            for i in 0..n { out[(b * n + i) * inner + j] = line[i] }
+        }
+    }
+    nd.of(a.shape, out)
+}
+pub fn spline_filter(a: nd.Array<f64>, order: u64, mode: Mode) -> nd.Array<f64> {
+    let out = a.slice([])
+    for d in 0..a.shape.len() { out = spline_filter1d(out, order, d.to_i64(), mode) }
+    out
+}
+/// How much each of the `order + 1` numbers around a place counts there.
+fn spline_weights(at: f64, order: u64, mut w: [f64]) {
+    let x = at - (if order % 2 == 1 { std.f64.floor(at) } else { std.f64.floor(at + 0.5) })
+    let y = x
+    let z = 1.0 - x
+    match order {
+        0 => {
+            w[0] = 1.0
+            return
+        }
+        1 => { w[0] = 1.0 - x }
+        2 => {
+            w[1] = 0.75 - x * x
+            let y = 0.5 - x
+            w[0] = 0.5 * y * y
+        }
+        3 => {
+            w[1] = (y * y * (y - 2.0) * 3.0 + 4.0) / 6.0
+            w[2] = (z * z * (z - 2.0) * 3.0 + 4.0) / 6.0
+            w[0] = z * z * z / 6.0
+        }
+        4 => {
+            let t = x * x
+            w[2] = t * (t * 0.25 - 0.625) + 115.0 / 192.0
+            let y = 1.0 + x
+            w[1] = y * (y * (y * (5.0 - y) / 6.0 - 1.25) + 5.0 / 24.0) + 55.0 / 96.0
+            w[3] = z * (z * (z * (5.0 - z) / 6.0 - 1.25) + 5.0 / 24.0) + 55.0 / 96.0
+            let t = (0.5 - x) * (0.5 - x)
+            w[0] = t * t / 24.0
+        }
+        _ => {
+            let t = y * y
+            w[2] = t * (t * (0.25 - y / 12.0) - 0.5) + 0.55
+            let t = z * z
+            w[3] = t * (t * (0.25 - z / 12.0) - 0.5) + 0.55
+            let y = y + 1.0
+            w[1] = y * (y * (y * (y * (y / 24.0 - 0.375) + 1.25) - 1.75) + 0.625) + 0.425
+            let z = z + 1.0
+            w[4] = z * (z * (z * (z * (z / 24.0 - 0.375) + 1.25) - 1.75) + 0.625) + 0.425
+            let y = 1.0 - x
+            let t = y * y
+            w[0] = y * t * t / 120.0
+        }
+    }
+    let rest: f64 = 1.0
+    for i in 0..order { rest -= w[i] }
+    w[order] = rest
+}
+/// Where a place outside the image lies inside it; -1 for the constant.
+priv fn inside(x: f64, n: i64, mode: Mode) -> f64 {
+    let len = n.to_f64()
+    if x >= 0.0 && x <= len - 1.0 { return x }
+    if mode is .Constant { return -1.0 }
+    if n <= 1 { return 0.0 }
+    match mode {
+        .Mirror => {
+            let p = 2.0 * len - 2.0
+            let y = x % p
+            if x < 0.0 { if y <= 1.0 - len { y + p } else { -y } } else if y >= len { p - y } else { y }
+        }
+        .Reflect => {
+            let p = 2.0 * len
+            if x < 0.0 {
+                let y = if x < -p { x % p } else { x }
+                if y < -len { y + p } else { (if y > -1e-15 { 1e-15 } else { -y }) - 1.0 }
+            } else {
+                let y = x % p
+                if y >= len { p - y - 1.0 } else { y }
+            }
+        }
+        .Wrap => if x < 0.0 { x % (len - 1.0) + len - 1.0 } else { x % (len - 1.0) },
+        .GridWrap => {
+            let y = x % len
+            if y < 0.0 { y + len } else { y }
+        }
+        _ => if x < 0.0 { 0.0 } else { len - 1.0 },
+    }
+}
+/// The numbers of one dimension that a place lies between.
+priv struct Reach {
+    /// The place is outside, where the constant is.
+    outside: bool
+    at: [u64; 6]
+    /// Which of them are the constant.
+    constant: [bool; 6]
+    by: [f64; 6]
+}
+priv fn reach(place: f64, n: u64, step: u64, order: u64, mode: Mode) -> Reach {
+    let out = Reach { outside: false, at: [0u64; 6], constant: [false; 6], by: [0.0f64; 6] }
+    assert std.f64.is_finite(place)
+    let len = n.to_i64()
+    let far = order.to_f64() + 1.0
+    let c = match mode {
+        .GridConstant | .Nearest => std.f64.min(std.f64.max(place, -far), n.to_f64() + far),
+        _ => inside(place, len, mode),
+    }
+    if mode is .Constant && c <= -1.0 {
+        out.outside = true
+        return out
+    }
+    let start = std.f64.floor(if order % 2 == 1 { c } else { c + 0.5 }).to_i64() - (order / 2).to_i64()
+    let near: Mode = match mode {
+        .Constant | .Wrap => .Mirror,
+        _ => mode,
+    }
+    for k in 0..order + 1 {
+        let i = start + k.to_i64()
+        match near.index(i, len) {
+            .Some(j) => { out.at[k] = j * step }
+            .None => { out.constant[k] = true }
+        }
+    }
+    spline_weights(c, order, mut out.by)
+    out
+}
+/// The image as weights of splines, and how far it was widened for that.
+priv fn prepared(a: nd.Array<f64>, o: Warp) -> (nd.Array<f64>, u64) {
+    if !o.prefilter || o.order < 2 { return (a.slice([]), 0) }
+    match o.mode {
+        .Nearest | .GridConstant => {
+            let wide = widen(a, std.Vec.filled(a.shape.len(), (12u64, 12u64)), Filter { mode: if o.mode is .Nearest { .Nearest } else { .Constant }, cval: o.cval })
+            (spline_filter(wide, o.order, o.mode), 12)
+        }
+        _ => (spline_filter(a, o.order, o.mode), 0),
+    }
+}
+/// The sum over all the numbers that a place lies between.
+priv fn blend(a: [f64], near: [Reach], order: u64, cval: f64) -> f64 {
+    let rank = near.len()
+    for r in near { if r.outside { return cval } }
+    if rank == 2 {
+        let sum: f64 = 0.0
+        for i in 0..order + 1 {
+            for j in 0..order + 1 {
+                let v = if near[0].constant[i] || near[1].constant[j] { cval } else { a[near[0].at[i] + near[1].at[j]] }
+                sum += v * near[0].by[i] * near[1].by[j]
+            }
+        }
+        return sum
+    }
+    let at = std.Vec.filled(rank, 0u64)
+    let sum: f64 = 0.0
+    while true {
+        let from: u64 = 0
+        let by: f64 = 1.0
+        let constant = false
+        for d in 0..rank {
+            from += near[d].at[at[d]]
+            by *= near[d].by[at[d]]
+            if near[d].constant[at[d]] { constant = true }
+        }
+        sum += (if constant { cval } else { a[from] }) * by
+        let d = rank
+        while d > 0 {
+            d -= 1
+            at[d] += 1
+            if at[d] <= order { break }
+            at[d] = 0
+            if d == 0 { return sum }
+        }
+    }
+    sum
+}
+/// The image at the given places: `places[d]` has the coordinate along dimension d for each number of the answer.
+pub fn map_coordinates(a: nd.Array<f64>, places: nd.Array<f64>, o: Warp = Warp {}) -> nd.Array<f64> requires o.order <= 5 && places.shape.len() > 0 && places.shape[0] == a.shape.len() {
+    let shape = places.shape[1..places.shape.len()].to_vec()
+    let n = nd.count(shape)
+    let (from, pad) = prepared(a, o)
+    let step = nd.strides(from.shape)
+    let rank = a.shape.len()
+    let out = Vec.with_capacity<f64>(n)
+    let near = Vec.with_capacity<Reach>(rank)
+    for i in 0..n {
+        near.clear()
+        for d in 0..rank { near.push(reach(places.data[d * n + i] + pad.to_f64(), from.shape[d], step[d], o.order, o.mode)) }
+        out.push(blend(from.data, near, o.order, o.cval))
+    }
+    nd.of(shape, out)
+}
+/// The image at the place that `f` gives for each index of the answer.
+@inline
+pub fn geometric_transform(a: nd.Array<f64>, shape: [u64], o: Warp, f: |[u64]| -> Vec<f64> from {}) -> nd.Array<f64> {
+    let n = nd.count(shape)
+    let rank = a.shape.len()
+    let own = nd.strides(shape)
+    let sizes = led(rank, shape)
+    let places = std.Vec.filled(rank * n, 0.0f64)
+    let at = std.Vec.filled(shape.len(), 0u64)
+    for i in 0..n {
+        for d in 0..at.len() { at[d] = i / own[d] % shape[d] }
+        let to = f(at)
+        for d in 0..rank { places[d * n + i] = to[d] }
+    }
+    map_coordinates(a, nd.of(sizes, places), o)
+}
+/// The image at `matrix * index + offset` for each index of the answer.
+pub fn affine_transform(a: nd.Array<f64>, matrix: nd.Array<f64>, offset: [f64], shape: [u64], o: Warp = Warp {}) -> nd.Array<f64> requires matrix.shape.len() == 2 && matrix.shape[0] == a.shape.len() && matrix.shape[1] == shape.len() {
+    let rank = a.shape.len()
+    let n = nd.count(shape)
+    let wide = shape.len()
+    let at = std.Vec.filled(wide, 0u64)
+    let sizes = led(rank, shape)
+    let places = std.Vec.filled(rank * n, 0.0f64)
+    for i in 0..n {
+        for d in 0..rank {
+            let sum = offset[d]
+            for k in 0..wide { sum += at[k].to_f64() * matrix.data[d * wide + k] }
+            places[d * n + i] = sum
+        }
+        let d = wide
+        while d > 0 {
+            d -= 1
+            at[d] += 1
+            if at[d] < shape[d] { break }
+            at[d] = 0
+        }
+    }
+    map_coordinates(a, nd.of(sizes, places), o)
+}
+/// The image at places that depend on each dimension alone: `places[d][i]` for the index i along dimension d.
+pub fn on_grid(a: nd.Array<f64>, places: [Vec<f64>], o: Warp = Warp {}) -> nd.Array<f64> requires o.order <= 5 && places.len() == a.shape.len() {
+    let (from, pad) = prepared(a, o)
+    let step = nd.strides(from.shape)
+    let rank = places.len()
+    let shape = Vec.new<u64>()
+    let table = Vec.new<Vec<Reach>>()
+    for d in 0..rank {
+        let line = Vec.new<Reach>()
+        for x in places[d] { line.push(reach(x + pad.to_f64(), from.shape[d], step[d], o.order, o.mode)) }
+        shape.push(line.len())
+        table.push(line)
+    }
+    let n = nd.count(shape)
+    let own = nd.strides(shape)
+    let out = Vec.with_capacity<f64>(n)
+    let near = Vec.with_capacity<Reach>(rank)
+    for i in 0..n {
+        near.clear()
+        for d in 0..rank { near.push(table[d][i / own[d] % shape[d]].clone()) }
+        out.push(blend(from.data, near, o.order, o.cval))
+    }
+    nd.of(shape, out)
+}
+/// Moves the image by `by` numbers along each dimension.
+pub fn shift(a: nd.Array<f64>, by: [f64], o: Warp = Warp {}) -> nd.Array<f64> requires by.len() == a.shape.len() {
+    let places = Vec.new<Vec<f64>>()
+    for d in 0..by.len() {
+        let line = Vec.new<f64>()
+        for i in 0..a.shape[d] { line.push(i.to_f64() - by[d]) }
+        places.push(line)
+    }
+    on_grid(a, places, o)
+}
+/// Makes the image larger or smaller by a factor for each dimension. The first and last numbers stay the ends;
+/// with `grid` the outer edges of the first and last pixels do.
+pub fn zoom(a: nd.Array<f64>, by: [f64], grid: bool, o: Warp = Warp {}) -> nd.Array<f64> requires by.len() == a.shape.len() {
+    let same = true
+    for z in by { if z != 1.0 { same = false } }
+    if same && o.prefilter { return a.slice([]) }
+    let places = Vec.new<Vec<f64>>()
+    for d in 0..by.len() {
+        let line = Vec.new<f64>()
+        let n = std.f64.round_ties_even(a.shape[d].to_f64() * by[d])
+        let less = if grid { 0.0 } else { 1.0 }
+        let z = if n == less { 1.0 } else { (a.shape[d].to_f64() - less) / (n - less) }
+        for i in 0..n.to_u64() { line.push(if grid { (i.to_f64() + 0.5) * z - 0.5 } else { i.to_f64() * z }) }
+        places.push(line)
+    }
+    on_grid(a, places, o)
+}
+/// Sine and cosine of degrees, exact at the right angles.
+priv fn turn(degrees: f64) -> (f64, f64) {
+    let x = nd.modulo(degrees, 360.0)
+    if x == 0.0 { return (0.0, 1.0) }
+    if x == 90.0 { return (1.0, 0.0) }
+    if x == 180.0 { return (0.0, -1.0) }
+    if x == 270.0 { return (-1.0, 0.0) }
+    let r = x * 0.017453292519943295
+    (std.f64.sin(r), std.f64.cos(r))
+}
+/// Turns the image in the plane of two dimensions, by degrees. With `reshape` the answer is as large as the turned image.
+pub fn rotate(a: nd.Array<f64>, degrees: f64, axes: (i64, i64), reshape: bool, o: Warp = Warp {}) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let p = nd.axis_of(axes.0, rank)
+    let q = nd.axis_of(axes.1, rank)
+    let first = std.num.min(p, q)
+    let second = std.num.max(p, q)
+    let (s, c) = turn(degrees)
+    let h = a.shape[first].to_f64()
+    let w = a.shape[second].to_f64()
+    let sizes = [a.shape[first], a.shape[second]]
+    if reshape {
+        let down = [0.0f64, s * w, c * h, c * h + s * w]
+        let along = [0.0f64, c * w, -s * h, -s * h + c * w]
+        sizes = [(nd.list(down).ptp() + 0.5).to_u64(), (nd.list(along).ptp() + 0.5).to_u64()]
+    }
+    let y = (sizes[0].to_f64() - 1.0) / 2.0
+    let x = (sizes[1].to_f64() - 1.0) / 2.0
+    let offset = [(h - 1.0) / 2.0 - (c * y + s * x), (w - 1.0) / 2.0 - (-s * y + c * x)]
+    let matrix = nd.array([2, 2], [c, s, -s, c])
+    let ends: [i64] = [-2, -1]
+    let own = [first.to_i64(), second.to_i64()]
+    let planes = a.moveaxes(own, ends)
+    let one = a.shape[first] * a.shape[second]
+    let shape = planes.shape.clone()
+    shape[rank - 2] = sizes[0]
+    shape[rank - 1] = sizes[1]
+    let out = Vec.with_capacity<f64>(nd.count(shape))
+    for k in 0..nd.count(planes.shape[0..rank - 2]) {
+        let part = nd.array([a.shape[first], a.shape[second]], planes.data[k * one..(k + 1) * one])
+        for v in affine_transform(part, matrix, offset, sizes, o).data { out.push(v) }
+    }
+    nd.of(shape, out).moveaxes(ends, own)
+}

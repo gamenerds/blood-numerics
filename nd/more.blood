@@ -1,0 +1,341 @@
+namespace nd
+
+// Smaller things of numpy's.
+
+/// The dimensions `axes` side by side as the last one, so that a function of one dimension can take them all:
+/// `a.over([0, 2]).sum_axis(-1)`.
+pub fn Array.over<T: Copy>(a: Array<T>, axes: [i64]) -> Array<T> {
+    let rank = a.shape.len()
+    let gone = std.Vec.filled(rank, false)
+    for x in axes { gone[axis_of(x, rank)] = true }
+    let order = Vec.new<i64>()
+    let shape = Vec.new<u64>()
+    let many: u64 = 1
+    for i in 0..rank {
+        if gone[i] { many *= a.shape[i] } else {
+            order.push(i.to_i64())
+            shape.push(a.shape[i])
+        }
+    }
+    for i in 0..rank { if gone[i] { order.push(i.to_i64()) } }
+    shape.push(many)
+    of(shape, a.transpose(order).data.clone())
+}
+/// The numbers again and again in a new shape.
+pub fn Array.resize<T: Copy>(a: Array<T>, shape: [u64]) -> Array<T> {
+    let n = count(shape)
+    assert a.data.len() > 0 || n == 0
+    let out = Vec.with_capacity<T>(n)
+    for i in 0..n { out.push(a.data[i % a.data.len()].clone()) }
+    of(shape, out)
+}
+/// What an index outside of a dimension means.
+@derive(Copy, Eq)
+pub enum Outside {
+    /// The program stops.
+    Stop
+    Wrap
+    Clip
+}
+pub fn Outside.index(o: Outside, i: i64, n: u64) -> u64 {
+    match o {
+        .Stop => {
+            assert i >= 0 && i < n.to_i64()
+            i.to_u64()
+        }
+        .Wrap => i.rem_floor(n.to_i64()).to_u64(),
+        .Clip => std.num.clamp(i, 0, n.to_i64() - 1).to_u64(),
+    }
+}
+/// The places in `data` for indexes given dimension by dimension.
+pub fn ravel_index(at: [Array<i64>], shape: [u64], outside: Outside) -> Array<i64> { ravel_index_each(at, shape, std.Vec.filled(shape.len(), outside)) }
+/// The same with an own rule for every dimension.
+pub fn ravel_index_each(at: [Array<i64>], shape: [u64], outside: [Outside]) -> Array<i64> {
+    assert at.len() == shape.len() && outside.len() == shape.len()
+    let spread: Vec<u64> = []
+    for x in at { spread = broadcast_shapes(spread, x.shape) }
+    // no index, no dimension to miss
+    if count(spread) == 0 { return of(spread, Vec.new<i64>()) }
+    let far = strides(shape)
+    let out = scalar(0i64)
+    for d in 0..at.len() { out = out.add(at[d].map { i => (outside[d].index(i, shape[d]) * far[d]).to_i64() }) }
+    out
+}
+/// The indexes, dimension by dimension, for places in `data`.
+pub fn unravel_index(at: Array<i64>, shape: [u64]) -> Vec<Array<i64>> {
+    let far = strides(shape)
+    let most = count(shape)
+    let out = Vec.new<Array<i64>>()
+    for d in 0..shape.len() {
+        out.push(at.map { i =>
+            assert i >= 0 && i.to_u64() < most
+            (i.to_u64() / far[d] % shape[d]).to_i64()
+        })
+    }
+    out
+}
+/// From the list `choices`, for every place the one whose number stands there.
+pub fn choose<T: Copy>(which: Array<i64>, choices: [Array<T>], outside: Outside) -> Array<T> requires choices.len() > 0 {
+    let shape = which.shape.clone()
+    for x in choices { shape = broadcast_shapes(shape, x.shape) }
+    let at = which.broadcast_to(shape)
+    let from = Vec.new<Array<T>>()
+    for x in choices { from.push(x.broadcast_to(shape)) }
+    let out = Vec.with_capacity<T>(at.data.len())
+    for i in 0..at.data.len() { out.push(from[outside.index(at.data[i], from.len())].data[i].clone()) }
+    of(shape, out)
+}
+/// From the first of `choices` whose mask is true, or `other`.
+pub fn select<T: Copy>(masks: [Array<bool>], choices: [Array<T>], other: Array<T>) -> Array<T> requires masks.len() == choices.len() {
+    let shape = other.shape.clone()
+    for x in masks { shape = broadcast_shapes(shape, x.shape) }
+    for x in choices { shape = broadcast_shapes(shape, x.shape) }
+    let out = other.broadcast_to(shape)
+    for back in 0..masks.len() { out = where(masks[masks.len() - 1 - back], choices[masks.len() - 1 - back], out) }
+    out
+}
+/// Puts `b` where `take_along` would read.
+pub fn Array.put_along<T: Copy>(mut a: Array<T>, at: Array<i64>, axis: i64, b: Array<T>) {
+    let d = axis_of(axis, a.shape.len())
+    let from = b.broadcast_to(at.shape)
+    let far = strides(at.shape)
+    let near = strides(a.shape)
+    for i in 0..at.data.len() {
+        let to = axis_of(at.data[i], a.shape[d]) * near[d]
+        for k in 0..far.len() { if k != d && a.shape[k] != 1 { to += i / far[k] % at.shape[k] * near[k] } }
+        a.data[to] = from.data[i].clone()
+    }
+}
+/// The layers where the mask is true.
+pub fn Array.take_where<T: Copy>(a: Array<T>, mask: [bool], axis: i64) -> Array<T> { a.take(flatnonzero(list(mask)).data, axis) }
+/// Without the zeros around: cuts the first layers when `front`, the last ones when `back`.
+pub fn Array.trim_zeros<T: Field + Copy>(a: Array<T>, front: bool, back: bool, axes: [i64]) -> Array<T> {
+    let at = argwhere(a.map { x => Field.size(x) != 0.0 })
+    let out = a.slice([])
+    for x in axes {
+        let d = axis_of(x, a.shape.len())
+        let n = a.shape[d].to_i64()
+        let from: i64 = 0
+        let to = n
+        if at.shape[0] == 0 { if front || back { to = 0 } } else {
+            let col = at.slice([.All, .At(d.to_i64())])
+            if front { from = col.min() }
+            if back { to = col.max() + 1 }
+        }
+        out = out.take(range(from, to, 1).data, x)
+    }
+    out
+}
+/// The layers of a dimension, one by one.
+pub fn Array.unstack<T: Copy>(a: Array<T>, axis: i64) -> Vec<Array<T>> {
+    let x = a.moveaxis(axis, 0)
+    let out = Vec.new<Array<T>>()
+    for i in 0..x.shape[0] { out.push(x.slice([.At(i.to_i64())])) }
+    out
+}
+/// Lists reshaped so that together they spread over a grid.
+pub fn open_grid<T: Copy>(lists: [Array<T>]) -> Vec<Array<T>> {
+    let out = Vec.new<Array<T>>()
+    for d in 0..lists.len() {
+        let shape = std.Vec.filled(lists.len(), 1i64)
+        shape[d] = lists[d].data.len().to_i64()
+        out.push(lists[d].reshape(shape))
+    }
+    out
+}
+/// Turns in the plane of two dimensions, from the first towards the second.
+pub fn Array.rot90_in<T: Copy>(a: Array<T>, turns: i64, from: i64, to: i64) -> Array<T> {
+    match turns.rem_floor(4) {
+        0 => a.slice([]),
+        1 => a.flip(to).swapaxes(from, to),
+        2 => a.flip(from).flip(to),
+        _ => a.swapaxes(from, to).flip(to),
+    }
+}
+/// Layer i again `times[i]` times.
+pub fn Array.repeat_each<T: Copy>(a: Array<T>, times: [u64], axis: i64) -> Array<T> {
+    assert times.len() == a.shape[axis_of(axis, a.shape.len())]
+    let at = Vec.new<i64>()
+    for i in 0..times.len() { for _ in 0..times[i] { at.push(i.to_i64()) } }
+    a.take(at, axis)
+}
+/// Several dimensions to new places.
+pub fn Array.moveaxes<T: Copy>(a: Array<T>, from: [i64], to: [i64]) -> Array<T> requires from.len() == to.len() {
+    let rank = a.shape.len()
+    let goal: Vec<i64> = std.Vec.filled(rank, -1)
+    let used = std.Vec.filled(rank, false)
+    for i in 0..from.len() {
+        goal[axis_of(to[i], rank)] = axis_of(from[i], rank).to_i64()
+        used[axis_of(from[i], rank)] = true
+    }
+    let next: u64 = 0
+    for d in 0..rank {
+        if goal[d] >= 0 { continue }
+        while used[next] { next += 1 }
+        goal[d] = next.to_i64()
+        next += 1
+    }
+    a.transpose(goal)
+}
+
+/// How `pad_by` fills the new layers.
+@derive(Copy)
+pub enum Fill<T> {
+    /// In equal steps down or up to the given number at the outer end.
+    Ramp(T)
+    /// With one number made of the `n` nearest: those of the whole dimension for `.None`.
+    Mean(Option<u64>)
+    Median(Option<u64>)
+    Max(Option<u64>)
+    Min(Option<u64>)
+}
+pub fn Array.pad_by<T: Num + Field + Ordered + Copy>(a: Array<T>, by: [(u64, u64)], how: Fill<T>) -> Array<T> requires by.len() == a.shape.len() {
+    if a.data.len() == 0 { return a.pad(by, Num.zero<T>()) }
+    let out = a.slice([])
+    for d in 0..by.len() {
+        let (before, after) = by[d]
+        let from = lanes(out, d.to_i64())
+        let n = from.shape[from.shape.len() - 1]
+        let y = Vec.with_capacity<T>(from.data.len() / n * (before + n + after))
+        for k in 0..from.data.len() / n {
+            let x = from.data[k * n..(k + 1) * n]
+            for i in 0..before { y.push(fill_at(x, how, true, i, before)) }
+            for v in x { y.push(v.clone()) }
+            for i in 0..after { y.push(fill_at(x, how, false, after - 1 - i, after)) }
+        }
+        out = from_lanes(out, d.to_i64(), y)
+    }
+    out
+}
+/// The i-th of n new numbers, counted from outside.
+priv fn fill_at<T: Num + Field + Ordered + Copy>(x: [T], how: Fill<T>, front: bool, i: u64, n: u64) -> T {
+    let near: Option<u64> = if how is .Mean(m) { m } else if how is .Median(m) { m } else if how is .Max(m) { m } else if how is .Min(m) { m } else { .None }
+    let k = std.num.min(near ?? x.len(), x.len())
+    let part = if front { x[0..k] } else { x[x.len() - k..x.len()] }
+    match how {
+        .Ramp(end) => {
+            let edge = if front { x[0].clone() } else { x[x.len() - 1].clone() }
+            let step = Field.shared(Num.plus(edge, Field.grown(end.clone(), -1.0)), n.to_f64())
+            Num.plus(end.clone(), Field.grown(step, i.to_f64()))
+        }
+        .Mean(_) => mean_of(part),
+        .Median(_) => median_of(part),
+        .Max(_) => list(part).max(),
+        .Min(_) => list(part).min(),
+    }
+}
+
+priv fn same_run<T: Ordered + Copy>(a: [T], b: [T]) -> bool {
+    for i in 0..a.len() { if Ordered.before(a[i].clone(), b[i].clone()) || Ordered.before(b[i].clone(), a[i].clone()) { return false } }
+    true
+}
+/// The different layers of a dimension in the order of their numbers, with what `unique_all` tells of them.
+pub fn unique_layers<T: Ordered + Copy>(a: Array<T>, axis: i64) -> Unique<T> {
+    let rows = a.moveaxis(axis, 0)
+    let n = rows.shape[0]
+    let wide = count(rows.shape[1..rows.shape.len()])
+    let order = range(0, n.to_i64(), 1)
+    if wide > 0 && n > 0 {
+        let keys = Vec.new<Array<T>>()
+        for back in 0..wide {
+            let key = Vec.with_capacity<T>(n)
+            for i in 0..n { key.push(rows.data[i * wide + wide - 1 - back].clone()) }
+            keys.push(list(key))
+        }
+        order = lexsort(keys)
+    }
+    let index = Vec.new<i64>()
+    let counts = Vec.new<i64>()
+    let inverse = std.Vec.filled(n, 0i64)
+    let last: u64 = 0
+    for at in order.data {
+        let i = at.to_u64()
+        if index.len() == 0 || !same_run(rows.data[i * wide..(i + 1) * wide], rows.data[last * wide..(last + 1) * wide]) {
+            index.push(at)
+            counts.push(0)
+            last = i
+        }
+        inverse[i] = index.len().to_i64() - 1
+        counts[counts.len() - 1] += 1
+    }
+    Unique { values: a.take(index, axis), index: list(index), inverse: list(inverse), counts: list(counts) }
+}
+/// Complex numbers by the real part, among equal ones by the imaginary part.
+pub fn sort_complex(a: Array<fourier.Complex>) -> Array<fourier.Complex> { a.ravel().take(argsort_complex(a).data, 0) }
+pub fn argsort_complex(a: Array<fourier.Complex>) -> Array<i64> {
+    let x = a.ravel()
+    // where a part is not a number the whole goes behind, first those whose real part still is one
+    lexsort([x.im(), x.re(), x.map { z => (if std.f64.is_nan(z.re) { 2.0 } else { 0.0 }) + (if std.f64.is_nan(z.im) { 1.0 } else { 0.0 }) }])
+}
+/// A number in digits of a base from 2 to 36, with `zeros` more in front.
+pub fn base_repr(x: i64, base: u64, zeros: u64) -> str requires base >= 2 && base <= 36 {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let left = x.unsigned_abs()
+    let out = ""
+    while left > 0 {
+        let d = left % base
+        out = "${digits[d..d + 1]}$out"
+        left /= base
+    }
+    if x == 0 && zeros == 0 { return "0" }
+    for _ in 0..zeros { out = "0$out" }
+    if x < 0 { "-$out" } else { out }
+}
+/// In base 2 with at least `width` digits; a number below 0 then as its two's complement.
+pub fn binary_repr(x: i64, width: u64) -> str {
+    if x >= 0 || width == 0 {
+        let out = base_repr(x, 2, 0)
+        while std.text.len(out) < width { out = "0$out" }
+        return out
+    }
+    let short = base_repr(x, 2, 0)
+    // -2^(w-1) still fits into w digits
+    let need = std.text.len(short) - 1
+    let w = std.num.max(width, if x.unsigned_abs() == 1u64 << (need - 1) { need } else { need + 1 })
+    let out = ""
+    for i in 0..w { out = "${(x >> std.num.min(i, 63).to_i64()) & 1}$out" }
+    out
+}
+/// x = m * 2^e with m from 0.5 to 1.
+pub fn frexp(x: f64) -> (f64, i64) {
+    if x == 0.0 || !std.f64.is_finite(x) { return (x, 0) }
+    let e: i64 = 0
+    let y = x
+    if std.f64.abs(y) < 2.2250738585072014e-308 {
+        y *= 18014398509481984.0
+        e = -54
+    }
+    let bits = std.f64.to_bits(y)
+    e += ((bits >> 52) & 2047).to_i64() - 1022
+    (std.f64.from_bits((bits & 0x800fffffffffffff) | (1022u64 << 52)), e)
+}
+/// x * 2^e
+pub fn ldexp(x: f64, e: i64) -> f64 {
+    // in three steps no 2^e runs out of range
+    let k = std.num.clamp(e, -3000, 3000)
+    let part = k / 3
+    x * two_to(part) * two_to(part) * two_to(k - 2 * part)
+}
+priv fn two_to(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+/// The remainder with the sign of x; 0 for a division by 0.
+pub fn rem(x: i64, y: i64) -> i64 { if y == 0 || y == -1 { 0 } else { x - x / y * y } }
+/// Whether both are the same once spread over each other.
+pub fn array_equiv(a: Array<f64>, b: Array<f64>) -> bool {
+    let rank = std.num.min(a.shape.len(), b.shape.len())
+    for back in 1..rank + 1 {
+        let x = a.shape[a.shape.len() - back]
+        let y = b.shape[b.shape.len() - back]
+        if x != y && x != 1 && y != 1 { return false }
+    }
+    all(a.is(.Equal, b))
+}
+/// Real numbers whose half of the frequencies is `a`, and back.
+pub fn hfft(a: Array<fourier.Complex>, o: Fft = Fft {}) -> Array<f64> { irfft(a.conj(), Fft { n: o.n, axis: o.axis, norm: o.norm.other() }) }
+pub fn ihfft(a: Array<f64>, o: Fft = Fft {}) -> Array<fourier.Complex> { rfft(a, Fft { n: o.n, axis: o.axis, norm: o.norm.other() }).conj() }
+priv fn Scale.other(s: Scale) -> Scale {
+    match s {
+        .Backward => .Forward,
+        .Forward => .Backward,
+        .Ortho => .Ortho,
+    }
+}

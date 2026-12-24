@@ -1,0 +1,151 @@
+namespace skimage
+
+/// The triangles between scattered points (x, y), three places in the list for each, such that no point lies in the circle around another triangle.
+pub fn delaunay(points: nd.Array<f64>) -> Vec<[u64; 3]> requires points.shape.len() == 2 && points.shape[1] == 2 {
+    let n = points.shape[0]
+    let x = points.data.clone()
+    if n < 3 { return [] }
+    // a triangle around everything, far enough out that its corners act as if they were at no end of distance
+    let low = nd.list(x).min()
+    let size = std.f64.max(nd.list(x).max() - low, 1e-300)
+    for v in [low - 3e5 * size, low - 3e5 * size, low + 9e5 * size, low - 3e5 * size, low - 3e5 * size, low + 9e5 * size] { x.push(v) }
+    let all: Vec<[u64; 3]> = [[n, n + 1, n + 2]]
+    for p in 0..n {
+        // the triangles whose circle holds the point go, and the hole is filled from the point
+        let keep = Vec.new<[u64; 3]>()
+        let edges = Vec.new<(u64, u64)>()
+        for t in all {
+            if in_circle(x, t, p) > 0.0 { for k in 0..3u64 { edges.push((t[k], t[(k + 1) % 3])) } } else { keep.push(t) }
+        }
+        for e in edges {
+            let shared = false
+            for f in edges { if f.0 == e.1 && f.1 == e.0 { shared = true } }
+            if !shared && turn_of(x, e.0, e.1, p) > 0.0 { keep.push([e.0, e.1, p]) }
+        }
+        all = keep
+    }
+    let out = Vec.new<[u64; 3]>()
+    for t in all { if t[0] < n && t[1] < n && t[2] < n { out.push(t) } }
+    out
+}
+/// Twice the area of a triangle, below 0 if its corners run the other way round.
+priv fn turn_of(x: [f64], a: u64, b: u64, c: u64) -> f64 { (x[2 * b] - x[2 * a]) * (x[2 * c + 1] - x[2 * a + 1]) - (x[2 * b + 1] - x[2 * a + 1]) * (x[2 * c] - x[2 * a]) }
+/// Above 0 if point p lies in the circle through the corners of t.
+priv fn in_circle(x: [f64], t: [u64; 3], p: u64) -> f64 {
+    let sum: f64 = 0.0
+    let q: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..3u64 {
+        let u = x[2 * t[k]] - x[2 * p]
+        let v = x[2 * t[k] + 1] - x[2 * p + 1]
+        q[3 * k] = u
+        q[3 * k + 1] = v
+        q[3 * k + 2] = u * u + v * v
+    }
+    for k in 0..3u64 {
+        let i = (k + 1) % 3
+        let j = (k + 2) % 3
+        sum += q[3 * k + 2] * (q[3 * i] * q[3 * j + 1] - q[3 * i + 1] * q[3 * j])
+    }
+    sum
+}
+
+/// A transform with a triangle's own straight lines between every three points.
+pub struct Pieces { from: nd.Array<f64>, to: nd.Array<f64>, triangles: Vec<[u64; 3]> }
+/// The transform that takes each point to its partner, and what lies between them along. For `warp_by`, give the points of the result first.
+pub fn piecewise_affine(from: nd.Array<f64>, to: nd.Array<f64>) -> Pieces {
+    assert from.shape == to.shape
+    let triangles = delaunay(from)
+    Pieces { from: from.slice([]), to: to.slice([]), triangles }
+}
+/// Where a point goes: (-1, -1) if it is in no triangle.
+pub fn Pieces.at(p: Pieces, x: f64, y: f64) -> (f64, f64) {
+    for t in p.triangles {
+        let a = p.from.data
+        let ux = a[2 * t[1]] - a[2 * t[0]]
+        let uy = a[2 * t[1] + 1] - a[2 * t[0] + 1]
+        let vx = a[2 * t[2]] - a[2 * t[0]]
+        let vy = a[2 * t[2] + 1] - a[2 * t[0] + 1]
+        let dx = x - a[2 * t[0]]
+        let dy = y - a[2 * t[0] + 1]
+        let area = ux * vy - uy * vx
+        let u = (dx * vy - dy * vx) / area
+        let v = (ux * dy - uy * dx) / area
+        if u < -1e-12 || v < -1e-12 || u + v > 1.0 + 1e-12 { continue }
+        let b = p.to.data
+        return (b[2 * t[0]] * (1.0 - u - v) + b[2 * t[1]] * u + b[2 * t[2]] * v, b[2 * t[0] + 1] * (1.0 - u - v) + b[2 * t[1] + 1] * u + b[2 * t[2] + 1] * v)
+    }
+    (-1.0, -1.0)
+}
+
+/// Bell curves whose sum describes how points are spread: the share of each, and the mean and variance along each dimension, one row a curve.
+pub struct Mixture { pub shares: Vec<f64>, pub means: nd.Array<f64>, pub variances: nd.Array<f64> }
+/// How a set of descriptors, one a row, differs from the mixture: by shares, means and variances. `power` is `0.5` for the improved vector, whose length is 1.
+pub fn fisher_vector(descriptors: nd.Array<f64>, m: Mixture, power: Option<f64>) -> Vec<f64> {
+    let n = descriptors.shape[0]
+    let d = descriptors.shape[1]
+    let k = m.shares.len()
+    let sum = std.Vec.filled(k, 0.0f64)
+    let first = std.Vec.filled(k * d, 0.0f64)
+    let second = std.Vec.filled(k * d, 0.0f64)
+    let p = std.Vec.filled(k, 0.0f64)
+    for i in 0..n {
+        for j in 0..k {
+            let log = std.f64.ln(m.shares[j])
+            for c in 0..d {
+                let away = descriptors.data[i * d + c] - m.means.data[j * d + c]
+                log -= 0.5 * (away * away / m.variances.data[j * d + c] + std.f64.ln(2.0 * std.f64.PI * m.variances.data[j * d + c]))
+            }
+            p[j] = log
+        }
+        let top = nd.list(p).max()
+        let all: f64 = 0.0
+        for j in 0..k {
+            p[j] = std.f64.exp(p[j] - top)
+            all += p[j]
+        }
+        for j in 0..k {
+            let w = p[j] / all
+            sum[j] += w
+            for c in 0..d {
+                let x = descriptors.data[i * d + c]
+                first[j * d + c] += w * x
+                second[j * d + c] += w * x * x
+            }
+        }
+    }
+    for x in mut sum { x = x / n.to_f64() }
+    for x in mut first { x = x / n.to_f64() }
+    for x in mut second { x = x / n.to_f64() }
+    let out = Vec.with_capacity<f64>(k * (2 * d + 1))
+    for j in 0..k { out.push((sum[j] - m.shares[j]) / std.f64.sqrt(m.shares[j])) }
+    for at in 0..k * d { out.push((first[at] - sum[at / d] * m.means.data[at]) / std.f64.sqrt(m.shares[at / d] * m.variances.data[at])) }
+    for at in 0..k * d {
+        let mean = m.means.data[at]
+        let v = m.variances.data[at]
+        out.push((sum[at / d] * (v - mean * mean) + 2.0 * first[at] * mean - second[at]) / (std.f64.sqrt(2.0 * m.shares[at / d]) * v))
+    }
+    if power is .Some(a) {
+        let long: f64 = 0.0
+        for x in mut out {
+            x = std.f64.copysign(std.f64.pow(std.f64.abs(x), a), x)
+            long += x * x
+        }
+        for x in mut out { x = x / std.f64.sqrt(long) }
+    }
+    out
+}
+
+/// Marks in round blobs `size` pixels wide that cover a share of the image.
+pub fn binary_blobs(length: u64, size: f64, rank: u64, share: f64, seed: u64, mode: ndimage.Mode) -> nd.Array<bool> requires share >= 0.0 && share <= 1.0 {
+    let part = std.f64.max(size, 0.1) / length.to_f64()
+    let g = nprand.default_rng(seed)
+    let shape = std.Vec.filled(rank, length)
+    let out = nd.zeros(shape)
+    let n = std.num.max(nd.int_power((1.0 / part).to_i64(), rank.to_i64()), 1).to_u64()
+    let at = std.Vec.filled(n, 0u64)
+    for _ in 0..rank { for i in 0..n { at[i] = at[i] * length + (length.to_f64() * g.random()).to_u64() } }
+    for i in at { out.data[i] = 1.0 }
+    let smooth = ndimage.gaussian_filter(out, std.Vec.filled(rank, 0.25 * length.to_f64() * part), mode: mode)
+    let level = smooth.quantile(1.0 - share, .Linear)
+    smooth.map { x => x >= level }
+}

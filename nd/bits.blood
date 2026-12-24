@@ -1,0 +1,134 @@
+namespace nd
+
+// Bits, whole numbers with and without a sign side by side, and products of vectors.
+
+/// Eight truth values into every byte, the first one into the highest bit, or with `little` into the lowest.
+pub struct BitOrder { pub little: bool = false }
+pub fn pack_bits(bits: Array<bool>, axis: i64, o: BitOrder = BitOrder {}) -> Array<u8> {
+    let m = bits.moveaxis(axis, -1)
+    let shape = m.shape.clone()
+    let last = shape.len() - 1
+    let n = shape[last]
+    let wide = (n + 7) / 8
+    shape[last] = wide
+    let out = std.Vec.filled(count(shape), 0u8)
+    let lanes = if n == 0 { 0 } else { m.data.len() / n }
+    for lane in 0..lanes { for i in 0..n {
+        if m.data[lane * n + i] {
+            let bit = if o.little { i % 8 } else { 7 - i % 8 }
+            let at = lane * wide + i / 8
+            out[at] = out[at] | (1u8 << bit.to_u8())
+        }
+    } }
+    of(shape, out).moveaxis(-1, axis)
+}
+/// The other way round. `fitted` cuts the result to a wanted length.
+pub fn unpack_bits(a: Array<u8>, axis: i64, o: BitOrder = BitOrder {}) -> Array<u8> {
+    let m = a.moveaxis(axis, -1)
+    let shape = m.shape.clone()
+    let last = shape.len() - 1
+    shape[last] = shape[last] * 8
+    let out = Vec.with_capacity<u8>(m.data.len() * 8)
+    for x in m.data { for i in 0u8..8 { out.push((x >> (if o.little { i } else { 7 - i })) & 1u8) } }
+    of(shape, out).moveaxis(-1, axis)
+}
+/// How many bits of the size of every number are 1.
+pub fn Array.count_bits(a: Array<i64>) -> Array<i64> { a.map { x => std.i64.unsigned_abs(x).popcount().to_i64() } }
+
+/// Compares numbers with a sign and numbers without one by their true values.
+pub fn is_across(a: Array<i64>, how: Is, b: Array<u64>) -> Array<bool> {
+    let side = a.zip(b) { x, y => if x < 0 || x.to_u64() < y { -1i64 } else if x.to_u64() == y { 0i64 } else { 1i64 } }
+    side.is(how, scalar(0i64))
+}
+
+/// Sums of products along the last dimension; of the first one the conjugates.
+pub fn vecdot<T: Num + Field + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { mirrored(a).mul(b).sum_axis(-1) }
+/// Every matrix of `a` times every vector of `b`.
+pub fn matvec<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { matmul(a, b.expand_dims(-1)).squeeze_axis(-1) }
+/// The conjugate of every vector of `a` times every matrix of `b`.
+pub fn vecmat<T: Num + Field + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { matmul(mirrored(a).expand_dims(-2), b).squeeze_axis(-2) }
+priv fn mirrored<T: Field + Copy>(a: Array<T>) -> Array<T> {
+    let out = Vec.with_capacity<T>(a.data.len())
+    for x in a.data { out.push(Field.mirror(x)) }
+    of(a.shape, out)
+}
+
+/// `reshape` that reads and writes with the first dimension running fastest: `order='F'`.
+pub fn Array.reshape_down<T: Copy>(a: Array<T>, shape: [i64]) -> Array<T> {
+    let turned = Vec.with_capacity<i64>(shape.len())
+    for i in 0..shape.len() { turned.push(shape[shape.len() - 1 - i]) }
+    a.t().reshape(turned).t()
+}
+/// Where every array stands in rows of rows, as deep as wanted: `One(2)` is the third of the arrays.
+pub enum Nest {
+    One(u64)
+    Row(Vec<Nest>)
+}
+/// One array out of nested rows of them: the innermost rows run along the last dimension.
+pub fn block<T: Copy>(parts: [Array<T>], nest: Nest) -> Array<T> requires parts.len() > 0 {
+    let deep = depth_of(nest)
+    let rank = deep
+    for p in parts { if p.shape.len() > rank { rank = p.shape.len() } }
+    let out = Vec.new<Array<T>>()
+    nested(parts, nest, deep.to_i64(), rank, mut out)
+    out[0].slice([])
+}
+priv fn depth_of(n: Nest) -> u64 {
+    if n is .Row(l) {
+        let deep: u64 = 0
+        for x in l { deep = std.num.max(deep, depth_of(x)) }
+        return deep + 1
+    }
+    0
+}
+priv fn nested<T: Copy>(from: [Array<T>], n: Nest, deep: i64, rank: u64, mut out: Vec<Array<T>>) {
+    match n {
+        .One(i) => {
+            let shape = std.Vec.filled(rank - from[i].shape.len(), 1i64)
+            for s in from[i].shape { shape.push(s.to_i64()) }
+            out.push(from[i].reshape(shape))
+        }
+        .Row(l) => {
+            let parts = Vec.new<Array<T>>()
+            for x in l { nested(from, x, deep - 1, rank, mut parts) }
+            out.push(concat(parts, -deep))
+        }
+    }
+}
+/// The product of x minus every root. Roots stand in the columns of `r`; with `each` every number of x meets every column, otherwise the
+/// last dimension of x goes with the columns.
+pub fn value_from_roots(x: Array<f64>, r: Array<f64>, each: bool) -> Array<f64> requires r.shape.len() > 0 {
+    let shape = Vec.new<i64>()
+    for s in r.shape { shape.push(s.to_i64()) }
+    if each { for _ in x.shape { shape.push(1) } }
+    x.sub(r.reshape(shape)).prod_axis(0)
+}
+/// The quotient and the rest of two polynomials, highest power first.
+pub fn polydiv<T: Num + Field + Copy>(a: [T], b: [T]) -> (Array<T>, Array<T>) requires a.len() > 0 && b.len() > 0 {
+    let rest = a.to_vec()
+    let m = a.len()
+    let n = b.len()
+    if m < n { return (list([Num.zero<T>()]), list(rest)) }
+    let quot = Vec.new<T>()
+    for k in 0..m - n + 1 {
+        let q = scalar(rest[k].clone()).div(scalar(b[0].clone())).item()
+        quot.push(q.clone())
+        for i in 0..n { rest[k + i] = scalar(rest[k + i].clone()).sub(scalar(q.clone()).mul(scalar(b[i].clone()))).item() }
+    }
+    let from: u64 = 0
+    while from + 1 < rest.len() && Field.size(rest[from].clone()) <= 1e-8 { from += 1 }
+    (list(quot), list(rest[from..rest.len()]))
+}
+/// The number of 32 bits that follows x on the way to `to`.
+pub fn next_after32(x: f32, to: f32) -> f32 {
+    if x != x || to != to { return x + to }
+    if x == to { return to }
+    if x == 0.0 { return if to > 0.0 { std.f32.from_bits(1) } else { -std.f32.from_bits(1) } }
+    let bits = std.f32.to_bits(x)
+    std.f32.from_bits(if (to > x) == (x > 0.0) { bits + 1 } else { bits - 1 })
+}
+/// From x to the next number of 32 bits away from 0.
+pub fn spacing32(x: f32) -> f32 {
+    if x != x || x == std.f32.INFINITY || x == -std.f32.INFINITY { return std.f32.NAN }
+    next_after32(x, if x < 0.0 { -std.f32.INFINITY } else { std.f32.INFINITY }) - x
+}

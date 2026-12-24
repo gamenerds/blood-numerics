@@ -1,0 +1,174 @@
+namespace skimage
+
+pub fn mean_squared_error(a: nd.Array<f64>, b: nd.Array<f64>) -> f64 {
+    assert a.shape == b.shape
+    a.zip(b) { x, y => (x - y) * (x - y) }.mean()
+}
+pub enum Normalization { Euclidean, MinMax, Mean }
+pub fn normalized_root_mse(a: nd.Array<f64>, b: nd.Array<f64>, how: Normalization) -> f64 {
+    let by = match how {
+        .Euclidean => std.f64.sqrt(a.square().mean()),
+        .MinMax => a.max() - a.min(),
+        .Mean => a.mean(),
+    }
+    std.f64.sqrt(mean_squared_error(a, b)) / by
+}
+/// How far apart the darkest and the brightest number of a type are; for images without negative numbers only the bright half counts.
+pub fn data_range(a: nd.Array<f64>, k: Kind) -> f64 {
+    let (low, high) = dtype_limits(k, false)
+    if a.min() >= 0.0 { high } else { high - low }
+}
+pub fn peak_signal_noise_ratio(a: nd.Array<f64>, b: nd.Array<f64>, range: f64) -> f64 { 10.0 * std.f64.log10(range * range / mean_squared_error(a, b)) }
+
+pub struct Similarity {
+    /// 7, or what the blur needs, when there is none.
+    pub window: Option<u64> = .None
+    /// The sigma of a blur instead of the plain mean of a window.
+    pub sigma: Option<f64> = .None
+    pub k1: f64 = 0.01
+    pub k2: f64 = 0.03
+    pub sample_covariance: bool = true
+}
+priv fn smoothed(a: nd.Array<f64>, size: u64, o: Similarity) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    if o.sigma is .Some(s) { return ndimage.gaussian_filter(a, std.Vec.filled(rank, s), ndimage.Filter {}, ndimage.Blur { truncate: 3.5 }) }
+    ndimage.uniform_filter(a, std.Vec.filled(rank, size))
+}
+pub struct Similar { pub mean: f64, pub gradient: nd.Array<f64>, pub map: nd.Array<f64> }
+/// How alike two images look (SSIM), as one number, as its slope for the first image, and place by place.
+pub fn structural_similarity(a: nd.Array<f64>, b: nd.Array<f64>, range: f64, o: Similarity = Similarity {}) -> Similar {
+    assert a.shape == b.shape
+    let rank = a.shape.len()
+    let size = o.window ?? (if o.sigma is .Some(s) { 2 * (3.5 * s + 0.5).to_u64() + 1 } else { 7 })
+    let n = std.f64.pow(size.to_f64(), rank.to_f64())
+    let norm = if o.sample_covariance { n / (n - 1.0) } else { 1.0 }
+    let ux = smoothed(a, size, o)
+    let uy = smoothed(b, size, o)
+    let uxx = smoothed(a.mul(a), size, o)
+    let uyy = smoothed(b.mul(b), size, o)
+    let uxy = smoothed(a.mul(b), size, o)
+    let c1 = sq(o.k1 * range)
+    let c2 = sq(o.k2 * range)
+    let map = Vec.with_capacity<f64>(a.data.len())
+    let one = Vec.with_capacity<f64>(a.data.len())
+    let two = Vec.with_capacity<f64>(a.data.len())
+    let three = Vec.with_capacity<f64>(a.data.len())
+    for i in 0..a.data.len() {
+        let x = ux.data[i]
+        let y = uy.data[i]
+        let a1 = 2.0 * x * y + c1
+        let a2 = 2.0 * norm * (uxy.data[i] - x * y) + c2
+        let b1 = x * x + y * y + c1
+        let b2 = norm * (uxx.data[i] - x * x) + norm * (uyy.data[i] - y * y) + c2
+        let s = a1 * a2 / (b1 * b2)
+        map.push(s)
+        one.push(a1 / (b1 * b2))
+        two.push(-s / b2)
+        three.push((x * (a2 - a1) - y * (b2 - b1) * s) / (b1 * b2))
+    }
+    let s = nd.of(a.shape, map)
+    let g = smoothed(nd.of(a.shape, one), size, o).mul(a)
+    g = g.add(smoothed(nd.of(a.shape, two), size, o).mul(b)).add(smoothed(nd.of(a.shape, three), size, o))
+    let pad = (size - 1) / 2
+    Similar { mean: crop(s, std.Vec.filled(rank, (pad, pad))).mean(), gradient: g.with(.Mul, 2.0 / a.data.len().to_f64()), map: s }
+}
+/// How often label i of the one image meets label j of the other. Places whose label in the first is ignored do not count.
+pub fn contingency_table(a: nd.Array<i64>, b: nd.Array<i64>, ignore: [i64], normalize: bool) -> nd.Array<f64> {
+    assert a.shape == b.shape && a.data.len() > 0
+    let m = (a.max() + 1).to_u64()
+    let n = (b.max() + 1).to_u64()
+    let out = nd.zeros([m, n])
+    let all: f64 = 0.0
+    for i in 0..a.data.len() {
+        let counts = true
+        for x in ignore { if x == a.data[i] { counts = false } }
+        if !counts { continue }
+        out.data[a.data[i].to_u64() * n + b.data[i].to_u64()] += 1.0
+        all += 1.0
+    }
+    if normalize { out.with(.Div, all) } else { out }
+}
+/// Error, precision and recall of a segmentation, from its table with the true one.
+pub fn adapted_rand_error(table: nd.Array<f64>, alpha: f64) -> (f64, f64, f64) {
+    let both = pairs_of(table)
+    let truly = pairs_of(table.sum_axis(1))
+    let tested = pairs_of(table.sum_axis(0))
+    (1.0 - both / (alpha * truly + (1.0 - alpha) * tested), both / truly, both / tested)
+}
+priv fn pairs_of(x: nd.Array<f64>) -> f64 { x.square().sum() - x.sum() }
+/// What is split too much and what is merged too much, in bits.
+pub fn variation_of_information(table: nd.Array<f64>) -> (f64, f64) {
+    let px = table.sum_axis(1)
+    let py = table.sum_axis(0)
+    let split: f64 = 0.0
+    let merged: f64 = 0.0
+    let n = py.data.len()
+    for i in 0..table.data.len() {
+        let p = table.data[i]
+        if p == 0.0 { continue }
+        split -= p * std.f64.log2(p / px.data[i / n])
+        merged -= p * std.f64.log2(p / py.data[i % n])
+    }
+    (split, merged)
+}
+fn entropy(x: [f64], base: f64) -> f64 {
+    let all = nd.list(x).sum()
+    let sum: f64 = 0.0
+    for p in x { if p > 0.0 { sum -= p / all * std.f64.ln(p / all) } }
+    sum / std.f64.ln(base)
+}
+pub fn normalized_mutual_information(a: nd.Array<f64>, b: nd.Array<f64>, bins: u64) -> f64 {
+    let shape = Vec.new<u64>()
+    assert a.shape.len() == b.shape.len()
+    for d in 0..a.shape.len() { shape.push(std.num.max(a.shape[d], b.shape[d])) }
+    let x = padded_to(a, shape).ravel()
+    let y = padded_to(b, shape).ravel()
+    let h = nd.histogramdd(nd.stack([x.slice([]), y.slice([])], 1), [nd.bin_edges(x, .Count(bins), .None), nd.bin_edges(y, .Count(bins), .None)]).to_f64()
+    let e = std.f64.E
+    (entropy(h.sum_axis(0).data, e) + entropy(h.sum_axis(1).data, e)) / entropy(h.data, e)
+}
+fn padded_to(a: nd.Array<f64>, shape: [u64]) -> nd.Array<f64> {
+    let by = Vec.new<(u64, u64)>()
+    for d in 0..shape.len() { by.push((0, shape[d] - a.shape[d])) }
+    a.pad(by, 0.0)
+}
+/// The greatest distance from a marked place of the one image to the nearest of the other, or with `modified` the greater of the two mean distances.
+pub fn hausdorff_distance(a: nd.Array<bool>, b: nd.Array<bool>, modified: bool) -> f64 {
+    if !nd.any(a) || !nd.any(b) { return if nd.any(a) || nd.any(b) { std.f64.INFINITY } else { 0.0 } }
+    let p = points_of(a)
+    let q = points_of(b)
+    let most: f64 = 0.0
+    for (from, to) in [(p.clone(), q.clone()), (q, p)] {
+        let sum: f64 = 0.0
+        let high: f64 = 0.0
+        for i in 0..from.len() {
+            let (_, far) = to.nearest(from.data[i * from.rank..(i + 1) * from.rank])
+            sum += far
+            high = std.f64.max(high, far)
+        }
+        most = std.f64.max(most, if modified { sum / from.len().to_f64() } else { high })
+    }
+    most
+}
+/// The two places that are as far apart as `hausdorff_distance` says, one of each image.
+pub fn hausdorff_pair(a: nd.Array<bool>, b: nd.Array<bool>) -> Option<(Vec<u64>, Vec<u64>)> {
+    if !nd.any(a) || !nd.any(b) { return .None }
+    let p = points_of(a)
+    let q = points_of(b)
+    let (i, j, far) = farthest(q, p)
+    let (k, l, farther) = farthest(p, q)
+    if farther > far { .Some((p.place(k), q.place(l))) } else { .Some((p.place(j), q.place(i))) }
+}
+priv fn farthest(from: Points, to: Points) -> (u64, u64, f64) {
+    let best = (0u64, 0u64, -1.0f64)
+    for i in 0..from.len() {
+        let (j, far) = to.nearest(from.data[i * from.rank..(i + 1) * from.rank])
+        if far > best.2 { best = (i, j, far) }
+    }
+    best
+}
+fn Points.place(p: Points, i: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for d in 0..p.rank { out.push(p.data[i * p.rank + d].to_u64()) }
+    out
+}

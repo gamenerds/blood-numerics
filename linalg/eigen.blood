@@ -1,0 +1,483 @@
+namespace linalg
+
+priv const EPS: f64 = 2.220446049250313e-16
+
+/// The eigenvalues of a symmetric matrix, the smallest first; row i of `rows` is the vector of value i.
+pub struct Eigh { pub values: Vec<f64>, pub rows: Vec<f64> }
+
+/// 4-row unrolled symmetric submatrix matvec: w[i] = dot(x[(off + i)*n + off..], v[0..size])
+@overflow(wrap)
+priv fn sub_matvec(x: [f64], n: u64, off: u64, v: [f64], size: u64, mut w: [f64]) {
+    let i: u64 = 0
+    while i + 4 <= size {
+        let r0 = (off + i) * n + off
+        let r1 = r0 + n
+        let r2 = r1 + n
+        let r3 = r2 + n
+        let a0 = std.simd.f64x4.splat(0.0)
+        let a1 = a0; let a2 = a0; let a3 = a0
+        let k: u64 = 0
+        while k + 4 <= size {
+            let vk = std.simd.f64x4.load_slice(v, k)
+            a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, r0 + k), vk, a0)
+            a1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, r1 + k), vk, a1)
+            a2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, r2 + k), vk, a2)
+            a3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, r3 + k), vk, a3)
+            k += 4
+        }
+        let s0 = std.simd.f64x4.reduce_add(a0)
+        let s1 = std.simd.f64x4.reduce_add(a1)
+        let s2 = std.simd.f64x4.reduce_add(a2)
+        let s3 = std.simd.f64x4.reduce_add(a3)
+        while k < size {
+            let vk = v[k]
+            s0 = std.f64.fma(x[r0 + k], vk, s0)
+            s1 = std.f64.fma(x[r1 + k], vk, s1)
+            s2 = std.f64.fma(x[r2 + k], vk, s2)
+            s3 = std.f64.fma(x[r3 + k], vk, s3)
+            k += 1
+        }
+        w[i] = s0; w[i + 1] = s1; w[i + 2] = s2; w[i + 3] = s3
+        i += 4
+    }
+    while i < size {
+        w[i] = run_dot(x, (off + i) * n + off, v, 0, size)
+        i += 1
+    }
+}
+
+/// Reads the lower half of A alone. Uses blocked Householder tridiagonalization (dlatrd + Level-3 dsyr2k)
+/// and blocked Compact WY Q accumulation.
+@overflow(wrap)
+pub fn eigh(a: [f64], n: u64) -> Eigh fails { Error } {
+    assert a.len() == n * n
+    let x = a.to_vec()
+    for i in 0..n { for j in i + 1..n { x[i * n + j] = x[j * n + i] } }
+    let d = std.Vec.filled(n, 0.0f64)
+    let e = std.Vec.filled(n, 0.0f64)
+    let taus = std.Vec.filled(n, 0.0f64)
+    let nb_size: u64 = 32
+    let k0: u64 = 0
+    while k0 + nb_size < n {
+        let nb = nb_size
+        let rem = n - k0 - 1
+        let v_blk = std.Vec.filled(rem * nb, 0.0f64)
+        let w_blk = std.Vec.filled(rem * nb, 0.0f64)
+        let w = std.Vec.filled(rem, 0.0f64)
+        for c in 0..nb {
+            let k = k0 + c
+            let size = n - k - 1
+            // Apply pending rank-2 updates to row k (cols k..n)
+            if c > 0 {
+                let row_idx = c - 1
+                let xbase = k * n + k
+                for p in 0..c {
+                    let vp = v_blk[row_idx * nb + p]
+                    let wp = w_blk[row_idx * nb + p]
+                    if vp != 0.0 || wp != 0.0 {
+                        for j in 0..n - k {
+                            let r = row_idx + j
+                            x[xbase + j] -= vp * w_blk[r * nb + p] + wp * v_blk[r * nb + p]
+                        }
+                    }
+                }
+            }
+            d[k] = x[k * n + k]
+            let v = x[k * n + k + 1..(k + 1) * n].to_vec()
+            let (left, tau) = mirror(mut v)
+            e[k] = left
+            taus[k] = tau
+            for i in 0..size {
+                x[k * n + k + 1 + i] = v[i]
+                v_blk[(c + i) * nb + c] = v[i]
+            }
+            if tau == 0.0 { continue }
+            sub_matvec(x, n, k + 1, v, size, mut w)
+            for p in 0..c {
+                let tv: f64 = 0.0
+                let tw: f64 = 0.0
+                for j in 0..size {
+                    let vj = v[j]
+                    tv += w_blk[(c + j) * nb + p] * vj
+                    tw += v_blk[(c + j) * nb + p] * vj
+                }
+                for i in 0..size {
+                    w[i] -= tv * v_blk[(c + i) * nb + p] + tw * w_blk[(c + i) * nb + p]
+                }
+            }
+            run_scale(mut w, tau, 0, size)
+            let half = -0.5 * tau * run_dot(w, 0, v, 0, size)
+            run_add_from(mut w, 0, half, v, 0, size)
+            for i in 0..size { w_blk[(c + i) * nb + c] = w[i] }
+        }
+        // Level-3 trailing update: x[k1..n, k1..n] -= V_t * W_t^T + W_t * V_t^T
+        let k1 = k0 + nb
+        let tr_n = n - k1
+        let start_row = (nb - 1) * nb
+        let v_grid = Grid { data: v_blk, start: start_row, down: nb, along: 1 }
+        let vt_grid = Grid { data: v_blk, start: start_row, down: 1, along: nb }
+        let w_grid = Grid { data: w_blk, start: start_row, down: nb, along: 1 }
+        let wt_grid = Grid { data: w_blk, start: start_row, down: 1, along: nb }
+        add_product(mut x, k1 * n + k1, n, -1.0, v_grid, wt_grid, tr_n, nb, tr_n)
+        add_product(mut x, k1 * n + k1, n, -1.0, w_grid, vt_grid, tr_n, nb, tr_n)
+        k0 = k1
+    }
+    // Unblocked tail for the last <= 32 rows
+    for k in k0..n {
+        d[k] = x[k * n + k]
+        if k + 1 >= n { break }
+        let v = x[k * n + k + 1..(k + 1) * n].to_vec()
+        let (left, tau) = mirror(mut v)
+        e[k] = left
+        taus[k] = tau
+        if tau == 0.0 { continue }
+        let size = n - k - 1
+        let w = std.Vec.filled(size, 0.0f64)
+        sub_matvec(x, n, k + 1, v, size, mut w)
+        run_scale(mut w, tau, 0, size)
+        let half = -0.5 * tau * run_dot(w, 0, v, 0, size)
+        run_add_from(mut w, 0, half, v, 0, size)
+        for i in 0..size {
+            let at = (k + 1 + i) * n + k + 1
+            run_add_from(mut x, at, -v[i], w, 0, size)
+            run_add_from(mut x, at, -w[i], v, 0, size)
+        }
+        for i in 0..size { x[k * n + k + 1 + i] = v[i] }
+    }
+    // Blocked Compact WY Q accumulation: Q = Q * (I - V T^T V^T) backwards in blocks of 48.
+    let q = identity(n)
+    let q_nb: u64 = 48
+    let end_k = if n > 1 { n - 1 } else { 0 }
+    while end_k > 0 {
+        let start_k = if end_k > q_nb { end_k - q_nb } else { 0 }
+        let nb = end_k - start_k
+        let rem = n - start_k - 1
+        let v_blk = std.Vec.filled(rem * nb, 0.0f64)
+        let t_taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let k = start_k + c
+            t_taus[c] = taus[k]
+            if taus[k] != 0.0 {
+                let len = n - k - 1
+                for i in 0..len { v_blk[(c + i) * nb + c] = x[k * n + k + 1 + i] }
+            }
+        }
+        let t_blk = build_wy_t(v_blk, t_taus, rem, nb)
+        let off = start_k + 1
+        // W = Q[off..n, off..n] * V (rem x nb)
+        let w = std.Vec.filled(rem * nb, 0.0f64)
+        add_product(mut w, 0, nb, 1.0, Grid { data: q, start: off * n + off, down: n, along: 1 }, grid(v_blk, nb), rem, rem, nb)
+        // WT = W * T^T (rem x nb)
+        let wt = std.Vec.filled(rem * nb, 0.0f64)
+        add_product(mut wt, 0, nb, 1.0, grid(w, nb), turned(t_blk, nb), rem, nb, nb)
+        // Q[off..n, off..n] -= WT * V^T
+        add_product(mut q, off * n + off, n, -1.0, grid(wt, nb), turned(v_blk, nb), rem, nb, rem)
+        end_k = start_k
+    }
+    ql(mut d, mut e, mut q, n)?
+    // the smallest first
+    for i in 0..n {
+        let best = i
+        for j in i + 1..n { if d[j] < d[best] { best = j } }
+        if best != i {
+            d.swap(i, best)
+            run_swap(mut q, i * n, best * n, n)
+        }
+    }
+    Eigh { values: d, rows: q }
+}
+/// The eigenvalues of the matrix with `d` on the diagonal and `e` beside it, turning the rows of q along.
+@overflow(wrap)
+priv fn ql(mut d: [f64], mut e: [f64], mut q: [f64], n: u64) fails { Error } {
+    for l in 0..n {
+        let tries: u64 = 0
+        while true {
+            let m = l
+            while m + 1 < n && std.f64.abs(e[m]) > EPS * (std.f64.abs(d[m]) + std.f64.abs(d[m + 1])) && std.f64.abs(e[m]) > 1e-300 { m += 1 }
+            if m == l { break }
+            if tries == 60 { fail .NotConverged }
+            tries += 1
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            g = d[m] - d[l] + e[l] / (g + std.f64.copysign(std.f64.hypot(g, 1.0), g))
+            let s: f64 = 1.0
+            let c: f64 = 1.0
+            let p: f64 = 0.0
+            let early = false
+            for back in 0..m - l {
+                let i = m - 1 - back
+                let f = s * e[i]
+                let b = c * e[i]
+                let r = std.f64.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    early = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                run_turn(mut q, (i + 1) * n, i * n, n, c, s)
+            }
+            if early { continue }
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+        }
+    }
+}
+
+/// The singular values, the largest first. Row i of `u` and of `v` are the vectors of value i;
+/// A is the sum of values[i] * u[i] v[i]^T. With `few` the shorter side of A, `u` is few by m and `v` few by n.
+pub struct Svd { pub u: Vec<f64>, pub values: Vec<f64>, pub v: Vec<f64>, pub few: u64 }
+
+pub fn svd(a: [f64], m: u64, n: u64) -> Svd fails { Error } {
+    assert a.len() == m * n
+    if m < n {
+        let (v, values, u) = svd_rows(a.to_vec(), n, m)?
+        return Svd { u, values, v, few: m }
+    }
+    let (u, values, v) = svd_rows(transposed(a, m, n), m, n)?
+    Svd { u, values, v, few: n }
+}
+/// Golub and Kahan, as LINPACK's dsvdc. `a` holds the n columns of the matrix, each m long and m >= n.
+@overflow(wrap)
+priv fn svd_rows(move a: Vec<f64>, m: u64, n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let s = std.Vec.filled(n, 0.0f64)
+    let e = std.Vec.filled(n, 0.0f64)
+    let v = std.Vec.filled(n * n, 0.0f64)
+    if n == 0 { return (a, s, v) }
+    let nct = std.num.min(m - 1, n)
+    let nrt = if n > 2 { n - 2 } else { 0 }
+    let work = std.Vec.filled(m, 0.0f64)
+    for k in 0..std.num.max(nct, nrt) {
+        if k < nct {
+            s[k] = std.f64.copysign(run_length(a, k * m + k, m - k), a[k * m + k])
+            if s[k] != 0.0 {
+                run_scale(mut a, 1.0 / s[k], k * m + k, m - k)
+                a[k * m + k] += 1.0
+            }
+            s[k] = -s[k]
+        }
+        if k < nct && s[k] != 0.0 {
+            let inv_akk = -1.0 / a[k * m + k]
+            let len = m - k
+            let km = k * m + k
+            for j in k + 1..n {
+                let t = run_dot(a, km, a, j * m + k, len) * inv_akk
+                run_add(mut a, t, km, j * m + k, len)
+                e[j] = a[j * m + k]
+            }
+        } else {
+            for j in k + 1..n { e[j] = a[j * m + k] }
+        }
+        if k < nrt {
+            e[k] = std.f64.copysign(run_length(e, k + 1, n - k - 1), e[k + 1])
+            if e[k] != 0.0 {
+                let inv_ek = 1.0 / e[k]
+                run_scale(mut e, inv_ek, k + 1, n - k - 1)
+                e[k + 1] += 1.0
+            }
+            e[k] = -e[k]
+            if e[k] != 0.0 {
+                let len = m - k - 1
+                for idx in 0..len { work[idx] = 0.0 }
+                for j in k + 1..n { run_add_from(mut work, 0, e[j], a, j * m + k + 1, len) }
+                let inv_ek1 = -1.0 / e[k + 1]
+                for j in k + 1..n { run_add_from(mut a, j * m + k + 1, e[j] * inv_ek1, work, 0, len) }
+            }
+            for i in k + 1..n { v[k * n + i] = e[i] }
+        }
+    }
+    if nct < n { s[nct] = a[nct * m + nct] }
+    if nrt + 1 < n { e[nrt] = a[(n - 1) * m + nrt] }
+    e[n - 1] = 0.0
+
+    // Accumulate U (rows of `a` hold columns of U) with Blocked Compact WY via Level-3 add_product.
+    let u_taus = std.Vec.filled(n, 0.0f64)
+    for k in 0..n {
+        if k < nct && s[k] != 0.0 {
+            let akk = a[k * m + k]
+            u_taus[k] = akk
+            if akk != 0.0 { run_scale(mut a, 1.0 / akk, k * m + k + 1, m - k - 1) }
+            a[k * m + k] = 1.0
+        }
+    }
+    // Build U from identity in blocks backwards (remember rows of `u` = columns of U, so row j of u gets H_k applied on the right!).
+    let u = std.Vec.filled(n * m, 0.0f64)
+    for k in 0..n { u[k * m + k] = 1.0 }
+    let wy_nb: u64 = 48
+    let end_u = nct
+    while end_u > 0 {
+        let start_u = if end_u > wy_nb { end_u - wy_nb } else { 0 }
+        let nb = end_u - start_u
+        let rem = m - start_u
+        let v_blk = std.Vec.filled(rem * nb, 0.0f64)
+        let b_taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let k = start_u + c
+            b_taus[c] = u_taus[k]
+            if u_taus[k] != 0.0 {
+                let len = m - k
+                for i in 0..len { v_blk[(c + i) * nb + c] = a[k * m + k + i] }
+            }
+        }
+        let t_blk = build_wy_t(v_blk, b_taus, rem, nb)
+        let ur = n - start_u
+        // U_sub (ur x rem) = U_sub * (I - V T^T V^T)
+        let w_u = std.Vec.filled(ur * nb, 0.0f64)
+        add_product(mut w_u, 0, nb, 1.0, Grid { data: u, start: start_u * m + start_u, down: m, along: 1 }, grid(v_blk, nb), ur, rem, nb)
+        let wt_u = std.Vec.filled(ur * nb, 0.0f64)
+        add_product(mut wt_u, 0, nb, 1.0, grid(w_u, nb), turned(t_blk, nb), ur, nb, nb)
+        add_product(mut u, start_u * m + start_u, m, -1.0, grid(wt_u, nb), turned(v_blk, nb), ur, nb, rem)
+        end_u = start_u
+    }
+
+    // Accumulate V (rows of `v`) with Blocked Compact WY via Level-3 add_product.
+    let v_taus = std.Vec.filled(n, 0.0f64)
+    for k in 0..nrt {
+        if e[k] != 0.0 {
+            let vkk = v[k * n + k + 1]
+            v_taus[k] = vkk
+            if vkk != 0.0 { run_scale(mut v, 1.0 / vkk, k * n + k + 2, n - k - 2) }
+            v[k * n + k + 1] = 1.0
+        }
+    }
+    let vout = identity(n)
+    let end_v = nrt
+    while end_v > 0 {
+        let start_v = if end_v > wy_nb { end_v - wy_nb } else { 0 }
+        let nb = end_v - start_v
+        let rem = n - start_v - 1
+        let v_blk = std.Vec.filled(rem * nb, 0.0f64)
+        let b_taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let k = start_v + c
+            b_taus[c] = v_taus[k]
+            if v_taus[k] != 0.0 {
+                let len = n - k - 1
+                for i in 0..len { v_blk[(c + i) * nb + c] = v[k * n + k + 1 + i] }
+            }
+        }
+        let t_blk = build_wy_t(v_blk, b_taus, rem, nb)
+        let off = start_v + 1
+        let w_v = std.Vec.filled(rem * nb, 0.0f64)
+        add_product(mut w_v, 0, nb, 1.0, Grid { data: vout, start: off * n + off, down: n, along: 1 }, grid(v_blk, nb), rem, rem, nb)
+        let wt_v = std.Vec.filled(rem * nb, 0.0f64)
+        add_product(mut wt_v, 0, nb, 1.0, grid(w_v, nb), turned(t_blk, nb), rem, nb, nb)
+        add_product(mut vout, off * n + off, n, -1.0, grid(wt_v, nb), turned(v_blk, nb), rem, nb, rem)
+        end_v = start_v
+    }
+
+    svd_steps(mut s, mut e, mut u, mut vout, m, n)?
+    (u, s, vout)
+}
+@inline
+priv fn turn_of(f: f64, g: f64) -> (f64, f64, f64) {
+    let t = std.f64.hypot(f, g)
+    if t == 0.0 { (0.0, 1.0, 0.0) } else { (t, f / t, g / t) }
+}
+@overflow(wrap)
+priv fn svd_steps(mut s: [f64], mut e: [f64], mut u: [f64], mut v: [f64], m: u64, n: u64) fails { Error } {
+    let tiny: f64 = 1.6033346880071782e-291
+    let p = n
+    let tries: u64 = 0
+    while p > 0 {
+        if tries > 75 { fail .NotConverged }
+        let k = p - 1
+        while k > 0 {
+            if std.f64.abs(e[k - 1]) <= tiny + EPS * (std.f64.abs(s[k - 1]) + std.f64.abs(s[k])) {
+                e[k - 1] = 0.0
+                break
+            }
+            k -= 1
+        }
+        if k == p - 1 {
+            if s[k] <= 0.0 {
+                s[k] = std.f64.abs(s[k])
+                run_scale(mut v, -1.0, k * n, n)
+            }
+            while k + 1 < n && s[k] < s[k + 1] {
+                s.swap(k, k + 1)
+                run_swap(mut v, k * n, (k + 1) * n, n)
+                run_swap(mut u, k * m, (k + 1) * m, m)
+                k += 1
+            }
+            tries = 0
+            p -= 1
+            continue
+        }
+        let zero = p
+        while zero > k {
+            let i = zero - 1
+            let t = (if i + 1 < p { std.f64.abs(e[i]) } else { 0.0 }) + (if i > k { std.f64.abs(e[i - 1]) } else { 0.0 })
+            if std.f64.abs(s[i]) <= tiny + EPS * t {
+                s[i] = 0.0
+                break
+            }
+            zero -= 1
+        }
+        if zero == p {
+            let f = e[p - 2]
+            e[p - 2] = 0.0
+            for back in 0..p - 1 - k {
+                let j = p - 2 - back
+                let (t, c, d) = turn_of(s[j], f)
+                s[j] = t
+                if j > k {
+                    f = -d * e[j - 1]
+                    e[j - 1] = c * e[j - 1]
+                }
+                run_turn(mut v, j * n, (p - 1) * n, n, c, d)
+            }
+            continue
+        }
+        if zero > k {
+            let at = zero - 1
+            let f = e[at]
+            e[at] = 0.0
+            for j in at + 1..p {
+                let (t, c, d) = turn_of(s[j], f)
+                s[j] = t
+                f = -d * e[j]
+                e[j] = c * e[j]
+                run_turn(mut u, j * m, at * m, m, c, d)
+            }
+            continue
+        }
+        tries += 1
+        let top = std.f64.max(std.f64.max(std.f64.abs(s[p - 1]), std.f64.abs(s[p - 2])), std.f64.max(std.f64.abs(e[p - 2]), std.f64.max(std.f64.abs(s[k]), std.f64.abs(e[k]))))
+        let sp = s[p - 1] / top
+        let before = s[p - 2] / top
+        let ep = e[p - 2] / top
+        let b = ((before + sp) * (before - sp) + ep * ep) / 2.0
+        let c2 = (sp * ep) * (sp * ep)
+        let shift: f64 = 0.0
+        if b != 0.0 || c2 != 0.0 { shift = c2 / (b + std.f64.copysign(std.f64.sqrt(b * b + c2), b)) }
+        let sk = s[k] / top
+        let f = (sk + sp) * (sk - sp) + shift
+        let g = sk * (e[k] / top)
+        for j in k..p - 1 {
+            let (t, c, d) = turn_of(f, g)
+            if j > k { e[j - 1] = t }
+            f = c * s[j] + d * e[j]
+            e[j] = c * e[j] - d * s[j]
+            g = d * s[j + 1]
+            s[j + 1] = c * s[j + 1]
+            run_turn(mut v, j * n, (j + 1) * n, n, c, d)
+            let (t2, c2, d2) = turn_of(f, g)
+            s[j] = t2
+            f = c2 * e[j] + d2 * s[j + 1]
+            s[j + 1] = c2 * s[j + 1] - d2 * e[j]
+            g = d2 * e[j + 1]
+            e[j + 1] = c2 * e[j + 1]
+            run_turn(mut u, j * m, (j + 1) * m, m, c2, d2)
+        }
+        e[p - 2] = f
+    }
+}

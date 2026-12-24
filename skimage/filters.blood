@@ -1,0 +1,249 @@
+namespace skimage
+
+/// The same number for each dimension, and 0 for that of the channels, which nothing mixes.
+pub fn along_image(x: f64, rank: u64, channels: Option<i64>) -> Vec<f64> {
+    let out = std.Vec.filled(rank, x)
+    if channels is .Some(d) { out[nd.axis_of(d, rank)] = 0.0 }
+    out
+}
+/// Blurs with a bell curve. `sigma` has a width for each dimension; beyond the edge the last number goes on.
+pub fn gaussian(a: nd.Array<f64>, sigma: [f64], o: ndimage.Filter = ndimage.Filter { mode: .Nearest }, blur: ndimage.Blur = ndimage.Blur {}) -> nd.Array<f64> { ndimage.gaussian_filter(a, sigma, o, blur) }
+/// What is left between two blurs: details neither too fine nor too coarse.
+pub fn difference_of_gaussians(a: nd.Array<f64>, low: [f64], high: [f64], o: ndimage.Filter = ndimage.Filter { mode: .Nearest }, blur: ndimage.Blur = ndimage.Blur {}) -> nd.Array<f64> { gaussian(a, low, o, blur).sub(gaussian(a, high, o, blur)) }
+pub struct Butterworth {
+    /// Where the filter sets in, as a share of the sampling rate
+    pub cutoff: f64 = 0.005
+    pub high_pass: bool = true
+    pub order: f64 = 2.0
+    pub squared: bool = true
+    /// How many numbers are added at each side first, so that the sides do not show at each other
+    pub pad: u64 = 0
+}
+priv fn Butterworth.weight(b: Butterworth, q2: f64) -> f64 {
+    let q = std.f64.pow(q2, b.order)
+    let w = if b.high_pass { q / (1.0 + q) } else { 1.0 / (1.0 + q) }
+    if b.squared { w } else { std.f64.sqrt(w) }
+}
+/// Weakens the frequencies on one side of the cutoff. `axes` are the dimensions of the image without that of the channels.
+pub fn butterworth_complex(a: nd.Array<fourier.Complex>, axes: [i64], b: Butterworth = Butterworth {}) -> nd.Array<fourier.Complex> {
+    let rank = a.shape.len()
+    let wide = a.slice([])
+    if b.pad > 0 { wide = wide.pad_with(std.Vec.filled(rank, (b.pad, b.pad)), .Edge) }
+    let spectrum = nd.fftn(wide, axes, .Backward)
+    let far = nd.strides(wide.shape)
+    for i in 0..spectrum.data.len() {
+        let q2: f64 = 0.0
+        for axis in axes {
+            let d = nd.axis_of(axis, rank)
+            let n = wide.shape[d]
+            q2 += sq(fourier.frequency(i / far[d] % n, n).to_f64() / (n.to_f64() * b.cutoff))
+        }
+        let w = b.weight(q2)
+        let z = spectrum.data[i]
+        spectrum.data[i] = fourier.Complex { re: z.re * w, im: z.im * w }
+    }
+    let out = nd.ifftn(spectrum, axes, .Backward)
+    if b.pad == 0 { return out }
+    let cuts = Vec.new<nd.Cut>()
+    for n in a.shape { cuts.push(.Span(b.pad.to_i64(), (b.pad + n).to_i64())) }
+    out.slice(cuts)
+}
+pub fn butterworth(a: nd.Array<f64>, axes: [i64], b: Butterworth = Butterworth {}) -> nd.Array<f64> { butterworth_complex(a.to_complex(), axes, b).re() }
+
+pub struct Gabor {
+    pub frequency: f64
+    /// The direction in radians
+    pub theta: f64 = 0.0
+    pub bandwidth: f64 = 1.0
+    pub sigma_x: Option<f64> = .None
+    pub sigma_y: Option<f64> = .None
+    pub stds: f64 = 3.0
+    pub offset: f64 = 0.0
+}
+priv fn Gabor.reach(g: Gabor, u: f64, v: f64) -> f64 { std.f64.ceil(std.f64.max(std.f64.max(std.f64.abs(g.stds * u), std.f64.abs(g.stds * v)), 1.0)) }
+/// A wave under a bell curve.
+pub fn gabor_kernel(g: Gabor) -> nd.Array<fourier.Complex> {
+    let b = std.f64.pow(2.0, g.bandwidth)
+    let own = 1.0 / std.f64.PI * std.f64.sqrt(std.f64.ln(2.0) / 2.0) * (b + 1.0) / (b - 1.0) / g.frequency
+    let sx = g.sigma_x ?? own
+    let sy = g.sigma_y ?? own
+    let ct = std.f64.cos(g.theta)
+    let st = std.f64.sin(g.theta)
+    let x0 = g.reach(sx * ct, sy * st)
+    let y0 = g.reach(sy * ct, sx * st)
+    let by = 1.0 / (2.0 * std.f64.PI * sx * sy)
+    nd.from_fn([(2.0 * y0 + 1.0).to_u64(), (2.0 * x0 + 1.0).to_u64()]) { at =>
+        let y = at[0].to_f64() - y0
+        let x = at[1].to_f64() - x0
+        let u = x * ct + y * st
+        let v = -x * st + y * ct
+        let r = std.f64.exp(-0.5 * (u * u / (sx * sx) + v * v / (sy * sy))) * by
+        let turn = 2.0 * std.f64.PI * g.frequency * u + g.offset
+        fourier.Complex { re: r * std.f64.cos(turn), im: r * std.f64.sin(turn) }
+    }
+}
+/// How the image answers to the wave and to the one a quarter later.
+pub fn gabor(a: nd.Array<f64>, g: Gabor, o: ndimage.Filter = ndimage.Filter {}) -> (nd.Array<f64>, nd.Array<f64>) {
+    let k = gabor_kernel(g)
+    (ndimage.convolve(a, k.re(), o), ndimage.convolve(a, k.im(), o))
+}
+/// The middle one of the numbers around each, by default of a box of 3 to each side.
+pub fn median(a: nd.Array<f64>, footprint: Option<nd.Array<bool>>, o: ndimage.Filter = ndimage.Filter { mode: .Nearest }) -> nd.Array<f64> {
+    ndimage.median_filter(a, footprint ?? nd.full(std.Vec.filled(a.shape.len(), 3u64), true), o)
+}
+/// Each number replaced by its place among the different ones, and those.
+pub fn rank_order(a: nd.Array<f64>) -> (nd.Array<i64>, nd.Array<f64>) {
+    let u = nd.unique_all(a.ravel())
+    (nd.of(a.shape, u.inverse.data.clone()), u.values.clone())
+}
+/// Only where the whole kernel lies on the image.
+pub fn correlate_valid(a: nd.Array<f64>, kernel: nd.Array<f64>) -> nd.Array<f64> {
+    let cuts = Vec.new<nd.Cut>()
+    for d in 0..a.shape.len() {
+        let n = kernel.shape[d]
+        cuts.push(.Span((n / 2).to_i64(), (a.shape[d] + n / 2 + 1 - n).to_i64()))
+    }
+    ndimage.correlate(a, kernel).slice(cuts)
+}
+/// Stronger details: the image plus what a blur takes away. `range` cuts the numbers off.
+pub fn unsharp_mask(a: nd.Array<f64>, sigma: [f64], amount: f64, range: Option<(f64, f64)>) -> nd.Array<f64> {
+    let out = a.zip(ndimage.gaussian_filter(a, sigma)) { x, y => x + (x - y) * amount }
+    if range is .Some(r) { return out.clip(r.0, r.1) }
+    out
+}
+
+/// How a window falls off to its sides.
+pub enum Taper { Boxcar, Triangle, Hann, Hamming, Blackman, Bartlett, Cosine, Kaiser(f64), Gaussian(f64), Tukey(f64) }
+pub fn Taper.samples(t: Taper, n: u64) -> Vec<f64> {
+    let m = (n - 1).to_f64()
+    match t {
+        .Boxcar => return std.Vec.filled(n, 1.0f64),
+        .Hann => return nd.hanning(n).data.clone(),
+        .Hamming => return nd.hamming(n).data.clone(),
+        .Blackman => return nd.blackman(n).data.clone(),
+        .Bartlett => return nd.bartlett(n).data.clone(),
+        .Kaiser(b) => return nd.kaiser(n, b).data.clone(),
+        _ => {}
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let x = i.to_f64()
+        out.push(match t {
+            .Triangle => {
+                let k = std.f64.min(x, m - x) + 1.0
+                if n % 2 == 0 { (2.0 * k - 1.0) / n.to_f64() } else { 2.0 * k / (n + 1).to_f64() }
+            }
+            .Cosine => std.f64.sin(std.f64.PI / n.to_f64() * (x + 0.5)),
+            .Gaussian(s) => std.f64.exp(-sq(x - m / 2.0) / (2.0 * s * s)),
+            .Tukey(a) => {
+                let y = std.f64.min(x, m - x)
+                if a <= 0.0 || y > std.f64.floor(std.f64.min(a, 1.0) * m / 2.0) { 1.0 } else { 0.5 * (1.0 + std.f64.cos(std.f64.PI * (2.0 * y / (std.f64.min(a, 1.0) * m) - 1.0))) }
+            }
+            _ => 1.0,
+        })
+    }
+    out
+}
+/// A window of any number of dimensions, the same in all directions.
+pub fn window(t: Taper, shape: [u64]) -> nd.Array<f64> {
+    let most: u64 = 1
+    for n in shape { most = std.num.max(most, n) }
+    let w = nd.list(t.samples(most))
+    let middle = most.to_f64() / 2.0 - 0.5
+    let places = nd.from_fn(shape) { at =>
+        let sum: f64 = 0.0
+        for d in 0..at.len() { sum += sq(at[d].to_f64() * (most.to_f64() / shape[d].to_f64()) - middle) }
+        std.f64.sqrt(sum) + middle
+    }
+    ndimage.map_coordinates(w, places.expand_dims(0), order: 1, prefilter: false, mode: .GridConstant)
+}
+
+/// The slopes of an image along each of `axes`; more than one are put together to the steepness.
+priv fn edges(a: nd.Array<f64>, across: [f64], along: [f64], axes: [i64], o: ndimage.Filter) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    // slopes do not change with the height, so the number outside can be 0
+    let a = if o.mode == .Constant && o.cval != 0.0 { a.with(.Sub, o.cval) } else { a.slice([]) }
+    let o = if o.mode == .Constant { ndimage.Filter { mode: .Constant } } else { o }
+    let sum = nd.full(a.shape, 0.0f64)
+    for axis in axes {
+        let d = nd.axis_of(axis, rank)
+        let one = ndimage.convolve1d(a, along, axis, o)
+        for e in 0..rank { if e != d { one = ndimage.convolve1d(one, across, e.to_i64(), o) } }
+        if axes.len() == 1 { return one }
+        for i in 0..one.data.len() { sum.data[i] += sq(one.data[i]) }
+    }
+    let root = std.f64.sqrt(rank.to_f64())
+    sum.map { x => std.f64.sqrt(x) / root }
+}
+pub fn all_axes(rank: u64) -> Vec<i64> { nd.range(0, rank.to_i64(), 1).data.clone() }
+pub fn sobel(a: nd.Array<f64>, axes: [i64], o: ndimage.Filter = ndimage.Filter {}) -> nd.Array<f64> { edges(a, [0.25, 0.5, 0.25], [1.0, 0.0, -1.0], axes, o) }
+pub fn scharr(a: nd.Array<f64>, axes: [i64], o: ndimage.Filter = ndimage.Filter {}) -> nd.Array<f64> { edges(a, [0.1875, 0.625, 0.1875], [1.0, 0.0, -1.0], axes, o) }
+pub fn prewitt(a: nd.Array<f64>, axes: [i64], o: ndimage.Filter = ndimage.Filter {}) -> nd.Array<f64> { edges(a, [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], [1.0, 0.0, -1.0], axes, o) }
+pub fn farid(a: nd.Array<f64>, axes: [i64], o: ndimage.Filter = ndimage.Filter {}) -> nd.Array<f64> {
+    edges(a, [0.0376593171958126, 0.249153396177344, 0.426374573253687, 0.249153396177344, 0.0376593171958126], [0.109603762960254, 0.276690988455557, 0.0, -0.276690988455557, -0.109603762960254], axes, o)
+}
+/// The slope along the diagonal down to the right.
+pub fn roberts_pos_diag(a: nd.Array<f64>) -> nd.Array<f64> { ndimage.convolve(a, nd.array([2, 2], [1.0, 0.0, 0.0, -1.0])) }
+pub fn roberts_neg_diag(a: nd.Array<f64>) -> nd.Array<f64> { ndimage.convolve(a, nd.array([2, 2], [0.0, 1.0, -1.0, 0.0])) }
+pub fn roberts(a: nd.Array<f64>) -> nd.Array<f64> { roberts_pos_diag(a).zip(roberts_neg_diag(a)) { x, y => std.f64.sqrt(x * x + y * y) / std.f64.sqrt(2.0) } }
+/// How much each number stands above its neighbours.
+pub fn laplace(a: nd.Array<f64>) -> nd.Array<f64> { ndimage.laplace(a, all_axes(a.shape.len())).neg() }
+/// Zero where the mask or its border does not cover all numbers that an edge filter has mixed.
+pub fn keep_inside(a: nd.Array<f64>, mask: nd.Array<bool>) -> nd.Array<f64> {
+    a.zip(ndimage.binary_erosion(mask, ndimage.generate_binary_structure(mask.shape.len(), mask.shape.len()))) { x, m => if m { x } else { 0.0 } }
+}
+
+// ---- filters given by how they answer to a single point ----
+
+priv fn filled_to(x: nd.Array<f64>, shape: [u64]) -> nd.Array<fourier.Complex> { x.pad([(0u64, shape[0] - x.shape[0]), (0u64, shape[1] - x.shape[1])], 0.0).to_complex() }
+priv fn lpi_spectra(a: nd.Array<f64>, impulse: nd.Array<f64>) -> (nd.Array<fourier.Complex>, nd.Array<fourier.Complex>) {
+    let shape = [2 * a.shape[0] - 1, 2 * a.shape[1] - 1]
+    (nd.fftn(filled_to(impulse, shape), [0, 1], .Backward), nd.fftn(filled_to(a, shape), [0, 1], .Backward))
+}
+/// The answer to a single point, at the places around the middle that the filters below want for an image of this shape.
+@inline
+pub fn impulse_response(shape: [u64], f: |f64, f64| -> f64 from {}) -> nd.Array<f64> {
+    let rows = shape[0] + (if shape[0] % 2 == 0 { 1 } else { 0 })
+    let cols = shape[1] + (if shape[1] % 2 == 0 { 1 } else { 0 })
+    let out = Vec.with_capacity<f64>(rows * cols)
+    // even sizes start one further, as scikit-image has it
+    let down = (shape[0] + 1) % 2
+    let right = (shape[1] + 1) % 2
+    for r in 0..rows { for c in 0..cols { out.push(f((r + down).to_f64() - (rows - 1).to_f64() / 2.0, (c + right).to_f64() - (cols - 1).to_f64() / 2.0)) } }
+    nd.of([rows, cols], out)
+}
+priv fn middle_of(a: nd.Array<f64>, shape: [u64]) -> nd.Array<f64> {
+    let cuts = Vec.new<nd.Cut>()
+    for d in 0..2u64 { let from = ((a.shape[d] - shape[d]) / 2).to_i64(); cuts.push(.Span(from, from + shape[d].to_i64())) }
+    a.slice(cuts)
+}
+pub fn filter_forward(a: nd.Array<f64>, impulse: nd.Array<f64>) -> nd.Array<f64> {
+    let (f, g) = lpi_spectra(a, impulse)
+    middle_of(nd.ifftn(f.mul(g), [0, 1], .Backward).cabs(), a.shape)
+}
+/// Undoes a filter, with no frequency raised more than `max_gain` times.
+pub fn filter_inverse(a: nd.Array<f64>, impulse: nd.Array<f64>, max_gain: f64) -> nd.Array<f64> {
+    let (f, g) = lpi_spectra(a, impulse)
+    let back = f.map { z =>
+        let w = nd.c_div(fourier.Complex { re: 1.0, im: 0.0 }, away_from_zero(z))
+        let size = nd.c_abs(w)
+        if size > max_gain { fourier.Complex { re: w.re / size * max_gain, im: w.im / size * max_gain } } else { w }
+    }
+    middle_of(nd.ifftshift(nd.ifftn(g.mul(back), [0, 1], .Backward), [0, 1]).cabs(), a.shape)
+}
+/// Undoes a filter as far as the noise allows; `k` is the share of the noise.
+pub fn filter_wiener(a: nd.Array<f64>, impulse: nd.Array<f64>, k: f64) -> nd.Array<f64> {
+    let (f, g) = lpi_spectra(a, impulse)
+    let back = f.map { z =>
+        let far = away_from_zero(z)
+        let power = sq(nd.c_abs(far))
+        let w = nd.c_div(fourier.Complex { re: 1.0, im: 0.0 }, far)
+        fourier.Complex { re: w.re * power / (power + k), im: w.im * power / (power + k) }
+    }
+    middle_of(nd.ifftshift(nd.ifftn(g.mul(back), [0, 1], .Backward), [0, 1]).cabs(), a.shape)
+}
+priv fn away_from_zero(z: fourier.Complex) -> fourier.Complex {
+    let size = nd.c_abs(z)
+    if size >= std.f64.EPSILON || size == 0.0 { return if size == 0.0 { fourier.Complex { re: std.f64.EPSILON, im: 0.0 } } else { z } }
+    fourier.Complex { re: z.re / size * std.f64.EPSILON, im: z.im / size * std.f64.EPSILON }
+}

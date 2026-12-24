@@ -1,0 +1,245 @@
+namespace skimage
+
+/// One region of an adjacency graph
+pub struct Area {
+    /// The labels it was made from; none once it is part of another one
+    pub labels: Vec<i64>
+    pub pixels: u64
+    /// The sum of its colours
+    pub color: Vec<f64>
+    /// The regions beside it
+    pub near: Vec<Border>
+}
+@derive(Copy)
+pub struct Border {
+    pub to: u64
+    pub weight: f64
+    /// How many pixels long the border is
+    pub count: f64 = 0.0
+}
+/// Which labels of an image lie beside each other. Region i has label i.
+pub struct Adjacency { pub areas: Vec<Area> }
+pub fn Area.mean(a: Area) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for x in a.color { out.push(x / a.pixels.to_f64()) }
+    out
+}
+priv fn color_gap(a: Area, b: Area) -> f64 {
+    let x = a.mean()
+    let y = b.mean()
+    let sum: f64 = 0.0
+    for i in 0..x.len() { sum += sq(x[i] - y[i]) }
+    std.f64.sqrt(sum)
+}
+fn Adjacency.join(mut g: Adjacency, a: u64, b: u64, weight: f64, count: f64) {
+    for (x, y) in [(a, b), (b, a)] {
+        let known = false
+        for s in mut g.areas[x].near {
+            if s.to == y {
+                s.weight = weight
+                s.count = count
+                known = true
+            }
+        }
+        if !known { g.areas[x].near.push(Border { to: y, weight, count }) }
+    }
+}
+pub fn Adjacency.weight(g: Adjacency, a: u64, b: u64) -> Option<f64> {
+    for s in g.areas[a].near { if s.to == b { return .Some(s.weight) } }
+    .None
+}
+/// The regions of an image with channels last, joined by how far apart their mean colours are, or with `alike` how near.
+pub fn rag_mean_color(a: nd.Array<f64>, labels: nd.Array<i64>, connectivity: u64, alike: Option<f64>) -> Adjacency {
+    let rank = labels.shape.len()
+    let k = a.data.len() / labels.data.len()
+    let far = nd.strides(labels.shape)
+    let g = Adjacency { areas: [] }
+    for _ in 0..labels.max().to_u64() + 1 { g.areas.push(Area { labels: [], pixels: 0, color: std.Vec.filled(k, 0.0), near: [] }) }
+    for i in 0..labels.data.len() {
+        let l = labels.data[i].to_u64()
+        g.areas[l].pixels += 1
+        for c in 0..k { g.areas[l].color[c] += a.data[i * k + c] }
+        if g.areas[l].labels.len() == 0 { g.areas[l].labels.push(labels.data[i]) }
+    }
+    let box = std.Vec.filled(rank, 3u64)
+    let by = nd.strides(box)
+    for i in 0..labels.data.len() {
+        for q in 0..nd.count(box) {
+            let j: i64 = 0
+            let sides: u64 = 0
+            let inside = true
+            for d in 0..rank {
+                let s = (q / by[d] % 3).to_i64() - 1
+                if s != 0 { sides += 1 }
+                let p = (i / far[d] % labels.shape[d]).to_i64() + s
+                if p < 0 || p >= labels.shape[d].to_i64() { inside = false }
+                j += p * far[d].to_i64()
+            }
+            if !inside || sides == 0 || sides > connectivity { continue }
+            let x = labels.data[i].to_u64()
+            let y = labels.data[j.to_u64()].to_u64()
+            if x == y || g.weight(x, y) is .Some(_) { continue }
+            let gap = color_gap(g.areas[x], g.areas[y])
+            g.join(x, y, if alike is .Some(s) { std.f64.exp(-gap * gap / s) } else { gap }, 0.0)
+        }
+    }
+    g
+}
+/// The regions joined by the mean of an image of edges along their borders.
+pub fn rag_boundary(labels: nd.Array<i64>, edges: nd.Array<f64>, connectivity: u64) -> Adjacency {
+    let rank = labels.shape.len()
+    let mark = ndimage.generate_binary_structure(rank, connectivity)
+    let x = labels.map { l => l.to_f64() }
+    let low = ndimage.grey_erosion(x, .Marked(mark.slice([])))
+    let high = ndimage.grey_dilation(x, .Marked(mark))
+    let g = Adjacency { areas: [] }
+    for l in 0..labels.max().to_u64() + 1 { g.areas.push(Area { labels: [], pixels: 0, color: [], near: [] }) }
+    let at = std.Map.new<u64, u64>()
+    let sums = Vec.new<(u64, u64, f64, f64)>()
+    for i in 0..labels.data.len() {
+        let l = labels.data[i].to_u64()
+        g.areas[l].pixels += 1
+        if g.areas[l].labels.len() == 0 { g.areas[l].labels.push(labels.data[i]) }
+        for (small, large) in [(low.data[i].to_u64(), l), (l, high.data[i].to_u64())] {
+            if small == large { continue }
+            let key = small * g.areas.len() + large
+            let k = at.get(key) ?? sums.len()
+            if k == sums.len() {
+                at.insert(key, k)
+                sums.push((small, large, 0.0, 0.0))
+            }
+            sums[k].2 += edges.data[i]
+            sums[k].3 += 1.0
+        }
+    }
+    for (small, large, s, n) in sums { g.join(small, large, s / n, n) }
+    g
+}
+/// New labels, one for each group of regions with sides below `most` between them.
+pub fn cut_threshold(labels: nd.Array<i64>, g: Adjacency, most: f64) -> nd.Array<i64> {
+    let group = std.Vec.filled(g.areas.len(), 0i64)
+    let seen = std.Vec.filled(g.areas.len(), false)
+    let n: i64 = 0
+    for start in 0..g.areas.len() {
+        if seen[start] || g.areas[start].labels.len() == 0 { continue }
+        let todo = Vec.new<u64>()
+        todo.push(start)
+        seen[start] = true
+        while (try todo.pop()) is .Ok(i) {
+            for l in g.areas[i].labels { group[l.to_u64()] = n }
+            for s in g.areas[i].near {
+                if s.weight >= most || seen[s.to] { continue }
+                seen[s.to] = true
+                todo.push(s.to)
+            }
+        }
+        n += 1
+    }
+    labels.map { l => group[l.to_u64()] }
+}
+/// How two regions become one
+@derive(Eq, Copy)
+pub enum Merge {
+    /// Their colours are mixed, and the sides are how far apart the new colours are.
+    Color
+    /// The new sides are the means of the old ones by their length.
+    Mean
+}
+/// Joins the two regions with the least side between them, again and again until that is `most` or more, and gives new labels.
+pub fn merge_hierarchical(labels: nd.Array<i64>, move g: Adjacency, most: f64, how: Merge) -> nd.Array<i64> {
+    let version = std.Vec.filled(g.areas.len(), 0u64)
+    let queue = Heap.new()
+    for i in 0..g.areas.len() { for s in g.areas[i].near { if s.to > i { queue.push(Entry { key: s.weight, age: 0, at: i, from: s.to }) } } }
+    while queue.pop() is .Some(e) {
+        if e.key >= most { break }
+        // `age` says which changes of both regions this side has seen
+        if version[e.at] + version[e.from] != e.age || g.areas[e.at].labels.len() == 0 || g.areas[e.from].labels.len() == 0 { continue }
+        let from = e.at
+        let to = e.from
+        let old = std.mem.replace(mut g.areas[from], Area { labels: [], pixels: 0, color: [], near: [] })
+        for l in old.labels { g.areas[to].labels.push(l) }
+        g.areas[to].pixels += old.pixels
+        for c in 0..old.color.len() { g.areas[to].color[c] += old.color[c] }
+        for s in old.near {
+            if s.to == to { continue }
+            let weight = s.weight
+            let count = s.count
+            for t in g.areas[to].near {
+                if t.to != s.to { continue }
+                count = s.count + t.count
+                weight = (s.weight * s.count + t.weight * t.count) / count
+            }
+            g.join(to, s.to, weight, count)
+        }
+        for i in 0..g.areas.len() {
+            let rest = Vec.new<Border>()
+            for s in g.areas[i].near { if s.to != from { rest.push(s) } }
+            g.areas[i].near = rest
+        }
+        version[to] += 1
+        for s in g.areas[to].near.clone() {
+            let weight = if how == .Color { color_gap(g.areas[to], g.areas[s.to]) } else { s.weight }
+            g.join(to, s.to, weight, s.count)
+            queue.push(Entry { key: weight, age: version[to] + version[s.to], at: to, from: s.to })
+        }
+    }
+    cut_threshold(labels, g, -std.f64.INFINITY)
+}
+/// Splits the regions in two again and again where the sides are weak against what each part holds, until a cut would cost `most` or more. The sides say how alike regions are.
+pub fn cut_normalized(labels: nd.Array<i64>, g: Adjacency, most: f64 = 0.001, tries: u64 = 10, own: f64 = 1.0) -> nd.Array<i64> {
+    let all = Vec.new<u64>()
+    for i in 0..g.areas.len() { if g.areas[i].labels.len() > 0 { all.push(i) } }
+    let group = std.Vec.filled(g.areas.len(), 0i64)
+    let todo = Vec.new<Vec<u64>>()
+    todo.push(all)
+    while (try todo.pop()) is .Ok(part) {
+        let n = part.len()
+        let w = std.Vec.filled(n * n, 0.0f64)
+        for i in 0..n {
+            w[i * n + i] = own
+            for j in 0..n { if g.weight(part[i], part[j]) is .Some(x) { w[i * n + j] = x } }
+        }
+        if weak_cut(w, n, most, tries) is .Some(cut) {
+            let one = Vec.new<u64>()
+            let two = Vec.new<u64>()
+            for i in 0..n { if cut[i] { one.push(part[i]) } else { two.push(part[i]) } }
+            todo.push(one)
+            todo.push(two)
+            continue
+        }
+        for i in part { for l in g.areas[i].labels { group[l.to_u64()] = g.areas[part[0]].labels[0] } }
+    }
+    labels.map { l => group[l.to_u64()] }
+}
+priv fn weak_cut(w: [f64], n: u64, most: f64, tries: u64) -> Option<Vec<bool>> {
+    if n <= 2 { return .None }
+    let sums = Vec.with_capacity<f64>(n)
+    for i in 0..n { sums.push(nd.Num.total(w[i * n..(i + 1) * n])) }
+    let m = Vec.with_capacity<f64>(n * n)
+    for i in 0..n { for j in 0..n { m.push(((if i == j { sums[i] } else { 0.0 }) - w[i * n + j]) / std.f64.sqrt(sums[i] * sums[j])) } }
+    let e = linalg.eigh(m, n) ?? return .None
+    let v = Vec.with_capacity<f64>(n)
+    for i in 0..n { v.push(e.rows[n + i]) }
+    let low = nd.Num.peak(v, false)
+    let high = nd.Num.peak(v, true)
+    if std.f64.abs(low - high) <= 1e-8 + 1e-5 * std.f64.abs(high) { return .None }
+    let best = std.f64.INFINITY
+    let out = Vec.new<bool>()
+    for k in 0..tries {
+        let t = low + (high - low) * k.to_f64() / tries.to_f64()
+        let cost: f64 = 0.0
+        let one: f64 = 0.0
+        let two: f64 = 0.0
+        for i in 0..n {
+            if v[i] > t { one += sums[i] } else { two += sums[i] }
+            for j in 0..n { if (v[i] > t) != (v[j] > t) { cost += w[i * n + j] * 0.5 } }
+        }
+        let c = cost / one + cost / two
+        if c < best {
+            best = c
+            out = Vec.with_capacity<bool>(n)
+            for x in v { out.push(x > t) }
+        }
+    }
+    if best < most { .Some(out) } else { .None }
+}

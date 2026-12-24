@@ -1,0 +1,584 @@
+namespace nd
+
+/// One number for every lane along a dimension.
+@inline
+pub fn Array.fold<T: Copy, V>(a: Array<T>, axis: i64, keep: bool, f: |[T]| -> V from {}) -> Array<V> {
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let shape = without(a.shape, axis_of(axis, a.shape.len()), keep)
+    let m = count(shape)
+    let out = Vec.with_capacity<V>(m)
+    for k in 0..m { out.push(f(from.data[k * n..(k + 1) * n])) }
+    Array { data: out, shape }
+}
+/// A new lane for every lane along a dimension (`apply_along_axis`); all have to come out equally long.
+@inline
+pub fn Array.along<T: Copy, V: Copy>(a: Array<T>, axis: i64, f: |[T]| -> Vec<V> from {}) -> Array<V> {
+    let from = lanes(a, axis)
+    let last = from.shape.len() - 1
+    let n = from.shape[last]
+    let m = count(from.shape[0..last])
+    let out = Vec.new<V>()
+    let long: u64 = 0
+    for k in 0..m {
+        let got = f(from.data[k * n..(k + 1) * n])
+        assert k == 0 || got.len() == long
+        long = got.len()
+        for x in got { out.push(x.clone()) }
+    }
+    let shape = from.shape.clone()
+    shape[last] = long
+    of(shape, out).moveaxis(-1, axis)
+}
+
+/// The lanes of an array put together again: `line` holds them one after another, all equally long.
+priv fn from_lanes<T: Copy, V: Copy>(a: Array<T>, axis: i64, move line: Vec<V>) -> Array<V> {
+    let shape = lanes(a, axis).shape.clone()
+    let last = shape.len() - 1
+    shape[last] = 1
+    shape[last] = line.len() / std.num.max(count(shape), 1)
+    of(shape, line).moveaxis(-1, axis)
+}
+pub fn mean_of<T: Num + Field + Copy>(x: [T]) -> T { Field.shared(Num.total(x), x.len().to_f64()) }
+priv fn shared<T: Num + Field + Copy>(a: Array<T>, by: f64) -> Array<T> {
+    let out = a.data.clone()
+    for i in 0..out.len() { out[i] = Field.shared(out[i].clone(), by) }
+    of(a.shape, out)
+}
+/// Every number times, or divided by, the one of `by` at its place.
+priv fn scaled_by<T: Field + Copy>(a: Array<T>, by: Array<f64>, divide: bool) -> Array<T> {
+    let shape = broadcast_shapes(a.shape, by.shape)
+    let x = a.broadcast_to(shape)
+    let y = by.broadcast_to(shape)
+    for i in 0..x.data.len() { x.data[i] = if divide { Field.shared(x.data[i].clone(), y.data[i]) } else { Field.grown(x.data[i].clone(), y.data[i]) } }
+    x
+}
+/// The mean square distance from the mean, where the sum is divided by n - ddof.
+pub fn variance<T: Num + Field + Copy>(x: [T], ddof: u64) -> f64 { variance_by(x, ddof.to_f64()) }
+/// The same where `ddof` need not be whole.
+@overflow(wrap)
+pub fn variance_by<T: Num + Field + Copy>(x: [T], ddof: f64) -> f64 {
+    let n = x.len()
+    let denom = std.f64.max(n.to_f64() - ddof, 0.0)
+    if n == 0 { return 0.0 / denom }
+    let back = Field.grown(mean_of(x), -1.0)
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= n {
+        s0 += Field.square(Num.plus(x[i].clone(), back.clone()))
+        s1 += Field.square(Num.plus(x[i + 1].clone(), back.clone()))
+        s2 += Field.square(Num.plus(x[i + 2].clone(), back.clone()))
+        s3 += Field.square(Num.plus(x[i + 3].clone(), back.clone()))
+        i += 4
+    }
+    let sum = (s0 + s1) + (s2 + s3)
+    while i < n {
+        sum += Field.square(Num.plus(x[i].clone(), back.clone()))
+        i += 1
+    }
+    sum / denom
+}
+pub fn Array.mean<T: Num + Field + Copy>(a: Array<T>) -> T { mean_of(a.data) }
+pub fn Array.var<T: Num + Field + Copy>(a: Array<T>, ddof: u64) -> f64 { variance(a.data, ddof) }
+pub fn Array.std<T: Num + Field + Copy>(a: Array<T>, ddof: u64) -> f64 { std.f64.sqrt(variance(a.data, ddof)) }
+pub fn Array.mean_axis<T: Num + Field + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<T> {
+    let n = a.shape[axis_of(axis, a.shape.len())].to_f64()
+    shared(a.sum_axis(axis, keepdims: o.keepdims), n)
+}
+@overflow(wrap)
+pub fn Array.var_axis<T: Num + Field + Copy>(a: Array<T>, axis: i64, ddof: u64, o: Keep = Keep {}) -> Array<f64> {
+    let d = axis_of(axis, a.shape.len())
+    let n = a.shape[d]
+    let denom = std.f64.max(n.to_f64() - ddof.to_f64(), 0.0)
+    let shape = without(a.shape, d, o.keepdims)
+    let after = count(a.shape[d + 1..a.shape.len()])
+    let before = count(a.shape[0..d])
+    let out = std.Vec.filled(before * after, 0.0f64)
+    if after == 0 || before == 0 { return Array { data: out, shape } }
+    if after == 1 {
+        let dd = ddof.to_f64()
+        for b in 0..before {
+            out[b] = variance_by(a.data[b * n..(b + 1) * n], dd)
+        }
+        return Array { data: out, shape }
+    }
+    let m = a.mean_axis(axis, keepdims: false)
+    let inv_m = Vec.with_capacity<T>(m.data.len())
+    for v in m.data { inv_m.push(Field.grown(v.clone(), -1.0)) }
+    for b in 0..before {
+        let dst = b * after
+        for k in 0..n {
+            let row = a.data[(b * n + k) * after..(b * n + k + 1) * after]
+            for i in 0..after {
+                out[dst + i] += Field.square(Num.plus(row[i].clone(), inv_m[dst + i].clone()))
+            }
+        }
+        for i in 0..after { out[dst + i] /= denom }
+    }
+    Array { data: out, shape }
+}
+pub fn Array.std_axis<T: Num + Field + Copy>(a: Array<T>, axis: i64, ddof: u64, o: Keep = Keep {}) -> Array<f64> { a.var_axis(axis, ddof, keepdims: o.keepdims).sqrt() }
+pub fn average(a: Array<f64>, weights: Array<f64>) -> f64 {
+    assert a.shape == weights.shape
+    a.mul(weights).sum() / weights.sum()
+}
+/// Floyd-Rivest O(n) select specialized for NaN-free f64 slices (~1.5*N comparisons).
+@overflow(wrap)
+priv fn select_f64_range(mut y: [f64], left: u64, right: u64, k: u64) {
+    let lo = left
+    let hi = right
+    while hi > lo {
+        if hi - lo > 600 {
+            let n = (hi - lo + 1).to_f64()
+            let i = (k - lo + 1).to_f64()
+            let z = std.f64.ln(n)
+            let s = 0.5 * std.f64.exp(2.0 * z / 3.0)
+            let sd = 0.5 * std.f64.sqrt(z * s * (n - s) / n) * (if i - n / 2.0 < 0.0 { -1.0 } else { 1.0 })
+            let new_lo_f = k.to_f64() - i * s / n + sd
+            let new_hi_f = k.to_f64() + (n - i) * s / n + sd
+            let new_lo = if new_lo_f > lo.to_f64() { new_lo_f.to_u64() } else { lo }
+            let new_hi = if new_hi_f < hi.to_f64() { new_hi_f.to_u64() } else { hi }
+            select_f64_range(mut y, new_lo, new_hi, k)
+        }
+        let t = y[k]
+        let i = lo
+        let j = hi
+        let tmp0 = y[lo]; y[lo] = y[k]; y[k] = tmp0
+        if y[hi] > t {
+            let tmp1 = y[lo]; y[lo] = y[hi]; y[hi] = tmp1
+        }
+        while i < j {
+            let tmp = y[i]; y[i] = y[j]; y[j] = tmp
+            i += 1
+            j -= 1
+            while y[i] < t { i += 1 }
+            while y[j] > t { j -= 1 }
+        }
+        if y[lo] == t {
+            let tmp = y[lo]; y[lo] = y[j]; y[j] = tmp
+        } else {
+            j += 1
+            let tmp = y[j]; y[j] = y[hi]; y[hi] = tmp
+        }
+        if j <= k { lo = j + 1 }
+        if k <= j {
+            if j == 0 { return }
+            hi = j - 1
+        }
+    }
+}
+@overflow(wrap)
+priv fn median_f64(x: [f64]) -> f64 {
+    let n = x.len()
+    if n == 0 { return std.f64.NAN }
+    if std.f64.is_nan(Num.total(x)) {
+        for v in x { if v != v { return std.f64.NAN } }
+    }
+    let y = x.to_vec()
+    let mid = n / 2
+    select_f64_range(mut y, 0, n - 1, mid)
+    if n % 2 == 1 { return y[mid] }
+    let prev = Num.peak(y[0..mid], true)
+    (prev + y[mid]) * 0.5
+}
+/// O(n) quickselect (median-of-3 Hoare partition) placing the k-th smallest element at y[k].
+@overflow(wrap)
+priv fn select_kth<T: Ordered + Copy>(mut y: [T], k: u64) {
+    let lo: u64 = 0
+    let hi = y.len() - 1
+    while hi > lo {
+        if hi - lo <= 16 {
+            let i = lo + 1
+            while i <= hi {
+                let key = y[i].clone()
+                let j = i
+                while j > lo && Ordered.before(key.clone(), y[j - 1].clone()) {
+                    y[j] = y[j - 1].clone()
+                    j -= 1
+                }
+                y[j] = key
+                i += 1
+            }
+            return
+        }
+        let mid = lo + ((hi - lo) >> 1)
+        if Ordered.before(y[mid].clone(), y[lo].clone()) { y.swap(lo, mid) }
+        if Ordered.before(y[hi].clone(), y[lo].clone()) { y.swap(lo, hi) }
+        if Ordered.before(y[hi].clone(), y[mid].clone()) { y.swap(mid, hi) }
+        let pivot = y[mid].clone()
+        y.swap(mid, hi - 1)
+        let i = lo
+        let j = hi - 1
+        while true {
+            i += 1
+            while Ordered.before(y[i].clone(), pivot.clone()) { i += 1 }
+            j -= 1
+            while Ordered.before(pivot.clone(), y[j].clone()) { j -= 1 }
+            if i >= j { break }
+            y.swap(i, j)
+        }
+        y.swap(i, hi - 1)
+        if i == k { return }
+        if i < k { lo = i + 1 } else { hi = i - 1 }
+    }
+}
+@overflow(wrap)
+pub fn median_of<T: Num + Field + Ordered + Copy>(x: [T]) -> T {
+    let n = x.len()
+    if n == 0 { return Field.join(std.f64.NAN, 0.0) }
+    for v in x { if Ordered.is_none(v.clone()) { return v.clone() } }
+    let y = x.to_vec()
+    let mid = n / 2
+    select_kth(mut y, mid)
+    if n % 2 == 1 { return y[mid].clone() }
+    let prev = y[0].clone()
+    for i in 1..mid {
+        if Ordered.before(prev.clone(), y[i].clone()) { prev = y[i].clone() }
+    }
+    Field.shared(Num.plus(prev, y[mid].clone()), 2.0)
+}
+pub fn Array.median(a: Array<f64>) -> f64 { median_f64(a.data) }
+pub fn Array.median_axis(a: Array<f64>, axis: i64, o: Keep = Keep {}) -> Array<f64> { a.fold(axis, o.keepdims) { x => median_f64(x) } }
+
+/// The ways to read a share between two numbers, by numpy's names.
+@derive(Copy, Eq)
+pub enum Method { InvertedCdf, AveragedInvertedCdf, ClosestObservation, InterpolatedInvertedCdf, Hazen, Weibull, Linear, MedianUnbiased, NormalUnbiased, Lower, Higher, Midpoint, Nearest }
+
+/// Where a share q of `len` sorted numbers is read: at `low`, at `high`, or `part` of the way between them.
+priv struct Reading { low: u64, high: u64, part: f64 }
+priv fn share_at(len: u64, q: f64, how: Method) -> Reading {
+    let n = len.to_f64()
+    let (a, b): (f64, f64) = match how {
+        .Hazen => (0.5, 0.5),
+        .Weibull => (0.0, 0.0),
+        .MedianUnbiased => (1.0 / 3.0, 1.0 / 3.0),
+        .NormalUnbiased => (3.0 / 8.0, 3.0 / 8.0),
+        .InterpolatedInvertedCdf => (0.0, 1.0),
+        _ => (1.0, 1.0),
+    }
+    let at = match how {
+        .InvertedCdf | .AveragedInvertedCdf => n * q - 1.0,
+        .ClosestObservation => n * q - 1.0 - 0.5,
+        .Linear | .Lower | .Higher | .Midpoint | .Nearest => (n - 1.0) * q,
+        _ => n * q + (a + q * (1.0 - a - b)) - 1.0,
+    }
+    let low = std.f64.floor(at)
+    let part = at - low
+    let one = false
+    match how {
+        .InvertedCdf | .Higher => {
+            if part > 0.0 { low += 1.0 }
+            one = true
+        }
+        .ClosestObservation => {
+            if part != 0.0 || std.f64.floor(low / 2.0) * 2.0 == low { low += 1.0 }
+            one = true
+        }
+        .Lower => { one = true }
+        .Nearest => {
+            low = std.f64.round_ties_even(at)
+            one = true
+        }
+        .AveragedInvertedCdf => { part = if part > 0.0 { 1.0 } else { 0.5 } }
+        .Midpoint => { part = if part > 0.0 { 0.5 } else { 0.0 } }
+        _ => {}
+    }
+    let last = len - 1
+    let i = if low < 0.0 { 0 } else { std.num.min(low.to_u64(), last) }
+    Reading { low: i, high: if one || low < 0.0 { i } else { std.num.min(i + 1, last) }, part: if one { -1.0 } else { part } }
+}
+/// numpy's rule, which gives nan next to an infinite number.
+@inline
+priv fn read_between(low: f64, high: f64, part: f64) -> f64 {
+    if part < 0.0 { return low }
+    let step = high - low
+    if part >= 0.5 { high - step * (1.0 - part) } else { low + step * part }
+}
+/// The number below which a share q (0 to 1) of a list lies.
+@overflow(wrap)
+pub fn quantile_of(x: [f64], q: f64, how: Method) -> f64 requires q >= 0.0 && q <= 1.0 {
+    let len = x.len()
+    if len == 0 { return std.f64.NAN }
+    if std.f64.is_nan(Num.total(x)) {
+        for v in x { if v != v { return std.f64.NAN } }
+    }
+    let p = share_at(len, q, how)
+    let y = x.to_vec()
+    select_f64_range(mut y, 0, len - 1, p.low)
+    let low = y[p.low]
+    read_between(low, if p.high > p.low { Num.peak(y[p.high..len], false) } else { low }, p.part)
+}
+priv fn quantile_sorted(y: [f64], q: f64, how: Method) -> f64 {
+    let p = share_at(y.len(), q, how)
+    read_between(y[p.low], y[p.high], p.part)
+}
+/// The least number at which a share q of all weights is reached.
+pub fn quantile_weighted(x: [f64], weights: [f64], q: f64) -> f64 {
+    assert x.len() == weights.len() && x.len() > 0
+    let order = order_of(x)
+    if std.f64.is_nan(x[order[x.len() - 1]]) { return std.f64.NAN }
+    let sums = Vec.with_capacity<f64>(x.len())
+    let sum: f64 = 0.0
+    for i in order {
+        sum += weights[i]
+        sums.push(sum)
+    }
+    let at: u64 = 0
+    while at + 1 < x.len() && (sums[at] == 0.0 || sums[at] / sum < q) { at += 1 }
+    x[order[at]]
+}
+pub fn Array.quantile(a: Array<f64>, q: f64, how: Method) -> f64 { quantile_of(a.data, q, how) }
+/// The shares `q` come as the first dimension.
+pub fn Array.quantile_axis(a: Array<f64>, q: [f64], axis: i64, how: Method) -> Array<f64> {
+    let out = Vec.with_capacity<Array<f64>>(q.len())
+    let from = a.sort(axis)
+    if q.len() == 0 {
+        let shape = [0u64].to_vec()
+        for i in 0..a.shape.len() { if i != axis_of(axis, a.shape.len()) { shape.push(a.shape[i]) } }
+        return of(shape, Vec.new<f64>())
+    }
+    for s in q {
+        assert s >= 0.0 && s <= 1.0
+        out.push(from.fold(axis, false) { x => if x.len() == 0 || std.f64.is_nan(x[x.len() - 1]) { std.f64.NAN } else { quantile_sorted(x, s, how) } })
+    }
+    stack(out, 0)
+}
+
+/// The numbers of a list that are numbers. `a.fold(axis, false) { x => nd.mean_of(nd.numbers(x)) }` is `nanmean`.
+pub fn numbers(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { if !std.f64.is_nan(v) { out.push(v) } }
+    out
+}
+pub fn Array.nansum(a: Array<f64>) -> f64 { a.nan_to_num(0.0, std.f64.INFINITY, -std.f64.INFINITY).sum() }
+pub fn Array.nanmean(a: Array<f64>) -> f64 { a.nansum() / numbers(a.data).len().to_f64() }
+pub fn Array.nanmedian(a: Array<f64>) -> f64 { median_of(numbers(a.data)) }
+pub fn Array.nanvar(a: Array<f64>, ddof: u64) -> f64 { variance(numbers(a.data), ddof) }
+pub fn Array.nanstd(a: Array<f64>, ddof: u64) -> f64 { std.f64.sqrt(a.nanvar(ddof)) }
+pub fn Array.nanquantile(a: Array<f64>, q: f64, how: Method) -> f64 { quantile_of(numbers(a.data), q, how) }
+priv fn nan_fold(a: Array<f64>, op: Op) -> f64 {
+    let x = list(numbers(a.data))
+    if x.data.len() == 0 { std.f64.NAN } else { fold_layers(x, 0, op, .None, false).item() }
+}
+pub fn Array.nanmax(a: Array<f64>) -> f64 { nan_fold(a, .Max) }
+pub fn Array.nanmin(a: Array<f64>) -> f64 { nan_fold(a, .Min) }
+
+/// Each row of `a` is one quantity, each column one observation.
+pub fn cov<T: Num + Field + Copy>(a: Array<T>, ddof: u64) -> Array<T> {
+    let x = a.atleast_2d()
+    let far = x.sub(x.mean_axis(1, keepdims: true))
+    let by = std.f64.max(x.shape[1].to_f64() - ddof.to_f64(), 0.0)
+    shared(matmul(far, turn_h(far)), by)
+}
+/// With how often each observation came (`times`) and how much it counts (`weights`).
+pub fn cov_weighted<T: Num + Field + Copy>(a: Array<T>, times: Array<f64>, weights: Array<f64>, ddof: u64) -> Array<T> {
+    let x = a.atleast_2d()
+    let w = times.mul(weights)
+    let sum = w.sum()
+    let far = x.sub(shared(scaled_by(x, w, false).sum_axis(1, keepdims: true), sum))
+    let by = if ddof == 0 { sum } else { sum - ddof.to_f64() * w.mul(weights).sum() / sum }
+    shared(matmul(far, turn_h(scaled_by(far, w, false))), by)
+}
+pub fn corrcoef<T: Num + Field + Copy>(a: Array<T>) -> Array<T> {
+    let c = cov(a, 1)
+    let s = zeros([c.shape[0]])
+    for i in 0..s.data.len() { s.data[i] = std.f64.sqrt(Field.halves(c.data[i * c.shape[0] + i].clone()).0) }
+    let out = scaled_by(scaled_by(c, s.reshape([-1, 1]), true), s, true)
+    for i in 0..out.data.len() {
+        let (re, im) = Field.halves(out.data[i].clone())
+        out.data[i] = Field.join(std.f64.minimum(std.f64.maximum(re, -1.0), 1.0), std.f64.minimum(std.f64.maximum(im, -1.0), 1.0))
+    }
+    out
+}
+
+/// How often each whole number from 0 on comes; at least `least` of them.
+pub fn bincount(x: Array<i64>, least: u64) -> Array<i64> {
+    let out = std.Vec.filled(least, 0i64)
+    for v in x.data {
+        assert v >= 0
+        while out.len() <= v.to_u64() { out.push(0) }
+        out[v.to_u64()] += 1
+    }
+    list(out)
+}
+pub fn bincount_weighted(x: Array<i64>, weights: Array<f64>, least: u64) -> Array<f64> {
+    assert x.data.len() == weights.data.len()
+    let out = std.Vec.filled(bincount(x, least).data.len(), 0.0f64)
+    for i in 0..x.data.len() { out[x.data[i].to_u64()] += weights.data[i] }
+    list(out)
+}
+/// The ways to choose the number of bins, by numpy's names.
+@derive(Copy, Eq)
+pub enum Bins { Count(u64), Auto, Fd, Doane, Scott, Rice, Sturges, Sqrt, Stone }
+
+/// The ends of bins of equal width from the smallest to the largest number, or over `range`.
+pub fn bin_edges(a: Array<f64>, bins: Bins, range: Option<(f64, f64)>) -> Array<f64> {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    if range is .Some(r) {
+        low = r.0
+        high = r.1
+    } else if a.data.len() > 0 {
+        low = a.min()
+        high = a.max()
+    }
+    assert low <= high && std.f64.is_finite(low) && std.f64.is_finite(high)
+    if low == high {
+        low -= 0.5
+        high += 0.5
+    }
+    let x = Vec.new<f64>()
+    for v in a.data { if v >= low && v <= high { x.push(v) } }
+    let n = x.len().to_f64()
+    let wide = if x.len() > 0 { list(x).ptp() } else { 0.0 }
+    let sturges = wide / (std.f64.log2(n) + 1.0)
+    let width: f64 = 0.0
+    if x.len() > 0 {
+        width = match bins {
+            .Count(_) => 0.0,
+            .Sqrt => wide / std.f64.sqrt(n),
+            .Sturges => sturges,
+            .Rice => wide / (2.0 * std.f64.pow(n, 1.0 / 3.0)),
+            .Scott => std.f64.pow(24.0 * std.f64.sqrt(std.f64.PI) / n, 1.0 / 3.0) * std.f64.sqrt(variance(x, 0)),
+            .Fd | .Auto => 2.0 * (quantile_of(x, 0.75, .Linear) - quantile_of(x, 0.25, .Linear)) * std.f64.pow(n, -1.0 / 3.0),
+            .Doane => doane(x, wide),
+            .Stone => stone(x, wide, low, high),
+        }
+        if bins is .Auto { width = std.f64.min(std.f64.max(width, wide / std.f64.sqrt(n) / 2.0), sturges) }
+    }
+    let many: u64 = if bins is .Count(c) { c } else if width > 0.0 { std.f64.ceil((high - low) / width).to_u64() } else { 1 }
+    assert many > 0
+    linspace(low, high, many + 1)
+}
+priv fn stone(x: [f64], wide: f64, low: f64, high: f64) -> f64 {
+    let n = x.len().to_f64()
+    if n <= 1.0 || wide == 0.0 { return 0.0 }
+    let best: u64 = 1
+    let least = std.f64.INFINITY
+    for bins in 1..std.num.max(100u64, std.f64.sqrt(n).to_u64()) + 1 {
+        let p = histogram(list(x), linspace(low, high, bins + 1)).map { c => c.to_f64() / n }
+        let cost = (2.0 - (n + 1.0) * dot(p.data, p.data)) / (wide / bins.to_f64())
+        if cost < least {
+            least = cost
+            best = bins
+        }
+    }
+    wide / best.to_f64()
+}
+priv fn doane(x: [f64], wide: f64) -> f64 {
+    let n = x.len().to_f64()
+    let s = std.f64.sqrt(variance(x, 0))
+    if x.len() < 3 || s <= 0.0 { return 0.0 }
+    let m = mean_of(x)
+    let cubes = Vec.with_capacity<f64>(x.len())
+    for v in x { cubes.push(std.f64.pow((v - m) / s, 3.0)) }
+    wide / (1.0 + std.f64.log2(n) + std.f64.log2(1.0 + std.f64.abs(mean_of(cubes)) / std.f64.sqrt(6.0 * (n - 2.0) / ((n + 1.0) * (n + 3.0)))))
+}
+/// How many numbers lie in each bin; the last bin has its upper end in it.
+@overflow(wrap)
+pub fn histogram(a: Array<f64>, edges: Array<f64>) -> Array<i64> {
+    let bins = edges.data.len() - 1
+    let out = std.Vec.filled(bins, 0i64)
+    if bins == 0 { return of([0], out) }
+    let e = edges.data[0..bins + 1]
+    let e0 = e[0]
+    let e_last = e[bins]
+    let uniform = bins >= 2 && std.f64.is_finite(e0) && std.f64.is_finite(e_last) && e_last > e0
+    let step = (e_last - e0) / bins.to_f64()
+    if uniform && step > 0.0 {
+        let tol = step * 1e-6
+        for j in 0..bins {
+            let d = e[j + 1] - e[j]
+            if d <= 0.0 || std.f64.abs(d - step) > tol {
+                uniform = false
+                break
+            }
+        }
+    } else {
+        uniform = false
+    }
+    if uniform {
+        let inv = bins.to_f64() / (e_last - e0)
+        for x in a.data {
+            if x >= e0 && x <= e_last {
+                if x == e_last {
+                    out[bins - 1] += 1
+                } else {
+                    let k = ((x - e0) * inv).to_u64()
+                    if k >= bins { k = bins - 1 }
+                    while k + 1 < bins && x >= e[k + 1] { k += 1 }
+                    while k > 0 && x < e[k] { k -= 1 }
+                    out[k] += 1
+                }
+            }
+        }
+        return of([bins], out)
+    }
+    for x in a.data {
+        let i = search(e, x, true)
+        if x == e_last { i = bins }
+        if i >= 1 && i <= bins && x == x { out[i - 1] += 1 }
+    }
+    of([bins], out)
+}
+/// The sum of the weights in each bin.
+@overflow(wrap)
+pub fn histogram_weighted(a: Array<f64>, edges: Array<f64>, weights: Array<f64>) -> Array<f64> {
+    let bins = edges.data.len() - 1
+    let out = std.Vec.filled(bins, 0.0f64)
+    if bins == 0 { return of([0], out) }
+    let e = edges.data[0..bins + 1]
+    let e_last = e[bins]
+    for k in 0..a.data.len() {
+        let x = a.data[k]
+        let i = search(e, x, true)
+        if x == e_last { i = bins }
+        if i >= 1 && i <= bins && x == x { out[i - 1] += weights.data[k] }
+    }
+    of([bins], out)
+}
+/// Counts divided so that the area of all bins is 1.
+pub fn density<T: Real + Copy>(counts: Array<T>, edges: Array<f64>) -> Array<f64> {
+    let total = counts.to_f64().sum()
+    counts.to_f64().div(edges.diff(1, 0)).map { x => x / total }
+}
+/// Bins in any number of dimensions; row i of `points` is one point, `edges[d]` the bins along dimension d.
+pub fn histogramdd(points: Array<f64>, edges: [Array<f64>]) -> Array<i64> { histogramdd_weighted(points, edges, ones([points.shape[0]])).to_i64() }
+/// Divided so that all bins together make 1.
+pub fn density_dd(counts: Array<f64>, edges: [Array<f64>]) -> Array<f64> {
+    let total = counts.sum()
+    let out = counts.map { x => x / total }
+    for d in 0..edges.len() {
+        let shape = std.Vec.filled(edges.len(), 1i64)
+        shape[d] = -1
+        out = out.div(edges[d].diff(1, 0).reshape(shape))
+    }
+    out
+}
+pub fn histogramdd_weighted(points: Array<f64>, edges: [Array<f64>], weights: Array<f64>) -> Array<f64> {
+    let dims = edges.len()
+    assert points.shape.len() == 2 && points.shape[1] == dims
+    let shape = Vec.with_capacity<u64>(dims)
+    for e in edges { shape.push(e.data.len() - 1) }
+    let out = zeros(shape)
+    for p in 0..points.shape[0] {
+        let at: u64 = 0
+        let inside = true
+        for d in 0..dims {
+            let x = points.data[p * dims + d]
+            let e = edges[d]
+            let i = search(e.data, x, true)
+            if x == e.data[shape[d]] { i = shape[d] }
+            if i < 1 || i > shape[d] || std.f64.is_nan(x) {
+                inside = false
+                break
+            }
+            at = at * shape[d] + i - 1
+        }
+        if inside { out.data[at] += weights.data[p] }
+    }
+    out
+}

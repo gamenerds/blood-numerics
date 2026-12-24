@@ -1,0 +1,660 @@
+namespace nd
+
+// Multi-core parallel entry points over `std.tasks.Tasks` (10 P-cores on Apple M4 Max).
+// Kept separate from single-core functions so callers opt in explicitly and all non-Tasks signatures remain unchanged.
+
+priv fn par_chunk_size(n: u64, min_chunk: u64) -> u64 needs { std.tasks.Tasks } {
+    let w = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let raw = (n + w * 2 - 1) / (w * 2)
+    let aligned = ((raw + 7) / 8) * 8
+    std.num.max(aligned, min_chunk)
+}
+
+@overflow(wrap)
+pub fn par_add(a: Array<f64>, b: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    if a.shape != b.shape || a.data.len() < 65536 { return a.add(b) }
+    let n = a.data.len()
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 16384)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        Num.run(.Add, a.data[off..off + m], b.data[off..off + m], mut dst)
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_mul_add(a: Array<f64>, scale: f64, bias: f64) -> Array<f64> needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 65536 { return a.mul_add(scale, bias) }
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 16384)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        let src = a.data[off..off + m]
+        let vs = std.simd.f64x4.splat(scale)
+        let vb = std.simd.f64x4.splat(bias)
+        let i: u64 = 0
+        while i + 8 <= m {
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(std.simd.f64x4.load_slice(src, i), vs, vb), mut dst, i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(std.simd.f64x4.load_slice(src, i + 4), vs, vb), mut dst, i + 4)
+            i += 8
+        }
+        while i < m {
+            dst[i] = std.f64.fma(src[i], scale, bias)
+            i += 1
+        }
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_sin(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 8192 { return a.sin() }
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 2048)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        let part = simd_trig_f64(a.data[off..off + m], false)
+        let _ = std.slice.copy_from(mut dst, part)
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_cos(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 8192 { return a.cos() }
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 2048)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        let part = simd_trig_f64(a.data[off..off + m], true)
+        let _ = std.slice.copy_from(mut dst, part)
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_exp(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 8192 { return a.exp() }
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 2048)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        let part = simd_exp_f64(a.data[off..off + m])
+        let _ = std.slice.copy_from(mut dst, part)
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_ln(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 8192 { return a.ln() }
+    let out = std.Vec.filled(n, 0.0f64)
+    let chunk = par_chunk_size(n, 2048)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let off = ci * chunk
+        let m = dst.len()
+        let part = simd_ln_f64(a.data[off..off + m])
+        let _ = std.slice.copy_from(mut dst, part)
+    }
+    Array { data: out, shape: a.shape.clone() }
+}
+
+@overflow(wrap)
+pub fn par_sum(a: Array<f64>) -> f64 needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    if n < 262144 { return a.sum() }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let parts = std.tasks.run_workers(workers) { w =>
+        let lo = (n * w) / workers
+        let hi = (n * (w + 1)) / workers
+        if lo < hi { Num.total(a.data[lo..hi]) } else { 0.0 }
+    }
+    Num.total(parts)
+}
+
+@overflow(wrap)
+pub fn par_max(a: Array<f64>) -> f64 needs { std.tasks.Tasks } {
+    let n = a.data.len()
+    assert n > 0
+    if n < 262144 { return a.max() }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let parts = std.tasks.run_workers(workers) { w =>
+        let lo = (n * w) / workers
+        let hi = (n * (w + 1)) / workers
+        if lo < hi { Num.peak(a.data[lo..hi], true) } else { a.data[0] }
+    }
+    Num.peak(parts, true)
+}
+
+@overflow(wrap)
+pub fn par_max_axis0(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    if a.shape.len() != 2 || a.data.len() < 262144 { return a.max_axis(0) }
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    assert rows > 0
+    let out = std.Vec.filled(cols, 0.0f64)
+    let chunk = par_chunk_size(cols, 128)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
+        let c0 = ci * chunk
+        let w = dst.len()
+        for j in 0..w { dst[j] = a.data[c0 + j] }
+        let tmp = std.Vec.filled(w, 0.0f64)
+        for r in 1..rows {
+            let at = r * cols + c0
+            simd_max_f64(dst, a.data[at..at + w], mut tmp, true)
+            let _ = std.slice.copy_from(mut dst, tmp)
+        }
+    }
+    Array { data: out, shape: [cols] }
+}
+
+@overflow(wrap)
+pub fn par_transpose(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    if a.shape.len() != 2 || a.data.len() < 65536 { return a.t() }
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let out = std.Vec.filled(rows * cols, 0.0f64)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let strip = std.num.max(((cols + workers * 2 - 1) / (workers * 2) + 15) / 16 * 16, 16u64)
+    std.tasks.par_for_chunks_mut(mut out, strip * rows) { ci, mut dst =>
+        let j0 = ci * strip
+        let jlen = dst.len() / rows
+        let ti: u64 = 0
+        while ti < rows {
+            let i_end = std.num.min(ti + 32, rows)
+            for jj in 0..jlen {
+                let col = j0 + jj
+                let db = jj * rows
+                for i in ti..i_end { dst[db + i] = a.data[i * cols + col] }
+            }
+            ti += 32
+        }
+    }
+    Array { data: out, shape: [cols, rows] }
+}
+
+/// Multi-core parallel GEMM update over row bands of `c` (row stride = `row`, starting at row `row_off`, column `col_off`).
+@overflow(wrap)
+fn par_add_product_rows(mut c: [f64], row_off: u64, col_off: u64, row: u64, by: f64, a: linalg.Grid, b: linalg.Grid, m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
+    if m == 0 || k == 0 || n == 0 { return }
+    if m * k * n < 262144 || m < 16 {
+        linalg.add_product(mut c, row_off * row + col_off, row, by, a, b, m, k, n)
+        return
+    }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let raw = (m + workers - 1) / workers
+    let chunk_rows = std.num.max(((raw + 3) / 4) * 4, 16u64)
+    std.tasks.par_for_chunks_mut(mut c[row_off * row..(row_off + m) * row], chunk_rows * row) { ci, mut dst =>
+        let r0 = ci * chunk_rows
+        let rm = dst.len() / row
+        let sub_a = linalg.Grid { data: a.data, start: a.start + r0 * a.down, down: a.down, along: a.along }
+        linalg.add_product(mut dst, col_off, row, by, sub_a, b, rm, k, n)
+    }
+}
+
+/// Multi-core pure-Blood 2D f64 matmul across all available P-cores.
+@overflow(wrap)
+pub fn par_matmul(a: Array<f64>, b: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } {
+    if a.shape.len() != 2 || b.shape.len() != 2 { return matmul(a, b) }
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    assert b.shape[0] == k
+    let out = std.Vec.filled(m * n, 0.0f64)
+    par_add_product_rows(mut out, 0, 0, n, 1.0, linalg.grid(a.data, k), linalg.grid(b.data, n), m, k, n)
+    Array { data: out, shape: [m, n] }
+}
+
+@overflow(wrap)
+priv fn par_cut(a: [f64], cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) -> Vec<f64> {
+    let rows = r1 - r0
+    let w = c1 - c0
+    let out = std.Vec.filled(rows * w, 0.0f64)
+    for i in 0..rows {
+        let src = (r0 + i) * cols + c0
+        let _ = std.slice.copy_from(mut out.slice_mut(i * w, (i + 1) * w), a[src..src + w])
+    }
+    out
+}
+
+/// Multi-core blocked LU factorization (parallel Schur complement via `par_add_product_rows`).
+@overflow(wrap)
+pub fn par_lu(a: [f64], n: u64) -> linalg.Lu needs { std.tasks.Tasks } {
+    assert a.len() == n * n
+    if n < 128 { return linalg.lu(a, n) }
+    let x = a.to_vec()
+    let swaps = Vec.with_capacity<u64>(n)
+    let singular = false
+    let blk: u64 = 64
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + blk, n)
+        for j in from..to {
+            let best = j
+            let best_v = std.f64.abs(x[j * n + j])
+            for i in j + 1..n {
+                let v = std.f64.abs(x[i * n + j])
+                if v > best_v { best = i; best_v = v }
+            }
+            swaps.push(best)
+            if best != j {
+                for c in 0..n {
+                    let t = x[j * n + c]; x[j * n + c] = x[best * n + c]; x[best * n + c] = t
+                }
+            }
+            let p = x[j * n + j]
+            if p == 0.0 { singular = true; continue }
+            let inv_p = 1.0 / p
+            for i in j + 1..n {
+                let l = x[i * n + j] * inv_p
+                x[i * n + j] = l
+                if l != 0.0 {
+                    for c in j + 1..to { x[i * n + c] -= l * x[j * n + c] }
+                }
+            }
+        }
+        if to < n {
+            for i in from + 1..to {
+                for k in from..i {
+                    let by = x[i * n + k]
+                    if by != 0.0 {
+                        let s = std.simd.f64x4.splat(-by)
+                        let c = to
+                        while c + 4 <= n {
+                            std.simd.f64x4.store_slice(std.simd.f64x4.fma(s, std.simd.f64x4.load_slice(x, k * n + c), std.simd.f64x4.load_slice(x, i * n + c)), mut x, i * n + c)
+                            c += 4
+                        }
+                        while c < n { x[i * n + c] -= by * x[k * n + c]; c += 1 }
+                    }
+                }
+            }
+            let low = par_cut(x, n, to, n, from, to)
+            let up = par_cut(x, n, from, to, to, n)
+            par_add_product_rows(mut x, to, to, n, -1.0, linalg.grid(low, to - from), linalg.grid(up, n - to), n - to, to - from, n - to)
+        }
+        from = to
+    }
+    linalg.Lu { n, lu: x, swaps, singular }
+}
+
+/// Multi-core solve A x = b for 2D f64 matrix A and 1D/2D RHS b.
+@overflow(wrap)
+pub fn par_solve(a: Array<f64>, b: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } fails { linalg.Error } {
+    if a.shape.len() != 2 || a.shape[0] != a.shape[1] { return solve(a, b)? }
+    let n = a.shape[0]
+    let f = par_lu(a.data, n)
+    if b.shape.len() == 1 {
+        return Array { data: f.solve(b.data, 1)?, shape: b.shape.clone() }
+    }
+    let cols = b.shape[1]
+    Array { data: f.solve(b.data, cols)?, shape: b.shape.clone() }
+}
+
+/// Multi-core matrix inverse: parallel LU + parallel RHS column-band triangular solves.
+@overflow(wrap)
+pub fn par_inv(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } fails { linalg.Error } {
+    if a.shape.len() != 2 || a.shape[0] != a.shape[1] || a.shape[0] < 128 { return inv(a)? }
+    let n = a.shape[0]
+    let f = par_lu(a.data, n)
+    if f.singular { fail .Singular }
+    // Solve each column block of I independently across all workers!
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let col_chunk = std.num.max((n + workers - 1) / workers, 16u64)
+    let n_chunks = (n + col_chunk - 1) / col_chunk
+    // Each worker solves n x rc block, returned in column-block order (stored transposed rc x n -> then assembled)
+    let blocks = std.tasks.run_workers(n_chunks) { ci =>
+        let c0 = ci * col_chunk
+        let c1 = std.num.min(c0 + col_chunk, n)
+        let rc = c1 - c0
+        let rhs = std.Vec.filled(n * rc, 0.0f64)
+        for j in 0..rc { rhs[(c0 + j) * rc + j] = 1.0 }
+        // Forward-solve L * Y = I[:, c0..c1] (rows < c0 are identically 0!)
+        let lu_mat = f.lu
+        let blk: u64 = 64
+        let from = c0
+        while from < n {
+            let size = std.num.min(blk, n - from)
+            let to = from + size
+            for step in 0..size {
+                let i = from + step
+                for s in 0..step {
+                    let k = from + s
+                    let by = lu_mat[i * n + k]
+                    if by != 0.0 {
+                        let vs = std.simd.f64x4.splat(-by)
+                        let col: u64 = 0
+                        while col + 4 <= rc {
+                            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, std.simd.f64x4.load_slice(rhs, k * rc + col), std.simd.f64x4.load_slice(rhs, i * rc + col)), mut rhs, i * rc + col)
+                            col += 4
+                        }
+                        while col < rc { rhs[i * rc + col] -= by * rhs[k * rc + col]; col += 1 }
+                    }
+                }
+            }
+            if to < n {
+                let part = rhs[from * rc..to * rc].to_vec()
+                let side = linalg.Grid { data: lu_mat, start: to * n + from, down: n, along: 1 }
+                linalg.add_product(mut rhs, to * rc, rc, -1.0, side, linalg.grid(part, rc), n - to, size, rc)
+            }
+            from = to
+        }
+        // Back-solve U * Z = Y
+        let ok = true
+        let done: u64 = 0
+        while done < n && ok {
+            let size = std.num.min(blk, n - done)
+            let fr = n - done - size
+            for step in 0..size {
+                let i = fr + size - 1 - step
+                for s in 0..step {
+                    let k = fr + size - 1 - s
+                    let by = lu_mat[i * n + k]
+                    if by != 0.0 {
+                        let vs = std.simd.f64x4.splat(-by)
+                        let col: u64 = 0
+                        while col + 4 <= rc {
+                            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, std.simd.f64x4.load_slice(rhs, k * rc + col), std.simd.f64x4.load_slice(rhs, i * rc + col)), mut rhs, i * rc + col)
+                            col += 4
+                        }
+                        while col < rc { rhs[i * rc + col] -= by * rhs[k * rc + col]; col += 1 }
+                    }
+                }
+                let p = lu_mat[i * n + i]
+                if p == 0.0 { ok = false; break }
+                let inv_p = 1.0 / p
+                for col in 0..rc { rhs[i * rc + col] *= inv_p }
+            }
+            done += size
+            if done < n && ok {
+                let part = rhs[fr * rc..(fr + size) * rc].to_vec()
+                let side = linalg.Grid { data: lu_mat, start: fr, down: n, along: 1 }
+                linalg.add_product(mut rhs, 0, rc, -1.0, side, linalg.grid(part, rc), n - done, size, rc)
+            }
+        }
+        rhs
+    }
+    let perm = std.Vec.filled(n, 0u64)
+    for i in 0..n { perm[i] = i }
+    for i in 0..n { perm.swap(i, f.swaps[i]) }
+    let out = std.Vec.filled(n * n, 0.0f64)
+    for ci in 0..n_chunks {
+        let c0 = ci * col_chunk
+        let c1 = std.num.min(c0 + col_chunk, n)
+        let rc = c1 - c0
+        let blk_data = blocks[ci]
+        for r in 0..n {
+            let db = r * n
+            let sb = r * rc
+            for j in 0..rc { out[db + perm[c0 + j]] = blk_data[sb + j] }
+        }
+    }
+    Array { data: out, shape: [n, n] }
+}
+
+/// Multi-core blocked Cholesky factorization (parallel symmetric rank-k trailing update).
+@overflow(wrap)
+pub fn par_cholesky(a: Array<f64>) -> Array<f64> needs { std.tasks.Tasks } fails { linalg.Error } {
+    if a.shape.len() != 2 || a.shape[0] != a.shape[1] || a.shape[0] < 128 { return cholesky(a)? }
+    let n = a.shape[0]
+    let x = a.data.clone()
+    let blk: u64 = 64
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + blk, n)
+        for i in from..n {
+            for j in from..std.num.min(i + 1, to) {
+                let sum = x[i * n + j] - linalg.dot(x[i * n + from..i * n + j], x[j * n + from..j * n + j])
+                if i == j {
+                    if !(sum > 0.0) { fail .NotPositiveDefinite }
+                    x[i * n + i] = std.f64.sqrt(sum)
+                } else { x[i * n + j] = sum / x[j * n + j] }
+            }
+        }
+        if to < n {
+            let low = par_cut(x, n, to, n, from, to)
+            let w = to - from
+            let rem = n - to
+            // Parallelize across row bands of the lower triangle of the trailing rem x rem submatrix!
+            let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+            let chunk_rows = std.num.max(((rem + workers * 2 - 1) / (workers * 2) + 3) / 4 * 4, 8u64)
+            let sub = x.slice_mut(to * n, n * n)
+            std.tasks.par_for_chunks_mut(mut sub, chunk_rows * n) { ci, mut dst =>
+                let r0 = ci * chunk_rows
+                let rm = dst.len() / n
+                // Only update columns 0..min(r0 + rm, rem) (covers the lower triangle of this row band!)
+                let cols_need = std.num.min(r0 + rm, rem)
+                let left = linalg.Grid { data: low, start: r0 * w, down: w, along: 1 }
+                let right = linalg.Grid { data: low, start: 0, down: 1, along: w }
+                linalg.add_product(mut dst, to, n, -1.0, left, right, rm, w, cols_need)
+            }
+        }
+        from = to
+    }
+    for i in 0..n { for j in i + 1..n { x[i * n + j] = 0.0 } }
+    Array { data: x, shape: [n, n] }
+}
+
+/// Multi-core blocked Compact WY Householder QR.
+@overflow(wrap)
+pub fn par_qr(a: Array<f64>, o: Whole = Whole {}) -> (Array<f64>, Array<f64>) needs { std.tasks.Tasks } {
+    if a.shape.len() != 2 || std.num.min(a.shape[0], a.shape[1]) < 128 { return qr(a, complete: o.complete) }
+    let m = a.shape[0]
+    let n = a.shape[1]
+    let few = std.num.min(m, n)
+    let k = if o.complete { m } else { few }
+    let x = a.data.clone()
+    let nb_size: u64 = 48
+    let v_list = Vec.new<Vec<f64>>()
+    let t_list = Vec.new<Vec<f64>>()
+    let j0_list = Vec.new<u64>()
+    let nb_list = Vec.new<u64>()
+    let j0: u64 = 0
+    while j0 < few {
+        let j1 = std.num.min(j0 + nb_size, few)
+        let nb = j1 - j0
+        let rows = m - j0
+        let v_blk = std.Vec.filled(rows * nb, 0.0f64)
+        let taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let col = j0 + c
+            let len = m - col
+            let v = std.Vec.filled(len, 0.0f64)
+            for i in 0..len { v[i] = x[(col + i) * n + col] }
+            let rest = if len > 1 { std.f64.sqrt(linalg.dot(v[1..len], v[1..len])) } else { 0.0 }
+            let a0 = v[0]
+            v[0] = 1.0
+            let tau = 0.0
+            let diag = a0
+            if rest != 0.0 {
+                let b = -std.f64.copysign(std.f64.hypot(a0, rest), a0)
+                let inv_d = 1.0 / (a0 - b)
+                for i in 1..len { v[i] *= inv_d }
+                diag = b
+                tau = (b - a0) / b
+            }
+            x[col * n + col] = diag
+            if tau != 0.0 && col + 1 < j1 {
+                let w = j1 - col - 1
+                let sum = std.Vec.filled(w, 0.0f64)
+                for i in 0..len {
+                    let vi = v[i]
+                    let rbase = (col + i) * n + col + 1
+                    for j in 0..w { sum[j] += vi * x[rbase + j] }
+                }
+                for i in 0..len {
+                    let s = -tau * v[i]
+                    let rbase = (col + i) * n + col + 1
+                    for j in 0..w { x[rbase + j] += s * sum[j] }
+                }
+            }
+            for i in 0..len { v_blk[(c + i) * nb + c] = v[i] }
+            taus[c] = tau
+        }
+        // Build T
+        let t_blk = std.Vec.filled(nb * nb, 0.0f64)
+        let z = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let tau = taus[c]
+            t_blk[c * nb + c] = tau
+            if tau == 0.0 || c == 0 { continue }
+            for p in 0..c { z[p] = 0.0 }
+            for i in c..rows {
+                let vc = v_blk[i * nb + c]
+                if vc != 0.0 {
+                    for p in 0..c { z[p] += v_blk[i * nb + p] * vc }
+                }
+            }
+            for p in 0..c { z[p] *= -tau }
+            for r in 0..c {
+                let sum: f64 = 0.0
+                for p in r..c { sum += t_blk[r * nb + p] * z[p] }
+                t_blk[r * nb + c] = sum
+            }
+        }
+        if j1 < n {
+            let tc = n - j1
+            // Parallel W = V^T * A_trail (split across columns of A_trail? Or par_add_product_rows on rows of W/A_trail!)
+            // W is nb x tc: parallelize across columns of A_trail via workers OR parallelize V * TW across rows of A_trail!
+            let w = std.Vec.filled(nb * tc, 0.0f64)
+            par_add_product_rows(mut w, 0, 0, tc, 1.0, linalg.turned(v_blk, nb), linalg.Grid { data: x, start: j0 * n + j1, down: n, along: 1 }, nb, rows, tc)
+            let tw = std.Vec.filled(nb * tc, 0.0f64)
+            linalg.add_product(mut tw, 0, tc, 1.0, linalg.turned(t_blk, nb), linalg.grid(w, tc), nb, nb, tc)
+            par_add_product_rows(mut x, j0, j1, n, -1.0, linalg.grid(v_blk, nb), linalg.grid(tw, tc), rows, nb, tc)
+        }
+        v_list.push(move v_blk)
+        t_list.push(move t_blk)
+        j0_list.push(j0)
+        nb_list.push(nb)
+        j0 = j1
+    }
+    let q = std.Vec.filled(m * k, 0.0f64)
+    for i in 0..k { q[i * k + i] = 1.0 }
+    let bi = v_list.len()
+    while bi > 0 {
+        bi -= 1
+        let bj = j0_list[bi]
+        let nb = nb_list[bi]
+        let rows = m - bj
+        let qc = k - bj
+        if qc > 0 {
+            let w = std.Vec.filled(nb * qc, 0.0f64)
+            par_add_product_rows(mut w, 0, 0, qc, 1.0, linalg.turned(v_list[bi], nb), linalg.Grid { data: q, start: bj * k + bj, down: k, along: 1 }, nb, rows, qc)
+            let tw = std.Vec.filled(nb * qc, 0.0f64)
+            linalg.add_product(mut tw, 0, qc, 1.0, linalg.grid(t_list[bi], nb), linalg.grid(w, qc), nb, nb, qc)
+            par_add_product_rows(mut q, bj, bj, k, -1.0, linalg.grid(v_list[bi], nb), linalg.grid(tw, qc), rows, nb, qc)
+        }
+    }
+    let r = std.Vec.filled(k * n, 0.0f64)
+    for i in 0..few {
+        let len = n - i
+        let _ = std.slice.copy_from(mut r.slice_mut(i * n + i, (i + 1) * n), x[i * n + i..i * n + i + len])
+    }
+    (Array { data: q, shape: [m, k] }, Array { data: r, shape: [k, n] })
+}
+
+/// Multi-core parallel FFT along the last axis.
+pub fn par_fft(a: Array<fourier.Complex>, o: Fft = Fft {}) -> Array<fourier.Complex> needs { std.tasks.Tasks } {
+    let rank = a.shape.len()
+    let d = axis_of(o.axis, rank)
+    if d + 1 != rank { return fft(a, n: o.n, axis: o.axis, norm: o.norm) }
+    let n = if o.n is .Some(k) { k } else { a.shape[d] }
+    assert n > 0
+    let plan = fourier.Plan.new(n)
+    let in_cols = a.shape[d]
+    let rows = if in_cols == 0 { 0 } else { a.data.len() / in_cols }
+    let out_shape = a.shape.clone()
+    out_shape[d] = n
+    let out = if rows == 1 && in_cols == n {
+        plan.par_run(a.data, false)
+    } else {
+        let buf = std.Vec.filled(rows * n, fourier.Complex { re: 0.0, im: 0.0 })
+        if rows > 0 { plan.par_run_batch(a.data, in_cols, mut buf, rows, false) }
+        buf
+    }
+    let by = fft_scale(n, false, o.norm)
+    if by != 1.0 { for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } } }
+    Array { data: out, shape: out_shape }
+}
+
+/// Multi-core parallel RFFT along the last axis.
+pub fn par_rfft(a: Array<f64>, o: Fft = Fft {}) -> Array<fourier.Complex> needs { std.tasks.Tasks } {
+    let rank = a.shape.len()
+    let d = axis_of(o.axis, rank)
+    let n = if o.n is .Some(k) { k } else { a.shape[d] }
+    assert n > 0
+    if d + 1 != rank || n < 2 || n % 2 != 0 { return rfft(a, n: o.n, axis: o.axis, norm: o.norm) }
+    let plan = fourier.RealPlan.new(n)
+    let in_cols = a.shape[d]
+    let rows = if in_cols == 0 { 0 } else { a.data.len() / in_cols }
+    let out_cols = n / 2 + 1
+    let out_shape = a.shape.clone()
+    out_shape[d] = out_cols
+    let out = std.Vec.filled(rows * out_cols, fourier.Complex { re: 0.0, im: 0.0 })
+    if rows > 0 { plan.par_rfft_batch(a.data, in_cols, mut out, rows) }
+    let by = fft_scale(n, false, o.norm)
+    if by != 1.0 { for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } } }
+    Array { data: out, shape: out_shape }
+}
+
+/// Multi-core 2D FFT (parallel batched row FFTs + parallel cache-blocked transposes).
+@overflow(wrap)
+pub fn par_fft2(a: Array<fourier.Complex>) -> Array<fourier.Complex> needs { std.tasks.Tasks } {
+    assert a.shape.len() == 2
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    if rows * cols < 8192 {
+        return Array { data: fourier.fft2(a.data, cols), shape: [rows, cols] }
+    }
+    let zero = fourier.Complex { re: 0.0, im: 0.0 }
+    let p_cols = fourier.Plan.new(cols)
+    let tmp1 = std.Vec.filled(rows * cols, zero)
+    p_cols.par_run_batch(a.data, cols, mut tmp1, rows, false)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let t_cols = std.Vec.filled(cols * rows, zero)
+    let c_chunk = std.num.max(((cols + workers - 1) / workers + 7) / 8 * 8, 8u64)
+    std.tasks.par_for_chunks_mut(mut t_cols, c_chunk * rows) { ci, mut dst =>
+        let j0 = ci * c_chunk
+        let jlen = dst.len() / rows
+        let ti: u64 = 0
+        while ti < rows {
+            let i_end = std.num.min(ti + 32, rows)
+            for jj in 0..jlen {
+                let col = j0 + jj
+                let db = jj * rows
+                for i in ti..i_end { dst[db + i] = tmp1[i * cols + col] }
+            }
+            ti += 32
+        }
+    }
+    let p_rows = fourier.Plan.new(rows)
+    let tmp2 = std.Vec.filled(cols * rows, zero)
+    p_rows.par_run_batch(t_cols, rows, mut tmp2, cols, false)
+    let out = std.Vec.filled(rows * cols, zero)
+    let r_chunk = std.num.max(((rows + workers - 1) / workers + 7) / 8 * 8, 8u64)
+    std.tasks.par_for_chunks_mut(mut out, r_chunk * cols) { ci, mut dst =>
+        let i0 = ci * r_chunk
+        let ilen = dst.len() / cols
+        let tj: u64 = 0
+        while tj < cols {
+            let j_end = std.num.min(tj + 32, cols)
+            for ii in 0..ilen {
+                let row = i0 + ii
+                let db = ii * cols
+                for j in tj..j_end { dst[db + j] = tmp2[j * rows + row] }
+            }
+            tj += 32
+        }
+    }
+    Array { data: out, shape: [rows, cols] }
+}

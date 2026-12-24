@@ -1,0 +1,214 @@
+namespace skimage
+
+// The discrete wavelet transform with mirrored borders, and what scikit-image does with it.
+
+/// The four filters of a wavelet: to take an image apart (`low`, `high`) and to put it together again.
+pub struct Wavelet { pub low: Vec<f64>, pub high: Vec<f64>, pub back_low: Vec<f64>, pub back_high: Vec<f64> }
+/// An orthogonal wavelet from the filter that puts its smooth part together (`rec_lo` in PyWavelets).
+pub fn orthogonal(h: [f64]) -> Wavelet requires h.len() >= 2 && h.len() % 2 == 0 {
+    let n = h.len()
+    let low = Vec.with_capacity<f64>(n)
+    let high = Vec.with_capacity<f64>(n)
+    let back = Vec.with_capacity<f64>(n)
+    for i in 0..n { low.push(h[n - 1 - i]) }
+    for i in 0..n { high.push(if i % 2 == 0 { -h[i] } else { h[i] }) }
+    for i in 0..n { back.push(high[n - 1 - i]) }
+    Wavelet { low, high, back_low: h.to_vec(), back_high: back }
+}
+/// The wavelet of Daubechies with `n` vanishing moments: 1 is Haar's.
+pub fn daubechies(n: u64) -> Wavelet requires n >= 1 && n <= 12 {
+    // the roots y of the sum of C(n-1+k, k) y^k; each gives a factor z - r with y = (2 - r - 1/r) / 4 and |r| < 1
+    let c = Vec.with_capacity<f64>(n)
+    let term: f64 = 1.0
+    for k in 0..n {
+        c.push(term)
+        term = term * (n + k).to_f64() / (k + 1).to_f64()
+    }
+    let h = Vec.with_capacity<fourier.Complex>(2 * n)
+    h.push(fourier.complex(1.0, 0.0))
+    for _ in 0..n { h = times_root(h, fourier.complex(-1.0, 0.0)) }
+    for y in roots_of(c) {
+        let b = fourier.complex(1.0 - 2.0 * y.re, -2.0 * y.im)
+        let d = nd.c_sqrt(b.mul(b).sub(fourier.complex(1.0, 0.0)))
+        let r = b.sub(d)
+        if nd.c_abs(r) > 1.0 { r = b.add(d) }
+        h = times_root(h, r)
+    }
+    let sum: f64 = 0.0
+    for x in h { sum += x.re }
+    let out = Vec.with_capacity<f64>(h.len())
+    for x in h { out.push(x.re / sum * std.f64.sqrt(2.0)) }
+    orthogonal(out)
+}
+/// The polynomial times z - r, the highest power first.
+priv fn times_root(p: [fourier.Complex], r: fourier.Complex) -> Vec<fourier.Complex> {
+    let out = p.to_vec()
+    out.push(fourier.complex(0.0, 0.0))
+    for i in 0..p.len() { out[i + 1] = out[i + 1].sub(p[i].mul(r)) }
+    out
+}
+/// All roots of the sum of c[k] y^k at once, by the method of Weierstrass.
+priv fn roots_of(c: [f64]) -> Vec<fourier.Complex> {
+    let n = c.len() - 1
+    let out = Vec.with_capacity<fourier.Complex>(n)
+    let at = fourier.complex(1.0, 0.0)
+    for _ in 0..n {
+        at = at.mul(fourier.complex(0.4, 0.6))
+        out.push(at)
+    }
+    for _ in 0..200 {
+        for i in 0..n {
+            let top = fourier.complex(0.0, 0.0)
+            for k in 0..n + 1 { top = top.mul(out[i]).add(fourier.complex(c[n - k], 0.0)) }
+            let low = fourier.complex(c[n], 0.0)
+            for j in 0..n { if j != i { low = low.mul(out[i].sub(out[j])) } }
+            let size = low.re * low.re + low.im * low.im
+            if size == 0.0 { continue }
+            let step = top.mul(fourier.complex(low.re / size, -low.im / size))
+            out[i] = out[i].sub(step)
+        }
+    }
+    out
+}
+/// One step apart: a part for each choice of smooth or detailed along the dimensions. Bit d of a part's place says that it holds the details along dimension d.
+pub fn dwt(a: nd.Array<f64>, w: Wavelet) -> Vec<nd.Array<f64>> {
+    let out: Vec<nd.Array<f64>> = [a.slice([])]
+    for d in 0..a.shape.len() {
+        let next = Vec.new<nd.Array<f64>>()
+        for x in out { next.push(x.along(d.to_i64()) { line => halved(line, w.low) }) }
+        for x in out { next.push(x.along(d.to_i64()) { line => halved(line, w.high) }) }
+        out = next
+    }
+    out
+}
+/// The parts of one step put together again. Of an image with an odd side, that side comes out one longer.
+pub fn idwt(parts: [nd.Array<f64>], w: Wavelet) -> nd.Array<f64> requires parts.len() > 0 {
+    let now = Vec.new<nd.Array<f64>>()
+    for p in parts { now.push(p.slice([])) }
+    let d = parts[0].shape.len()
+    while d > 0 {
+        d -= 1
+        let half = now.len() / 2
+        let next = Vec.new<nd.Array<f64>>()
+        for i in 0..half { next.push(now[i].along(d.to_i64()) { line => doubled(line, w.back_low) }.add(now[half + i].along(d.to_i64()) { line => doubled(line, w.back_high) })) }
+        now = next
+    }
+    now[0].slice([])
+}
+priv fn halved(x: [f64], f: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let wide = f.len()
+    let out = Vec.with_capacity<f64>((n + wide - 1) / 2)
+    for k in 0..(n + wide - 1) / 2 {
+        let sum: f64 = 0.0
+        for j in 0..wide {
+            // mirrored with the last number twice, as often as it takes
+            let at = nd.modulo((2 * k + 1).to_f64() - j.to_f64(), (2 * n).to_f64()).to_u64()
+            sum += f[j] * x[if at < n { at } else { 2 * n - 1 - at }]
+        }
+        out.push(sum)
+    }
+    out
+}
+priv fn doubled(x: [f64], f: [f64]) -> Vec<f64> {
+    let out = std.Vec.filled(2 * x.len() + 2 - f.len(), 0.0f64)
+    for k in 0..x.len() {
+        for j in 0..f.len() {
+            let at = 2 * k + j
+            if at + 2 >= f.len() && at + 2 - f.len() < out.len() { out[at + 2 - f.len()] += x[k] * f[j] }
+        }
+    }
+    out
+}
+/// How often an image can be taken apart before the borders are all that is left.
+pub fn most_levels(shape: [u64], w: Wavelet) -> u64 {
+    let out = std.u64.MAX
+    for n in shape {
+        let levels: u64 = 0
+        let left = n / (w.low.len() - 1)
+        while left > 1 {
+            levels += 1
+            left = left / 2
+        }
+        out = std.num.min(out, levels)
+    }
+    out
+}
+
+pub enum Shrink {
+    /// A limit of its own for each part
+    Bayes
+    /// One limit for all: less noise is left, and less detail
+    Visu
+    Limit(f64)
+}
+pub struct Wavelets {
+    /// Takes the limit off what stays, or leaves that as it is
+    pub soft: bool = true
+    pub levels: Option<u64> = .None
+    pub shrink: Shrink = .Bayes
+    /// How strong the noise is, guessed by default
+    pub sigma: Option<f64> = .None
+}
+/// Removes noise by leaving out the small details of a wavelet transform. An image with channels goes through this one at a time.
+pub fn denoise_wavelet(a: nd.Array<f64>, w: Wavelet, o: Wavelets = Wavelets {}) -> nd.Array<f64> {
+    let levels = o.levels ?? std.num.max(most_levels(a.shape, w), 4) - 3
+    let steps = Vec.new<Vec<nd.Array<f64>>>()
+    let smooth = a.slice([])
+    for _ in 0..levels {
+        let parts = dwt(smooth, w)
+        smooth = parts[0].slice([])
+        steps.push(parts)
+    }
+    let last = nd.int_power(2, a.shape.len().to_i64()).to_u64() - 1
+    let sigma = o.sigma ?? if levels > 0 { noise_in(steps[0][last]) } else { 0.0 }
+    let i = levels
+    while i > 0 {
+        i -= 1
+        let parts = steps[i].clone()
+        let whole = Vec.new<nd.Cut>()
+        for n in parts[0].shape { whole.push(nd.Cut.To(n.to_i64())) }
+        parts[0] = smooth.slice(whole)
+        for k in 1..parts.len() {
+            let limit = match o.shrink {
+                .Bayes => sigma * sigma / std.f64.sqrt(std.f64.max(parts[k].map { x => x * x }.mean() - sigma * sigma, std.f64.EPSILON)),
+                .Visu => sigma * std.f64.sqrt(2.0 * std.f64.ln(a.data.len().to_f64())),
+                .Limit(x) => x,
+            }
+            parts[k] = parts[k].map { x => if std.f64.abs(x) <= limit { if o.soft || std.f64.abs(x) < limit { 0.0 } else { x } } else if o.soft { x * (1.0 - limit / std.f64.abs(x)) } else { x } }
+        }
+        smooth = idwt(parts, w)
+    }
+    let whole = Vec.new<nd.Cut>()
+    for n in a.shape { whole.push(nd.Cut.To(n.to_i64())) }
+    smooth.slice(whole)
+}
+/// A guess of how strong the noise in an image is, as a standard deviation.
+pub fn estimate_sigma(a: nd.Array<f64>) -> f64 {
+    let parts = dwt(a, daubechies(2))
+    noise_in(parts[parts.len() - 1])
+}
+/// The median of the finest details, over that of noise with a deviation of 1.
+priv fn noise_in(details: nd.Array<f64>) -> f64 {
+    let all = Vec.new<f64>()
+    for x in details.data { if x != 0.0 { all.push(std.f64.abs(x)) } }
+    nd.list(all).median() / 0.6744897501960817
+}
+
+/// The mean of what a denoiser makes of the image pushed 0, `step`, … `most` pixels along each dimension: no trace is left of where its blocks begin.
+@inline
+pub fn cycle_spin(a: nd.Array<f64>, most: [u64], step: [u64], f: |nd.Array<f64>| -> nd.Array<f64> from {}) -> nd.Array<f64> requires most.len() == a.shape.len() && step.len() == most.len() {
+    let times = Vec.new<u64>()
+    for d in 0..most.len() { times.push(most[d] / step[d] + 1) }
+    let far = nd.strides(times)
+    let all = nd.count(times)
+    let sum = nd.zeros(a.shape)
+    for i in 0..all {
+        let x = a.slice([])
+        for d in 0..most.len() { x = x.roll((i / far[d] % times[d] * step[d]).to_i64(), d.to_i64()) }
+        let y = f(x)
+        for d in 0..most.len() { y = y.roll(-(i / far[d] % times[d] * step[d]).to_i64(), d.to_i64()) }
+        sum = sum.add(y)
+    }
+    sum.with(.Div, all.to_f64())
+}

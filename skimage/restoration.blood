@@ -1,0 +1,558 @@
+namespace skimage
+
+// ---- total variation ----
+
+/// Smooths an image but keeps its edges. More weight makes it smoother.
+pub fn denoise_tv_chambolle(a: nd.Array<f64>, weight: f64, stop: f64 = 2e-4, rounds: u64 = 200) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let far = nd.strides(a.shape)
+    let p = std.Vec.filled(rank * n, 0.0f64)
+    let g = std.Vec.filled(rank * n, 0.0f64)
+    let tau = 1.0 / (2.0 * rank.to_f64())
+    let out = a.data.clone()
+    let first: f64 = 0.0
+    let before: f64 = 0.0
+    for round in 0..rounds {
+        let sum: f64 = 0.0
+        if round > 0 {
+            for i in 0..n {
+                let d: f64 = 0.0
+                for k in 0..rank {
+                    d -= p[k * n + i]
+                    if i / far[k] % a.shape[k] > 0 { d += p[k * n + i - far[k]] }
+                }
+                sum += d * d
+                out[i] = a.data[i] + d
+            }
+        }
+        let steep: f64 = 0.0
+        for i in 0..n {
+            let s: f64 = 0.0
+            for k in 0..rank {
+                let x = if i / far[k] % a.shape[k] + 1 < a.shape[k] { out[i + far[k]] - out[i] } else { 0.0 }
+                g[k * n + i] = x
+                s += x * x
+            }
+            let s = std.f64.sqrt(s)
+            steep += s
+            for k in 0..rank { p[k * n + i] = (p[k * n + i] - tau * g[k * n + i]) / (s * tau / weight + 1.0) }
+        }
+        let e = (sum + weight * steep) / n.to_f64()
+        if round == 0 {
+            first = e
+            before = e
+        } else {
+            if std.f64.abs(before - e) < stop * first { break }
+            before = e
+        }
+    }
+    nd.of(a.shape, out)
+}
+/// The same aim by split Bregman steps; here more weight keeps the image closer to what it was. Dimensions after the second are channels, smoothed together.
+pub fn denoise_tv_bregman(a: nd.Array<f64>, weight: f64, rounds: u64 = 100, stop: f64 = 1e-3, isotropic: bool = true) -> nd.Array<f64> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let k: u64 = if a.shape.len() == 3 { a.shape[2] } else { 1 }
+    let wide = (cols + 2) * k
+    let x = std.Vec.filled((rows + 2) * wide, 0.0f64)
+    let n = a.data.len()
+    for r in 0..rows {
+        for c in 0..cols { for d in 0..k { x[(r + 1) * wide + (c + 1) * k + d] = a.data[(r * cols + c) * k + d] } }
+        for d in 0..k {
+            x[(r + 1) * wide + d] = a.data[(r * cols + 1) * k + d]
+            x[(r + 1) * wide + (cols + 1) * k + d] = a.data[(r * cols + cols - 1) * k + d]
+        }
+    }
+    for c in 0..cols {
+        for d in 0..k {
+            x[(c + 1) * k + d] = a.data[(cols + c) * k + d]
+            x[(rows + 1) * wide + (c + 1) * k + d] = a.data[((rows - 1) * cols + c) * k + d]
+        }
+    }
+    let dx = std.Vec.filled(x.len(), 0.0f64)
+    let dy = dx.clone()
+    let bx = dx.clone()
+    let by = dx.clone()
+    let lam = 2.0 * weight
+    for _ in 0..rounds {
+        let sum: f64 = 0.0
+        for r in 1..rows + 1 {
+            for i in r * wide + k..r * wide + (cols + 1) * k {
+                let old = x[i]
+                let ux = x[i + k] - old
+                let uy = x[i + wide] - old
+                let y = (lam * (x[i + wide] + x[i - wide] + x[i + k] + x[i - k] + dx[i - k] - dx[i] + dy[i - wide] - dy[i] - bx[i - k] + bx[i] - by[i - wide] + by[i]) + weight * a.data[(r - 1) * cols * k + i - r * wide - k]) / (weight + 4.0 * lam)
+                x[i] = y
+                sum += sq(y - old)
+                let tx = ux + bx[i]
+                let ty = uy + by[i]
+                let nx = shrunk_by(tx, 1.0 / lam)
+                let ny = shrunk_by(ty, 1.0 / lam)
+                if isotropic {
+                    let s = std.f64.sqrt(tx * tx + ty * ty) * lam
+                    nx = s * tx / (s + 1.0)
+                    ny = s * ty / (s + 1.0)
+                }
+                dx[i] = nx
+                dy[i] = ny
+                bx[i] += ux - nx
+                by[i] += uy - ny
+            }
+        }
+        if !(std.f64.sqrt(sum / n.to_f64()) > stop) { break }
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for r in 1..rows + 1 { for i in r * wide + k..r * wide + (cols + 1) * k { out.push(x[i]) } }
+    nd.of(a.shape, out)
+}
+priv fn shrunk_by(x: f64, by: f64) -> f64 { if x > by { x - by } else if x < -by { x + by } else { 0.0 } }
+
+// ---- means of pixels that look alike ----
+
+pub struct Bilateral {
+    /// Differences in colour up to about this are smoothed away; by default the spread of the image
+    pub sigma_color: Option<f64> = .None
+    pub sigma_spatial: f64 = 1.0
+    /// How wide the window is; by default six times the spread in place
+    pub window: Option<u64> = .None
+    pub bins: u64 = 10000
+}
+/// The mean of the pixels around each one, weighted by how near they are in place and in colour. Channels lie last.
+pub fn denoise_bilateral(a: nd.Array<f64>, o: Bilateral = Bilateral {}, edge: ndimage.Filter = ndimage.Filter { mode: .Constant }) -> nd.Array<f64> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let low = a.min()
+    let high = a.max()
+    if low == high { return a.slice([]) }
+    let k: u64 = if a.shape.len() == 3 { a.shape[2] } else { 1 }
+    let size = o.window ?? std.num.max(5u64, 2 * std.f64.ceil(3.0 * o.sigma_spatial).to_u64() + 1)
+    let spread = o.sigma_color ?? a.std(0)
+    let colors = Vec.with_capacity<f64>(o.bins)
+    for i in 0..o.bins { colors.push(std.f64.exp(-0.5 * sq(i.to_f64() * high / o.bins.to_f64()) / sq(spread))) }
+    let line = Vec.new<f64>()
+    for i in 0..size { line.push(i.to_f64() - ((size - 1) / 2).to_f64()) }
+    let near = Vec.new<f64>()
+    for y in line { for x in line { near.push(std.f64.exp(-0.5 * sq(std.f64.hypot(y, x)) / sq(o.sigma_spatial))) } }
+    let down = if low < 0.0 { low } else { 0.0 }
+    let per = o.bins.to_f64() / k.to_f64() / (high - down)
+    let reach = (size - 1) / 2
+    let by = Vec.new<(u64, u64)>()
+    for d in 0..a.shape.len() { by.push(if d < 2 { (reach, reach) } else { (0u64, 0u64) }) }
+    let base = a.map { x => x - down }
+    let wide = match edge.mode {
+        .Constant | .GridConstant => base.pad(by, edge.cval),
+        .Reflect => base.pad_with(by, .Symmetric),
+        .Mirror => base.pad_with(by, .Reflect),
+        .Nearest => base.pad_with(by, .Edge),
+        .Wrap | .GridWrap => base.pad_with(by, .Wrap),
+    }
+    let across = wide.shape[1] * k
+    let out = Vec.with_capacity<f64>(a.data.len())
+    let sums = std.Vec.filled(k, 0.0f64)
+    for r in 0..a.shape[0] {
+        for c in 0..a.shape[1] {
+            let here = (r + reach) * across + (c + reach) * k
+            let all: f64 = 0.0
+            for d in 0..k { sums[d] = 0.0 }
+            for y in 0..2 * reach + 1 {
+                for x in 0..2 * reach + 1 {
+                    let there = (r + y) * across + (c + x) * k
+                    let far: f64 = 0.0
+                    for d in 0..k { far += sq(wide.data[here + d] - wide.data[there + d]) }
+                    let w = near[y * size + x] * colors[std.num.min(o.bins - 1, (std.f64.sqrt(far) * per).to_u64())]
+                    for d in 0..k { sums[d] += w * wide.data[there + d] }
+                    all += w
+                }
+            }
+            for d in 0..k { out.push(sums[d] / all + down) }
+        }
+    }
+    nd.of(a.shape, out)
+}
+/// e to the power of y, y below 0, within 4 percent: the exponent and the first bits of the fraction made straight from the number.
+@inline priv fn quick_exp(y: f64) -> f64 { if y < -700.0 { 0.0 } else { std.f64.from_bits(((1512775.3951951856938 * y).to_i64() + 1072632447).to_u64() << 32) } }
+pub struct Alike {
+    /// How wide the patches are that are compared
+    pub patch: u64 = 7
+    /// How far away patches are looked for
+    pub reach: u64 = 11
+    /// More smooths more.
+    pub h: f64 = 0.1
+    /// How strong the noise is, if known
+    pub sigma: f64 = 0.0
+    /// Counts all pixels of a patch the same, which is much faster; else those in the middle count more.
+    pub fast: bool = true
+}
+/// The mean of the pixels whose surroundings look alike, for images with any number of dimensions and channels last.
+pub fn denoise_nl_means(a: nd.Array<f64>, channels: bool, o: Alike = Alike {}) -> nd.Array<f64> {
+    let rank = a.shape.len() - (if channels { 1 } else { 0 })
+    let k: u64 = if channels { a.shape[rank] } else { 1 }
+    let offset = o.patch / 2
+    let reach = o.reach
+    let pad = if o.fast { offset + reach + 1 } else { offset }
+    let by = std.Vec.filled(rank, (pad, pad))
+    if channels { by.push((0u64, 0u64)) }
+    let wide = a.pad_with(by, .Reflect)
+    let shape = Vec.new<u64>()
+    for d in 0..rank { shape.push(wide.shape[d]) }
+    let var = 2.0 * o.sigma * o.sigma
+    let sums = if o.fast { alike_fast(wide.data, shape, k, reach, offset, var, o.h) } else { alike_weighted(wide.data, shape, k, reach, offset, var, o.h) }
+    let cuts = Vec.new<nd.Cut>()
+    for d in 0..rank { cuts.push(.Span(pad.to_i64(), (pad + a.shape[d]).to_i64())) }
+    let full = nd.of(wide.shape, sums)
+    full.slice(cuts)
+}
+/// Visits the first places of all rows of a box, `f(row)`.
+priv fn box_rows(far: [u64], from: [u64], to: [u64]) -> Vec<u64> {
+    let out = [0u64]
+    let out = nd.list(out).data.clone()
+    for d in 0..far.len() - 1 {
+        let next = Vec.new<u64>()
+        for x in out { for i in from[d]..std.num.max(from[d], to[d]) { next.push(x + i * far[d]) } }
+        out = next
+    }
+    out
+}
+priv fn alike_fast(x: [f64], shape: [u64], k: u64, reach: u64, offset: u64, var: f64, h: f64) -> Vec<f64> {
+    let rank = shape.len()
+    let far = nd.strides(shape)
+    let n = nd.count(shape)
+    let last = rank - 1
+    let side = 2 * reach + 1
+    let per = k.to_f64() * h * h * nd.int_power((2 * offset + 1).to_i64(), rank.to_i64()).to_f64()
+    let result = std.Vec.filled(n * k, 0.0f64)
+    let weights = std.Vec.filled(n, 0.0f64)
+    let count: u64 = reach + 1
+    for _ in 0..last { count *= side }
+    let sums = std.Vec.filled(n, 0.0f64)
+    for t in 0..count {
+        // how far the other patch lies away, never backwards along the last dimension
+        let by = std.Vec.filled(rank, 0i64)
+        by[last] = (t % (reach + 1)).to_i64()
+        let rest = t / (reach + 1)
+        for q in 0..last {
+            by[last - 1 - q] = (rest % side).to_i64() - reach.to_i64()
+            rest /= side
+        }
+        let move_by: i64 = 0
+        let from = Vec.new<u64>()
+        let to = Vec.new<u64>()
+        for d in 0..rank {
+            move_by += by[d] * far[d].to_i64()
+            from.push(std.num.max(1i64, -by[d]).to_u64())
+            to.push(std.num.min(shape[d].to_i64(), shape[d].to_i64() - by[d]).to_u64())
+        }
+        for v in mut sums { v = 0.0 }
+        for row in box_rows(far, from, to) {
+            for i in row + from[last]..row + to[last] {
+                let j = (i.to_i64() + move_by).to_u64()
+                let sum: f64 = 0.0
+                for c in 0..k { sum += sq(x[i * k + c] - x[j * k + c]) }
+                sums[i] = sum - k.to_f64() * var
+            }
+        }
+        for d in 0..rank { box_sums(mut sums, shape[d], far[d], offset) }
+        let low = Vec.new<u64>()
+        let high = Vec.new<u64>()
+        for d in 0..rank {
+            low.push(std.num.max(offset.to_i64(), offset.to_i64() - by[d]).to_u64())
+            high.push(std.num.max(0i64, std.num.min(shape[d].to_i64(), shape[d].to_i64() - by[d]) - offset.to_i64()).to_u64())
+        }
+        let part: f64 = if by[last] == 0 { 0.5 } else { 1.0 }
+        for row in box_rows(far, low, high) {
+            for i in row + low[last]..row + std.num.max(low[last], high[last]) {
+                let distance = std.f64.max(sums[i], 0.0) / per
+                if distance > 5.0 { continue }
+                let j = (i.to_i64() + move_by).to_u64()
+                let w = part * quick_exp(-distance)
+                weights[i] += w
+                weights[j] += w
+                for c in 0..k {
+                    result[i * k + c] += w * x[j * k + c]
+                    result[j * k + c] += w * x[i * k + c]
+                }
+            }
+        }
+    }
+    for i in 0..n { for c in 0..k { result[i * k + c] /= weights[i] } }
+    result
+}
+/// The sum of the numbers from `offset - 1` before to `offset` after each one, along one dimension; right wherever these all exist.
+priv fn box_sums(mut x: [f64], size: u64, far: u64, offset: u64) {
+    let line = std.Vec.filled(size, 0.0f64)
+    let block = size * far
+    for b in 0..x.len() / std.num.max(block, 1u64) {
+        for f in 0..far {
+            let at = b * block + f
+            let sum: f64 = 0.0
+            for i in 0..size {
+                sum += x[at + i * far]
+                line[i] = sum
+            }
+            for i in 0..size { x[at + i * far] = if i >= offset && i + offset < size { line[i + offset] - line[i - offset] } else { 0.0 } }
+        }
+    }
+}
+priv fn alike_weighted(x: [f64], shape: [u64], k: u64, reach: u64, offset: u64, var: f64, h: f64) -> Vec<f64> {
+    let rank = shape.len()
+    let far = nd.strides(shape)
+    let last = rank - 1
+    let s = 2 * offset + 1
+    let a = (s.to_f64() - 1.0) / 4.0
+    let box = std.Vec.filled(rank, s)
+    let count = nd.count(box)
+    let steps = nd.strides(box)
+    let w = Vec.with_capacity<f64>(count)
+    let places = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let sum: f64 = 0.0
+        let at: u64 = 0
+        for d in 0..rank {
+            let p = i / steps[d] % s
+            sum += sq(p.to_f64() - offset.to_f64())
+            at += p * far[d]
+        }
+        w.push(std.f64.exp(-sum / (2.0 * a * a)))
+        places.push(at)
+    }
+    let per = 1.0 / (k.to_f64() * nd.Num.total(w) * h * h)
+    for v in mut w { v *= per }
+    let slab = count / s
+    let middle: u64 = 0
+    for d in 0..rank { middle += offset * far[d] }
+    let out = std.Vec.filled(x.len(), 0.0f64)
+    let sums = std.Vec.filled(k, 0.0f64)
+    let none = std.Vec.filled(rank, 0u64)
+    let size = Vec.new<u64>()
+    for d in 0..rank { size.push(shape[d] - 2 * offset) }
+    for row in box_rows(far, none, size) {
+        for i in row..row + size[last] {
+            let from = Vec.new<u64>()
+            let to = Vec.new<u64>()
+            for d in 0..rank {
+                let p = i / far[d] % shape[d]
+                from.push(p - std.num.min(reach, p))
+                to.push(p + std.num.min(reach + 1, size[d] - p))
+            }
+            let all: f64 = 0.0
+            for c in 0..k { sums[c] = 0.0 }
+            for start in box_rows(far, from, to) {
+                for j in start + from[last]..start + to[last] {
+                    let distance: f64 = 0.0
+                    let away = false
+                    for q in 0..count {
+                        if q % slab == 0 && distance > 5.0 {
+                            away = true
+                            break
+                        }
+                        for c in 0..k { distance += w[q] * (sq(x[(i + places[q]) * k + c] - x[(j + places[q]) * k + c]) - var) }
+                    }
+                    if away { continue }
+                    let v = quick_exp(-std.f64.max(0.0, distance))
+                    all += v
+                    for c in 0..k { sums[c] += v * x[(j + middle) * k + c] }
+                }
+            }
+            for c in 0..k { out[(i + middle) * k + c] = sums[c] / all }
+        }
+    }
+    out
+}
+
+// ---- background ----
+
+/// Half a ball, for `rolling_ball`: its height at each place, and infinity outside.
+pub fn ball_kernel(radius: f64, rank: u64) -> nd.Array<f64> {
+    let r = std.f64.ceil(radius)
+    nd.from_fn(std.Vec.filled(rank, 2 * r.to_u64() + 1)) { at =>
+        let sum: f64 = 0.0
+        for x in at { sum += sq(x.to_f64() - r) }
+        if std.f64.sqrt(sum) > radius { std.f64.INFINITY } else { std.f64.sqrt(std.f64.max(0.0, radius * radius - sum)) }
+    }
+}
+pub fn ellipsoid_kernel(shape: [u64], intensity: f64) -> nd.Array<f64> {
+    let half = Vec.new<u64>()
+    let size = Vec.new<u64>()
+    for n in shape {
+        half.push(std.num.max(1u64, n / 2))
+        size.push(2 * std.num.max(1u64, n / 2) + 1)
+    }
+    nd.from_fn(size) { at =>
+        let sum: f64 = 0.0
+        for d in 0..at.len() { sum += sq((at[d].to_f64() - half[d].to_f64()) / half[d].to_f64()) }
+        if 1.0 - sum < 0.0 { std.f64.INFINITY } else { intensity * std.f64.sqrt(1.0 - sum) }
+    }
+}
+/// The background of an image, as high as a ball can roll under it. Subtract it to even out the light. A pixel that is no number spoils those near it when `spreads` is set.
+pub fn rolling_ball(a: nd.Array<f64>, kernel: nd.Array<f64>, spreads: bool = false) -> nd.Array<f64> requires a.shape.len() == kernel.shape.len() {
+    let rank = a.shape.len()
+    let by = Vec.new<(u64, u64)>()
+    let middle: u64 = 0
+    let steps = nd.strides(kernel.shape)
+    for d in 0..rank {
+        by.push((kernel.shape[d] / 2, kernel.shape[d] / 2))
+        middle += kernel.shape[d] / 2 * steps[d]
+    }
+    let wide = a.pad(by, std.f64.INFINITY)
+    let far = nd.strides(wide.shape)
+    let top = kernel.data[middle]
+    let places = Vec.new<u64>()
+    let drop = Vec.new<f64>()
+    for i in 0..kernel.data.len() {
+        if kernel.data[i] == std.f64.INFINITY { continue }
+        let at: u64 = 0
+        for d in 0..rank { at += i / steps[d] % kernel.shape[d] * far[d] }
+        places.push(at)
+        drop.push(top - kernel.data[i])
+    }
+    let own = nd.strides(a.shape)
+    let out = Vec.with_capacity<f64>(a.data.len())
+    for i in 0..a.data.len() {
+        let at: u64 = 0
+        for d in 0..rank { at += i / own[d] % a.shape[d] * far[d] }
+        let least = std.f64.INFINITY
+        for q in 0..places.len() {
+            let v = wide.data[at + places[q]] + drop[q]
+            if v < least { least = v }
+            if spreads && std.f64.is_nan(v) {
+                least = v
+                break
+            }
+        }
+        out.push(least)
+    }
+    nd.of(a.shape, out)
+}
+
+// ---- holes ----
+
+/// Fills the pixels of a mask so that the image runs on smoothly over them. Channels lie last.
+pub fn inpaint_biharmonic(a: nd.Array<f64>, mask: nd.Array<bool>, channels: bool) -> nd.Array<f64> {
+    let shape = mask.shape.clone()
+    let rank = shape.len()
+    let k: u64 = if channels { a.shape[rank] } else { 1 }
+    let far = nd.strides(shape)
+    let out = a.slice([])
+    let low = std.Vec.filled(k, std.f64.INFINITY)
+    let high = std.Vec.filled(k, -std.f64.INFINITY)
+    for i in 0..mask.data.len() {
+        if mask.data[i] { continue }
+        for c in 0..k {
+            low[c] = std.f64.min(low[c], a.data[i * k + c])
+            high[c] = std.f64.max(high[c], a.data[i * k + c])
+        }
+    }
+    // holes far from each other do not touch the same pixels
+    let grown = ndimage.binary_dilation(mask, ndimage.generate_binary_structure(rank, 1))
+    let (groups, n) = ndimage.label(grown, ndimage.generate_binary_structure(rank, rank))
+    let holes = Vec.new<Vec<u64>>()
+    for _ in 0..n { holes.push([]) }
+    let number = std.Vec.filled(mask.data.len(), 0u64)
+    for i in 0..mask.data.len() {
+        if !mask.data[i] { continue }
+        let g = groups.data[i].to_u64() - 1
+        number[i] = holes[g].len()
+        holes[g].push(i)
+    }
+    let inner = std.Vec.filled(rank, 5u64)
+    let usual = plate(inner, std.Vec.filled(rank, 2u64))
+    for hole in holes {
+        let rows = Vec.new<Vec<(u64, f64)>>()
+        let right = std.Vec.filled(hole.len() * k, 0.0f64)
+        let reach: u64 = 0
+        for r in 0..hole.len() {
+            let box = Vec.new<u64>()
+            let middle = Vec.new<u64>()
+            let corner: u64 = 0
+            for d in 0..rank {
+                let p = hole[r] / far[d] % shape[d]
+                let from = p - std.num.min(p, 2u64)
+                box.push(std.num.min(p + 3, shape[d]) - from)
+                middle.push(p - from)
+                corner += from * far[d]
+            }
+            let own = if box == inner { usual.slice([]) } else { plate(box, middle) }
+            let steps = nd.strides(box)
+            let row = Vec.new<(u64, f64)>()
+            for q in 0..own.data.len() {
+                if own.data[q] == 0.0 { continue }
+                let i = corner
+                for d in 0..rank { i += q / steps[d] % box[d] * far[d] }
+                if mask.data[i] {
+                    row.push((number[i], own.data[q]))
+                    reach = std.num.max(reach, if number[i] > r { number[i] - r } else { r - number[i] })
+                } else { for c in 0..k { right[r * k + c] -= own.data[q] * a.data[i * k + c] } }
+            }
+            rows.push(row)
+        }
+        let m = Band.new(hole.len(), reach)
+        for r in 0..rows.len() { for (c, v) in rows[r] { m.add(r, c, v) } }
+        let x = m.solve(right, k)
+        for r in 0..hole.len() { for c in 0..k { out.data[hole[r] * k + c] = std.f64.min(high[c], std.f64.max(low[c], x.data[r * k + c])) } }
+    }
+    out
+}
+/// How a bent plate pulls at one place of a box.
+priv fn plate(shape: [u64], at: [u64]) -> nd.Array<f64> {
+    let x = nd.zeros(shape)
+    let far = nd.strides(shape)
+    let i: u64 = 0
+    for d in 0..shape.len() { i += at[d] * far[d] }
+    x.data[i] = 1.0
+    let axes = all_axes(shape.len())
+    ndimage.laplace(ndimage.laplace(x, axes), axes)
+}
+
+/// What a denoiser may see of an image: the pixels of one group are replaced by the mean of those next to them, and every pixel is in one of `turns` groups.
+struct Blind { guess: nd.Array<f64>, group: Vec<u64>, turns: u64 }
+fn blind(a: nd.Array<f64>, channels: bool, stride: u64) -> Blind {
+    let rank = a.shape.len() - (if channels { 1 } else { 0 })
+    let cross = ndimage.generate_binary_structure(rank, 1).to_f64()
+    cross.data[cross.data.len() / 2] = 0.0
+    if channels {
+        let shape = cross.shape.clone()
+        shape.push(1)
+        cross = cross.reshape(shape.map { s => s.to_i64() })
+    }
+    let far = nd.strides(a.shape)
+    let group = std.Vec.filled(a.data.len(), 0u64)
+    for i in 0..a.data.len() {
+        for d in 0..rank { group[i] = group[i] * stride + i / far[d] % a.shape[d] % stride }
+    }
+    Blind { guess: ndimage.convolve(a, cross.with(.Div, cross.sum()), mode: .Mirror), group, turns: nd.int_power(stride.to_i64(), rank.to_i64()).to_u64() }
+}
+fn Blind.seen(b: Blind, a: nd.Array<f64>, turn: u64) -> nd.Array<f64> {
+    let out = a.slice([])
+    for i in 0..b.group.len() { if b.group[i] == turn { out.data[i] = b.guess.data[i] } }
+    out
+}
+/// Denoises each pixel without letting the denoiser see it, so that its errors tell how well it works: one run for each of `stride` to the power of the dimensions.
+pub fn denoise_invariant(a: nd.Array<f64>, channels: bool, stride: u64, f: |nd.Array<f64>| -> nd.Array<f64> from {}) -> nd.Array<f64> {
+    let b = blind(a, channels, stride)
+    let out = nd.zeros(a.shape)
+    for t in 0..b.turns {
+        let done = f(b.seen(a, t))
+        for i in 0..b.group.len() { if b.group[i] == t { out.data[i] = done.data[i] } }
+    }
+    out
+}
+/// Which of `tries` settings of a denoiser works best on an image, and the mean squared error of each. `f` gets the number of the setting. One group of pixels speaks for all, unless `every` asks for the slow way.
+pub fn calibrate_denoiser(a: nd.Array<f64>, channels: bool, stride: u64, tries: u64, every: bool, f: |u64, nd.Array<f64>| -> nd.Array<f64> from {}) -> (u64, Vec<f64>) requires tries > 0 {
+    let b = blind(a, channels, stride)
+    let losses = Vec.with_capacity<f64>(tries)
+    for k in 0..tries {
+        let sum: f64 = 0.0
+        let n: u64 = 0
+        for t in (if every { 0 } else { b.turns / 2 })..(if every { b.turns } else { b.turns / 2 + 1 }) {
+            let done = f(k, b.seen(a, t))
+            for i in 0..b.group.len() {
+                if b.group[i] != t { continue }
+                sum += (done.data[i] - a.data[i]) * (done.data[i] - a.data[i])
+                n += 1
+            }
+        }
+        losses.push(sum / n.to_f64())
+    }
+    let best: u64 = 0
+    for k in 0..tries { if losses[k] < losses[best] { best = k } }
+    (best, losses)
+}

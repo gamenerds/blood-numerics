@@ -1,0 +1,105 @@
+namespace ndimage
+
+/// What lies outside the image.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// The image mirrored at its edge: cba|abcd|dcb
+    Reflect
+    /// The number `cval`
+    Constant
+    /// The last number again: aaa|abcd|ddd
+    Nearest
+    /// The image mirrored at its last number: dcb|abcd|cba
+    Mirror
+    /// The image again: bcd|abcd|abc. A warp joins the ends, so that the first number lies on the last one; a filter does as GridWrap.
+    Wrap
+    /// As Constant, and a warp mixes `cval` in between the last number and the outside.
+    GridConstant
+    GridWrap
+}
+pub struct Filter {
+    pub mode: Mode = .Reflect
+    /// One mode for each dimension, instead of `mode`.
+    pub modes: Vec<Mode> = []
+    pub cval: f64 = 0.0
+    /// How far the window is moved along each dimension; none when empty.
+    pub origins: Vec<i64> = []
+    /// What the image holds. The numbers become ones of this kind after each pass, as in scipy.
+    pub cells: Cells = .Float
+}
+/// The numbers an image can hold.
+@derive(Copy, Eq)
+pub enum Cells {
+    Float
+    /// Whole numbers of so many bits
+    Signed(u64)
+    /// Whole numbers from 0 on, of so many bits
+    Unsigned(u64)
+}
+/// The number without its fraction. Those of 8 and 16 bits wrap around; longer ones that are unsigned stop at 0, as scipy does on ARM processors.
+fn Cells.fit(k: Cells, x: f64) -> f64 {
+    let (bits, signed) = match k {
+        .Float => return x,
+        .Signed(b) => (b, true),
+        .Unsigned(b) => (b, false),
+    }
+    let n = std.f64.trunc(x)
+    if bits >= 32 { return if signed { n } else { std.f64.max(n, 0.0) } }
+    let size: f64 = if bits == 8 { 256.0 } else { 65536.0 }
+    let r = n - std.f64.floor(n / size) * size
+    if signed && r >= size / 2.0 { r - size } else { r }
+}
+fn Filter.origin(o: Filter, d: u64) -> i64 { if o.origins.len() == 0 { 0 } else { o.origins[d] } }
+fn Filter.at(o: Filter, d: u64) -> Mode { if o.modes.len() == 0 { o.mode } else { o.modes[d] } }
+
+/// The place inside 0..n that a place outside stands for, or none when a constant lies there.
+fn Mode.index(m: Mode, i: i64, n: i64) -> Option<u64> requires n > 0 {
+    if i >= 0 && i < n { return .Some(i.to_u64()) }
+    let e: nd.Edge = match m {
+        .Constant | .GridConstant => return .None,
+        .Reflect => .Symmetric,
+        .Nearest => .Edge,
+        .Mirror => .Reflect,
+        .Wrap | .GridWrap => .Wrap,
+    }
+    .Some(e.index(i, n).to_u64())
+}
+/// The numbers before, along and behind dimension d.
+fn split(shape: [u64], d: u64) -> (u64, u64, u64) { (nd.count(shape[0..d]), shape[d], nd.count(shape[d + 1..shape.len()])) }
+
+/// The image with `by` numbers added at both ends of each dimension.
+pub fn widen(a: nd.Array<f64>, by: [(u64, u64)], o: Filter) -> nd.Array<f64> {
+    let out = a.slice([])
+    for d in 0..by.len() {
+        let (before, after) = by[d]
+        if before + after == 0 { continue }
+        let (outer, n, inner) = split(out.shape, d)
+        let wide = before + n + after
+        let data = std.Vec.filled(outer * wide * inner, o.cval)
+        if n > 0 {
+            for i in 0..wide {
+                let from = o.at(d).index(i.to_i64() - before.to_i64(), n.to_i64()) ?? continue
+                for b in 0..outer {
+                    let to = (b * wide + i) * inner
+                    let at = (b * n + from) * inner
+                    for j in 0..inner { data[to + j] = out.data[at + j] }
+                }
+            }
+        }
+        let shape = out.shape.clone()
+        shape[d] = wide
+        out = nd.of(shape, data)
+    }
+    out
+}
+fn cut(mut x: [f64], k: Cells) {
+    if k == .Float { return }
+    for v in mut x { v = k.fit(v) }
+}
+/// n and then the numbers of the shape.
+fn led(n: u64, shape: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(shape.len() + 1)
+    out.push(n)
+    for s in shape { out.push(s) }
+    out
+}

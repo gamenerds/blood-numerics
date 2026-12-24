@@ -4,7 +4,12 @@ namespace nprand
 // C compilers join a * b + c into one rounding on arm64, where numpy's own numbers come from; so do the calls of fma.
 
 /// Mixes the words of a seed into any number of well spread ones.
-pub struct SeedSequence { priv pool: [u32; 4] }
+pub struct SeedSequence {
+    priv pool: [u32; 4]
+    /// The words of the seed and, behind at least four, those that tell a child from its sisters.
+    priv entropy: Vec<u32>
+    priv children: u32
+}
 
 @overflow(wrap)
 pub fn SeedSequence.new(entropy: [u32]) -> SeedSequence {
@@ -13,7 +18,19 @@ pub fn SeedSequence.new(entropy: [u32]) -> SeedSequence {
     for i in 0..4 { pool[i] = hashmix(if i < entropy.len() { entropy[i] } else { 0 }, mut k) }
     for from in 0..4 { for to in 0..4 { if from != to { pool[to] = mix(pool[to], hashmix(pool[from], mut k)) } } }
     for i in 4..entropy.len() { for to in 0..4 { pool[to] = mix(pool[to], hashmix(entropy[i], mut k)) } }
-    SeedSequence { pool }
+    SeedSequence { pool, entropy: entropy.to_vec(), children: 0 }
+}
+/// `n` new seeds whose numbers have nothing to do with each other's or with this one's.
+pub fn SeedSequence.spawn(mut q: SeedSequence, n: u32) -> Vec<SeedSequence> {
+    let out = Vec.with_capacity<SeedSequence>(n.to_u64())
+    for _ in 0..n {
+        let words = q.entropy.clone()
+        while words.len() < 4 { words.push(0) }
+        words.push(q.children)
+        q.children += 1
+        out.push(SeedSequence.new(words))
+    }
+    out
 }
 @overflow(wrap)
 priv fn hashmix(value: u32, mut k: u32) -> u32 {
@@ -162,17 +179,31 @@ pub fn Generator.exponential(mut g: Generator, scale: f64) -> f64 {
     0.0
 }
 
-/// A whole number from `low` up to `high`, without `high`; the range must be narrower than 2^32.
+/// A whole number from `low` up to `high`, without `high`.
+@overflow(wrap)
 pub fn Generator.integers(mut g: Generator, low: i64, high: i64) -> i64 {
-    assert high > low && high - low < 0x1_0000_0000
-    let n = (high - low).to_u64()
-    if n == 1 { return low }
-    let m = g.next_u32().to_u64() * n
-    if (m & 0xffff_ffff) < n {
-        let least = (0x1_0000_0000 - n) % n
-        while (m & 0xffff_ffff) < least { m = g.next_u32().to_u64() * n }
+    assert high > low
+    low + g.below((high - low).cast_unsigned()).cast_signed()
+}
+/// A whole number below `n`, by Lemire's multiplication.
+@overflow(wrap)
+pub fn Generator.below(mut g: Generator, n: u64) -> u64 requires n > 0 {
+    if n == 1 { return 0 }
+    if n == 0x1_0000_0000 { return g.next_u32().to_u64() }
+    if n < 0x1_0000_0000 {
+        let m = g.next_u32().to_u64() * n
+        if (m & 0xffff_ffff) < n {
+            let least = (0x1_0000_0000 - n) % n
+            while (m & 0xffff_ffff) < least { m = g.next_u32().to_u64() * n }
+        }
+        return m >> 32
     }
-    low + (m >> 32).to_i64()
+    let m = g.next_u64().mul_wide(n)
+    if m.lo < n {
+        let least = (0 - n) % n
+        while m.lo < least { m = g.next_u64().mul_wide(n) }
+    }
+    m.hi
 }
 /// A place in `shares`, each as likely as its share.
 pub fn Generator.choice(mut g: Generator, shares: [f64]) -> u64 {
@@ -198,7 +229,7 @@ pub fn Generator.sample(mut g: Generator, n: u64, count: u64) -> Vec<u64> {
     let taken = std.Set.new<u64>()
     let out = Vec.with_capacity<u64>(count)
     for j in n - count..n {
-        let x = g.integers(0, j.to_i64() + 1).to_u64()
+        let x = g.below(j + 1)
         if taken.contains(x) { x = j }
         taken.insert(x)
         out.push(x)
@@ -206,12 +237,39 @@ pub fn Generator.sample(mut g: Generator, n: u64, count: u64) -> Vec<u64> {
     g.shuffle_down_to(mut out, 1)
     out
 }
+/// `count` different places in `shares`, as `choice(n, count, replace=False, p=shares)`.
+pub fn Generator.sample_by(mut g: Generator, shares: [f64], count: u64) -> Vec<u64> {
+    let left = shares.to_vec()
+    let some: u64 = 0
+    for p in shares { if p > 0.0 { some += 1 } }
+    assert count <= some
+    let out = Vec.with_capacity<u64>(count)
+    while out.len() < count {
+        let upto = Vec.with_capacity<f64>(left.len())
+        let sum: f64 = 0.0
+        for p in left {
+            sum += p
+            upto.push(sum)
+        }
+        for _ in out.len()..count {
+            let x = g.random()
+            let at: u64 = 0
+            while at + 1 < upto.len() && upto[at] / sum <= x { at += 1 }
+            // drawn twice in one round counts once
+            if left[at] > 0.0 {
+                out.push(at)
+                left[at] = 0.0
+            }
+        }
+    }
+    out
+}
 /// Puts the places from `first` on in random order, the last one first.
 priv fn Generator.shuffle_down_to(mut g: Generator, mut v: Vec<u64>, first: u64) {
     let i = v.len()
     while i > first {
         i -= 1
-        let j = g.integers(0, i.to_i64() + 1).to_u64()
+        let j = g.below(i + 1)
         let x = v[j]
         v[j] = v[i]
         v[i] = x

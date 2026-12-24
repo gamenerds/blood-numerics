@@ -1,0 +1,125 @@
+namespace nd
+
+// Reductions over several dimensions at once that leave some numbers out, and orders that go down.
+
+/// All dimensions of an array: the `axes` of a reduction to one number.
+pub fn Array.axes<T>(a: Array<T>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for d in 0..a.shape.len() { out.push(d.to_i64()) }
+    out
+}
+/// True where a number stands, false for nan.
+pub fn Array.present<T: Ordered + Copy>(a: Array<T>) -> Array<bool> { a.map { x => !Ordered.is_none(x) } }
+/// The shape without the dimensions `axes`, or with 1 in their place.
+priv fn less_axes(shape: [u64], axes: [i64], keep: bool) -> Vec<u64> {
+    let gone = std.Vec.filled(shape.len(), false)
+    for d in axes { gone[axis_of(d, shape.len())] = true }
+    let out = Vec.new<u64>()
+    for d in 0..shape.len() { if !gone[d] { out.push(shape[d]) } else if keep { out.push(1) } }
+    out
+}
+/// One number for every group along `axes`, made of those numbers of it where `mask` is true. A function named nan... in numpy is this
+/// with `a.present()`: `a.fold_where([0], a.present(), false) { x => nd.mean_of(x) }` is `nanmean(a, axis=0)`.
+@inline
+pub fn Array.fold_where<T: Copy, V>(a: Array<T>, axes: [i64], mask: Array<bool>, keep: bool, f: |[T]| -> V from {}) -> Array<V> {
+    let shape = less_axes(a.shape, axes, keep)
+    let x = a.over(axes)
+    let some = mask.broadcast_to(a.shape).over(axes)
+    let n = x.shape[x.shape.len() - 1]
+    let out = Vec.with_capacity<V>(count(shape))
+    let line = Vec.with_capacity<T>(n)
+    for k in 0..count(shape) {
+        line.truncate(0)
+        for i in k * n..(k + 1) * n { if some.data[i] { line.push(x.data[i].clone()) } }
+        out.push(f(line))
+    }
+    Array { data: out, shape }
+}
+/// The mean where every number counts as much as its weight, and the sum of the weights. `weights` has the shape of `a`.
+pub fn average_over<T: Num + Field + Copy>(a: Array<T>, weights: Array<f64>, axes: [i64], o: Keep = Keep {}) -> (Array<T>, Array<f64>) {
+    let shape = less_axes(a.shape, axes, o.keepdims)
+    let w = weights.broadcast_to(a.shape)
+    let sums = of(shape, w.over(axes).sum_axis(-1).data.clone())
+    let whole = of(shape, scaled_by(a, w, false).over(axes).sum_axis(-1).data.clone())
+    (scaled_by(whole, sums, true), sums)
+}
+
+/// The order from the largest down. Equal numbers keep theirs, and what is not a number goes last.
+priv fn order_down<T: Ordered + Copy>(x: [T]) -> Vec<u64> {
+    let back = x.to_vec()
+    back.reverse()
+    let order = order_of(back)
+    order.reverse()
+    let out = Vec.with_capacity<u64>(x.len())
+    let most: u64 = 0
+    for v in x { most = std.num.max(most, Ordered.grade(v.clone())) }
+    for g in 0..most + 1 { for i in order { if most == 0 || Ordered.grade(back[i].clone()) == g { out.push(x.len() - 1 - i) } } }
+    out
+}
+/// Largest first; what is not a number still goes last.
+pub fn Array.sort_down<T: Ordered + Copy>(a: Array<T>, axis: i64) -> Array<T> {
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let out = Vec.with_capacity<T>(from.data.len())
+    if n > 0 { for k in 0..from.data.len() / n { for i in order_down(from.data[k * n..(k + 1) * n]) { out.push(from.data[k * n + i].clone()) } } }
+    of(from.shape, out).moveaxis(-1, axis)
+}
+pub fn Array.argsort_down<T: Ordered + Copy>(a: Array<T>, axis: i64) -> Array<i64> {
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let out = Vec.with_capacity<i64>(from.data.len())
+    if n > 0 { for k in 0..from.data.len() / n { for i in order_down(from.data[k * n..(k + 1) * n]) { out.push(i.to_i64()) } } }
+    of(from.shape, out).moveaxis(-1, axis)
+}
+/// As a full sort for the places `kth` alone: what stands before each is not larger, what stands behind not smaller.
+pub fn Array.partition<T: Ordered + Copy>(a: Array<T>, kth: [i64], axis: i64) -> Array<T> {
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let at = Vec.new<i64>()
+    for k in kth { at.push(axis_of(k, n).to_i64()) }
+    std.slice.sort_i64(mut at)
+    let out = from.data.clone()
+    if n > 0 { for k in 0..out.len() / n {
+        let low = k * n
+        for i in at {
+            part(mut out, low, (k + 1) * n, k * n + i.to_u64())
+            low = k * n + i.to_u64()
+        }
+    } }
+    of(from.shape, out).moveaxis(-1, axis)
+}
+/// Puts the number that belongs at place k of x[from..to] there.
+priv fn part<T: Ordered + Copy>(mut x: Vec<T>, from: u64, to: u64, k: u64) {
+    let low = from
+    let high = to
+    while high - low > 16 {
+        // the middle one of three far apart
+        let p = x[low].clone()
+        let q = x[(low + high) / 2].clone()
+        let r = x[high - 1].clone()
+        let mid = if Ordered.before(p.clone(), q.clone()) { if Ordered.before(q.clone(), r.clone()) { q } else if Ordered.before(p.clone(), r.clone()) { r } else { p } } else if Ordered.before(p.clone(), r.clone()) { p } else if Ordered.before(q.clone(), r.clone()) { r } else { q }
+        // smaller | equal | larger
+        let i = low
+        let less = low
+        let more = high
+        while i < more {
+            if Ordered.before(x[i].clone(), mid.clone()) {
+                x.swap(i, less)
+                less += 1
+                i += 1
+            } else if Ordered.before(mid.clone(), x[i].clone()) {
+                more -= 1
+                x.swap(i, more)
+            } else { i += 1 }
+        }
+        if k < less { high = less } else if k >= more { low = more } else { return }
+    }
+    let rest = sorted(x[low..high])
+    for i in 0..rest.len() { x[low + i] = rest[i].clone() }
+}
+/// The places of `partition`'s numbers. A whole order is one of the allowed answers.
+pub fn Array.argpartition<T: Ordered + Copy>(a: Array<T>, kth: [i64], axis: i64) -> Array<i64> {
+    let n = a.shape[axis_of(axis, a.shape.len())]
+    for k in kth { assert axis_of(k, n) < n }
+    a.argsort(axis)
+}

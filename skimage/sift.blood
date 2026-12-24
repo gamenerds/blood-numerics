@@ -1,0 +1,294 @@
+namespace skimage
+
+pub struct Sift {
+    /// How much larger the image is made first: 1, 2 or 4
+    pub upsampling: u64 = 2
+    pub octaves: u64 = 8
+    pub scales: u64 = 3
+    pub sigma_min: f64 = 1.6
+    /// The blur that the image has already
+    pub sigma_in: f64 = 0.5
+    /// Points with less contrast are left out,
+    pub c_dog: f64 = 0.013333333333333334
+    /// and points on edges.
+    pub c_edge: f64 = 10.0
+    pub bins: u64 = 36
+    pub lambda_ori: f64 = 1.5
+    pub c_max: f64 = 0.8
+    pub lambda_descr: f64 = 6.0
+    pub hist: u64 = 4
+    pub ori: u64 = 8
+}
+/// The blurred images of all octaves, `scales + 3` for each.
+struct ScaleSpace { layers: Vec<nd.Array<f64>>, each: u64, octaves: u64, up: f64, low: f64 }
+priv fn ScaleSpace.delta(s: ScaleSpace, octave: u64) -> f64 { std.f64.pow(2.0, octave.to_f64()) / s.up }
+priv fn ScaleSpace.sigma(s: ScaleSpace, octave: u64, layer: f64) -> f64 { std.f64.pow(2.0, octave.to_f64()) * s.low * std.f64.pow(2.0, layer / (s.each - 3).to_f64()) }
+fn scale_space(a: nd.Array<f64>, o: Sift) -> ScaleSpace {
+    let up = o.upsampling.to_f64()
+    let small = std.num.min(a.shape[0], a.shape[1]).to_f64() * up
+    let most = (std.f64.log2(small / 12.0) + 1.0).to_u64()
+    let s = ScaleSpace { layers: [], each: o.scales + 3, octaves: std.num.min(most, o.octaves), up, low: o.sigma_min / up }
+    let image = if o.upsampling > 1 { rescale(a, [up, up], .Auto) } else { a.slice([]) }
+    let first = up * std.f64.sqrt(sq(s.low) - sq(o.sigma_in))
+    image = ndimage.gaussian_filter(image, [first, first])
+    for k in 0..s.octaves {
+        s.layers.push(image.slice([]))
+        for i in 1..s.each {
+            let by = std.f64.sqrt(sq(s.sigma(k, i.to_f64())) - sq(s.sigma(k, (i - 1).to_f64()))) / s.delta(k)
+            s.layers.push(ndimage.gaussian_filter(s.layers[s.layers.len() - 1], [by, by]))
+        }
+        let next = s.layers[k * s.each + o.scales].slice([.Step { step: 2 }, .Step { step: 2 }])
+        image = next
+    }
+    s
+}
+/// The differences between the blurs of one octave, read at (row, column, scale).
+struct Dog { data: Vec<f64>, rows: u64, cols: u64, each: u64 }
+priv fn Dog.at(d: Dog, p: [u64; 3], r: i64, c: i64, s: i64) -> f64 { d.data[((((p[0].to_i64() + r) * d.cols.to_i64() + p[1].to_i64() + c) * d.each.to_i64()) + p[2].to_i64() + s).to_u64()] }
+priv fn Dog.peaks(d: Dog, least: f64) -> Vec<[u64; 3]> {
+    let out = Vec.new<[u64; 3]>()
+    for r in 1..d.rows - 1 {
+        for c in 1..d.cols - 1 {
+            for s in 1..d.each - 1 {
+                let p = [r, c, s]
+                let x = d.at(p, 0, 0, 0)
+                if std.f64.abs(x) < least { continue }
+                let low = true
+                let high = true
+                for i in -1..2i64 {
+                    for j in -1..2i64 {
+                        for k in -1..2i64 {
+                            if i == 0 && j == 0 && k == 0 { continue }
+                            let v = d.at(p, i, j, k)
+                            if v <= x { low = false }
+                            if v >= x { high = false }
+                        }
+                        if !low && !high { break }
+                    }
+                    if !low && !high { break }
+                }
+                if low || high { out.push(p) }
+            }
+        }
+    }
+    out
+}
+/// The slopes and bends at a place, and from there how far away the peak of the curve through the numbers is.
+struct Bend { slope: [f64; 3], away: [f64; 3], h00: f64, h11: f64, h01: f64 }
+priv fn Dog.bend(d: Dog, p: [u64; 3]) -> Bend {
+    let g0 = 0.5 * (d.at(p, 1, 0, 0) - d.at(p, -1, 0, 0))
+    let g1 = 0.5 * (d.at(p, 0, 1, 0) - d.at(p, 0, -1, 0))
+    let g2 = 0.5 * (d.at(p, 0, 0, 1) - d.at(p, 0, 0, -1))
+    let two = 2.0 * d.at(p, 0, 0, 0)
+    let h00 = d.at(p, -1, 0, 0) + d.at(p, 1, 0, 0) - two
+    let h11 = d.at(p, 0, -1, 0) + d.at(p, 0, 1, 0) - two
+    let h22 = d.at(p, 0, 0, -1) + d.at(p, 0, 0, 1) - two
+    let h01 = 0.25 * (d.at(p, 1, 1, 0) - d.at(p, -1, 1, 0) - d.at(p, 1, -1, 0) + d.at(p, -1, -1, 0))
+    let h02 = 0.25 * (d.at(p, 1, 0, 1) - d.at(p, 1, 0, -1) + d.at(p, -1, 0, -1) - d.at(p, -1, 0, 1))
+    let h12 = 0.25 * (d.at(p, 0, 1, 1) - d.at(p, 0, 1, -1) + d.at(p, 0, -1, -1) - d.at(p, 0, -1, 1))
+    let det = h00 * h11 * h22 - h00 * h12 * h12 - h01 * h01 * h22 + 2.0 * h01 * h02 * h12 - h02 * h02 * h11
+    let aa = (h11 * h22 - h12 * h12) / det
+    let ab = (h02 * h12 - h01 * h22) / det
+    let ac = (h01 * h12 - h02 * h11) / det
+    let bb = (h00 * h22 - h02 * h02) / det
+    let bc = (h01 * h02 - h00 * h12) / det
+    let cc = (h00 * h11 - h01 * h01) / det
+    Bend { slope: [g0, g1, g2], away: [-aa * g0 - ab * g1 - ac * g2, -ab * g0 - bb * g1 - bc * g2, -ac * g0 - bc * g1 - cc * g2], h00, h11, h01 }
+}
+priv fn extrema(s: ScaleSpace, shape: [u64], o: Sift) -> Keypoints {
+    let points = Vec.new<f64>()
+    let out = Keypoints { points: nd.zeros([0, 2]), descriptors: nd.zeros([0, 0]) }
+    let contrast = (std.f64.pow(2.0, 1.0 / o.scales.to_f64()) - 1.0) / (std.f64.pow(2.0, 1.0 / 3.0) - 1.0) * o.c_dog
+    let steep = sq(o.c_edge + 1.0) / o.c_edge
+    for k in 0..s.octaves {
+        let rows = s.layers[k * s.each].shape[0]
+        let cols = s.layers[k * s.each].shape[1]
+        let each = s.each - 1
+        let data = Vec.with_capacity<f64>(rows * cols * each)
+        for i in 0..rows * cols { for l in 0..each { data.push(s.layers[k * s.each + l + 1].data[i] - s.layers[k * s.each + l].data[i]) } }
+        let d = Dog { data, rows, cols, each }
+        for p in d.peaks(contrast * 0.8) {
+            let p = p
+            let b = d.bend(p)
+            for _ in 0..4u64 {
+                let moved = false
+                for e in 0..3u64 {
+                    let n = [rows, cols, each][e]
+                    if b.away[e] > 0.6 && p[e] + 2 < n {
+                        p[e] += 1
+                        moved = true
+                    } else if b.away[e] < -0.6 && p[e] > 1 {
+                        p[e] -= 1
+                        moved = true
+                    }
+                }
+                if !moved { break }
+                b = d.bend(p)
+            }
+            let near = true
+            let w = d.at(p, 0, 0, 0)
+            for e in 0..3u64 {
+                if !(std.f64.abs(b.away[e]) < 0.6) { near = false }
+                w += 0.5 * b.slope[e] * b.away[e]
+            }
+            if !near || !(std.f64.abs(w) > contrast) { continue }
+            if !(std.f64.abs(sq(b.h00 + b.h11) / (b.h00 * b.h11 - b.h01 * b.h01)) <= steep) { continue }
+            let y = (p[0].to_f64() + b.away[0]) * s.delta(k)
+            let x = (p[1].to_f64() + b.away[1]) * s.delta(k)
+            let sigma = s.sigma(k, p[2].to_f64() + b.away[2])
+            if !(y - sigma > 0.0 && x - sigma > 0.0 && y + sigma < shape[0].to_f64() && x + sigma < shape[1].to_f64()) { continue }
+            points.push(y)
+            points.push(x)
+            out.layers.push(p[2])
+            out.sigmas.push(sigma)
+            out.octaves.push(k)
+        }
+    }
+    out.points = nd.of([points.len() / 2, 2], points)
+    out
+}
+/// The slopes of the layer that a point was found in.
+priv fn slopes(s: ScaleSpace, k: u64, layer: u64) -> (nd.Array<f64>, nd.Array<f64>) {
+    let a = s.layers[k * s.each + layer]
+    (nd.gradient(a, 1.0, 0, false), nd.gradient(a, 1.0, 1, false))
+}
+/// The directions that the slopes around a point mostly have.
+priv fn turns_of(s: ScaleSpace, gy: nd.Array<f64>, gx: nd.Array<f64>, y: f64, x: f64, sigma: f64, o: Sift) -> Vec<f64> {
+    let rows = gy.shape[0]
+    let cols = gy.shape[1]
+    let n = o.bins
+    let radius = 3.0 * o.lambda_ori * sigma
+    let hist = std.Vec.filled(n + 12, 0.0f64)
+    let far = std.f64.min(y + radius + 0.5, (rows - 1).to_f64()).to_u64()
+    let wide = std.f64.min(x + radius + 0.5, (cols - 1).to_f64()).to_u64()
+    let turn = 2.0 * std.f64.PI
+    for r in std.f64.max(0.0, y - radius + 0.5).to_u64()..far + 1 {
+        for c in std.f64.max(0.0, x - radius + 0.5).to_u64()..wide + 1 {
+            let u = gy.data[r * cols + c]
+            let v = gx.data[r * cols + c]
+            let t = nd.modulo(std.f64.atan2(v, u), turn)
+            let weight = std.f64.exp((sq(r.to_f64() - y) + sq(c.to_f64() - x)) / (-2.0 * sq(o.lambda_ori * sigma)))
+            hist[std.f64.floor(nd.modulo(t / turn * n.to_f64() + 0.5, n.to_f64())).to_u64() + 6] += weight * std.f64.sqrt(u * u + v * v)
+        }
+    }
+    for i in 0..6u64 {
+        hist[i] = hist[n + i]
+        hist[n + 6 + i] = hist[6 + i]
+    }
+    for _ in 0..6u64 {
+        let next = std.Vec.filled(n + 12, 0.0f64)
+        for i in 0..n + 12 {
+            next[i] = (hist[i] + (if i > 0 { hist[i - 1] } else { 0.0 }) + (if i + 1 < n + 12 { hist[i + 1] } else { 0.0 })) * (1.0 / 3.0)
+        }
+        hist = next
+    }
+    let top: f64 = 0.0
+    for i in 0..n { top = std.f64.max(top, hist[6 + i]) }
+    let out = Vec.new<f64>()
+    for i in 0..n {
+        let x = hist[6 + i]
+        let left = hist[6 + (i + n - 1) % n]
+        let right = hist[6 + (i + 1) % n]
+        if !(x >= o.c_max * top && x >= left && x >= right) { continue }
+        let t = (i.to_f64() + (left - right) / (2.0 * (left + right - 2.0 * x)) + 0.5) * turn / n.to_f64()
+        out.push(if t > std.f64.PI { t - turn } else { t })
+    }
+    out
+}
+priv fn description(gy: nd.Array<f64>, gx: nd.Array<f64>, y: f64, x: f64, sigma: f64, turn: f64, o: Sift) -> Vec<f64> {
+    let rows = gy.shape[0]
+    let cols = gy.shape[1]
+    let n = o.hist
+    let radius = o.lambda_descr * (1.0 + 1.0 / n.to_f64()) * sigma
+    let patch = std.f64.sqrt(2.0) * radius
+    let hist = std.Vec.filled(n * n * o.ori, 0.0f64)
+    let cos = std.f64.cos(turn)
+    let sin = std.f64.sin(turn)
+    let round = 2.0 * std.f64.PI
+    let wide = o.lambda_descr * sigma
+    let step = 2.0 * wide / n.to_f64()
+    let far = std.f64.min(y + patch + 0.5, (rows - 1).to_f64()).to_u64()
+    let right = std.f64.min(x + patch + 0.5, (cols - 1).to_f64()).to_u64()
+    for r in std.f64.max(0.0, y - patch + 0.5).to_u64()..far {
+        for c in std.f64.max(0.0, x - patch + 0.5).to_u64()..right {
+            let dy = r.to_f64() - y
+            let dx = c.to_f64() - x
+            let v = cos * dy + sin * dx
+            let u = -sin * dy + cos * dx
+            if !(std.f64.max(std.f64.abs(u), std.f64.abs(v)) < radius) { continue }
+            let g = gy.data[r * cols + c]
+            let h = gx.data[r * cols + c]
+            let t = std.f64.atan2(h, g) - turn
+            let size = std.f64.sqrt(g * g + h * h) * std.f64.exp((v * v + u * u) / (-2.0 * sq(wide)))
+            let best: u64 = 0
+            let least: f64 = 100.0
+            for b in 0..o.ori {
+                let d = round * (b + 1).to_f64() / o.ori.to_f64() - t
+                if d > round { d -= round } else if d < 0.0 { d += round }
+                if d < least {
+                    least = d
+                    best = b
+                }
+            }
+            for i in 0..n {
+                let di = std.f64.abs(((i + 1).to_f64() - (1 + n).to_f64() / 2.0) * step - v)
+                if di > step { continue }
+                for j in 0..n {
+                    let dj = std.f64.abs(((j + 1).to_f64() - (1 + n).to_f64() / 2.0) * step - u)
+                    if dj > step { continue }
+                    let w0 = (1.0 - di / step) * (1.0 - dj / step) * size
+                    let w1 = w0 * o.ori.to_f64() / round * least
+                    hist[(i * n + j) * o.ori + best] += w1
+                    hist[(i * n + j) * o.ori + (best + 1) % o.ori] += w0 - w1
+                }
+            }
+        }
+    }
+    let sum: f64 = 0.0
+    for h in hist { sum += h * h }
+    let cap = 0.2 * std.f64.sqrt(sum)
+    let sum: f64 = 0.0
+    for h in mut hist {
+        h = std.f64.min(h, cap)
+        sum += h * h
+    }
+    for h in mut hist { h = std.f64.min(std.f64.floor(512.0 * h / std.f64.sqrt(sum)), 255.0) }
+    hist
+}
+/// Points that stay the same when the image is turned or made larger, each with 128 numbers from 0 to 255 about its surroundings.
+pub fn sift(a: nd.Array<f64>, o: Sift = Sift {}) -> Keypoints requires a.shape.len() == 2 && (o.upsampling == 1 || o.upsampling == 2 || o.upsampling == 4) {
+    let s = scale_space(a, o)
+    let found = extrema(s, a.shape, o)
+    let n = found.sigmas.len()
+    // the first direction of each point, then the further ones
+    let at = Vec.new<i64>()
+    let turns = std.Vec.filled(n, 0.0f64)
+    let more = Vec.new<i64>()
+    let bent = Vec.new<f64>()
+    for i in 0..n {
+        let k = found.octaves[i]
+        let (gy, gx) = slopes(s, k, found.layers[i])
+        let d = s.delta(k)
+        let t = turns_of(s, gy, gx, found.points.data[2 * i] / d, found.points.data[2 * i + 1] / d, found.sigmas[i] / d, o)
+        at.push(i.to_i64())
+        for j in 0..t.len() {
+            if j == 0 { turns[i] = t[0] } else {
+                more.push(i.to_i64())
+                bent.push(t[j])
+            }
+        }
+    }
+    for i in more { at.push(i) }
+    for t in bent { turns.push(t) }
+    let out = found.picked(at)
+    out.orientations = turns
+    let rows = Vec.new<f64>()
+    for i in 0..at.len() {
+        let k = out.octaves[i]
+        let (gy, gx) = slopes(s, k, out.layers[i])
+        let d = s.delta(k)
+        for x in description(gy, gx, out.points.data[2 * i] / d, out.points.data[2 * i + 1] / d, out.sigmas[i] / d, out.orientations[i], o) { rows.push(x) }
+    }
+    out.descriptors = nd.of([at.len(), o.hist * o.hist * o.ori], rows)
+    out
+}

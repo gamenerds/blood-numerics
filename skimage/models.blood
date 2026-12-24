@@ -1,0 +1,241 @@
+namespace skimage
+
+/// Something with a few numbers that can be laid through points. A point is one row of the data; for a warp a row holds the point before and the point after.
+pub trait Model {
+    /// None when the points do not tell enough.
+    fn estimate(data: nd.Array<f64>) -> Option<Self> from {};
+    /// How far each point is off.
+    fn residuals(m: Self, data: nd.Array<f64>) -> Vec<f64> from {};
+}
+/// The rows, their mean taken off, and the mean.
+priv fn centered(data: nd.Array<f64>) -> (nd.Array<f64>, nd.Array<f64>) {
+    let mean = data.sum_axis(0).with(.Div, data.shape[0].to_f64())
+    (data.sub(mean), mean)
+}
+/// A line in any number of dimensions.
+pub struct LineModel { pub origin: Vec<f64>, pub direction: Vec<f64> }
+impl Model for LineModel {
+    fn estimate(data: nd.Array<f64>) -> Option<LineModel> {
+        let n = data.shape[0]
+        let k = data.shape[1]
+        if n < 2 { return .None }
+        let (x, mean) = centered(data)
+        let along = Vec.new<f64>()
+        if n == 2 {
+            let sum: f64 = 0.0
+            for d in 0..k {
+                along.push(x.data[k + d] - x.data[d])
+                sum += sq(along[d])
+            }
+            if sum > 0.0 { for v in mut along { v = v / std.f64.sqrt(sum) } }
+        } else {
+            let e = linalg.svd(x.data, n, k) ?? return .None
+            for d in 0..k { along.push(e.v[d]) }
+        }
+        .Some(LineModel { origin: mean.data.clone(), direction: along })
+    }
+    fn residuals(m: LineModel, data: nd.Array<f64>) -> Vec<f64> {
+        let k = data.shape[1]
+        let out = Vec.new<f64>()
+        for i in 0..data.shape[0] {
+            let along: f64 = 0.0
+            for d in 0..k { along += (data.data[i * k + d] - m.origin[d]) * m.direction[d] }
+            let sum: f64 = 0.0
+            for d in 0..k { sum += sq(data.data[i * k + d] - m.origin[d] - along * m.direction[d]) }
+            out.push(std.f64.sqrt(sum))
+        }
+        out
+    }
+}
+/// The point on the line whose place along this axis is x.
+pub fn LineModel.predict(m: LineModel, x: f64, axis: u64) -> Vec<f64> {
+    let l = (x - m.origin[axis]) / m.direction[axis]
+    let out = Vec.new<f64>()
+    for d in 0..m.origin.len() { out.push(m.origin[d] + l * m.direction[d]) }
+    out
+}
+@derive(Copy)
+pub struct CircleModel { pub x: f64, pub y: f64, pub radius: f64 }
+impl Model for CircleModel {
+    fn estimate(data: nd.Array<f64>) -> Option<CircleModel> {
+        let n = data.shape[0]
+        let (x, mean) = centered(data)
+        let scale = x.std(0)
+        if !(scale > 0.0) { return .None }
+        let a = Vec.new<f64>()
+        let f = Vec.new<f64>()
+        for i in 0..n {
+            let u = x.data[2 * i] / scale
+            let v = x.data[2 * i + 1] / scale
+            for w in [2.0 * u, 2.0 * v, 1.0] { a.push(w) }
+            f.push(u * u + v * v)
+        }
+        let fit = linalg.lstsq(a, f, n, 3, 1, std.f64.EPSILON * std.num.max(n, 3).to_f64()) ?? return .None
+        if fit.rank != 3 { return .None }
+        let sum: f64 = 0.0
+        for i in 0..n { sum += sq(x.data[2 * i] / scale - fit.x[0]) + sq(x.data[2 * i + 1] / scale - fit.x[1]) }
+        .Some(CircleModel { x: fit.x[0] * scale + mean.data[0], y: fit.x[1] * scale + mean.data[1], radius: std.f64.sqrt(sum / n.to_f64()) * scale })
+    }
+    fn residuals(m: CircleModel, data: nd.Array<f64>) -> Vec<f64> {
+        let out = Vec.new<f64>()
+        for i in 0..data.shape[0] { out.push(m.radius - std.f64.sqrt(sq(data.data[2 * i] - m.x) + sq(data.data[2 * i + 1] - m.y))) }
+        out
+    }
+}
+/// The point at this angle.
+pub fn CircleModel.predict(m: CircleModel, t: f64) -> (f64, f64) { (m.x + m.radius * std.f64.cos(t), m.y + m.radius * std.f64.sin(t)) }
+/// `a` and `b` are half as long as the axes; the first one is turned by `theta`.
+@derive(Copy)
+pub struct EllipseModel { pub x: f64, pub y: f64, pub a: f64, pub b: f64, pub theta: f64 }
+/// The point at this angle.
+pub fn EllipseModel.predict(m: EllipseModel, t: f64) -> (f64, f64) {
+    let c = m.a * std.f64.cos(t)
+    let s = m.b * std.f64.sin(t)
+    (m.x + c * std.f64.cos(m.theta) - s * std.f64.sin(m.theta), m.y + c * std.f64.sin(m.theta) + s * std.f64.cos(m.theta))
+}
+impl Model for EllipseModel {
+    /// By Halir and Flusser.
+    fn estimate(data: nd.Array<f64>) -> Option<EllipseModel> {
+        let n = data.shape[0]
+        if n < 5 { return .None }
+        let (x, mean) = centered(data)
+        let scale = x.std(0)
+        if !(scale > 0.0) { return .None }
+        let d1 = Vec.new<f64>()
+        let d2 = Vec.new<f64>()
+        for i in 0..n {
+            let u = x.data[2 * i] / scale
+            let v = x.data[2 * i + 1] / scale
+            for w in [u * u, u * v, v * v] { d1.push(w) }
+            for w in [u, v, 1.0] { d2.push(w) }
+        }
+        let t1 = linalg.transposed(d1, n, 3)
+        let s1 = linalg.matmul(t1, d1, 3, n, 3)
+        let s2 = linalg.matmul(t1, d2, 3, n, 3)
+        let s3 = linalg.inv(linalg.matmul(linalg.transposed(d2, n, 3), d2, 3, n, 3), 3) ?? return .None
+        let back = linalg.matmul(s3, linalg.transposed(s2, 3, 3), 3, 3, 3)
+        let m = linalg.matmul(s2, back, 3, 3, 3)
+        for i in 0..9u64 { m[i] = s1[i] - m[i] }
+        let turned: Vec<f64> = []
+        for i in 0..3u64 { turned.push(m[6 + i] / 2.0) }
+        for i in 0..3u64 { turned.push(-m[3 + i]) }
+        for i in 0..3u64 { turned.push(m[i] / 2.0) }
+        let e = linalg.eig(turned, 3) ?? return .None
+        let found: Option<[f64; 3]> = .None
+        for k in 0..3u64 {
+            if e.im[k] != 0.0 { continue }
+            let v: [f64; 3] = [e.re_rows[3 * k], e.re_rows[3 * k + 1], e.re_rows[3 * k + 2]]
+            if 4.0 * v[0] * v[2] - v[1] * v[1] > 0.0 {
+                if found is .Some(_) { return .None }
+                found = .Some(v)
+            }
+        }
+        let v = found ?? return .None
+        let w = linalg.matvec(back, v, 3, 3)
+        let a = v[0]
+        let b = v[1] / 2.0
+        let c = v[2]
+        let d = -w[0] / 2.0
+        let f = -w[1] / 2.0
+        let g = -w[2]
+        let below = b * b - a * c
+        let x0 = (c * d - b * f) / below
+        let y0 = (a * f - b * d) / below
+        let top = a * f * f + c * d * d + g * b * b - 2.0 * b * d * f - a * c * g
+        let term = std.f64.sqrt(sq(a - c) + 4.0 * b * b)
+        let wide = std.f64.sqrt(2.0 * top / (below * (term - (a + c))))
+        let high = std.f64.sqrt(2.0 * top / (below * (-term - (a + c))))
+        let turn = 0.5 * std.f64.atan(2.0 * b / (a - c))
+        if a > c { turn += 0.5 * std.f64.PI }
+        if wide < high {
+            let t = wide
+            wide = high
+            high = t
+            turn += std.f64.PI / 2.0
+        }
+        if std.f64.is_nan(turn) { turn = 0.0 }
+        .Some(EllipseModel { x: x0 * scale + mean.data[0], y: y0 * scale + mean.data[1], a: wide * scale, b: high * scale, theta: nd.modulo(turn, std.f64.PI) })
+    }
+    fn residuals(m: EllipseModel, data: nd.Array<f64>) -> Vec<f64> {
+        let out = Vec.new<f64>()
+        for i in 0..data.shape[0] {
+            // the ellipse lies along the axes and the point in the first quarter
+            let u = data.data[2 * i] - m.x
+            let v = data.data[2 * i + 1] - m.y
+            let c = std.f64.cos(m.theta)
+            let s = std.f64.sin(m.theta)
+            let p = std.f64.abs(u * c + v * s)
+            let q = std.f64.abs(v * c - u * s)
+            // the nearest point is where the slope of the distance is 0, and there is one such place
+            let low: f64 = 0.0
+            let high = std.f64.PI / 2.0
+            let (a, b, p, q) = if m.a >= m.b { (m.a, m.b, p, q) } else { (m.b, m.a, q, p) }
+            for _ in 0..60u64 {
+                let t = (low + high) / 2.0
+                let ct = std.f64.cos(t)
+                let st = std.f64.sin(t)
+                if (p - a * ct) * a * st - (q - b * st) * b * ct < 0.0 { low = t } else { high = t }
+            }
+            let t = (low + high) / 2.0
+            out.push(std.f64.hypot(p - a * std.f64.cos(t), q - b * std.f64.sin(t)))
+        }
+        out
+    }
+}
+pub struct Ransac {
+    pub trials: u64 = 100
+    /// Stops when this many points fit,
+    pub enough: Option<u64> = .None
+    /// or when they are off by no more than this together,
+    pub near: f64 = 0.0
+    /// or when a try without any wrong point was made with this probability.
+    pub probability: f64 = 1.0
+}
+priv fn rows_at(a: nd.Array<f64>, at: [u64]) -> nd.Array<f64> {
+    let k = a.shape[1]
+    let out = Vec.with_capacity<f64>(at.len() * k)
+    for i in at { for d in 0..k { out.push(a.data[i * k + d]) } }
+    nd.of([at.len(), k], out)
+}
+priv fn trials_needed(fit: u64, all: u64, few: u64, probability: f64) -> f64 {
+    if probability == 0.0 { return 0.0 }
+    if fit == 0 { return std.f64.INFINITY }
+    let e = std.f64.EPSILON
+    let miss = std.f64.clamp(1.0 - probability, e, 1.0 - e)
+    let bad = std.f64.clamp(1.0 - std.f64.pow(fit.to_f64() / all.to_f64(), few.to_f64()), e, 1.0 - e)
+    std.f64.ceil(std.f64.ln(miss) / std.f64.ln(bad))
+}
+/// Lays a model through points of which some are wrong: it tries a few points at a time and keeps the model that most of all points are near. Gives the model, laid through all of these, and which they are.
+pub fn ransac<M: Model>(data: nd.Array<f64>, few: u64, threshold: f64, mut chance: nprand.Generator, o: Ransac = Ransac {}) -> Option<(M, Vec<bool>)> requires data.shape.len() == 2 && few > 0 && few <= data.shape[0] {
+    let n = data.shape[0]
+    let best = Vec.new<bool>()
+    let most: u64 = 0
+    let off = std.f64.INFINITY
+    let limit = o.trials.to_f64()
+    let done: f64 = 0.0
+    while done < limit {
+        done += 1.0
+        let model: M = M.estimate(rows_at(data, chance.sample(n, few))) ?? continue
+        let fits = Vec.with_capacity<bool>(n)
+        let count: u64 = 0
+        let sum: f64 = 0.0
+        for r in M.residuals(model, data) {
+            let fit = std.f64.abs(r) < threshold
+            fits.push(fit)
+            if fit { count += 1 }
+            sum += r * r
+        }
+        if count > most || (count == most && sum < off) {
+            most = count
+            off = sum
+            best = fits
+            limit = std.f64.min(limit, trials_needed(most, n, few, o.probability))
+            if most >= (o.enough ?? std.u64.MAX) || off <= o.near { break }
+        }
+    }
+    if most == 0 { return .None }
+    let at = Vec.new<u64>()
+    for i in 0..n { if best[i] { at.push(i) } }
+    let model: M = M.estimate(rows_at(data, at)) ?? return .None
+    .Some((model, best))
+}

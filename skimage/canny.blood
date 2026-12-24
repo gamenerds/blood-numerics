@@ -1,0 +1,65 @@
+namespace skimage
+
+pub struct Canny {
+    pub sigma: f64 = 1.0
+    pub low: f64 = 0.1
+    pub high: f64 = 0.2
+    /// The thresholds are shares of the pixels with a weaker slope, instead of slopes.
+    pub quantiles: bool = false
+    /// Only edges inside of this
+    pub mask: Option<nd.Array<bool>> = .None
+    pub mode: ndimage.Mode = .Constant
+    pub cval: f64 = 0.0
+}
+/// Thin lines along the edges: those with a steep slope, and weaker ones that touch them.
+pub fn canny(a: nd.Array<f64>, o: Canny = Canny {}) -> nd.Array<bool> requires a.shape.len() == 2 {
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let sigma = [o.sigma, o.sigma]
+    let inside = match o.mask {
+        .Some(m) => ndimage.binary_erosion(m, nd.full([3, 3], true)),
+        .None => nd.from_fn(a.shape) { at => at[0] > 0 && at[1] > 0 && at[0] + 1 < rows && at[1] + 1 < cols },
+    }
+    let smooth = match o.mask {
+        .Some(m) => gaussian(a.zip(m) { x, k => if k { x } else { 0.0 } }, sigma, mode: o.mode, cval: o.cval),
+        .None => gaussian(a, sigma, mode: o.mode, cval: o.cval),
+    }
+    if o.mode == .Constant || !(o.mask is .None) {
+        let whole = if o.mask is .Some(m) { m.map { k => if k { 1.0 } else { 0.0 } } } else { nd.full(a.shape, 1.0f64) }
+        smooth = smooth.zip(gaussian(whole, sigma, mode: o.mode, cval: o.cval)) { x, w => x / (w + std.f64.EPSILON) }
+    }
+    let gy = ndimage.sobel(smooth, 0)
+    let gx = ndimage.sobel(smooth, 1)
+    let steep = gy.zip(gx) { y, x => std.f64.sqrt(y * y + x * x) }
+    let low = o.low
+    let high = o.high
+    if o.quantiles {
+        low = steep.quantile(low, .Linear)
+        high = steep.quantile(high, .Linear)
+    }
+    low = if low == 0.0 { 1e-14 } else { low.to_f32().to_f64() }
+    let m = steep.data
+    let thin = std.Vec.filled(rows * cols, 0.0f64)
+    for i in 0..rows * cols {
+        if !inside.data[i] || !(m[i] >= low) { continue }
+        let y = gy.data[i]
+        let x = gx.data[i]
+        // the neighbours that the slope points to and comes from, on a line between two of them each
+        let same = (y >= 0.0 && x >= 0.0) || (y <= 0.0 && x <= 0.0)
+        let ay = std.f64.abs(y)
+        let ax = std.f64.abs(x)
+        let down = if same { ay > ax } else { !(ay < ax) }
+        let w = if down { ax / ay } else { ay / ax }
+        let slant = if same { cols + 1 } else { cols - 1 }
+        // straight neighbour and slanted neighbour on the one side, then on the other
+        let (p1, p2, q1, q2) = if same {
+            if down { (i + cols, i + slant, i - cols, i - slant) } else { (i + 1, i + slant, i - 1, i - slant) }
+        } else if down { (i - cols, i - slant, i + cols, i + slant) } else { (i + 1, i - slant, i - 1, i + slant) }
+        if m[p2] * w + m[p1] * (1.0 - w) <= m[i] && m[q2] * w + m[q1] * (1.0 - w) <= m[i] { thin[i] = m[i] }
+    }
+    let lines = nd.of(a.shape, thin)
+    let (labels, n) = ndimage.label(lines.map { x => x > 0.0 }, nd.full([3, 3], true))
+    let keep = std.Vec.filled(n + 1, false)
+    for i in 0..rows * cols { if labels.data[i] > 0 && lines.data[i] >= high { keep[labels.data[i].to_u64()] = true } }
+    labels.map { l => l > 0 && keep[l.to_u64()] }
+}

@@ -1,0 +1,293 @@
+namespace nd_check
+
+pub enum Val {
+    None
+    Int(i64)
+    Num(f64)
+    Flag(bool)
+    Text(str)
+    Arr(nd.Any)
+    List(Vec<Val>)
+}
+/// The call asks for something that the library does not offer.
+pub enum Skip { Skip }
+
+/// `from` and `to` are the kinds of number of the first array that goes in and of the first that comes out, as numpy names them: "i4" for
+/// 32 bits. All whole numbers travel as i64 and both kinds of fraction as f64, so these tell what the numbers were.
+pub struct Case { pub name: str, pub args: Vec<Arg>, pub want: Val, pub from: str = "", pub to: str = "", pub mixed: bool = false }
+/// `kind` is that of its first array.
+pub struct Arg { pub name: str, pub val: Val, pub kind: str = "" }
+
+priv fn number(s: str) -> f64 {
+    match s {
+        "nan" => std.f64.NAN,
+        "inf" => std.f64.INFINITY,
+        "-inf" => -std.f64.INFINITY,
+        "-nan" => -std.f64.NAN,
+        _ => std.num.parse_f64(s) ?? std.f64.NAN,
+    }
+}
+pub fn parse(line: str) -> Case {
+    let words = line.split(" ")
+    let at: u64 = 2
+    let args = Vec.new<Arg>()
+    for _ in 0..std.num.parse_u64(words[1]) ?? 0 {
+        let name = words[at].clone()
+        at += 1
+        let start = at
+        let val = read(words, mut at)
+        let kind = ""
+        for w in words[start..at] { if kind == "" { kind = number_kind(w) } }
+        args.push(Arg { name, val, kind })
+    }
+    let end = at
+    let want = read(words, mut at)
+    let from = ""
+    let mixed = false
+    for w in words[2..end] {
+        let k = number_kind(w)
+        if k == "" { continue }
+        if from == "" { from = k.clone() }
+        if k != from { mixed = true }
+    }
+    let to = ""
+    for w in words[end..words.len()] { if to == "" { to = number_kind(w) } }
+    Case { name: words[0].clone(), args, want, from, to, mixed }
+}
+priv fn number_kind(word: str) -> str {
+    for k in ["f", "i", "b", "c", "i4", "i2", "i1", "u8", "u4", "u2", "u1", "f4"] { if word == "A$k" { return k.clone() } }
+    ""
+}
+priv fn read(words: [str], mut at: u64) -> Val {
+    let w = words[at].clone()
+    at += 1
+    let rest = w[1..std.text.len(w)].clone()
+    match w[0..1] {
+        "I" => .Int(std.num.parse_i64(rest) ?? 0),
+        "X" => .Num(number(rest)),
+        "B" => .Flag(rest == "1"),
+        "T" => .Text(rest.replace("\\s", " ").replace("\\n", "\n").replace("\\\\", "\\")),
+        "L" => {
+            let out = Vec.new<Val>()
+            for _ in 0..std.num.parse_u64(rest) ?? 0 { out.push(read(words, mut at)) }
+            .List(out)
+        }
+        "C" => {
+            let out: Vec<Val> = [.Text("slice")]
+            for _ in 0..3 { out.push(read(words, mut at)) }
+            .List(out)
+        }
+        "A" => {
+            let rank = std.num.parse_u64(words[at]) ?? 0
+            at += 1
+            let shape = Vec.new<u64>()
+            for _ in 0..rank {
+                shape.push(std.num.parse_u64(words[at]) ?? 0)
+                at += 1
+            }
+            let n = nd.count(shape)
+            let from = at
+            at += if rest == "c" { 2 * n } else { n }
+            match rest {
+                "f" | "f4" => {
+                    let x = Vec.with_capacity<f64>(n)
+                    for i in from..at { x.push(number(words[i])) }
+                    .Arr(.F64(nd.of(shape, x)))
+                }
+                "i" | "i4" | "i2" | "i1" | "u8" | "u4" | "u2" | "u1" => {
+                    let x = Vec.with_capacity<i64>(n)
+                    for i in from..at { x.push(std.num.parse_i64(words[i]) ?? 0) }
+                    .Arr(.I64(nd.of(shape, x)))
+                }
+                "b" => {
+                    let x = Vec.with_capacity<bool>(n)
+                    for i in from..at { x.push(words[i] == "1") }
+                    .Arr(.Bool(nd.of(shape, x)))
+                }
+                _ => {
+                    let x = Vec.with_capacity<fourier.Complex>(n)
+                    for i in 0..n { x.push(fourier.Complex { re: number(words[from + 2 * i]), im: number(words[from + 2 * i + 1]) }) }
+                    .Arr(.Complex(nd.of(shape, x)))
+                }
+            }
+        }
+        _ => .None,
+    }
+}
+/// Any number or array as an array; nothing else is one.
+pub fn Val.any(v: Val) -> nd.Any fails { Skip } {
+    match v {
+        .Arr(a) => a.clone(),
+        .Int(i) => .I64(nd.scalar(i)),
+        .Num(x) => .F64(nd.scalar(x)),
+        .Flag(b) => .Bool(nd.scalar(b)),
+        .List(l) => {
+            if l.len() == 0 { return .F64(nd.zeros([0])) }
+            // a list of arrays of one shape
+            let parts = Vec.new<nd.Array<f64>>()
+            for x in l {
+                let y = x.f()?
+                if parts.len() > 0 && y.shape != parts[0].shape { fail .Skip }
+                parts.push(y)
+            }
+            .F64(nd.stack(parts, 0))
+        }
+        _ => fail .Skip,
+    }
+}
+pub fn Val.f(v: Val) -> nd.Array<f64> fails { Skip } {
+    let a = v.any()?
+    if a is .Complex(_) { fail .Skip }
+    a.to_f64()
+}
+pub fn Val.c(v: Val) -> nd.Array<fourier.Complex> fails { Skip } {
+    let a = v.any()?
+    if a is .Complex(x) { return x.clone() }
+    a.to_f64().to_complex()
+}
+pub fn Val.ints(v: Val) -> nd.Array<i64> fails { Skip } {
+    match v.any()? {
+        .I64(x) => x.clone(),
+        .Bool(x) => x.to_i64(),
+        .F64(x) => if x.data.len() == 0 { nd.of(x.shape, Vec.new<i64>()) } else { fail .Skip },
+        _ => fail .Skip,
+    }
+}
+pub fn Val.flags(v: Val) -> nd.Array<bool> fails { Skip } {
+    match v.any()? {
+        .Bool(x) => x.clone(),
+        .Complex(x) => x.map { z => z.re != 0.0 || z.im != 0.0 },
+        .I64(x) => x.map { i => i != 0 },
+        .F64(x) => x.map { y => y != 0.0 },
+    }
+}
+pub fn Val.int(v: Val) -> i64 fails { Skip } {
+    let a = v.ints()?
+    if a.data.len() != 1 { fail .Skip }
+    a.data[0]
+}
+pub fn Val.num(v: Val) -> f64 fails { Skip } {
+    let a = v.f()?
+    if a.data.len() != 1 { fail .Skip }
+    a.data[0]
+}
+/// A list of whole numbers, also from one number.
+pub fn Val.list(v: Val) -> Vec<i64> fails { Skip } { v.ints()?.data.clone() }
+pub fn Val.shape(v: Val) -> Vec<u64> fails { Skip } {
+    let out = Vec.new<u64>()
+    for s in v.list()? { out.push(s.to_u64()) }
+    out
+}
+/// The arrays of a list of them.
+pub fn Val.arrays(v: Val) -> Vec<nd.Array<f64>> fails { Skip } {
+    let out = Vec.new<nd.Array<f64>>()
+    if v is .List(l) {
+        for x in l { out.push(x.f()?) }
+        return out
+    }
+    let a = v.f()?
+    if a.shape.len() == 0 { fail .Skip }
+    for i in 0..a.shape[0] { out.push(a.slice([.At(i.to_i64())])) }
+    out
+}
+
+pub fn Case.get(c: Case, name: str) -> Val fails { Skip } {
+    for a in c.args { if a.name == name { return a.val.clone() } }
+    fail .Skip
+}
+pub fn Case.has(c: Case, name: str) -> bool {
+    for a in c.args { if a.name == name { return !(a.val is .None) } }
+    false
+}
+pub fn Case.kind(c: Case, name: str) -> str {
+    for a in c.args { if a.name == name { return a.kind.clone() } }
+    ""
+}
+/// The call without these arguments; its answer is of the kind of what goes in.
+pub fn Case.without(c: Case, names: [str], to: str) -> Case {
+    let args = Vec.new<Arg>()
+    let from = ""
+    let mixed = false
+    for a in c.args {
+        let gone = false
+        for n in names { if a.name == n { gone = true } }
+        if gone { continue }
+        args.push(a.clone())
+        if a.kind == "" { continue }
+        if from == "" { from = a.kind.clone() }
+        if a.kind != from { mixed = true }
+    }
+    let own = if to == "" { from.clone() } else { to.clone() }
+    Case { name: c.name.clone(), args, want: c.want.clone(), from, to: own, mixed }
+}
+/// Skips the call when it has an argument besides these and those that change nothing here.
+pub fn Case.only(c: Case, names: [str]) fails { Skip } {
+    for a in c.args {
+        let fine = false
+        for n in names { if a.name == n { fine = true } }
+        for n in ["out", "order", "copy", "subok", "overwrite_input", "kind", "stable", "optimize", "dtype", "like", "casting", "assume_unique", "device"] { if a.name == n { fine = true } }
+        if !fine && !(a.val is .None) { fail .Skip }
+    }
+}
+pub fn Case.f(c: Case, name: str) -> nd.Array<f64> fails { Skip } { c.get(name)?.f()? }
+pub fn Case.int(c: Case, name: str, other: i64) -> i64 fails { Skip } { if c.has(name) { c.get(name)?.int()? } else { other } }
+pub fn Case.num(c: Case, name: str, other: f64) -> f64 fails { Skip } { if c.has(name) { c.get(name)?.num()? } else { other } }
+pub fn Case.flag(c: Case, name: str, other: bool) -> bool fails { Skip } { if c.has(name) { c.get(name)?.flags()?.data[0] } else { other } }
+pub fn Case.text(c: Case, name: str, other: str) -> str fails { Skip } {
+    if !c.has(name) { return other.clone() }
+    match c.get(name)? {
+        .Text(t) => t.clone(),
+        _ => fail .Skip,
+    }
+}
+pub fn vf(a: nd.Array<f64>) -> Val { .Arr(.F64(a.clone())) }
+pub fn vi(a: nd.Array<i64>) -> Val { .Arr(.I64(a.clone())) }
+pub fn vb(a: nd.Array<bool>) -> Val { .Arr(.Bool(a.clone())) }
+pub fn vc(a: nd.Array<fourier.Complex>) -> Val { .Arr(.Complex(a.clone())) }
+pub fn vl(a: [f64]) -> Val { vf(nd.list(a)) }
+
+/// `close` is how far two numbers may be from each other, by their size.
+priv fn near(x: f64, y: f64, size: f64, close: f64) -> bool { x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) || std.f64.abs(x - y) <= close * std.f64.max(std.f64.abs(x), std.f64.abs(y)) + (if close > 1e-7 { 0.1 * close } else { 1e-3 * close }) * size }
+pub fn agree(got: Val, want: Val) -> bool { agree_to(got, want, 0.0, 1e-9) }
+/// `least` is the size of the numbers that went in, when those of the answer are what little is left of them.
+pub fn agree_to(got: Val, want: Val, least: f64, close: f64) -> bool {
+    if want is .None { return got is .None }
+    if want is .Text(t) { return if got is .Text(u) { t == u } else { false } }
+    if want is .List(l) {
+        if got is .List(k) {
+            if k.len() != l.len() { return false }
+            for i in 0..l.len() { if !agree_to(k[i], l[i], least, close) { return false } }
+            return true
+        }
+        return false
+    }
+    // whole numbers have to be right to the last bit
+    if got is .Arr(p) { if want is .Arr(q) { if p is .I64(x) { if q is .I64(y) { return x.shape == y.shape && x.data == y.data } } } }
+    let g = got.c() ?? nd.of([7, 7, 0], Vec.new<fourier.Complex>())
+    let w = want.c() ?? nd.of([7, 0], Vec.new<fourier.Complex>())
+    if g.shape != w.shape { return false }
+    let size = least
+    for z in w.data { for x in [z.re, z.im] { if std.f64.is_finite(x) { size = std.f64.max(size, std.f64.abs(x)) } } }
+    for i in 0..g.data.len() { if !near(g.data[i].re, w.data[i].re, size, close) || !near(g.data[i].im, w.data[i].im, size, close) { return false } }
+    true
+}
+pub fn Val.brief(v: Val) -> str {
+    match v {
+        .None => "None",
+        .Int(i) => "$i",
+        .Num(x) => "$x",
+        .Flag(b) => "$b",
+        .Text(t) => "'$t'",
+        .List(l) => {
+            let out = Vec.new<str>()
+            for x in l { out.push(x.brief()) }
+            "[${std.text.join(out, "; ")}]"
+        }
+        .Arr(a) => {
+            let sizes = Vec.new<str>()
+            for s in a.shape() { sizes.push("$s") }
+            let text = if a is .Complex(z) { "${z.re().show()} + i ${z.im().show()}" } else { a.to_f64().show() }
+            "(${std.text.join(sizes, ",")}) ${text.replace("\n", "")}"
+        }
+    }
+}

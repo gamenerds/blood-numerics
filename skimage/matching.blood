@@ -1,0 +1,131 @@
+namespace skimage
+
+/// What lies outside of an image when a template is moved over its edge
+pub enum Beyond { Number(f64), Edge(nd.Edge) }
+/// How alike each part of an image and a template are, from -1 to 1. With `pad` the answer is as large as the image and holds the middles of the parts, otherwise their first corners.
+pub fn match_template(a: nd.Array<f64>, template: nd.Array<f64>, pad: bool, outside: Beyond) -> nd.Array<f64> requires a.shape.len() == template.shape.len() {
+    let rank = a.shape.len()
+    let t = template.shape
+    let by = Vec.new<(u64, u64)>()
+    for n in t { by.push((n, n)) }
+    let wide = match outside {
+        .Number(x) => a.pad(by, x),
+        .Edge(e) => a.pad_with(by, e),
+    }
+    let axes = all_axes(rank)
+    let fill = Vec.new<(u64, u64)>()
+    for d in 0..rank { fill.push((0, wide.shape[d] - t[d])) }
+    let f = nd.fftn(wide.to_complex(), axes, .Backward)
+    let g = nd.fftn(template.pad(fill, 0.0).to_complex(), axes, .Backward)
+    let cross = nd.ifftn(f.mul(g.conj()), axes, .Backward).re()
+    let mean = template.mean()
+    let volume = template.data.len().to_f64()
+    let spread: f64 = 0.0
+    for x in template.data { spread += sq(x - mean) }
+    let sums = window_sums(wide, t)
+    let squares = window_sums(wide.square(), t)
+    let cuts = Vec.new<nd.Cut>()
+    let shape = Vec.new<u64>()
+    for d in 0..rank {
+        let from = 1 + (if pad { (t[d] - 1) / 2 } else { t[d] - 1 })
+        let n = if pad { a.shape[d] } else { a.shape[d] + 1 - t[d] }
+        shape.push(n)
+        cuts.push(.Span(from.to_i64(), (from + n).to_i64()))
+    }
+    let cross = cross.slice(cuts)
+    let sums = sums.slice(cuts)
+    let squares = squares.slice(cuts)
+    // the running sums carry the rounding of the largest
+    let noise = if squares.data.len() == 0 { 0.0 } else { squares.max() * 1e-14 }
+    let out = Vec.with_capacity<f64>(cross.data.len())
+    for i in 0..cross.data.len() {
+        let s = sums.data[i]
+        let bent = squares.data[i] - s * s / volume
+        let below = std.f64.sqrt(std.f64.max(bent * spread, 0.0))
+        // what is left of a flat window is rounding noise
+        out.push(if below > std.f64.EPSILON && bent > noise { (cross.data[i] - s * mean) / below } else { 0.0 })
+    }
+    nd.of(shape, out)
+}
+/// The sum over a box from each place on.
+priv fn window_sums(a: nd.Array<f64>, size: [u64]) -> nd.Array<f64> {
+    let out = a.slice([])
+    for d in 0..size.len() {
+        let n = size[d]
+        out = out.along(d.to_i64()) { x =>
+            let r = Vec.with_capacity<f64>(x.len() + 1 - n)
+            let sum: f64 = 0.0
+            for i in 0..x.len() {
+                sum += x[i]
+                if i + 1 >= n {
+                    r.push(sum)
+                    sum -= x[i + 1 - n]
+                }
+            }
+            r
+        }
+    }
+    out
+}
+pub enum Apartness {
+    Euclidean
+    /// The share of numbers that differ, for descriptors of bits
+    Hamming
+    Taxicab
+    Minkowski(f64)
+}
+priv fn Apartness.between(m: Apartness, a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() {
+        let x = a[i] - b[i]
+        match m {
+            .Euclidean => { sum += x * x }
+            .Hamming => { if x != 0.0 { sum += 1.0 } }
+            .Taxicab => { sum += std.f64.abs(x) }
+            .Minkowski(p) => { sum += std.f64.pow(std.f64.abs(x), p) }
+        }
+    }
+    match m {
+        .Euclidean => std.f64.sqrt(sum),
+        .Hamming => sum / a.len().to_f64(),
+        .Taxicab => sum,
+        .Minkowski(p) => std.f64.pow(sum, 1.0 / p),
+    }
+}
+pub struct Match {
+    pub metric: Apartness = .Euclidean
+    pub max_distance: f64 = std.f64.INFINITY
+    /// Only pairs where each is the best for the other
+    pub cross_check: bool = true
+    /// How much nearer than the second best the best has to be
+    pub max_ratio: f64 = 1.0
+}
+/// The best partner in `b` for each row of `a`: rows of two indices.
+pub fn match_descriptors(a: nd.Array<f64>, b: nd.Array<f64>, o: Match = Match {}) -> nd.Array<i64> requires a.shape.len() == 2 && b.shape.len() == 2 {
+    let n = a.shape[0]
+    let m = b.shape[0]
+    let k = a.shape[1]
+    assert b.shape[1] == k
+    let far = Vec.with_capacity<f64>(n * m)
+    for i in 0..n { for j in 0..m { far.push(o.metric.between(a.data[i * k..(i + 1) * k], b.data[j * k..(j + 1) * k])) } }
+    let out = Vec.new<i64>()
+    for i in 0..n {
+        let best: u64 = 0
+        for j in 1..m { if far[i * m + j] < far[i * m + best] { best = j } }
+        let d = far[i * m + best]
+        if o.cross_check {
+            let back: u64 = 0
+            for l in 1..n { if far[l * m + best] < far[back * m + best] { back = l } }
+            if back != i { continue }
+        }
+        if o.max_distance < std.f64.INFINITY && !(d < o.max_distance) { continue }
+        if o.max_ratio < 1.0 {
+            let second = std.f64.INFINITY
+            for j in 0..m { if j != best { second = std.f64.min(second, far[i * m + j]) } }
+            if !(d / (if second == 0.0 { std.f64.EPSILON } else { second }) < o.max_ratio) { continue }
+        }
+        out.push(i.to_i64())
+        out.push(best.to_i64())
+    }
+    nd.of([out.len() / 2, 2], out)
+}

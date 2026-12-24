@@ -1,0 +1,160 @@
+namespace image_check
+
+fn blobs_from(c: nd_check.Case, rank: u64, max: f64, threshold: f64) -> skimage.Blobs fails { nd_check.Skip } {
+    let border = Vec.new<u64>()
+    if c.has("exclude_border") {
+        let v = c.get("exclude_border")?
+        if v is .Flag(b) { if b { fail .Skip } } else if v is .Int(k) { border = std.Vec.filled(rank, k.to_u64()) } else { border = v.shape()? }
+    }
+    let low = if c.has("min_sigma") { c.f("min_sigma")?.ravel() } else { nd.list([1.0f64]) }
+    let high = if c.has("max_sigma") { c.f("max_sigma")?.ravel() } else { nd.list([max]) }
+    let one = !c.has("max_sigma") || c.f("max_sigma")?.shape.len() == 0
+    let one = one && (!c.has("min_sigma") || c.f("min_sigma")?.shape.len() == 0)
+    // widths given as a list come out for each dimension
+    skimage.Blobs {
+        min_sigma: widths(low, one, rank), max_sigma: widths(high, one, rank), ratio: c.num("sigma_ratio", 1.6)?, count: c.int("num_sigma", 10)?.to_u64(), log_scale: c.flag("log_scale", false)?,
+        threshold: .Some(c.num("threshold", threshold)?), threshold_rel: maybe(c, "threshold_rel")?, overlap: c.num("overlap", 0.5)?, border,
+    }
+}
+fn widths(x: nd.Array<f64>, one: bool, rank: u64) -> Vec<f64> { if one || x.data.len() == rank { x.data.clone() } else { std.Vec.filled(rank, x.data[0]) } }
+fn two(c: nd_check.Case, name: str, other: u64) -> [u64; 2] fails { nd_check.Skip } { if size_of(c, name)? is .Some(s) { [s.0, s.1] } else { [other, other] } }
+fn haar_of(t: str) -> skimage.Haar fails { nd_check.Skip } {
+    match t {
+        "type-2-x" => .TwoX,
+        "type-2-y" => .TwoY,
+        "type-3-x" => .ThreeX,
+        "type-3-y" => .ThreeY,
+        "type-4" => .Four,
+        _ => fail .Skip,
+    }
+}
+fn call_texture(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "blob_dog" => {
+            let a = floats(c, "image")?
+            many(skimage.blob_dog(a, blobs_from(c, a.shape.len(), 50.0, 0.5)?))
+        }
+        "blob_log" => {
+            let a = floats(c, "image")?
+            many(skimage.blob_log(a, blobs_from(c, a.shape.len(), 50.0, 0.2)?))
+        }
+        "blob_doh" => many(skimage.blob_doh(floats(c, "image")?, blobs_from(c, 2, 30.0, 0.01)?)),
+        "canny" => {
+            let quantiles = c.flag("use_quantiles", false)?
+            let top = if quantiles { 1.0 } else { skimage.dtype_limits(kind_of(c, "image"), false).1 }
+            let b = border_of(c, "constant")?
+            nd_check.vb(skimage.canny(floats(c, "image")?, skimage.Canny {
+                sigma: c.num("sigma", 1.0)?, quantiles, mode: b.mode, cval: b.cval,
+                low: if c.has("low_threshold") { c.num("low_threshold", 0.0)? / top } else { 0.1 },
+                high: if c.has("high_threshold") { c.num("high_threshold", 0.0)? / top } else { 0.2 },
+                mask: if c.has("mask") { .Some(c.get("mask")?.flags()?) } else { .None },
+            }))
+        }
+        "match_template" => {
+            let mode = c.text("mode", "constant")?
+            let out: skimage.Beyond = match mode {
+                "constant" => .Number(c.num("constant_values", 0.0)?),
+                "reflect" => .Edge(.Reflect),
+                "symmetric" => .Edge(.Symmetric),
+                "edge" => .Edge(.Edge),
+                "wrap" => .Edge(.Wrap),
+                _ => fail .Skip,
+            }
+            many(skimage.match_template(c.f("image")?, c.f("template")?, c.flag("pad_input", false)?, out))
+        }
+        "match_descriptors" => {
+            let bits = kind_of(c, "descriptors1") == .Bool
+            let m: skimage.Apartness = match c.text("metric", if bits { "hamming" } else { "euclidean" })? {
+                "euclidean" => .Euclidean,
+                "hamming" => .Hamming,
+                "cityblock" => .Taxicab,
+                "minkowski" => .Minkowski(c.num("p", 2.0)?),
+                _ => fail .Skip,
+            }
+            nd_check.vi(skimage.match_descriptors(c.f("descriptors1")?, c.f("descriptors2")?, skimage.Match { metric: m, max_distance: c.num("max_distance", std.f64.INFINITY)?, cross_check: c.flag("cross_check", true)?, max_ratio: c.num("max_ratio", 1.0)? }))
+        }
+        "graycomatrix" => {
+            let a = c.get("image")?.ints()?
+            let m = skimage.graycomatrix(a, c.f("distances")?.data, c.f("angles")?.data, c.int("levels", 256)?.to_u64(), c.flag("symmetric", false)?)
+            if !c.flag("normed", false)? { return nd_check.vi(m) }
+            let sums = m.to_f64().sum_axis(0).sum_axis(0)
+            let each = sums.data.len()
+            let out = m.to_f64()
+            for i in 0..out.data.len() { if sums.data[i % each] != 0.0 { out.data[i] /= sums.data[i % each] } }
+            many(out)
+        }
+        "graycoprops" => {
+            let p: skimage.GrayProp = match c.text("prop", "contrast")? {
+                "contrast" => .Contrast,
+                "dissimilarity" => .Dissimilarity,
+                "homogeneity" => .Homogeneity,
+                "ASM" => .Asm,
+                "energy" => .Energy,
+                "correlation" => .Correlation,
+                "entropy" => .Entropy,
+                "variance" => .Variance,
+                "mean" => .Mean,
+                "std" => .Std,
+                _ => fail .Skip,
+            }
+            many(skimage.graycoprops(c.f("P")?, p))
+        }
+        "local_binary_pattern" => {
+            let how: skimage.Binary = match c.text("method", "default")? {
+                "default" => .Default,
+                "ror" => .Ror,
+                "uniform" => .Uniform,
+                "nri_uniform" => .NriUniform,
+                "var" => .Var,
+                _ => fail .Skip,
+            }
+            many(skimage.local_binary_pattern(c.f("image")?, c.int("P", 8)?.to_u64(), c.num("R", 1.0)?, how))
+        }
+        "multiblock_lbp" => .Int(skimage.multiblock_lbp(c.f("int_image")?, c.int("r", 0)?, c.int("c", 0)?, c.int("width", 0)?, c.int("height", 0)?).to_i64()),
+        "haar_like_feature" => {
+            if c.has("feature_coord") { fail .Skip }
+            let w = c.int("width", 0)?.to_u64()
+            let h = c.int("height", 0)?.to_u64()
+            let kinds: Vec<str> = ["type-2-x", "type-2-y", "type-3-x", "type-3-y", "type-4"]
+            if c.has("feature_type") {
+                match c.get("feature_type")? {
+                    .List(l) => {
+                        kinds = []
+                        for v in l { if v is .Text(t) { kinds.push(t.clone()) } }
+                    }
+                    _ => { kinds = [c.text("feature_type", "")?] }
+                }
+            }
+            let out = Vec.new<f64>()
+            for t in kinds { for x in skimage.haar_like_feature(c.f("int_image")?, c.int("r", 0)?.to_u64(), c.int("c", 0)?.to_u64(), w, h, skimage.haar_like_feature_coord(w, h, haar_of(t)?)) { out.push(x) } }
+            nd_check.vl(out)
+        }
+        "hog" => {
+            let a = c.f("image")?
+            if c.has("channel_axis") { a = channels_last(a, c)? }
+            if c.flag("transform_sqrt", false)? { a = a.map { x => std.f64.sqrt(x) } }
+            let o = skimage.Hog {
+                orientations: c.int("orientations", 9)?.to_u64(), pixels_per_cell: two(c, "pixels_per_cell", 8)?, cells_per_block: two(c, "cells_per_block", 3)?,
+                norm: match c.text("block_norm", "L2-Hys")? {
+                    "L1" => .L1,
+                    "L1-sqrt" => .L1Sqrt,
+                    "L2" => .L2,
+                    _ => .L2Hys,
+                },
+            }
+            let f = skimage.hog(a, o)
+            let f = if c.flag("feature_vector", true)? { f.ravel() } else { f }
+            if !c.flag("visualize", false)? { return many(f) }
+            .List([many(f), many(skimage.hog_picture(skimage.hog_cells(a, o), (a.shape[0], a.shape[1]), o))])
+        }
+        "multiscale_basic_features" => {
+            let a = floats(c, "image")?
+            let o = skimage.Basic { intensity: c.flag("intensity", true)?, edges: c.flag("edges", true)?, texture: c.flag("texture", true)?, sigma_min: c.num("sigma_min", 0.5)?, sigma_max: c.num("sigma_max", 16.0)?, count: maybe_count(c, "num_sigma")? }
+            if !c.has("channel_axis") { return many(skimage.multiscale_basic_features(a, o)) }
+            let parts = Vec.new<nd.Array<f64>>()
+            for x in channels_last(a, c)?.unstack(-1) { parts.push(skimage.multiscale_basic_features(x, o)) }
+            many(nd.concat(parts, -1))
+        }
+        _ => fail .Skip,
+    }
+}

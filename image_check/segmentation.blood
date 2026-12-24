@@ -1,0 +1,299 @@
+namespace image_check
+
+fn number_list(c: nd_check.Case, name: str) -> Vec<f64> fails { nd_check.Skip } { if c.has(name) { c.get(name)?.f()?.data.clone() } else { [] } }
+fn ends_of(t: str) -> (skimage.SnakeEnd, skimage.SnakeEnd) fails { nd_check.Skip } {
+    match t {
+        "periodic" => (.Periodic, .Periodic),
+        "free" => (.Free, .Free),
+        "fixed" => (.Fixed, .Fixed),
+        "free-fixed" => (.Free, .Fixed),
+        "fixed-free" => (.Fixed, .Free),
+        _ => fail .Skip,
+    }
+}
+fn start_of(c: nd_check.Case, shape: [u64], other: str) -> nd.Array<bool> fails { nd_check.Skip } {
+    if c.has("init_level_set") { if c.get("init_level_set")? is .Arr(_) { return c.f("init_level_set")?.map { x => x > 0.0 } } }
+    if c.text("init_level_set", other)? == "disk" { skimage.disk_level_set(shape, .None, .None) } else { skimage.checkerboard_level_set(shape, 5) }
+}
+fn call_segmentation(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "find_boundaries" => {
+            let l = c.get("label_img")?.ints()?
+            return nd_check.vb(skimage.find_boundaries(l, c.int("connectivity", 1)?.to_u64(), boundary_of(c.text("mode", "thick")?)?, c.int("background", 0)?))
+        }
+        "mark_boundaries" => {
+            let around: Option<[f64; 3]> = if c.has("outline_color") { color_of(c, "outline_color")? } else { .None }
+            let own = if c.has("color") { color_of(c, "color")? ?? fail .Skip } else { [1.0f64, 1.0, 0.0] }
+            return many(skimage.mark_boundaries(floats(c, "image")?, c.get("label_img")?.ints()?, own, around, boundary_of(c.text("mode", "outer")?)?, c.int("background_label", 0)?))
+        }
+        "clear_border" => {
+            let mask: Option<nd.Array<bool>> = if c.has("mask") { .Some(c.get("mask")?.flags()?) } else { .None }
+            return nd_check.vi(skimage.clear_border(c.get("labels")?.ints()?, c.int("buffer_size", 0)?.to_u64(), c.int("bgval", 0)?, mask))
+        }
+        "expand_labels" => {
+            let l = c.get("label_image")?.ints()?
+            return nd_check.vi(skimage.expand_labels(l, c.num("distance", 1.0)?, each_of(c, "spacing", l.shape.len(), 1.0)?))
+        }
+        "join_segmentations" => return nd_check.vi(skimage.join_segmentations(c.get("s1")?.ints()?, c.get("s2")?.ints()?).0),
+        "disk_level_set" => {
+            let shape = c.get("image_shape")?.shape()?
+            let center: Option<Vec<f64>> = if c.has("center") { .Some(number_list(c, "center")?) } else { .None }
+            let radius: Option<f64> = if c.has("radius") { .Some(c.num("radius", 0.0)?) } else { .None }
+            return mark_val(skimage.disk_level_set(shape, center, radius))
+        }
+        "checkerboard_level_set" => return mark_val(skimage.checkerboard_level_set(c.get("image_shape")?.shape()?, c.int("square_size", 5)?.to_u64())),
+        "morphological_geodesic_active_contour" => {
+            let a = c.f("gimage")?
+            let auto = c.text("threshold", "auto") ?? ""
+            let limit: Option<f64> = if auto == "auto" { .None } else { .Some(c.num("threshold", 0.0)?) }
+            return mark_val(skimage.morphological_geodesic_active_contour(a, start_of(c, a.shape, "disk")?, c.int("num_iter", 0)?.to_u64(), smoothing: c.int("smoothing", 1)?.to_u64(), threshold: limit, balloon: c.num("balloon", 0.0)?))
+        }
+        "random_walker" => {
+            let seeds = c.f("labels")?.map { x => x.to_i64() }
+            // scikit-image gives labels without gaps when there is something to do
+            if seeds.min() <= 0 && seeds.max() > 0 { seeds = close_ranks(seeds) }
+            let channels = c.has("channel_axis")
+            let a = floats(c, "data")?
+            if channels { a = channels_last(a, c)? }
+            let o = skimage.Walk { beta: c.num("beta", 130.0)?, tolerance: c.num("tol", 1e-3)?, apart: number_list(c, "spacing")? }
+            let out = skimage.random_walker(a, seeds, channels, o)
+            let work = false
+            for i in 0..out.data.len() { if seeds.data[i] == 0 && out.data[i] > 0 { work = true } }
+            if c.flag("return_full_prob", false)? {
+                let s = skimage.random_walker_shares(a, seeds, channels, o)
+                // with no pixel left to decide the labels lie last there
+                return many(if work { s } else { s.moveaxis(0, -1) })
+            }
+            // and pixels out of reach are 0 when others are decided
+            if work { for i in 0..out.data.len() { if seeds.data[i] == 0 && out.data[i] < 0 { out.data[i] = 0 } } }
+            return nd_check.vi(out)
+        }
+        _ => {}
+    }
+    let a = c.f("image")?
+    let rank = a.shape.len()
+    match n {
+        "chan_vese" => {
+            let start = if c.has("init_level_set") { if c.get("init_level_set")? is .Arr(_) { c.f("init_level_set")? } else {
+                let t = c.text("init_level_set", "")?
+                if t == "checkerboard" { skimage.wave_levels(a.shape[0], a.shape[1]) } else { skimage.cone_levels(a.shape[0], a.shape[1], t == "small disk") }
+            } } else { skimage.wave_levels(a.shape[0], a.shape[1]) }
+            let r = skimage.chan_vese(a, start, mu: c.num("mu", 0.25)?, inside: c.num("lambda1", 1.0)?, outside: c.num("lambda2", 1.0)?, tolerance: c.num("tol", 1e-3)?, rounds: c.int("max_num_iter", 500)?.to_u64(), step: c.num("dt", 0.5)?)
+            let each = Vec.new<nd_check.Val>()
+            for e in r.energies { each.push(nd_check.vf(nd.scalar(e))) }
+            if c.flag("extended_output", false)? { .List([nd_check.vb(r.inside), many(r.levels), .List(each)]) } else { nd_check.vb(r.inside) }
+        }
+        "morphological_chan_vese" => mark_val(skimage.morphological_chan_vese(a, start_of(c, a.shape, "checkerboard")?, c.int("num_iter", 0)?.to_u64(), c.int("smoothing", 1)?.to_u64(), c.num("lambda1", 1.0)?, c.num("lambda2", 1.0)?)),
+        "inverse_gaussian_gradient" => many(skimage.inverse_gaussian_gradient(a, c.num("alpha", 100.0)?, c.num("sigma", 5.0)?)),
+        "active_contour" => {
+            let (first, last) = ends_of(c.text("boundary_condition", "periodic")?)?
+            many(skimage.active_contour(floats(c, "image")?, c.f("snake")?, alpha: c.num("alpha", 0.01)?, beta: c.num("beta", 0.1)?, line: c.num("w_line", 0.0)?, edge: c.num("w_edge", 1.0)?, gamma: c.num("gamma", 0.01)?, most_move: c.num("max_px_move", 1.0)?, rounds: c.int("max_num_iter", 2500)?.to_u64(), still: c.num("convergence", 0.1)?, first: first, last: last))
+        }
+        "watershed" => {
+            let near = if c.has("connectivity") { if c.get("connectivity")? is .Arr(_) { let v = c.get("connectivity")?; if v.f()?.data.len() > 1 { v.flags()? } else { ndimage.generate_binary_structure(rank, c.int("connectivity", 1)?.to_u64()) } } else { ndimage.generate_binary_structure(rank, c.int("connectivity", 1)?.to_u64()) } } else { ndimage.generate_binary_structure(rank, 1) }
+            let mask: Option<nd.Array<bool>> = if c.has("mask") { .Some(c.get("mask")?.flags()?) } else { .None }
+            let all: Vec<bool> = if mask is .Some(m) { m.data.clone() } else { std.Vec.filled(a.data.len(), true) }
+            let markers = if c.has("markers") {
+                let v = c.get("markers")?
+                if v is .Int(k) {
+                    let inside: f64 = 0.0
+                    for x in all { if x { inside += 1.0 } }
+                    skimage.regular_seeds(a.shape, std.f64.floor(k.to_f64() / (inside / a.data.len().to_f64())))
+                } else { v.ints()? }
+            } else {
+                let low = skimage.local_minima(a, near, true)
+                for i in 0..all.len() { if !all[i] { low.data[i] = false } }
+                ndimage.label(low, near).0
+            }
+            if markers.shape != a.shape { fail .Skip }
+            for i in 0..all.len() { if !all[i] { markers.data[i] = 0 } }
+            let middle: Vec<u64> = if c.has("offset") { c.get("offset")?.shape()? } else { [] }
+            nd_check.vi(skimage.watershed(a, markers, near, mask: mask, compactness: c.num("compactness", 0.0)?, line: c.flag("watershed_line", false)?, middle: middle))
+        }
+        "felzenszwalb" => {
+            let x = floats(c, "image")?.atleast_3d()
+            nd_check.vi(skimage.felzenszwalb(channels_last(x, c)?, c.num("scale", 1.0)?, c.num("sigma", 0.8)?, c.int("min_size", 20)?.to_u64()))
+        }
+        "quickshift" => {
+            let x = channels_last(floats(c, "image")?.atleast_3d(), c)?
+            if c.flag("convert2lab", true)? && x.shape[2] == 3 { x = skimage.rgb2lab(x) }
+            let chance = nprand.default_rng(c.int("rng", 42)?.to_u64())
+            nd_check.vi(skimage.quickshift(x, mut chance, ratio: c.num("ratio", 1.0)?, kernel_size: c.num("kernel_size", 5.0)?, max_dist: c.num("max_dist", 10.0)?, sigma: c.num("sigma", 0.0)?))
+        }
+        "slic" => {
+            let gray = none_given(c, "channel_axis")
+            let mask: Option<nd.Array<bool>> = if c.has("mask") { .Some(c.f("mask")?.map { v => v != 0.0 }) } else { .None }
+            let x = floats(c, "image")?
+            if gray { x = x.reshape(with_one(x.shape)) } else { x = channels_last(x, c)? }
+            x = skimage.slic_scaled(x, if mask is .Some(m) { .Some(m.slice([])) } else { .None })
+            let k = x.shape[x.shape.len() - 1]
+            if !gray && k == 3 && c.flag("convert2lab", true)? { x = skimage.rgb2lab(x) }
+            let o = skimage.Slic { segments: c.int("n_segments", 100)?.to_u64(), compactness: c.num("compactness", 10.0)?, rounds: c.int("max_num_iter", 10)?.to_u64(), sigma: if c.has("sigma") { number_list(c, "sigma")? } else { [0.0] }, apart: number_list(c, "spacing")?, connected: c.flag("enforce_connectivity", true)?, min_size: c.num("min_size_factor", 0.5)?, max_size: c.num("max_size_factor", 3.0)?, zero: c.flag("slic_zero", false)?, first_label: c.int("start_label", 1)? }
+            if mask is .Some(m) {
+                let (centers, steps) = skimage.mask_centers(m, o.segments, !gray)
+                return nd_check.vi(skimage.slic_masked(x, m, centers, steps, o))
+            }
+            nd_check.vi(skimage.slic(x, o))
+        }
+        _ => fail .Skip,
+    }
+}
+/// Whether an argument was given as None.
+fn none_given(c: nd_check.Case, name: str) -> bool {
+    for a in c.args { if a.name == name && a.val is .None { return true } }
+    false
+}
+/// Labels above 0 without gaps between them.
+fn close_ranks(a: nd.Array<i64>) -> nd.Array<i64> {
+    let known = Vec.new<i64>()
+    for l in nd.unique(a).data { if l > 0 { known.push(l) } }
+    a.map { l =>
+        let out = l
+        for k in 0..known.len() { if known[k] == l { out = k.to_i64() + 1 } }
+        out
+    }
+}
+fn with_one(shape: [u64]) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for n in shape { out.push(n.to_i64()) }
+    out.push(1)
+    out
+}
+fn boundary_of(t: str) -> skimage.Boundary fails { nd_check.Skip } {
+    match t {
+        "thick" => .Thick,
+        "inner" => .Inner,
+        "outer" => .Outer,
+        "subpixel" => .Subpixel,
+        _ => fail .Skip,
+    }
+}
+/// An image made of its channels, each worked on alone.
+fn call_restoration(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    if n == "ellipsoid_kernel" { return many(skimage.ellipsoid_kernel(c.get("shape")?.shape()?, c.num("intensity", 0.0)?)) }
+    let a = floats(c, "image")?
+    let rank = a.shape.len()
+    let axis = c.has("channel_axis")
+    let own = c.int("channel_axis", -1)?
+    match n {
+        "denoise_tv_chambolle" | "denoise_tv_bregman" => {
+            // an image without channels has one, whatever the axis
+            let axis = axis && (n == "denoise_tv_chambolle" || rank == 3)
+            let weight = c.num("weight", if n == "denoise_tv_bregman" { 5.0 } else { 0.1 })?
+            let x = if axis { a.moveaxis(own, 0) } else { a.reshape(one_first(a.shape)) }
+            let out = Vec.new<nd.Array<f64>>()
+            for part in x.unstack(0) {
+                out.push(if n == "denoise_tv_bregman" { skimage.denoise_tv_bregman(part, weight, c.int("max_num_iter", 100)?.to_u64(), c.num("eps", 1e-3)?, c.flag("isotropic", true)?) } else { skimage.denoise_tv_chambolle(part, weight, c.num("eps", 2e-4)?, c.int("max_num_iter", 200)?.to_u64()) })
+            }
+            many(if axis { nd.stack(out, own) } else { out[0].slice([]) })
+        }
+        "denoise_bilateral" => {
+            let x = if axis { a.moveaxis(own, -1) } else { a.slice([]) }
+            let mode: ndimage.Mode = match c.text("mode", "constant")? {
+                "constant" => .Constant,
+                "edge" => .Nearest,
+                "symmetric" => .Reflect,
+                "reflect" => .Mirror,
+                "wrap" => .Wrap,
+                _ => fail .Skip,
+            }
+            let spread: Option<f64> = if c.has("sigma_color") { .Some(c.num("sigma_color", 0.0)?) } else { .None }
+            let r = skimage.denoise_bilateral(x, skimage.Bilateral { sigma_color: spread, sigma_spatial: c.num("sigma_spatial", 1.0)?, window: maybe_count(c, "win_size")?, bins: c.int("bins", 10000)?.to_u64() }, mode: mode, cval: c.num("cval", 0.0)?)
+            many(if axis { r.moveaxis(-1, own) } else { r })
+        }
+        "denoise_nl_means" => {
+            let x = if axis { a.moveaxis(own, -1) } else { a.slice([]) }
+            let r = skimage.denoise_nl_means(x, axis, patch: c.int("patch_size", 7)?.to_u64(), reach: c.int("patch_distance", 11)?.to_u64(), h: c.num("h", 0.1)?, sigma: c.num("sigma", 0.0)?, fast: c.flag("fast_mode", true)?)
+            many(if axis { r.moveaxis(-1, own) } else { r })
+        }
+        "inpaint_biharmonic" => {
+            let x = if axis { a.moveaxis(own, -1) } else { a.slice([]) }
+            let r = skimage.inpaint_biharmonic(x, c.f("mask")?.map { v => v != 0.0 }, axis)
+            many(if axis { r.moveaxis(-1, own) } else { r })
+        }
+        "rolling_ball" => many(skimage.rolling_ball(c.f("image")?, if c.has("kernel") { c.f("kernel")? } else { skimage.ball_kernel(c.num("radius", 100.0)?, rank) }, c.flag("nansafe", false)?)),
+        "richardson_lucy" => many(skimage.richardson_lucy(a, c.f("psf")?, c.int("num_iter", 50)?.to_u64(), c.flag("clip", true)?, c.num("filter_epsilon", 0.0)?)),
+        "wiener" | "unsupervised_wiener" => {
+            let rough: Option<nd.Array<f64>> = if c.has("reg") { .Some(c.f("reg")?) } else { .None }
+            let o = skimage.Wiener { roughness: rough, half: c.flag("is_real", true)?, clip: c.flag("clip", true)? }
+            let psf = c.get("psf")?.c()?.re()
+            if n == "wiener" { return many(skimage.wiener(a, psf, c.num("balance", 0.0)?, o)) }
+            let chance = nprand.default_rng(c.int("rng", 0)?.to_u64())
+            let u = skimage.Unsupervised {}
+            if c.has("user_params") {
+                if c.get("user_params")? is .List(l) {
+                    for i in 0..l.len() / 2 {
+                        if !(l[2 * i] is .Text("max_num_iter")) && !(l[2 * i] is .Text("min_num_iter")) { fail .Skip }
+                        if l[2 * i] is .Text("max_num_iter") { u.rounds = l[2 * i + 1].int()?.to_u64() } else { u.least_rounds = l[2 * i + 1].int()?.to_u64() }
+                    }
+                }
+            }
+            let r = skimage.unsupervised_wiener(a, psf, mut chance, u, o)
+            // with all frequencies the image there keeps an imaginary part
+            let image = if o.half { many(r.image) } else { nd_check.Val.Arr(.Complex(nd.ifftn(r.frequencies, [0, 1], .Ortho).map { z => if o.clip && z.re > 1.0 { fourier.complex(1.0, 0.0) } else if o.clip && z.re < -1.0 { fourier.complex(-1.0, 0.0) } else { z.clone() } })) }
+            .List([image, .List([.Text("noise"), nd_check.vl(r.noise), .Text("prior"), nd_check.vl(r.prior)])])
+        }
+        "unwrap_phase" => {
+            let around = std.Vec.filled(rank, false)
+            if c.has("wrap_around") {
+                let w = c.get("wrap_around")?.flags()?.data
+                for d in 0..rank { around[d] = w[if w.len() == 1 { 0 } else { d }] }
+            }
+            let chance = nprand.default_rng(c.int("rng", 0)?.to_u64())
+            many(skimage.unwrap_phase(a, around, .None, mut chance))
+        }
+        _ => fail .Skip,
+    }
+}
+fn one_first(shape: [u64]) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    out.push(1)
+    for n in shape { out.push(n.to_i64()) }
+    out
+}
+fn flow_val(flow: [nd.Array<f64>]) -> nd_check.Val { many(nd.stack(flow, 0)) }
+fn call_registration(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "optical_flow_tvl1" => return flow_val(skimage.optical_flow_tvl1(floats(c, "reference_image")?, floats(c, "moving_image")?, attachment: c.num("attachment", 15.0)?, tightness: c.num("tightness", 0.3)?, warps: c.int("num_warp", 5)?.to_u64(), rounds: c.int("num_iter", 10)?.to_u64(), stop: c.num("tol", 1e-4)?, calm: c.flag("prefilter", false)?)),
+        "optical_flow_ilk" => return flow_val(skimage.optical_flow_ilk(floats(c, "reference_image")?, floats(c, "moving_image")?, radius: c.int("radius", 7)?.to_u64(), warps: c.int("num_warp", 10)?.to_u64(), gaussian: c.flag("gaussian", false)?, calm: c.flag("prefilter", false)?)),
+        "phase_cross_correlation" => {}
+        _ => fail .Skip,
+    }
+    if c.has("reference_mask") {
+        let a = c.f("reference_image")?
+        let in_a = c.get("reference_mask")?.flags()?
+        let in_b = if c.has("moving_mask") { c.get("moving_mask")?.flags()? } else { in_a.slice([]) }
+        let r = skimage.phase_cross_correlation_masked(a, c.f("moving_image")?, in_a, in_b, c.num("overlap_ratio", 0.3)?)
+        return .List([nd_check.vl(r), nd_check.vl([std.f64.NAN]), nd_check.vl([std.f64.NAN])])
+    }
+    let o = skimage.PhaseMatch { upsample: c.int("upsample_factor", 1)?.to_u64(), normalize: !none_given(c, "normalization"), disambiguate: c.flag("disambiguate", false)? }
+    let r = if c.text("space", "real")? == "fourier" { skimage.phase_cross_correlation_of(c.get("reference_image")?.c()?, c.get("moving_image")?.c()?, o) } else { skimage.phase_cross_correlation(c.f("reference_image")?, c.f("moving_image")?, o) }
+    .List([nd_check.vl(r.shift), many(nd.of([], [r.error])), many(nd.of([], [r.phase]))])
+}
+fn places_val(p: [Vec<u64>]) -> nd_check.Val {
+    let out = Vec.new<nd_check.Val>()
+    for x in p {
+        let row = Vec.new<nd_check.Val>()
+        for v in x { row.push(.Int(v.to_i64())) }
+        out.push(.List(row))
+    }
+    .List(out)
+}
+fn call_graph(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    match n {
+        "route_through_array" => {
+            let (p, cost) = skimage.route_through_array(c.f("array")?, c.get("start")?.shape()?, c.get("end")?.shape()?, toll: if c.flag("geometric", true)? { .Between } else { .Arrive }, diagonal: c.flag("fully_connected", true)?)
+            .List([places_val(p), many(nd.of([], [cost]))])
+        }
+        "shortest_path" => {
+            let a = c.f("arr")?
+            let axis = nd.axis_of(c.int("axis", -1)?, a.shape.len())
+            let (p, cost) = skimage.shortest_path(a, c.int("reach", 1)?.to_u64(), axis)
+            if a.shape.len() != 2 || c.flag("output_indexlist", false)? { return .List([places_val(p), many(nd.of([], [cost]))]) }
+            let line = Vec.new<i64>()
+            for x in p { line.push(x[1 - axis].to_i64()) }
+            .List([numbers_of(line), many(nd.of([], [cost]))])
+        }
+        _ => fail .Skip,
+    }
+}

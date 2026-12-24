@@ -1,0 +1,148 @@
+namespace skimage
+
+/// One object of a labelled image. What it can tell is worked out when it is asked for.
+pub struct Region {
+    pub label: i64
+    /// The first and the last-but-one place of the box around it, for each dimension
+    pub box: Vec<(u64, u64)>
+    /// The object in its box
+    pub image: nd.Array<bool>
+    /// The numbers of another image in it, 0 around it
+    pub intensity: Option<nd.Array<f64>> = .None
+    /// How far the pixels lie from each other along each dimension
+    pub apart: Vec<f64>
+}
+/// Every object of a labelled image, by label.
+pub fn regionprops(labels: nd.Array<i64>, intensity: Option<nd.Array<f64>>, apart: [f64]) -> Vec<Region> requires apart.len() == labels.shape.len() {
+    let out = Vec.new<Region>()
+    if labels.data.len() == 0 { return out }
+    let boxes = ndimage.find_objects(labels, std.num.max(labels.max(), 0i64).to_u64())
+    for i in 0..boxes.len() {
+        if boxes[i] is .Some(b) {
+            let cuts = Vec.new<nd.Cut>()
+            for (from, to) in b { cuts.push(.Span(from.to_i64(), to.to_i64())) }
+            let l = i.to_i64() + 1
+            let image = labels.slice(cuts).map { x => x == l }
+            let own: Option<nd.Array<f64>> = match intensity {
+                .Some(a) => .Some(a.slice(cuts).zip(image) { x, m => if m { x } else { 0.0 } }),
+                .None => .None,
+            }
+            out.push(Region { label: l, box: b.clone(), image, intensity: own, apart: nd.list(apart).data.clone() })
+        }
+    }
+    out
+}
+priv fn marks(a: nd.Array<bool>) -> f64 {
+    let n: u64 = 0
+    for x in a.data { if x { n += 1 } }
+    n.to_f64()
+}
+priv fn Region.pixel(r: Region) -> f64 {
+    let out: f64 = 1.0
+    for x in r.apart { out *= x }
+    out
+}
+pub fn Region.num_pixels(r: Region) -> u64 { marks(r.image).to_u64() }
+pub fn Region.area(r: Region) -> f64 { marks(r.image) * r.pixel() }
+pub fn Region.area_bbox(r: Region) -> f64 { r.image.data.len().to_f64() * r.pixel() }
+pub fn Region.image_convex(r: Region) -> nd.Array<bool> { convex_hull_image(r.image) }
+pub fn Region.area_convex(r: Region) -> f64 { marks(r.image_convex()) * r.pixel() }
+pub fn Region.image_filled(r: Region) -> nd.Array<bool> { ndimage.binary_fill_holes(r.image, nd.full(std.Vec.filled(r.image.shape.len(), 3u64), true)) }
+pub fn Region.area_filled(r: Region) -> f64 { marks(r.image_filled()) * r.pixel() }
+/// The places of its pixels as rows.
+pub fn Region.coords(r: Region) -> nd.Array<i64> {
+    let at = nd.argwhere(r.image)
+    let rank = r.box.len()
+    for i in 0..at.data.len() { at.data[i] += r.box[i % rank].0.to_i64() }
+    at
+}
+/// The middle, in the box or in the whole image.
+pub fn Region.centroid_local(r: Region) -> Vec<f64> { centers(r.moments()) }
+pub fn Region.centroid(r: Region) -> Vec<f64> { r.placed(r.centroid_local()) }
+priv fn Region.placed(r: Region, x: [f64]) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for d in 0..x.len() { out.push(x[d] + r.box[d].0.to_f64() * r.apart[d]) }
+    out
+}
+priv fn Region.shape(r: Region) -> nd.Array<f64> { r.image.map { x => if x { 1.0 } else { 0.0 } } }
+pub fn Region.moments(r: Region) -> nd.Array<f64> { moments(r.shape(), 3, r.apart) }
+pub fn Region.moments_central(r: Region) -> nd.Array<f64> { moments_central(r.shape(), r.centroid_local(), 3, r.apart) }
+pub fn Region.moments_normalized(r: Region) -> nd.Array<f64> { moments_normalized(r.moments_central(), 3, r.apart) }
+pub fn Region.moments_hu(r: Region) -> [f64; 7] { moments_hu(r.moments_normalized()) }
+pub fn Region.inertia_tensor(r: Region) -> nd.Array<f64> { inertia_tensor(r.moments_central()) }
+pub fn Region.inertia_tensor_eigvals(r: Region) -> Vec<f64> { inertia_tensor_eigvals(r.inertia_tensor()) }
+/// The longer and the shorter axis of the ellipse that is spread out as much.
+pub fn Region.axis_major_length(r: Region) -> f64 {
+    let e = r.inertia_tensor_eigvals()
+    if e.len() == 2 { 4.0 * std.f64.sqrt(e[0]) } else { std.f64.sqrt(std.f64.max(10.0 * (e[0] + e[1] - e[2]), 0.0)) }
+}
+pub fn Region.axis_minor_length(r: Region) -> f64 {
+    let e = r.inertia_tensor_eigvals()
+    if e.len() == 2 { 4.0 * std.f64.sqrt(e[1]) } else { std.f64.sqrt(std.f64.max(10.0 * (-e[0] + e[1] + e[2]), 0.0)) }
+}
+/// How far that ellipse is from a circle, from 0 to 1.
+pub fn Region.eccentricity(r: Region) -> f64 {
+    let e = r.inertia_tensor_eigvals()
+    if e[0] == 0.0 { 0.0 } else { std.f64.sqrt(1.0 - e[1] / e[0]) }
+}
+/// The angle between the first dimension and the longer axis, against the clock.
+pub fn Region.orientation(r: Region) -> f64 requires r.image.shape.len() == 2 {
+    let t = r.inertia_tensor().data
+    if t[0] - t[3] == 0.0 { return if t[1] < 0.0 { std.f64.PI / 4.0 } else { -std.f64.PI / 4.0 } }
+    0.5 * std.f64.atan2(-2.0 * t[1], t[3] - t[0])
+}
+/// The diameter of a circle or a ball of the same size.
+pub fn Region.equivalent_diameter_area(r: Region) -> f64 {
+    let rank = r.image.shape.len().to_f64()
+    std.f64.pow(2.0 * rank * r.area() / std.f64.PI, 1.0 / rank)
+}
+pub fn Region.euler_number(r: Region) -> i64 { euler_number(r.image, r.image.shape.len()) }
+/// The share of the box that it fills.
+pub fn Region.extent(r: Region) -> f64 { r.area() / r.area_bbox() }
+/// The share of the convex shape around it that it fills.
+pub fn Region.solidity(r: Region) -> f64 { r.area() / r.area_convex() }
+pub fn Region.perimeter(r: Region) -> f64 { perimeter(r.image, false) * r.apart[0] }
+pub fn Region.perimeter_crofton(r: Region) -> f64 { perimeter_crofton(r.image, true) * r.apart[0] }
+/// The longest distance between two points on its edge.
+pub fn Region.feret_diameter_max(r: Region) -> f64 {
+    let rank = r.image.shape.len()
+    let wide = r.image_convex().pad(std.Vec.filled(rank, (2u64, 2u64)), false).map { x => if x { 1.0 } else { 0.0 } }
+    let points = Vec.new<f64>()
+    if rank == 2 { for l in find_contours(wide, 0.5, .High, .None) { for x in l.data { points.push(x) } } } else {
+        let m = marching_cubes(wide, mcubes.Options { level: .Some(0.5) }) ?? return 0.0
+        for x in m.vertices { points.push(x) }
+    }
+    let most: f64 = 0.0
+    for i in 0..points.len() / rank {
+        for j in 0..i {
+            let sum: f64 = 0.0
+            for d in 0..rank { sum += sq((points[i * rank + d] - points[j * rank + d]) * r.apart[d]) }
+            most = std.f64.max(most, sum)
+        }
+    }
+    std.f64.sqrt(most)
+}
+/// The numbers of the other image inside of it.
+pub fn Region.values(r: Region) -> nd.Array<f64> requires !(r.intensity is .None) {
+    let out = Vec.new<f64>()
+    if r.intensity is .Some(a) { for i in 0..a.data.len() { if r.image.data[i] { out.push(a.data[i]) } } }
+    nd.list(out)
+}
+pub fn Region.intensity_max(r: Region) -> f64 { r.values().max() }
+pub fn Region.intensity_min(r: Region) -> f64 { r.values().min() }
+pub fn Region.intensity_mean(r: Region) -> f64 { r.values().mean() }
+pub fn Region.intensity_median(r: Region) -> f64 { r.values().median() }
+pub fn Region.intensity_std(r: Region) -> f64 { r.values().std(0) }
+priv fn Region.numbers(r: Region) -> nd.Array<f64> requires !(r.intensity is .None) { if r.intensity is .Some(a) { a.slice([]) } else { r.shape() } }
+pub fn Region.moments_weighted(r: Region) -> nd.Array<f64> { moments(r.numbers(), 3, r.apart) }
+pub fn Region.centroid_weighted_local(r: Region) -> Vec<f64> { centers(r.moments_weighted()) }
+pub fn Region.centroid_weighted(r: Region) -> Vec<f64> { r.placed(r.centroid_weighted_local()) }
+pub fn Region.moments_weighted_central(r: Region) -> nd.Array<f64> { moments_central(r.numbers(), r.centroid_weighted_local(), 3, r.apart) }
+pub fn Region.moments_weighted_normalized(r: Region) -> nd.Array<f64> { moments_normalized(r.moments_weighted_central(), 3, r.apart) }
+pub fn Region.moments_weighted_hu(r: Region) -> [f64; 7] { moments_hu(r.moments_weighted_normalized()) }
+/// The surface in a volume where it has this height, as triangles.
+pub fn marching_cubes(a: nd.Array<f64>, o: mcubes.Options = mcubes.Options {}) -> mcubes.Surface fails { mcubes.Error } requires a.shape.len() == 3 {
+    let x = Vec.with_capacity<f32>(a.data.len())
+    for v in a.data { x.push(v.to_f32()) }
+    mcubes.march(x, [a.shape[0], a.shape[1], a.shape[2]], o)?
+}

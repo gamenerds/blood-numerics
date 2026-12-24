@@ -1,0 +1,347 @@
+namespace accel
+
+/// Optional macOS Apple Accelerate (NEWLAPACK / AMX + SME) backend for `linalg`.
+/// Pure Blood `linalg` remains the default; callers opt in by depending on `accel`
+/// (`allow_ffi: true`) and providing `accel.Accelerate` at `main` / `test`.
+pub extern service Accelerate {
+    fn cblas_dgemm(
+        order: i32, trans_a: i32, trans_b: i32,
+        m: i32, n: i32, k: i32,
+        alpha: f64, @ptr a: [f64], lda: i32,
+        @ptr b: [f64], ldb: i32,
+        beta: f64, @ptr mut c: [f64], ldc: i32
+    ) = "cblas_dgemm$$NEWLAPACK"
+
+    fn cblas_zgemm(
+        order: i32, trans_a: i32, trans_b: i32,
+        m: i32, n: i32, k: i32,
+        @ptr alpha: [f64], @ptr a: [f64], lda: i32,
+        @ptr b: [f64], ldb: i32,
+        @ptr beta: [f64], @ptr mut c: [f64], ldc: i32
+    ) = "cblas_zgemm$$NEWLAPACK"
+
+    fn cblas_dgemv(
+        order: i32, trans_a: i32,
+        m: i32, n: i32,
+        alpha: f64, @ptr a: [f64], lda: i32,
+        @ptr x: [f64], incx: i32,
+        beta: f64, @ptr mut y: [f64], incy: i32
+    ) = "cblas_dgemv$$NEWLAPACK"
+
+    fn cblas_ddot(
+        n: i32, @ptr x: [f64], incx: i32, @ptr y: [f64], incy: i32
+    ) -> f64 = "cblas_ddot$$NEWLAPACK"
+
+    fn dgetrf(
+        @ptr m: [i32], @ptr n: [i32], @ptr mut a: [f64], @ptr lda: [i32],
+        @ptr mut ipiv: [i32], @ptr mut info: [i32]
+    ) = "dgetrf$$NEWLAPACK"
+
+    fn dgetrs(
+        trans: std.ffi.CStr, @ptr n: [i32], @ptr nrhs: [i32],
+        @ptr a: [f64], @ptr lda: [i32], @ptr ipiv: [i32],
+        @ptr mut b: [f64], @ptr ldb: [i32], @ptr mut info: [i32]
+    ) = "dgetrs$$NEWLAPACK"
+
+    fn dgetri(
+        @ptr n: [i32], @ptr mut a: [f64], @ptr lda: [i32], @ptr ipiv: [i32],
+        @ptr mut work: [f64], @ptr lwork: [i32], @ptr mut info: [i32]
+    ) = "dgetri$$NEWLAPACK"
+
+    fn dpotrf(
+        uplo: std.ffi.CStr, @ptr n: [i32], @ptr mut a: [f64], @ptr lda: [i32],
+        @ptr mut info: [i32]
+    ) = "dpotrf$$NEWLAPACK"
+
+    fn dgeqrf(
+        @ptr m: [i32], @ptr n: [i32], @ptr mut a: [f64], @ptr lda: [i32],
+        @ptr mut tau: [f64], @ptr mut work: [f64], @ptr lwork: [i32],
+        @ptr mut info: [i32]
+    ) = "dgeqrf$$NEWLAPACK"
+
+    fn dorgqr(
+        @ptr m: [i32], @ptr n: [i32], @ptr k: [i32], @ptr mut a: [f64], @ptr lda: [i32],
+        @ptr tau: [f64], @ptr mut work: [f64], @ptr lwork: [i32],
+        @ptr mut info: [i32]
+    ) = "dorgqr$$NEWLAPACK"
+
+    fn dsyevd(
+        jobz: std.ffi.CStr, uplo: std.ffi.CStr, @ptr n: [i32],
+        @ptr mut a: [f64], @ptr lda: [i32], @ptr mut w: [f64],
+        @ptr mut work: [f64], @ptr lwork: [i32],
+        @ptr mut iwork: [i32], @ptr liwork: [i32], @ptr mut info: [i32]
+    ) = "dsyevd$$NEWLAPACK"
+
+    fn dgesdd(
+        jobz: std.ffi.CStr, @ptr m: [i32], @ptr n: [i32],
+        @ptr mut a: [f64], @ptr lda: [i32], @ptr mut s: [f64],
+        @ptr mut u: [f64], @ptr ldu: [i32],
+        @ptr mut vt: [f64], @ptr ldvt: [i32],
+        @ptr mut work: [f64], @ptr lwork: [i32],
+        @ptr mut iwork: [i32], @ptr mut info: [i32]
+    ) = "dgesdd$$NEWLAPACK"
+
+    fn dgeev(
+        jobvl: std.ffi.CStr, jobvr: std.ffi.CStr, @ptr n: [i32],
+        @ptr mut a: [f64], @ptr lda: [i32],
+        @ptr mut wr: [f64], @ptr mut wi: [f64],
+        @ptr mut vl: [f64], @ptr ldvl: [i32],
+        @ptr mut vr: [f64], @ptr ldvr: [i32],
+        @ptr mut work: [f64], @ptr lwork: [i32], @ptr mut info: [i32]
+    ) = "dgeev$$NEWLAPACK"
+}
+
+const ROW_MAJOR: i32 = 101
+const NO_TRANS: i32 = 111
+
+/// Cache-blocked transpose of a rows x cols matrix.
+@overflow(wrap)
+priv fn transpose_f64(a: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out = std.Vec.filled(rows * cols, 0.0f64)
+    let ti: u64 = 0
+    while ti < rows {
+        let ie = std.num.min(ti + 32, rows)
+        let tj: u64 = 0
+        while tj < cols {
+            let je = std.num.min(tj + 32, cols)
+            for i in ti..ie {
+                let ib = i * cols
+                for j in tj..je { out[j * rows + i] = a[ib + j] }
+            }
+            tj += 32
+        }
+        ti += 32
+    }
+    out
+}
+
+pub fn dot(x: [f64], y: [f64]) -> f64 needs { Accelerate } {
+    assert x.len() == y.len()
+    if x.len() == 0 { return 0.0 }
+    Accelerate.cblas_ddot(x.len().to_i32(), x, 1, y, 1)
+}
+
+pub fn matvec(a: [f64], x: [f64], m: u64, n: u64) -> Vec<f64> needs { Accelerate } {
+    assert a.len() == m * n && x.len() == n
+    let y = std.Vec.filled(m, 0.0f64)
+    if m == 0 || n == 0 { return y }
+    Accelerate.cblas_dgemv(ROW_MAJOR, NO_TRANS, m.to_i32(), n.to_i32(), 1.0, a, n.to_i32(), x, 1, 0.0, mut y, 1)
+    y
+}
+
+pub fn matmul(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> needs { Accelerate } {
+    assert a.len() == m * k && b.len() == k * n
+    let c = std.Vec.filled(m * n, 0.0f64)
+    if m == 0 || k == 0 || n == 0 { return c }
+    Accelerate.cblas_dgemm(ROW_MAJOR, NO_TRANS, NO_TRANS, m.to_i32(), n.to_i32(), k.to_i32(), 1.0, a, k.to_i32(), b, n.to_i32(), 0.0, mut c, n.to_i32())
+    c
+}
+
+/// Complex matrix multiply on interleaved [re0, im0, re1, im1, ...] buffers of lengths 2*m*k and 2*k*n.
+pub fn matmul_complex_interleaved(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> needs { Accelerate } {
+    assert a.len() == 2 * m * k && b.len() == 2 * k * n
+    let c = std.Vec.filled(2 * m * n, 0.0f64)
+    if m == 0 || k == 0 || n == 0 { return c }
+    let alpha = [1.0f64, 0.0]
+    let beta = [0.0f64, 0.0]
+    Accelerate.cblas_zgemm(ROW_MAJOR, NO_TRANS, NO_TRANS, m.to_i32(), n.to_i32(), k.to_i32(), alpha, a, k.to_i32(), b, n.to_i32(), beta, mut c, n.to_i32())
+    c
+}
+
+pub fn lu(a: [f64], n: u64) -> linalg.Lu needs { Accelerate } {
+    assert a.len() == n * n
+    if n == 0 { return linalg.Lu { n: 0, lu: [], swaps: [], singular: false } }
+    let cm = transpose_f64(a, n, n)
+    let ni = [n.to_i32()]
+    let ipiv = std.Vec.filled(n, 0i32)
+    let info = [0i32]
+    Accelerate.dgetrf(ni, ni, mut cm, ni, mut ipiv, mut info)
+    let rm = transpose_f64(cm, n, n)
+    let swaps = Vec.with_capacity<u64>(n)
+    for i in 0..n { swaps.push((ipiv[i] - 1).to_u64()) }
+    linalg.Lu { n, lu: rm, swaps, singular: info[0] > 0 }
+}
+
+/// Zero-transpose solve for nrhs == 1 using row-major A == col-major A^T with dgetrs("T").
+pub fn solve(a: [f64], b: [f64], n: u64, cols: u64) -> Vec<f64> needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == n * n && b.len() == n * cols
+    if n == 0 || cols == 0 { return b.to_vec() }
+    let ni = [n.to_i32()]
+    let nrhs = [cols.to_i32()]
+    let ipiv = std.Vec.filled(n, 0i32)
+    let info = [0i32]
+    if cols == 1 {
+        let lu_at = a.to_vec()
+        let x = b.to_vec()
+        Accelerate.dgetrf(ni, ni, mut lu_at, ni, mut ipiv, mut info)
+        if info[0] != 0 { fail .Singular }
+        Accelerate.dgetrs(c"T", ni, nrhs, lu_at, ni, ipiv, mut x, ni, mut info)
+        if info[0] != 0 { fail .Singular }
+        return x
+    }
+    let cm = transpose_f64(a, n, n)
+    let bcm = transpose_f64(b, n, cols)
+    Accelerate.dgetrf(ni, ni, mut cm, ni, mut ipiv, mut info)
+    if info[0] != 0 { fail .Singular }
+    Accelerate.dgetrs(c"N", ni, nrhs, cm, ni, ipiv, mut bcm, ni, mut info)
+    if info[0] != 0 { fail .Singular }
+    transpose_f64(bcm, cols, n)
+}
+
+/// Zero-transpose matrix inverse via dgetrf + Level-3 dgetrs("N") on I:
+/// row-major A == col-major A^T -> solving A^T X_cm = I yields X_cm = (A^{-1})^T == row-major A^{-1}.
+@overflow(wrap)
+pub fn inv(a: [f64], n: u64) -> Vec<f64> needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == n * n
+    if n == 0 { return [] }
+    let buf = a.to_vec()
+    let ni = [n.to_i32()]
+    let ipiv = std.Vec.filled(n, 0i32)
+    let info = [0i32]
+    Accelerate.dgetrf(ni, ni, mut buf, ni, mut ipiv, mut info)
+    if info[0] != 0 { fail .Singular }
+    let eye = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..n { eye[i * n + i] = 1.0 }
+    Accelerate.dgetrs(c"N", ni, ni, buf, ni, ipiv, mut eye, ni, mut info)
+    if info[0] != 0 { fail .Singular }
+    eye
+}
+
+/// Zero-transpose Cholesky: row-major symmetric A passed to col-major dpotrf("U") produces lower-triangular L in row-major.
+@overflow(wrap)
+pub fn cholesky(a: [f64], n: u64) -> Vec<f64> needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == n * n
+    if n == 0 { return [] }
+    let buf = a.to_vec()
+    let ni = [n.to_i32()]
+    let info = [0i32]
+    Accelerate.dpotrf(c"U", ni, mut buf, ni, mut info)
+    if info[0] != 0 { fail .NotPositiveDefinite }
+    for i in 0..n {
+        let base = i * n
+        for j in i + 1..n { buf[base + j] = 0.0 }
+    }
+    buf
+}
+
+@overflow(wrap)
+pub fn qr(a: [f64], m: u64, n: u64) -> linalg.Qr needs { Accelerate } {
+    assert a.len() == m * n
+    let k = std.num.min(m, n)
+    if k == 0 { return linalg.Qr { q: [], r: [], k: 0 } }
+    let cm = transpose_f64(a, m, n)
+    let mi = [m.to_i32()]
+    let ni = [n.to_i32()]
+    let ki = [k.to_i32()]
+    let tau = std.Vec.filled(k, 0.0f64)
+    let info = [0i32]
+    let qwork = [0.0f64]
+    let qlwork = [-1i32]
+    Accelerate.dgeqrf(mi, ni, mut cm, mi, mut tau, mut qwork, qlwork, mut info)
+    let lw1 = std.num.max(qwork[0].to_i64(), n.to_i64()).to_u64()
+    Accelerate.dorgqr(mi, ki, ki, mut cm, mi, tau, mut qwork, qlwork, mut info)
+    let lw2 = std.num.max(qwork[0].to_i64(), k.to_i64()).to_u64()
+    let lw = std.num.max(lw1, lw2)
+    let work = std.Vec.filled(lw, 0.0f64)
+    let lwi = [lw.to_i32()]
+    Accelerate.dgeqrf(mi, ni, mut cm, mi, mut tau, mut work, lwi, mut info)
+    let r = std.Vec.filled(k * n, 0.0f64)
+    for j in 0..n {
+        let rows = std.num.min(j + 1, k)
+        for i in 0..rows { r[i * n + j] = cm[j * m + i] }
+    }
+    Accelerate.dorgqr(mi, ki, ki, mut cm, mi, tau, mut work, lwi, mut info)
+    let q = transpose_f64(cm[0..k * m], k, m)
+    linalg.Qr { q, r, k }
+}
+
+/// Zero-transpose symmetric eigendecomposition via dsyevd: col-major eigenvector columns == row-major Eigh.rows.
+pub fn eigh(a: [f64], n: u64) -> linalg.Eigh needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == n * n
+    if n == 0 { return linalg.Eigh { values: [], rows: [] } }
+    let buf = a.to_vec()
+    let w = std.Vec.filled(n, 0.0f64)
+    let ni = [n.to_i32()]
+    let info = [0i32]
+    let qwork = [0.0f64]
+    let qiwork = [0i32]
+    let ql = [-1i32]
+    Accelerate.dsyevd(c"V", c"U", ni, mut buf, ni, mut w, mut qwork, ql, mut qiwork, ql, mut info)
+    let lw = std.num.max(qwork[0].to_i64(), 1).to_u64()
+    let liw = std.num.max(qiwork[0].to_i64(), 1).to_u64()
+    let work = std.Vec.filled(lw, 0.0f64)
+    let iwork = std.Vec.filled(liw, 0i32)
+    let lwi = [lw.to_i32()]
+    let liwi = [liw.to_i32()]
+    Accelerate.dsyevd(c"V", c"U", ni, mut buf, ni, mut w, mut work, lwi, mut iwork, liwi, mut info)
+    if info[0] != 0 { fail .NotConverged }
+    linalg.Eigh { values: w, rows: buf }
+}
+
+/// Thin SVD via dgesdd on row-major A == col-major A^T (swapped dims: only VT_at needs transpose to Svd.u).
+pub fn svd(a: [f64], m: u64, n: u64) -> linalg.Svd needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == m * n
+    let few = std.num.min(m, n)
+    if few == 0 { return linalg.Svd { u: [], values: [], v: [], few: 0 } }
+    // Pass row-major A (m x n) directly as col-major A^T (n x m):
+    // U_at (n x few col-major) == few x n row-major == Svd.v (zero transpose!)
+    // VT_at (few x m col-major) transposed -> few x m row-major == Svd.u
+    let buf = a.to_vec()
+    let s = std.Vec.filled(few, 0.0f64)
+    let v_rm = std.Vec.filled(few * n, 0.0f64)
+    let u_cm = std.Vec.filled(few * m, 0.0f64)
+    let ni = [n.to_i32()]
+    let mi = [m.to_i32()]
+    let fi = [few.to_i32()]
+    let iwork = std.Vec.filled(8 * few, 0i32)
+    let info = [0i32]
+    let qwork = [0.0f64]
+    let ql = [-1i32]
+    Accelerate.dgesdd(c"S", ni, mi, mut buf, ni, mut s, mut v_rm, ni, mut u_cm, fi, mut qwork, ql, mut iwork, mut info)
+    let lw = std.num.max(qwork[0].to_i64(), 1).to_u64()
+    let work = std.Vec.filled(lw, 0.0f64)
+    let lwi = [lw.to_i32()]
+    Accelerate.dgesdd(c"S", ni, mi, mut buf, ni, mut s, mut v_rm, ni, mut u_cm, fi, mut work, lwi, mut iwork, mut info)
+    if info[0] != 0 { fail .NotConverged }
+    let u_rm = transpose_f64(u_cm, m, few)
+    linalg.Svd { u: u_rm, values: s, v: v_rm, few }
+}
+
+/// General eigendecomposition via dgeev.
+@overflow(wrap)
+pub fn eig(a: [f64], n: u64) -> linalg.Eig needs { Accelerate } fails { linalg.Error } {
+    assert a.len() == n * n
+    if n == 0 { return linalg.Eig { re: [], im: [], re_rows: [], im_rows: [] } }
+    let cm = transpose_f64(a, n, n)
+    let wr = std.Vec.filled(n, 0.0f64)
+    let wi = std.Vec.filled(n, 0.0f64)
+    let vl = [0.0f64]
+    let vr = std.Vec.filled(n * n, 0.0f64)
+    let ni = [n.to_i32()]
+    let one = [1i32]
+    let info = [0i32]
+    let qwork = [0.0f64]
+    let ql = [-1i32]
+    Accelerate.dgeev(c"N", c"V", ni, mut cm, ni, mut wr, mut wi, mut vl, one, mut vr, ni, mut qwork, ql, mut info)
+    let lw = std.num.max(qwork[0].to_i64(), 4 * n.to_i64()).to_u64()
+    let work = std.Vec.filled(lw, 0.0f64)
+    let lwi = [lw.to_i32()]
+    Accelerate.dgeev(c"N", c"V", ni, mut cm, ni, mut wr, mut wi, mut vl, one, mut vr, ni, mut work, lwi, mut info)
+    if info[0] != 0 { fail .NotConverged }
+    let re_rows = std.Vec.filled(n * n, 0.0f64)
+    let im_rows = std.Vec.filled(n * n, 0.0f64)
+    let j: u64 = 0
+    while j < n {
+        if wi[j] == 0.0 {
+            let _ = std.slice.copy_from(mut re_rows.slice_mut(j * n, (j + 1) * n), vr[j * n..(j + 1) * n])
+            j += 1
+        } else {
+            let _ = std.slice.copy_from(mut re_rows.slice_mut(j * n, (j + 1) * n), vr[j * n..(j + 1) * n])
+            let _ = std.slice.copy_from(mut im_rows.slice_mut(j * n, (j + 1) * n), vr[(j + 1) * n..(j + 2) * n])
+            let _ = std.slice.copy_from(mut re_rows.slice_mut((j + 1) * n, (j + 2) * n), vr[j * n..(j + 1) * n])
+            for i in 0..n { im_rows[(j + 1) * n + i] = -vr[(j + 1) * n + i] }
+            j += 2
+        }
+    }
+    linalg.Eig { re: wr, im: wi, re_rows, im_rows }
+}

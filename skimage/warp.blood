@@ -1,0 +1,359 @@
+namespace skimage
+
+/// How the numbers between the pixels come about.
+pub struct Resample {
+    /// The degree of the curves: 0 takes the nearest pixel, 1 straight lines, 3 smooth ones.
+    pub order: u64 = 1
+    pub mode: ndimage.Mode = .Constant
+    pub cval: f64 = 0.0
+    /// Nothing gets darker or brighter than the image is.
+    pub clip: bool = true
+}
+fn Resample.warp(o: Resample) -> ndimage.Warp {
+    // near the border an image mixes with what lies outside
+    let mode: ndimage.Mode = match o.mode {
+        .Constant => .GridConstant,
+        .Wrap => .GridWrap,
+        m => m,
+    }
+    ndimage.Warp { order: o.order, mode, cval: o.cval, prefilter: o.order > 1 }
+}
+fn clipped(from: nd.Array<f64>, a: nd.Array<f64>, o: Resample) -> nd.Array<f64> {
+    if !o.clip || from.data.len() == 0 || a.data.len() == 0 { return a.slice([]) }
+    let low = from.nanmin()
+    let high = from.nanmax()
+    if o.mode == .Constant && !(low <= o.cval && o.cval <= high) {
+        let holes = nd.any(from.is_nan())
+        let least = if holes { a.nanmin() } else { a.min() }
+        let most = if holes { a.nanmax() } else { a.max() }
+        if least <= o.cval && o.cval <= most {
+            low = std.f64.min(low, o.cval)
+            high = std.f64.max(high, o.cval)
+        }
+    }
+    a.clip(low, high)
+}
+priv fn edge_of(m: ndimage.Mode) -> nd.Edge {
+    match m {
+        .Reflect => .Symmetric,
+        .Mirror => .Reflect,
+        .Nearest => .Edge,
+        _ => .Wrap,
+    }
+}
+/// One channel of an image with rows and columns, read also outside.
+struct Plane { data: [f64], rows: i64, cols: i64, step: u64, channel: u64, outside: bool, edge: nd.Edge, cval: f64 }
+priv fn Plane.at(p: Plane, r: i64, c: i64) -> f64 {
+    let y = r
+    let x = c
+    if r < 0 || c < 0 || r >= p.rows || c >= p.cols {
+        if p.outside { return p.cval }
+        y = p.edge.index(r, p.rows)
+        x = p.edge.index(c, p.cols)
+    }
+    p.data[(y * p.cols + x).to_u64() * p.step + p.channel]
+}
+priv fn cubic(x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 { b + 0.5 * x * (c - a + x * (2.0 * a - 5.0 * b + 4.0 * c - d + x * (3.0 * (b - c) + d - a))) }
+fn Plane.linear(p: Plane, r: f64, c: f64) -> f64 {
+    let r0 = std.f64.floor(r)
+    let c0 = std.f64.floor(c)
+    let y0 = r0.to_i64()
+    let x0 = c0.to_i64()
+    let y1 = std.f64.ceil(r).to_i64()
+    let x1 = std.f64.ceil(c).to_i64()
+    let dr = r - r0
+    let dc = c - c0
+    let top = (1.0 - dc) * p.at(y0, x0) + dc * p.at(y0, x1)
+    let bottom = (1.0 - dc) * p.at(y1, x0) + dc * p.at(y1, x1)
+    (1.0 - dr) * top + dr * bottom
+}
+priv fn Plane.curved(p: Plane, r: f64, c: f64) -> f64 {
+    let y = std.f64.floor(r).to_i64()
+    let x = std.f64.floor(c).to_i64()
+    let dr = r - y.to_f64()
+    let dc = c - x.to_f64()
+    let f: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4u64 {
+        let i = y - 1 + k.to_i64()
+        f[k] = cubic(dc, p.at(i, x - 1), p.at(i, x), p.at(i, x + 1), p.at(i, x + 2))
+    }
+    cubic(dr, f[0], f[1], f[2], f[3])
+}
+/// The image seen through a matrix that takes each place (x, y) of the result to the one of the image that is shown there.
+/// A third dimension holds channels.
+pub fn warp(a: nd.Array<f64>, m: nd.Array<f64>, shape: (u64, u64), o: Resample = Resample {}) -> nd.Array<f64> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    assert m.shape == [3, 3]
+    let h = m.data
+    if o.order != 1 && o.order != 3 {
+        return warp_by(a, shape, o) { x, y =>
+            let z = h[6] * x + h[7] * y + h[8]
+            let by = if z == 0.0 { std.f64.EPSILON } else { z }
+            ((h[0] * x + h[1] * y + h[2]) / by, (h[3] * x + h[4] * y + h[5]) / by)
+        }
+    }
+    let n = if a.shape.len() == 3 { a.shape[2] } else { 1 }
+    let out = std.Vec.filled(shape.0 * shape.1 * n, 0.0f64)
+    let outside = o.mode == .Constant || o.mode == .GridConstant
+    let flat = h[6] == 0.0 && h[7] == 0.0 && h[8] == 1.0
+    for k in 0..n {
+        let p = Plane { data: a.data, rows: a.shape[0].to_i64(), cols: a.shape[1].to_i64(), step: n, channel: k, outside, edge: edge_of(o.mode), cval: o.cval }
+        let to = k
+        for i in 0..shape.0 {
+            let y = i.to_f64()
+            for j in 0..shape.1 {
+                let x = j.to_f64()
+                let c = h[0] * x + h[1] * y + h[2]
+                let r = h[3] * x + h[4] * y + h[5]
+                if !flat {
+                    let z = h[6] * x + h[7] * y + h[8]
+                    c /= z
+                    r /= z
+                }
+                out[to] = if o.order == 1 { p.linear(r, c) } else { p.curved(r, c) }
+                to += n
+            }
+        }
+    }
+    let full = a.shape.clone()
+    full[0] = shape.0
+    full[1] = shape.1
+    clipped(a, nd.of(full, out), o)
+}
+/// The image seen through any function that takes each place (x, y) of the result to the one of the image.
+@inline
+pub fn warp_by(a: nd.Array<f64>, shape: (u64, u64), o: Resample, f: |f64, f64| -> (f64, f64) from {}) -> nd.Array<f64> {
+    let n = if a.shape.len() == 3 { a.shape[2] } else { 1 }
+    let rank = a.shape.len()
+    let all = shape.0 * shape.1 * n
+    let places = std.Vec.filled(rank * all, 0.0f64)
+    for i in 0..shape.0 {
+        for j in 0..shape.1 {
+            let (x, y) = f(j.to_f64(), i.to_f64())
+            for k in 0..n {
+                let at = (i * shape.1 + j) * n + k
+                places[at] = y
+                places[all + at] = x
+                if rank == 3 { places[2 * all + at] = k.to_f64() }
+            }
+        }
+    }
+    let full: Vec<u64> = [rank, shape.0, shape.1]
+    if rank == 3 { full.push(n) }
+    warp_places(a, nd.of(full, places), o)
+}
+/// The image at the places given, one array of them for each dimension.
+pub fn warp_places(a: nd.Array<f64>, places: nd.Array<f64>, o: Resample = Resample {}) -> nd.Array<f64> { clipped(a, ndimage.map_coordinates(a, places, o.warp()), o) }
+/// Turned to the left by degrees around a point (x, y), the middle by default. With `resize` the result is as large as it needs to be.
+pub fn rotate(a: nd.Array<f64>, degrees: f64, resize: bool, center: Option<(f64, f64)>, o: Resample = Resample {}) -> nd.Array<f64> {
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let (x, y) = center ?? (cols.to_f64() / 2.0 - 0.5, rows.to_f64() / 2.0 - 0.5)
+    let m = nd.matmul(similarity(1.0, 0.0, x, y), nd.matmul(similarity(1.0, degrees * (std.f64.PI / 180.0), 0.0, 0.0), similarity(1.0, 0.0, -x, -y)))
+    let shape = (rows, cols)
+    if resize {
+        let b = (rows - 1).to_f64()
+        let r = (cols - 1).to_f64()
+        let back = nd.inv(m) ?? m.clone()
+        let p = matrix_transform(nd.array([4, 2], [0.0, 0.0, 0.0, b, r, b, r, 0.0]), back)
+        let low = p.min_axis(0)
+        let high = p.max_axis(0)
+        shape = (near(high.data[1] - low.data[1] + 1.0).to_u64(), near(high.data[0] - low.data[0] + 1.0).to_u64())
+        m = nd.matmul(m, similarity(1.0, 0.0, low.data[0], low.data[1]))
+    }
+    m.data[6] = 0.0
+    m.data[7] = 0.0
+    m.data[8] = 1.0
+    warp(a, m, shape, o)
+}
+pub struct Swirl { pub center: Option<(f64, f64)> = .None, pub strength: f64 = 1.0, pub radius: f64 = 100.0, pub rotation: f64 = 0.0 }
+/// The image stirred around a point.
+pub fn swirl(a: nd.Array<f64>, s: Swirl, o: Resample = Resample { mode: .Mirror }) -> nd.Array<f64> {
+    let (x0, y0) = s.center ?? (a.shape[1].to_f64() / 2.0, a.shape[0].to_f64() / 2.0)
+    let radius = s.radius / 5.0 * std.f64.ln(2.0)
+    warp_by(a, (a.shape[0], a.shape[1]), o) { x, y =>
+        let rho = std.f64.sqrt(sq(x - x0) + sq(y - y0))
+        let theta = s.rotation + s.strength * std.f64.exp(-rho / radius) + std.f64.atan2(y - y0, x - x0)
+        (x0 + rho * std.f64.cos(theta), y0 + rho * std.f64.sin(theta))
+    }
+}
+/// The image as angle (down) and distance from a point (row, column) to the right; with `log` the distance grows ever faster.
+pub fn warp_polar(a: nd.Array<f64>, center: Option<(f64, f64)>, radius: Option<f64>, shape: Option<(u64, u64)>, log: bool, o: Resample = Resample {}) -> nd.Array<f64> {
+    let h = a.shape[0].to_f64()
+    let w = a.shape[1].to_f64()
+    let (r0, c0) = center ?? (h / 2.0 - 0.5, w / 2.0 - 0.5)
+    let far = radius ?? std.f64.sqrt(sq(h / 2.0) + sq(w / 2.0))
+    let size = shape ?? (360, std.f64.ceil(far).to_u64())
+    let by = size.1.to_f64() / (if log { std.f64.ln(far) } else { far })
+    let turn = size.0.to_f64() / (2.0 * std.f64.PI)
+    warp_by(a, size, o) { x, y =>
+        let r = if log { std.f64.exp(x / by) } else { x / by }
+        (r * std.f64.cos(y / turn) + c0, r * std.f64.sin(y / turn) + r0)
+    }
+}
+pub enum Antialias {
+    /// When the image gets smaller
+    Auto
+    Never
+    /// A blur of this sigma for each dimension
+    Sigma(Vec<f64>)
+}
+/// The image with another number of pixels along each dimension.
+pub fn resize(a: nd.Array<f64>, shape: [u64], blur: Antialias, o: Resample = Resample { mode: .Mirror }) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    assert shape.len() == rank
+    let sigma = std.Vec.filled(rank, 0.0f64)
+    let by = Vec.with_capacity<f64>(rank)
+    let smaller = false
+    for d in 0..rank {
+        let f = a.shape[d].to_f64() / shape[d].to_f64()
+        by.push(1.0 / f)
+        if shape[d] < a.shape[d] { smaller = true }
+        if blur is .Auto { sigma[d] = std.f64.max((f - 1.0) / 2.0, 0.0) }
+    }
+    if blur is .Sigma(s) { for d in 0..rank { sigma[d] = s[if s.len() == 1 { 0 } else { d }] } }
+    let from = if smaller || (blur is .Sigma(_)) { ndimage.gaussian_filter(a, sigma, mode: o.mode, cval: o.cval) } else { a.slice([]) }
+    let w = o.warp()
+    w.prefilter = true
+    if o.mode == .Constant { w.mode = .GridConstant }
+    if o.mode == .Wrap { w.mode = .GridWrap }
+    clipped(a, ndimage.zoom(from, by, true, w), o)
+}
+/// The image made larger or smaller by a factor for each dimension; 1 for that of the channels.
+pub fn rescale(a: nd.Array<f64>, by: [f64], blur: Antialias, o: Resample = Resample { mode: .Mirror }) -> nd.Array<f64> requires by.len() == a.shape.len() {
+    let shape = Vec.new<u64>()
+    for d in 0..by.len() { shape.push(std.num.max(near(by[d] * a.shape[d].to_f64()), 1).to_u64()) }
+    resize(a, shape, blur, o)
+}
+/// One number for each block, made from the numbers in it. A block that sticks out is filled up with `cval`.
+@inline
+pub fn block_reduce(a: nd.Array<f64>, block: [u64], cval: f64, f: |[f64]| -> f64 from {}) -> nd.Array<f64> {
+    assert block.len() == a.shape.len()
+    let by = Vec.new<(u64, u64)>()
+    let shape = Vec.new<u64>()
+    for d in 0..block.len() {
+        shape.push((a.shape[d] + block[d] - 1) / block[d])
+        by.push((0, shape[d] * block[d] - a.shape[d]))
+    }
+    let parts = view_as_blocks(a.pad(by, cval), block)
+    let n = nd.count(block)
+    let out = Vec.with_capacity<f64>(nd.count(shape))
+    for i in 0..nd.count(shape) { out.push(f(parts.data[i * n..(i + 1) * n])) }
+    nd.of(shape, out)
+}
+pub fn downscale_local_mean(a: nd.Array<f64>, factors: [u64]) -> nd.Array<f64> { block_reduce(a, factors, 0.0) { x => nd.mean_of(x) } }
+/// Another number of pixels, each the mean of those it covers. With `grid` the outer edges of the images lie on each other, otherwise the middles of the outer pixels.
+pub fn resize_local_mean(a: nd.Array<f64>, shape: [u64], grid: bool) -> nd.Array<f64> requires shape.len() == a.shape.len() {
+    let out = a.slice([])
+    for d in 0..shape.len() {
+        let old = a.shape[d]
+        let new = shape[d]
+        if old == new { continue }
+        let from = breaks(old, old, grid)
+        let to = breaks(old, new, grid)
+        let w = nd.zeros([new, old])
+        for i in 0..new {
+            let sum: f64 = 0.0
+            for j in 0..old {
+                let x = std.f64.max(std.f64.min(to[i + 1], from[j + 1]) - std.f64.max(to[i], from[j]), 0.0)
+                w.data[i * old + j] = x
+                sum += x
+            }
+            for j in 0..old { w.data[i * old + j] /= sum }
+        }
+        out = nd.tensordot_axes(out, w, [d.to_i64()], [1]).moveaxis(-1, d.to_i64())
+    }
+    out
+}
+/// Where the pixels of an image with `old` pixels end when there are `new` of them.
+priv fn breaks(old: u64, new: u64, grid: bool) -> Vec<f64> {
+    if grid { return nd.linspace(0.0, old.to_f64(), new + 1).data.clone() }
+    let o = (old - 1).to_f64()
+    let half = if new == 1 { 0.0 } else { 0.5 * o / (new - 1).to_f64() }
+    let out: Vec<f64> = [0.0]
+    for x in nd.linspace(half, o - half, new - 1).data { out.push(x) }
+    out.push(o)
+    out
+}
+fn pyramid_blur(a: nd.Array<f64>, sigma: f64, axis: Option<i64>, o: Resample) -> nd.Array<f64> {
+    let s = std.Vec.filled(a.shape.len(), sigma)
+    if axis is .Some(d) { s[nd.axis_of(d, a.shape.len())] = 0.0 }
+    // scipy and numpy.pad mean different mirrors by "reflect", and scikit-image hands its word on to both
+    ndimage.gaussian_filter(a, s, mode: if o.mode == .Mirror { .Reflect } else { o.mode }, cval: o.cval)
+}
+fn pyramid_shape(shape: [u64], by: f64, axis: Option<i64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for n in shape { out.push(std.f64.ceil(n.to_f64() * by).to_u64()) }
+    if axis is .Some(d) { let k = nd.axis_of(d, shape.len()); out[k] = shape[k] }
+    out
+}
+priv fn shrunk(shape: [u64], by: f64, axis: Option<i64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for n in shape { out.push(std.f64.ceil(n.to_f64() / by).to_u64()) }
+    if axis is .Some(d) { let k = nd.axis_of(d, shape.len()); out[k] = shape[k] }
+    out
+}
+/// The next smaller image of a pyramid: blurred, then with fewer pixels. `axis` is that of the channels.
+pub fn pyramid_reduce(a: nd.Array<f64>, by: f64, sigma: Option<f64>, axis: Option<i64>, o: Resample = Resample { mode: .Mirror }) -> nd.Array<f64> {
+    resize(pyramid_blur(a, sigma ?? 2.0 * by / 6.0, axis, o), shrunk(a.shape, by, axis), .Never, o)
+}
+pub fn pyramid_expand(a: nd.Array<f64>, by: f64, sigma: Option<f64>, axis: Option<i64>, o: Resample = Resample { mode: .Mirror }) -> nd.Array<f64> {
+    pyramid_blur(resize(a, pyramid_shape(a.shape, by, axis), .Never, o), sigma ?? 2.0 * by / 6.0, axis, o)
+}
+/// The image and its ever smaller versions, at most `layers` of them.
+pub fn pyramid_gaussian(a: nd.Array<f64>, layers: Option<u64>, by: f64, sigma: Option<f64>, axis: Option<i64>, o: Resample = Resample { mode: .Mirror }) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    out.push(a.slice([]))
+    loop {
+        if layers is .Some(n) { if out.len() > n { break } }
+        let next = pyramid_reduce(out[out.len() - 1], by, sigma, axis, o)
+        if next.shape == out[out.len() - 1].shape { break }
+        out.push(next)
+    }
+    out
+}
+/// What each step of a pyramid loses.
+pub fn pyramid_laplacian(a: nd.Array<f64>, layers: Option<u64>, by: f64, sigma: Option<f64>, axis: Option<i64>, o: Resample = Resample { mode: .Mirror }) -> Vec<nd.Array<f64>> {
+    let s = sigma ?? 2.0 * by / 6.0
+    let smooth = pyramid_blur(a, s, axis, o)
+    let out = Vec.new<nd.Array<f64>>()
+    out.push(a.sub(smooth))
+    let long: u64 = 1
+    let skip = if axis is .Some(d) { nd.axis_of(d, a.shape.len()) } else { a.shape.len() }
+    for d in 0..a.shape.len() { if d != skip { long = std.num.max(long, a.shape[d]) } }
+    let n = layers ?? std.f64.ceil(std.f64.ln(long.to_f64()) / std.f64.ln(by)).to_u64()
+    for _ in 0..n {
+        let next = resize(smooth, shrunk(smooth.shape, by, axis), .Never, o)
+        smooth = pyramid_blur(next, s, axis, o)
+        out.push(next.sub(smooth))
+    }
+    out
+}
+/// The sum of all numbers above and to the left, each number included.
+pub fn integral_image(a: nd.Array<f64>) -> nd.Array<f64> {
+    let out = a.slice([])
+    for d in 0..a.shape.len() { out = out.cumsum(d.to_i64()) }
+    out
+}
+/// The sum over the box from one place to another, both included, out of an integral image. Negative places count from the end.
+pub fn integrate(sums: nd.Array<f64>, from: [i64], to: [i64]) -> f64 {
+    let rank = sums.shape.len()
+    let far = nd.strides(sums.shape)
+    let sum: f64 = 0.0
+    for corner in 0..(1u64 << rank) {
+        let at: i64 = 0
+        let sign: f64 = 1.0
+        let inside = true
+        for d in 0..rank {
+            let n = sums.shape[d].to_i64()
+            let place = if to[d] < 0 { to[d] + n } else { to[d] }
+            if (corner >> d) & 1 == 1 {
+                place = (if from[d] < 0 { from[d] + n } else { from[d] }) - 1
+                sign = -sign
+                if place < 0 { inside = false }
+            }
+            at += place * far[d].to_i64()
+        }
+        if inside { sum += sign * sums.data[at.to_u64()] }
+    }
+    sum
+}

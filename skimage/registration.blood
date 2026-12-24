@@ -1,0 +1,409 @@
+namespace skimage
+
+// ---- how far an image has moved ----
+
+pub struct Moved {
+    /// How far along each dimension the second image must go to lie on the first
+    pub shift: Vec<f64>
+    /// 0 when both are the same, 1 when they have nothing in common
+    pub error: f64
+    pub phase: f64
+}
+pub struct PhaseMatch {
+    /// Finds the shift to one part in this many of a pixel.
+    pub upsample: u64 = 1
+    /// Counts all frequencies the same, whatever their strength.
+    pub normalize: bool = true
+    /// Tells a shift from the one that goes round the other way.
+    pub disambiguate: bool = false
+}
+pub fn phase_cross_correlation(a: nd.Array<f64>, b: nd.Array<f64>, o: PhaseMatch = PhaseMatch {}) -> Moved {
+    let axes = all_axes(a.shape.len())
+    phase_cross_correlation_of(nd.fftn(a.to_complex(), axes, .Backward), nd.fftn(b.to_complex(), axes, .Backward), o)
+}
+/// The same for the Fourier transforms of two images.
+pub fn phase_cross_correlation_of(f: nd.Array<fourier.Complex>, g: nd.Array<fourier.Complex>, o: PhaseMatch = PhaseMatch {}) -> Moved {
+    assert f.shape == g.shape
+    let rank = f.shape.len()
+    let axes = all_axes(rank)
+    let n = f.data.len().to_f64()
+    let both = f.mul(g.conj())
+    if o.normalize { both = both.map { z => z.scale(1.0 / std.f64.max(std.f64.hypot(z.re, z.im), 100.0 * 2.220446049250313e-16)) } }
+    let cross = nd.ifftn(both, axes, .Backward)
+    let best = strongest(cross.data)
+    let most = cross.data[best]
+    let far = nd.strides(f.shape)
+    let shift = Vec.new<f64>()
+    for d in 0..rank {
+        let p = (best / far[d] % f.shape[d]).to_f64()
+        shift.push(if p > (f.shape[d] / 2).to_f64() { p - f.shape[d].to_f64() } else { p })
+    }
+    let amount: f64 = 0.0
+    let other: f64 = 0.0
+    for z in f.data { amount += z.re * z.re + z.im * z.im }
+    for z in g.data { other += z.re * z.re + z.im * z.im }
+    if o.upsample > 1 {
+        // the correlation again, around its peak and in finer steps
+        let up = o.upsample.to_f64()
+        let size = std.f64.ceil(up * 1.5)
+        let middle = std.f64.trunc(size / 2.0)
+        let x = both.conj()
+        for k in 0..rank {
+            let d = rank - 1 - k
+            shift[d] = std.f64.round_ties_even(shift[d] * up) / up
+            x = finer(x, size.to_u64(), up, middle - shift[d] * up)
+        }
+        let best = strongest(x.data)
+        most = fourier.complex(x.data[best].re, -x.data[best].im)
+        let far = nd.strides(x.shape)
+        for d in 0..rank { shift[d] += ((best / far[d] % x.shape[d]).to_f64() - middle) / up }
+    } else {
+        amount /= n
+        other /= n
+    }
+    for d in 0..rank { if f.shape[d] == 1 { shift[d] = 0.0 } }
+    if o.disambiguate { shift = nearest_shift(nd.ifftn(f, axes, .Backward).re(), nd.ifftn(g, axes, .Backward).re(), shift) }
+    Moved { shift, error: std.f64.sqrt(std.f64.abs(1.0 - (most.re * most.re + most.im * most.im) / (amount * other))), phase: std.f64.atan2(most.im, most.re) }
+}
+priv fn strongest(x: [fourier.Complex]) -> u64 {
+    let best: u64 = 0
+    let most: f64 = -1.0
+    for i in 0..x.len() {
+        let v = std.f64.hypot(x[i].re, x[i].im)
+        if v > most {
+            most = v
+            best = i
+        }
+    }
+    best
+}
+/// A Fourier transform of the last dimension at `size` places between the usual ones; it comes first in the result.
+priv fn finer(a: nd.Array<fourier.Complex>, size: u64, up: f64, offset: f64) -> nd.Array<fourier.Complex> {
+    let n = a.shape[a.shape.len() - 1]
+    let rows = a.data.len() / n
+    let at = nd.fftfreq(n, up)
+    let out = Vec.with_capacity<fourier.Complex>(size * rows)
+    let turn = std.Vec.filled(n, fourier.complex(0.0, 0.0))
+    for k in 0..size {
+        for j in 0..n {
+            let angle = -2.0 * std.f64.PI * (k.to_f64() - offset) * at.data[j]
+            turn[j] = fourier.complex(std.f64.cos(angle), std.f64.sin(angle))
+        }
+        for r in 0..rows {
+            let sum = fourier.complex(0.0, 0.0)
+            for j in 0..n { sum = sum.add(turn[j].mul(a.data[r * n + j])) }
+            out.push(sum)
+        }
+    }
+    let shape = Vec.new<u64>()
+    shape.push(size)
+    for d in 0..a.shape.len() - 1 { shape.push(a.shape[d]) }
+    nd.of(shape, out)
+}
+/// Of the shifts that differ by a whole image the one where the parts that overlap look most alike.
+priv fn nearest_shift(a: nd.Array<f64>, b: nd.Array<f64>, shift: [f64]) -> Vec<f64> {
+    let rank = a.shape.len()
+    let whole = true
+    let up = Vec.new<f64>()
+    for d in 0..rank {
+        if shift[d] != std.f64.floor(shift[d]) { whole = false }
+        up.push(shift[d] - a.shape[d].to_f64() * std.f64.floor(shift[d] / a.shape[d].to_f64()))
+    }
+    let moved = ndimage.shift(b, shift, order: if whole { 0 } else { 3 }, mode: .GridWrap)
+    let best = nd.list(shift).data.clone()
+    let most: f64 = -1.0
+    for k in 0..1u64 << rank {
+        let cuts = Vec.new<nd.Cut>()
+        let own = Vec.new<f64>()
+        for d in 0..rank {
+            let at = std.f64.round_ties_even(up[d]).to_i64()
+            if k >> (rank - 1 - d) & 1 == 0 {
+                cuts.push(.To(at))
+                own.push(up[d] - a.shape[d].to_f64())
+            } else {
+                cuts.push(.From(at))
+                own.push(up[d])
+            }
+        }
+        let x = a.slice(cuts).data
+        let y = moved.slice(cuts).data
+        if x.len() <= 2 { continue }
+        let alike = pearson(x, y)
+        if alike > most {
+            most = alike
+            best = own
+        }
+    }
+    best
+}
+priv fn pearson(x: [f64], y: [f64]) -> f64 {
+    let n = x.len().to_f64()
+    let mx = nd.Num.total(x) / n
+    let my = nd.Num.total(y) / n
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    for i in 0..x.len() {
+        xx += sq(x[i] - mx)
+        yy += sq(y[i] - my)
+        xy += (x[i] - mx) * (y[i] - my)
+    }
+    xy / std.f64.sqrt(xx * yy)
+}
+/// The correlation of two images at every shift, counting only pixels inside both masks. Shifts where fewer than `overlap` of the most possible pixels meet give 0.
+pub fn cross_correlate_masked(a: nd.Array<f64>, b: nd.Array<f64>, in_a: nd.Array<bool>, in_b: nd.Array<bool>, overlap: f64) -> nd.Array<f64> requires a.shape.len() == b.shape.len() {
+    assert a.shape == in_a.shape && b.shape == in_b.shape
+    let eps = 2.220446049250313e-16
+    let rank = a.shape.len()
+    let axes = all_axes(rank)
+    let more_a = Vec.new<(u64, u64)>()
+    let more_b = Vec.new<(u64, u64)>()
+    for d in 0..rank {
+        more_a.push((0u64, b.shape[d] - 1))
+        more_b.push((0u64, a.shape[d] - 1))
+    }
+    let one = in_a.map { x => if x { 1.0 } else { 0.0 } }
+    let two = in_b.map { x => if x { 1.0 } else { 0.0 } }
+    let x = a.mul(one).pad(more_a, 0.0)
+    let y = nd.of(b.shape, reversed(b.mul(two).data)).pad(more_b, 0.0)
+    let fx = spectrum(x, axes)
+    let fy = spectrum(y, axes)
+    let mx = spectrum(one.pad(more_a, 0.0), axes)
+    let my = spectrum(nd.of(b.shape, reversed(two.data)).pad(more_b, 0.0), axes)
+    let count = nd.ifftn(my.mul(mx), axes, .Backward).re().map { v => std.f64.max(std.f64.round_ties_even(v), eps) }
+    let sx = nd.ifftn(my.mul(fx), axes, .Backward).re()
+    let sy = nd.ifftn(mx.mul(fy), axes, .Backward).re()
+    let xy = nd.ifftn(fy.mul(fx), axes, .Backward).re()
+    let xx = nd.ifftn(my.mul(spectrum(x.mul(x), axes)), axes, .Backward).re()
+    let yy = nd.ifftn(mx.mul(spectrum(y.mul(y), axes)), axes, .Backward).re()
+    let below = Vec.with_capacity<f64>(xy.data.len())
+    let most: f64 = 0.0
+    for i in 0..xy.data.len() {
+        let v = std.f64.sqrt(std.f64.max(xx.data[i] - sq(sx.data[i]) / count.data[i], 0.0) * std.f64.max(yy.data[i] - sq(sy.data[i]) / count.data[i], 0.0))
+        below.push(v)
+        most = std.f64.max(most, v)
+    }
+    let least = overlap * count.max()
+    let out = Vec.with_capacity<f64>(xy.data.len())
+    for i in 0..xy.data.len() { out.push(if below[i] > 1000.0 * eps * most && count.data[i] >= least { std.f64.clamp((xy.data[i] - sx.data[i] * sy.data[i] / count.data[i]) / below[i], -1.0, 1.0) } else { 0.0 }) }
+    nd.of(xy.shape, out)
+}
+priv fn spectrum(a: nd.Array<f64>, axes: [i64]) -> nd.Array<fourier.Complex> { nd.fftn(a.to_complex(), axes, .Backward) }
+priv fn reversed(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() { out.push(x[x.len() - 1 - i]) }
+    out
+}
+/// How far b must go to lie on a, for whole pixels and counting only those inside both masks.
+pub fn phase_cross_correlation_masked(a: nd.Array<f64>, b: nd.Array<f64>, in_a: nd.Array<bool>, in_b: nd.Array<bool>, overlap: f64 = 0.3) -> Vec<f64> {
+    let x = cross_correlate_masked(b, a, in_b, in_a, overlap)
+    let top = x.max()
+    let far = nd.strides(x.shape)
+    let sums = std.Vec.filled(x.shape.len(), 0.0f64)
+    let n: f64 = 0.0
+    for i in 0..x.data.len() {
+        if x.data[i] != top { continue }
+        n += 1.0
+        for d in 0..sums.len() { sums[d] += (i / far[d] % x.shape[d]).to_f64() }
+    }
+    for d in 0..sums.len() { sums[d] = -(sums[d] / n - a.shape[d].to_f64() + 1.0) + (b.shape[d].to_f64() - a.shape[d].to_f64()) / 2.0 }
+    sums
+}
+
+// ---- how far each pixel has moved ----
+
+/// An image of each size from small to large.
+priv fn sizes_of(a: nd.Array<f64>) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    out.push(a.slice([]))
+    while out.len() < 10 {
+        let last = out[out.len() - 1].slice([])
+        let least = last.shape[0]
+        for n in last.shape { least = std.num.min(least, n) }
+        if least <= 32 { break }
+        out.push(pyramid_reduce(last, 2.0, .None, .None))
+    }
+    out.reverse()
+    out
+}
+/// The flow of a small image for the next larger one.
+priv fn larger_flow(flow: [nd.Array<f64>], shape: [u64]) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    let by = Vec.new<f64>()
+    for d in 0..shape.len() { by.push(shape[d].to_f64() / flow[0].shape[d].to_f64()) }
+    for d in 0..shape.len() { out.push(ndimage.zoom(flow[d], by, false, order: 0, mode: .Nearest).with(.Mul, by[d])) }
+    out
+}
+priv fn still(shape: [u64]) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    for _ in 0..shape.len() { out.push(nd.zeros(shape)) }
+    out
+}
+priv fn moved_by(b: nd.Array<f64>, flow: [nd.Array<f64>]) -> nd.Array<f64> {
+    let far = nd.strides(b.shape)
+    let places = Vec.with_capacity<f64>(b.data.len() * b.shape.len())
+    let shape = Vec.new<u64>()
+    shape.push(b.shape.len())
+    for d in 0..b.shape.len() {
+        shape.push(b.shape[d])
+        for i in 0..b.data.len() { places.push((i / far[d] % b.shape[d]).to_f64() + flow[d].data[i]) }
+    }
+    warp_places(b, nd.of(shape, places), mode: .Nearest)
+}
+priv fn calmed(flow: [nd.Array<f64>]) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    for f in flow { out.push(ndimage.median_filter(f, nd.full(std.Vec.filled(f.shape.len(), 3u64), true))) }
+    out
+}
+priv fn slopes_of(a: nd.Array<f64>) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    for d in 0..a.shape.len() { out.push(nd.gradient(a, 1.0, d.to_i64(), false)) }
+    out
+}
+pub struct FlowTvl1 {
+    /// Less makes the flow smoother.
+    pub attachment: f64 = 15.0
+    pub tightness: f64 = 0.3
+    pub warps: u64 = 5
+    pub rounds: u64 = 10
+    pub stop: f64 = 1e-4
+    /// Takes single wrong pixels out of the flow before each warp.
+    pub calm: bool = false
+}
+/// How far along each dimension every pixel of a has gone in b, smooth but with sharp edges.
+pub fn optical_flow_tvl1(a: nd.Array<f64>, b: nd.Array<f64>, o: FlowTvl1 = FlowTvl1 {}) -> Vec<nd.Array<f64>> {
+    assert a.shape == b.shape
+    let small_a = sizes_of(a)
+    let small_b = sizes_of(b)
+    let flow = still(small_a[0].shape)
+    for k in 0..small_a.len() {
+        if k > 0 { flow = larger_flow(flow, small_a[k].shape) }
+        flow = tvl1(small_a[k], small_b[k], flow, o)
+    }
+    flow
+}
+priv fn tvl1(a: nd.Array<f64>, b: nd.Array<f64>, start: [nd.Array<f64>], o: FlowTvl1) -> Vec<nd.Array<f64>> {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let far = nd.strides(a.shape)
+    let dt = 0.5 / rank.to_f64()
+    let f0 = o.attachment * o.tightness
+    let f1 = dt / o.tightness
+    let flow = Vec.new<nd.Array<f64>>()
+    for f in start { flow.push(f.slice([])) }
+    let proj = std.Vec.filled(rank * rank * n, 0.0f64)
+    let g = std.Vec.filled(rank * n, 0.0f64)
+    for _ in 0..o.warps {
+        let before = Vec.new<nd.Array<f64>>()
+        for f in flow { before.push(f.slice([])) }
+        if o.calm { flow = calmed(flow) }
+        let c = moved_by(b, flow)
+        let slope = slopes_of(c)
+        let steep = Vec.with_capacity<f64>(n)
+        let base = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let s: f64 = 0.0
+            let t: f64 = 0.0
+            for d in 0..rank {
+                s += sq(slope[d].data[i])
+                t += slope[d].data[i] * flow[d].data[i]
+            }
+            steep.push(if s == 0.0 { 1.0 } else { s })
+            base.push(c.data[i] - a.data[i] - t)
+        }
+        for round in 0..o.rounds {
+            for i in 0..n {
+                let rho = base[i]
+                for d in 0..rank { rho += slope[d].data[i] * flow[d].data[i] }
+                let by = if std.f64.abs(rho) <= f0 * steep[i] { rho / steep[i] } else if rho > 0.0 { f0 } else { -f0 }
+                for d in 0..rank { flow[d].data[i] -= by * slope[d].data[i] }
+            }
+            // scikit-image counts a change from here on
+            if round == 0 && !o.calm { for d in 0..rank { before[d] = flow[d].slice([]) } }
+            for k in 0..rank {
+                let rough = flow[k].data.clone()
+                for _ in 0..2u64 {
+                    for i in 0..n {
+                        let s: f64 = 0.0
+                        for d in 0..rank {
+                            let v = if i / far[d] % a.shape[d] + 1 < a.shape[d] { flow[k].data[i + far[d]] - flow[k].data[i] } else { 0.0 }
+                            g[d * n + i] = v
+                            s += v * v
+                        }
+                        let by = std.f64.sqrt(s) * f1 + 1.0
+                        for d in 0..rank {
+                            let at = (k * rank + d) * n + i
+                            proj[at] = (proj[at] - dt * g[d * n + i]) / by
+                        }
+                    }
+                    for i in 0..n {
+                        let v = rough[i]
+                        for d in 0..rank {
+                            let at = (k * rank + d) * n + i
+                            v -= proj[at]
+                            if i / far[d] % a.shape[d] > 0 { v += proj[at - far[d]] }
+                        }
+                        flow[k].data[i] = v
+                    }
+                }
+            }
+        }
+        let change: f64 = 0.0
+        for d in 0..rank { for i in 0..n { change += sq(before[d].data[i] - flow[d].data[i]) } }
+        if change < o.stop * n.to_f64() { break }
+    }
+    flow
+}
+pub struct FlowIlk {
+    /// How far around a pixel others are taken to move alike
+    pub radius: u64 = 7
+    pub warps: u64 = 10
+    /// Counts near pixels more.
+    pub gaussian: bool = false
+    pub calm: bool = false
+}
+/// The same, faster, where pixels near each other move alike.
+pub fn optical_flow_ilk(a: nd.Array<f64>, b: nd.Array<f64>, o: FlowIlk = FlowIlk {}) -> Vec<nd.Array<f64>> {
+    assert a.shape == b.shape
+    let small_a = sizes_of(a)
+    let small_b = sizes_of(b)
+    let flow = still(small_a[0].shape)
+    for k in 0..small_a.len() {
+        if k > 0 { flow = larger_flow(flow, small_a[k].shape) }
+        flow = ilk(small_a[k], small_b[k], flow, o)
+    }
+    flow
+}
+priv fn ilk(a: nd.Array<f64>, b: nd.Array<f64>, start: [nd.Array<f64>], o: FlowIlk) -> Vec<nd.Array<f64>> {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let size = 2 * o.radius + 1
+    let flow = Vec.new<nd.Array<f64>>()
+    for f in start { flow.push(f.slice([])) }
+    for _ in 0..o.warps {
+        if o.calm { flow = calmed(flow) }
+        let c = moved_by(b, flow)
+        let slope = slopes_of(c)
+        let off = a.sub(c)
+        for d in 0..rank { off = off.add(slope[d].mul(flow[d])) }
+        let left = Vec.new<nd.Array<f64>>()
+        let right = Vec.new<nd.Array<f64>>()
+        for i in 0..rank {
+            for j in 0..rank { left.push(if j < i { left[j * rank + i].slice([]) } else { around_each(slope[i].mul(slope[j]), size, o.gaussian) }) }
+            right.push(around_each(slope[i].mul(off), size, o.gaussian))
+        }
+        for i in 0..n {
+            let m = Vec.new<f64>()
+            let v = Vec.new<f64>()
+            for x in left { m.push(x.data[i]) }
+            for x in right { v.push(x.data[i]) }
+            let x: Vec<f64> = if std.f64.abs(linalg.det(m, rank)) < 1e-14 { std.Vec.filled(rank, 0.0) } else { linalg.solve(m, v, rank, 1) ?? std.Vec.filled(rank, 0.0) }
+            for d in 0..rank { flow[d].data[i] = x[d] }
+        }
+    }
+    flow
+}
+priv fn around_each(a: nd.Array<f64>, size: u64, gaussian: bool) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    if gaussian { ndimage.gaussian_filter(a, std.Vec.filled(rank, size.to_f64() / 4.0), mode: .Mirror) } else { ndimage.uniform_filter(a, std.Vec.filled(rank, size), mode: .Mirror) }
+}

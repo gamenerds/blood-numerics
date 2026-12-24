@@ -1,0 +1,150 @@
+namespace skimage
+
+priv fn turn(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+/// The corners of the smallest convex polygon around points, in order; points on its sides are left out. Fewer than three when the points lie on a line.
+pub fn convex_hull(points: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let x = Vec.new<f64>()
+    for p in points { x.push(p.1) }
+    let by_second = nd.order_of(x)
+    let y = Vec.new<f64>()
+    for i in by_second { y.push(points[i].0) }
+    let order = Vec.new<u64>()
+    for i in nd.order_of(y) { order.push(by_second[i]) }
+    let out = Vec.new<(f64, f64)>()
+    // along the one side, then back along the other
+    for side in 0..2u64 {
+        let from = out.len()
+        for k in 0..order.len() {
+            let p = points[order[if side == 0 { k } else { order.len() - 1 - k }]]
+            while out.len() >= from + 2 && turn(out[out.len() - 2], out[out.len() - 1], p) <= 0.0 { out.truncate(out.len() - 1) }
+            out.push(p)
+        }
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+/// A side of a body: three points in order, seen from outside, and the plane through them.
+priv struct Side { a: [f64; 3], b: [f64; 3], c: [f64; 3], normal: [f64; 3], off: f64 }
+priv fn side(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Side {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    Side { a, b, c, normal: n, off: n[0] * a[0] + n[1] * a[1] + n[2] * a[2] }
+}
+priv fn Side.above(s: Side, p: [f64; 3]) -> f64 { s.normal[0] * p[0] + s.normal[1] * p[1] + s.normal[2] * p[2] - s.off }
+priv fn same(a: [f64; 3], b: [f64; 3]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+/// The planes around points in space, as normals that point outside and offsets; none when the points lie in a plane. The points are whole or half numbers, so that nothing is rounded.
+fn hull_planes(points: [[f64; 3]]) -> Vec<([f64; 3], f64)> {
+    let out = Vec.new<([f64; 3], f64)>()
+    if points.len() < 4 { return out }
+    // four points that do not lie in a plane
+    let a = points[0]
+    let i: u64 = 1
+    while i < points.len() && same(points[i], a) { i += 1 }
+    if i == points.len() { return out }
+    let b = points[i]
+    let j = i + 1
+    while j < points.len() {
+        let n = side(a, b, points[j]).normal
+        if n[0] != 0.0 || n[1] != 0.0 || n[2] != 0.0 { break }
+        j += 1
+    }
+    if j >= points.len() { return out }
+    let c = points[j]
+    let base = side(a, b, c)
+    let k = j + 1
+    while k < points.len() && base.above(points[k]) == 0.0 { k += 1 }
+    if k >= points.len() { return out }
+    let d = points[k]
+    let (b, c) = if base.above(d) > 0.0 { (c, b) } else { (b, c) }
+    let sides: Vec<Side> = [side(a, b, c), side(a, d, b), side(b, d, c), side(c, d, a)]
+    for p in points {
+        let edges = Vec.new<([f64; 3], [f64; 3])>()
+        let keep = Vec.new<Side>()
+        for s in sides {
+            if s.above(p) > 0.0 {
+                edges.push((s.a, s.b))
+                edges.push((s.b, s.c))
+                edges.push((s.c, s.a))
+            } else { keep.push(s.clone()) }
+        }
+        if edges.len() == 0 { continue }
+        // an edge between two sides that p sees is inside now
+        for e in edges {
+            let inner = false
+            for f in edges { if same(e.0, f.1) && same(e.1, f.0) { inner = true } }
+            if !inner { keep.push(side(e.0, e.1, p)) }
+        }
+        sides = keep
+    }
+    for s in sides { out.push((s.normal, s.off)) }
+    out
+}
+/// Every pixel in the smallest convex shape around the marked ones, whose edges count too. For images of two or three dimensions.
+pub fn convex_hull_image(a: nd.Array<bool>) -> nd.Array<bool> { hull_image(a, true, true) }
+/// `whole`: a pixel reaches half a pixel to all sides, instead of being a point. `border`: pixels right on the edge of the shape count.
+pub fn hull_image(a: nd.Array<bool>, whole: bool, border: bool) -> nd.Array<bool> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let none = nd.full(a.shape, false)
+    let at = nd.argwhere(a)
+    let n = at.shape[0]
+    if n == 0 { return none }
+    if a.shape.len() == 2 {
+        let points = Vec.new<(f64, f64)>()
+        // only the ends of each row can be corners
+        for i in 0..n {
+            let r = at.data[2 * i]
+            if i > 0 && i + 1 < n && at.data[2 * i - 2] == r && at.data[2 * i + 2] == r { continue }
+            let y = r.to_f64()
+            let x = at.data[2 * i + 1].to_f64()
+            if whole { for p in [(y - 0.5, x), (y + 0.5, x), (y, x - 0.5), (y, x + 0.5)] { points.push(p) } } else { points.push((y, x)) }
+        }
+        let h = convex_hull(points)
+        if h.len() < 3 { return none }
+        let ys = Vec.new<f64>()
+        let xs = Vec.new<f64>()
+        for p in h {
+            ys.push(p.0)
+            xs.push(p.1)
+        }
+        return nd.from_fn(a.shape) { at => match point_in_polygon(ys, xs, at[0].to_f64(), at[1].to_f64()) {
+            .Outside => false,
+            .Inside => true,
+            _ => border,
+        } }
+    }
+    let points = Vec.new<[f64; 3]>()
+    for i in 0..n { points.push([at.data[3 * i].to_f64(), at.data[3 * i + 1].to_f64(), at.data[3 * i + 2].to_f64()]) }
+    let planes = hull_planes(points)
+    if planes.len() == 0 { return none }
+    if whole {
+        let wide = Vec.new<[f64; 3]>()
+        for p in points {
+            let edge = false
+            for (m, off) in planes { if m[0] * p[0] + m[1] * p[1] + m[2] * p[2] == off { edge = true } }
+            if !edge { continue }
+            for d in 0..3u64 {
+                for by in [-0.5f64, 0.5] {
+                    let q = p.clone()
+                    q[d] += by
+                    wide.push(q)
+                }
+            }
+        }
+        planes = hull_planes(wide)
+    }
+    nd.from_fn(a.shape) { at =>
+        let inside = true
+        for (m, off) in planes { if m[0] * at[0].to_f64() + m[1] * at[1].to_f64() + m[2] * at[2].to_f64() > off { inside = false } }
+        inside
+    }
+}
+/// The convex shape around each group of marked pixels that touch each other.
+pub fn convex_hull_object(a: nd.Array<bool>, connectivity: u64) -> nd.Array<bool> {
+    let (labels, n) = ndimage.label(a, ndimage.generate_binary_structure(a.shape.len(), connectivity))
+    let out = nd.full(a.shape, false)
+    for k in 1..n + 1 {
+        let h = convex_hull_image(labels.map { l => l == k.to_i64() })
+        for i in 0..h.data.len() { if h.data[i] { out.data[i] = true } }
+    }
+    out
+}

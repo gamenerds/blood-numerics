@@ -1,0 +1,230 @@
+namespace image_check
+
+/// The answer in the type of the recorded one: whole numbers lose their fraction and wrap around, small floats are rounded.
+fn typed(got: nd_check.Val, want: nd_check.Val, t: str) -> nd_check.Val {
+    let a = match want {
+        .Arr(a) => a.clone(),
+        .List(l) => {
+            if got is .List(k) {
+                if k.len() == l.len() {
+                    let out = Vec.new<nd_check.Val>()
+                    for i in 0..l.len() { out.push(typed(k[i], l[i], t)) }
+                    return .List(out)
+                }
+            }
+            return got.clone()
+        }
+        _ => return got.clone(),
+    }
+    if a is .I64(_) {
+        if got is .Arr(g) {
+            if g is .F64(x) {
+                let bits: i64 = match t {
+                    "uint8" | "int8" => 8,
+                    "uint16" | "int16" => 16,
+                    "uint32" | "int32" => 32,
+                    _ => 64,
+                }
+                let signed = !t.starts_with("u")
+                return nd_check.vi(x.map { v => wrapped(v, bits, signed) })
+            }
+        }
+        return got.clone()
+    }
+    if a is .Bool(_) { return nd_check.vb(got.flags() ?? return got.clone()) }
+    got.clone()
+}
+fn wrapped(v: f64, bits: i64, signed: bool) -> i64 {
+    if std.f64.is_nan(v) { return 0 }
+    // the largest number of 64 bits has no float of its own
+    let n = if v >= 9223372036854775808.0 { std.i64.MAX } else if v <= -9223372036854775808.0 { std.i64.MIN } else { v.to_i64() }
+    if bits == 64 { return n }
+    let size = nd.int_power(2, bits)
+    let r = n.rem_floor(size)
+    if signed && r >= size / 2 { r - size } else { r }
+}
+/// Whether the numbers agree; `small` says how closely.
+fn close(got: nd_check.Val, want: nd_check.Val, small: f64) -> bool {
+    if nd_check.agree(got, want) { return true }
+    if want is .List(l) {
+        if got is .List(k) {
+            if k.len() != l.len() { return false }
+            for i in 0..l.len() { if !close(k[i], l[i], small) { return false } }
+            return true
+        }
+        // a list of rows
+        let w = want.f() ?? return false
+        return close(got, nd_check.vf(w), small)
+    }
+    let g = got.c() ?? return false
+    let w = want.c() ?? return false
+    if g.shape != w.shape { return false }
+    let size: f64 = 0.0
+    for z in w.data { if std.f64.is_finite(z.re) { size = std.f64.max(size, std.f64.abs(z.re) + std.f64.abs(z.im)) } }
+    let slack = size * small + (if small > 1e-8 { 1e-7 } else { 1e-13 })
+    for i in 0..g.data.len() {
+        for (x, y) in [(g.data[i].re, w.data[i].re), (g.data[i].im, w.data[i].im)] {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) || x == y { continue }
+            if !(std.f64.abs(x - y) <= slack) { return false }
+        }
+    }
+    true
+}
+fn slack_of(c: nd_check.Case) -> f64 {
+    // these are worked out in float32 there, whatever the image is
+    let out: f64 = if c.name == "filters.window" || c.name == "filters.hessian" { 1e-6 } else { 1e-9 }
+    for a in c.args {
+        if a.name.ends_with(".dtype") || a.name == "output" || a.name == "dtype" {
+            if a.val is .Text(t) {
+                if t == "float16" { return 2e-3 }
+                if t.contains("float32") || t == "complex64" { out = 3e-5 }
+            }
+        }
+    }
+    out
+}
+pub fn judge(c: nd_check.Case) -> nd_check.Verdict {
+    match try { answer(c)? } {
+        .Err(_) => .NotOffered,
+        .Ok(raw) => {
+            let got = typed(raw, c.want, result_type(c))
+            if c.name == "restoration.unwrap_phase" { got = whole_turns(got, c.want) }
+            if close(got, c.want, slack_of(c)) { return .Agrees }
+            if c.has("also") {
+                if among(typed(raw, c.want, result_type(c)), c.want, c.get("also") ?? nd_check.Val.None, slack_of(c), if c.name == "registration.phase_cross_correlation" { 1e-7 } else { 1e-12 }) { return .Theirs("its own answer moves as much with the last bits of the input") }
+            }
+            if flaw_of(c) is .Some(why) { .Theirs(why) } else { .Differs(first_difference(got, c.want), "") }
+        }
+    }
+}
+/// The arrays in an answer, one after the other.
+fn leaves(v: nd_check.Val, mut out: Vec<nd.Array<f64>>, mut whole: Vec<bool>) {
+    if v is .List(l) {
+        for i in 0..l.len() { leaves(l[i], mut out, mut whole) }
+        return
+    }
+    let a = v.f() ?? return
+    whole.push(if v is .Arr(x) { !(x is .F64(_)) } else { !(v is .Num(_)) })
+    out.push(a)
+}
+/// Whether each number is one that the original gives too when its input moves by the last bits. `also` holds, for each
+/// array of the answer, the least and the largest of each float, or all whole answers.
+fn among(got: nd_check.Val, want: nd_check.Val, also: nd_check.Val, small: f64, least: f64) -> bool {
+    let g = Vec.new<nd.Array<f64>>()
+    let w = Vec.new<nd.Array<f64>>()
+    let exact = Vec.new<bool>()
+    let skip = Vec.new<bool>()
+    leaves(got, mut g, mut skip)
+    leaves(want, mut w, mut exact)
+    let l = if also is .List(l) { l.clone() } else { return false }
+    if l.len() != g.len() || w.len() != g.len() { return false }
+    for k in 0..g.len() {
+        if g[k].shape != w[k].shape { return false }
+        let x = Vec.new<nd.Array<f64>>()
+        if l[k] is .List(p) { for a in p { x.push(a.f() ?? return false) } }
+        let n = g[k].data.len()
+        for a in x { if a.data.len() != n { return false } }
+        if exact[k] {
+            for i in 0..n {
+                let hit = g[k].data[i] == w[k].data[i]
+                for a in x { if a.data[i] == g[k].data[i] { hit = true } }
+                if !hit { return false }
+            }
+            continue
+        }
+        if x.len() != 2 { return false }
+        let size: f64 = 0.0
+        for v in w[k].data { if std.f64.is_finite(v) { size = std.f64.max(size, std.f64.abs(v)) } }
+        for i in 0..n {
+            let v = g[k].data[i]
+            if v == w[k].data[i] || std.f64.is_nan(v) && std.f64.is_nan(w[k].data[i]) { continue }
+            let low = std.f64.min(x[0].data[i], w[k].data[i])
+            let high = std.f64.max(x[1].data[i], w[k].data[i])
+            // noise has no fixed bounds, so as much again to both sides
+            let slack = (high - low) + size * small + least
+            if !(v >= low - slack && v <= high + slack) { return false }
+        }
+    }
+    true
+}
+fn answer(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    if (try call_late(c)) is .Ok(v) { return v.clone() }
+    if c.name.contains(".") { call_skimage(c)? } else { call_ndimage(c)? }
+}
+/// Why the recorded answer cannot be matched.
+fn flaw_of(c: nd_check.Case) -> Option<str> {
+    match c.name {
+        // only a metric of bool or of 8 bits is read right: of any other type its bytes are taken one by one
+        "distance_transform_cdt" => if (c.get("metric") ?? nd_check.Val.None) is .Arr(m) { if m is .F64(_) && !c.has("metric.dtype") { return .Some("a metric that is not bool is misread") } },
+        // the order of a number that is no number is left open, and the answer changes from call to call
+        "median_filter" => for x in (c.f("input") ?? nd.zeros([0])).data { if std.f64.is_nan(x) { return .Some("nan has no order") } },
+        "white_tophat" => if c.has("structure") && kind_of(c, "input") == .Bool { return .Some("marks less a height do not fit the bool they are kept in") },
+        "filters.threshold_multiotsu" => if better_split(c) ?? false { return .Some("the best split is missed in float32") },
+        // points one pixel too close to the border are kept
+        "own.brief" => if (c.text("mode", "normal") ?? "") == "uniform" { return .Some("pixels outside of the image are read") },
+        "restoration.unwrap_phase" => if c.has("rng") { return .Some("the seed is not used, so each call draws anew") },
+        "restoration.unsupervised_wiener" | "util.random_noise" => if !c.has("rng") { return .Some("drawn by chance without a seed") },
+        _ => {}
+    }
+    .None
+}
+/// Angles moved by whole turns together, as no turn of a whole image is the right one.
+fn whole_turns(got: nd_check.Val, want: nd_check.Val) -> nd_check.Val {
+    let g = got.f() ?? return got.clone()
+    let w = want.f() ?? return got.clone()
+    if g.data.len() == 0 || g.shape != w.shape { return got.clone() }
+    let by = std.f64.round_ties_even((w.data[0] - g.data[0]) / (2.0 * std.f64.PI)) * 2.0 * std.f64.PI
+    nd_check.vf(g.map { x => x + by })
+}
+/// Where the answers part, for whoever looks into it.
+fn first_difference(got: nd_check.Val, want: nd_check.Val) -> str {
+    if want is .List(w) {
+        if got is .List(k) {
+            if k.len() != w.len() { return "${k.len()} parts for ${w.len()}" }
+            for i in 0..k.len() { if !close(k[i], w[i], 1e-9) { return "part $i: ${first_difference(k[i], w[i])}" } }
+        }
+    }
+    if want is .Arr(a) {
+        if a is .Complex(z) {
+            let g = got.c() ?? return got.brief()
+            if g.shape != z.shape { return got.brief() }
+            return "real ${first_difference(nd_check.vf(g.re()), nd_check.vf(z.re()))}, imaginary ${first_difference(nd_check.vf(g.im()), nd_check.vf(z.im()))}"
+        }
+    }
+    let g = got.f() ?? return got.brief()
+    let w = want.f() ?? return got.brief()
+    if g.shape != w.shape { return "shape ${nd.count(g.shape)} for ${nd.count(w.shape)}: ${got.brief()}" }
+    let count: u64 = 0
+    let worst: u64 = 0
+    let most: f64 = 0.0
+    for i in 0..g.data.len() {
+        let x = g.data[i]
+        let y = w.data[i]
+        if x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) || std.f64.abs(x - y) <= 1e-9 * std.f64.abs(y) { continue }
+        count += 1
+        let off = if std.f64.is_nan(x) || std.f64.is_nan(y) { std.f64.INFINITY } else { std.f64.abs(x - y) }
+        if off > most {
+            most = off
+            worst = i
+        }
+    }
+    if count == 0 { return "0 of ${g.data.len()}" }
+    "$count of ${g.data.len()}, most at $worst: ${g.data[worst]} for ${w.data[worst]}"
+}
+/// image_check FILE START [numpy]: replays the calls from line START on, one verdict a line. With `numpy` they are numpy's, else those of scipy.ndimage and scikit-image.
+/// A call that stops the program is found by its missing verdict, and the run goes on after it.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let lines = std.sys.Fs.read_text(args[0])?.split("\n")
+    let start = std.num.parse_u64(args[1]) ?? 0
+    for i in start..lines.len() {
+        if lines[i] == "" { continue }
+        let c = nd_check.parse(lines[i])
+        match if args.len() > 2 { nd_check.judge(c) } else { judge(c) } {
+            .Agrees => std.sys.Stdio.write_out("$i ok\n")?,
+            .Theirs(why) => std.sys.Stdio.write_out("$i theirs $why\n")?,
+            .NotOffered => std.sys.Stdio.write_out("$i skip\n")?,
+            .Differs(g, w) => std.sys.Stdio.write_out("$i bad ${g[0..std.num.min(std.text.len(g), 300)]} | ${w[0..std.num.min(std.text.len(w), 300)]}\n")?,
+        }
+    }
+}

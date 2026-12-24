@@ -1,0 +1,407 @@
+namespace skimage
+
+/// The products of the slopes, blurred: for each pair of dimensions one image, (0,0), (0,1), .. (1,1), ..
+pub fn structure_tensor(a: nd.Array<f64>, sigma: [f64], o: ndimage.Filter = ndimage.Filter { mode: .Constant }) -> Vec<nd.Array<f64>> {
+    let slopes = Vec.new<nd.Array<f64>>()
+    for d in 0..a.shape.len() { slopes.push(ndimage.sobel(a, d.to_i64(), o)) }
+    let out = Vec.new<nd.Array<f64>>()
+    for i in 0..slopes.len() { for j in i..slopes.len() { out.push(ndimage.gaussian_filter(slopes[i].mul(slopes[j]), sigma, o)) } }
+    out
+}
+/// The second derivatives for each pair of dimensions, in the order of `structure_tensor`. With `smooth` they come from derivatives of the bell curve, which is slower and exact.
+pub fn hessian_matrix(a: nd.Array<f64>, sigma: [f64], smooth: bool, o: ndimage.Filter = ndimage.Filter { mode: .Constant }) -> Vec<nd.Array<f64>> {
+    let rank = a.shape.len()
+    let out = Vec.new<nd.Array<f64>>()
+    let first = Vec.new<nd.Array<f64>>()
+    if !smooth {
+        let g = ndimage.gaussian_filter(a, sigma, o)
+        for d in 0..rank { first.push(nd.gradient(g, 1.0, d.to_i64(), false)) }
+        for i in 0..rank { for j in i..rank { out.push(nd.gradient(first[i], 1.0, j.to_i64(), false)) } }
+        return out
+    }
+    let half = Vec.new<f64>()
+    let far = true
+    for s in sigma {
+        half.push(s * std.f64.sqrt(0.5))
+        if !(s > 1.0) { far = false }
+    }
+    let truncate = if far { 8.0 } else { 100.0 }
+    let blurs = Vec.new<ndimage.Blur>()
+    for d in 0..rank {
+        let order = std.Vec.filled(rank, 0u64)
+        order[d] = 1
+        blurs.push(ndimage.Blur { order, truncate })
+    }
+    for d in 0..rank { first.push(ndimage.gaussian_filter(a, half, o, blurs[d])) }
+    for i in 0..rank { for j in i..rank { out.push(ndimage.gaussian_filter(first[i], half, o, blurs[j])) } }
+    out
+}
+/// The eigenvalues of a small symmetric matrix, the greatest first. The matrix is used up.
+fn small_eigenvalues(mut m: [f64], n: u64) -> Vec<f64> {
+    for _ in 0..30u64 {
+        let off: f64 = 0.0
+        let on: f64 = 0.0
+        for i in 0..n { for j in 0..n { if i == j { on += sq(m[i * n + j]) } else { off += sq(m[i * n + j]) } } }
+        if off <= 1e-34 * on || off == 0.0 { break }
+        for p in 0..n {
+            for q in p + 1..n {
+                let x = m[p * n + q]
+                if x == 0.0 { continue }
+                let theta = (m[q * n + q] - m[p * n + p]) / (2.0 * x)
+                let t = (if theta < 0.0 { -1.0 } else { 1.0 }) / (std.f64.abs(theta) + std.f64.hypot(theta, 1.0))
+                let c = 1.0 / std.f64.hypot(t, 1.0)
+                let s = t * c
+                for k in 0..n {
+                    let u = m[k * n + p]
+                    let v = m[k * n + q]
+                    m[k * n + p] = c * u - s * v
+                    m[k * n + q] = s * u + c * v
+                }
+                for k in 0..n {
+                    let u = m[p * n + k]
+                    let v = m[q * n + k]
+                    m[p * n + k] = c * u - s * v
+                    m[q * n + k] = s * u + c * v
+                }
+            }
+        }
+    }
+    let out = Vec.new<f64>()
+    for i in 0..n { out.push(-m[i * n + i]) }
+    let sorted = nd.sorted(out)
+    for x in mut sorted { x = -x }
+    sorted
+}
+/// The eigenvalues of the matrix that a structure tensor or a Hessian has at each pixel, the greatest in front.
+pub fn tensor_eigenvalues(parts: [nd.Array<f64>]) -> nd.Array<f64> {
+    let shape = parts[0].shape
+    let size = parts[0].data.len()
+    let n = shape.len()
+    assert parts.len() == n * (n + 1) / 2
+    let out = std.Vec.filled(n * size, 0.0f64)
+    let m = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..size {
+        if n == 2 {
+            let (a, b, c) = (parts[0].data[i], parts[1].data[i], parts[2].data[i])
+            let root = std.f64.sqrt(b * b + sq((a - c) / 2.0))
+            out[i] = (a + c) / 2.0 + root
+            out[size + i] = (a + c) / 2.0 - root
+            continue
+        }
+        let k: u64 = 0
+        for r in 0..n {
+            for c in r..n {
+                m[r * n + c] = parts[k].data[i]
+                m[c * n + r] = parts[k].data[i]
+                k += 1
+            }
+        }
+        let e = small_eigenvalues(mut m, n)
+        for d in 0..n { out[d * size + i] = e[d] }
+    }
+    let full: Vec<u64> = [n]
+    for d in shape { full.push(d) }
+    nd.of(full, out)
+}
+/// How the surface around each pixel is shaped: -1 a cup, 0 a saddle, 1 a cap.
+pub fn shape_index(a: nd.Array<f64>, sigma: f64, o: ndimage.Filter = ndimage.Filter { mode: .Constant }) -> nd.Array<f64> {
+    let e = tensor_eigenvalues(hessian_matrix(a, [sigma, sigma], false, o))
+    let n = a.data.len()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(2.0 / std.f64.PI * std.f64.atan((e.data[n + i] + e.data[i]) / (e.data[n + i] - e.data[i]))) }
+    nd.of(a.shape, out)
+}
+struct Boxes { sums: [f64], rows: i64, cols: i64 }
+priv fn Boxes.at(b: Boxes, r: i64, c: i64) -> f64 { b.sums[(std.num.clamp(r, 0, b.rows - 1) * b.cols + std.num.clamp(c, 0, b.cols - 1)).to_u64()] }
+priv fn Boxes.box(b: Boxes, r: i64, c: i64, h: i64, w: i64) -> f64 {
+    let y = std.num.clamp(r, 0, b.rows - 1)
+    let x = std.num.clamp(c, 0, b.cols - 1)
+    std.f64.max(0.0, b.at(y, x) + b.at(y + h, x + w) - b.at(y, x + w) - b.at(y + h, x))
+}
+/// The determinant of the Hessian of an integral image, estimated from boxes: as fast for a large sigma as for a small one.
+pub fn hessian_det_of_integral(sums: nd.Array<f64>, sigma: f64) -> nd.Array<f64> requires sums.shape.len() == 2 {
+    let size = (3.0 * sigma).to_i64()
+    let rows = sums.shape[0].to_i64()
+    let cols = sums.shape[1].to_i64()
+    let s2 = (size - 1) / 2
+    let s3 = size / 3
+    let by = 1.0 / size.to_f64() / size.to_f64()
+    let b = Boxes { sums: sums.data, rows, cols }
+    let out = Vec.with_capacity<f64>(sums.data.len())
+    for r in 0..rows {
+        for c in 0..cols {
+            let xy = (b.box(r - s3, c + 1, s3, s3) + b.box(r + 1, c - s3, s3, s3) - b.box(r - s3, c - s3, s3, s3) - b.box(r + 1, c + 1, s3, s3)) * by
+            let xx = (b.box(r - s3 + 1, c - s2, 2 * s3 - 1, size) - 3.0 * b.box(r - s3 + 1, c - s3 / 2, 2 * s3 - 1, s3)) * by
+            let yy = (b.box(r - s2, c - s3 + 1, size, 2 * s3 - 1) - 3.0 * b.box(r - s3 / 2, c - s3 + 1, s3, 2 * s3 - 1)) * by
+            out.push(xx * yy - 0.81 * (xy * xy))
+        }
+    }
+    nd.of(sums.shape, out)
+}
+pub fn hessian_matrix_det(a: nd.Array<f64>, sigma: [f64], approximate: bool) -> nd.Array<f64> {
+    if approximate && a.shape.len() == 2 { return hessian_det_of_integral(integral_image(a), sigma[0]) }
+    let e = tensor_eigenvalues(hessian_matrix(a, sigma, false))
+    e.prod_axis(0)
+}
+
+// ---- corners ----
+
+pub fn corner_kitchen_rosenfeld(a: nd.Array<f64>, o: ndimage.Filter = ndimage.Filter { mode: .Constant }) -> nd.Array<f64> {
+    let y = ndimage.sobel(a, 0, o)
+    let x = ndimage.sobel(a, 1, o)
+    let xy = ndimage.sobel(x, 0, o)
+    let xx = ndimage.sobel(x, 1, o)
+    let yy = ndimage.sobel(y, 0, o)
+    let out = nd.full(a.shape, 0.0f64)
+    for i in 0..a.data.len() {
+        let u = x.data[i]
+        let v = y.data[i]
+        let all = u * u + v * v
+        if all != 0.0 { out.data[i] = (xx.data[i] * v * v + yy.data[i] * u * u - 2.0 * xy.data[i] * u * v) / all }
+    }
+    out
+}
+@inline
+priv fn from_tensor(a: nd.Array<f64>, sigma: f64, f: |f64, f64, f64| -> f64 from {}) -> nd.Array<f64> {
+    let t = structure_tensor(a, [sigma, sigma])
+    let out = Vec.with_capacity<f64>(a.data.len())
+    for i in 0..a.data.len() { out.push(f(t[0].data[i], t[1].data[i], t[2].data[i])) }
+    nd.of(a.shape, out)
+}
+pub enum Harris {
+    /// The determinant less k times the squared trace
+    K(f64)
+    /// Twice the determinant over the trace, which this small number keeps from 0
+    Eps(f64)
+}
+/// High at corners, below 0 at edges.
+pub fn corner_harris(a: nd.Array<f64>, how: Harris, sigma: f64) -> nd.Array<f64> {
+    from_tensor(a, sigma) { r, m, c =>
+        let det = r * c - m * m
+        match how {
+            .K(k) => det - k * sq(r + c),
+            .Eps(e) => 2.0 * det / (r + c + e),
+        }
+    }
+}
+pub fn corner_shi_tomasi(a: nd.Array<f64>, sigma: f64) -> nd.Array<f64> { from_tensor(a, sigma) { r, m, c => (r + c - std.f64.sqrt(sq(r - c) + 4.0 * m * m)) / 2.0 } }
+/// How well a corner can be placed there, and how round the error is.
+pub fn corner_foerstner(a: nd.Array<f64>, sigma: f64) -> (nd.Array<f64>, nd.Array<f64>) {
+    (from_tensor(a, sigma) { r, m, c => if r + c == 0.0 { 0.0 } else { (r * c - m * m) / (r + c) } }, from_tensor(a, sigma) { r, m, c => if r + c == 0.0 { 0.0 } else { 4.0 * (r * c - m * m) / sq(r + c) } })
+}
+/// The least change when the window around a pixel is moved.
+pub fn corner_moravec(a: nd.Array<f64>, size: u64) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let out = nd.full(a.shape, 0.0f64)
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    if rows <= 4 * size || cols <= 4 * size { return out }
+    let n = 2 * size + 1
+    for r in 2 * size..rows - 2 * size {
+        for c in 2 * size..cols - 2 * size {
+            let least = std.f64.MAX
+            for y in 0..n {
+                for x in 0..n {
+                    if y == size || x == size { continue }
+                    let sum: f64 = 0.0
+                    for i in 0..n { for j in 0..n { sum += sq(a.data[(r + i - size) * cols + c + j - size] - a.data[(r + y + i - 2 * size) * cols + c + x + j - 2 * size]) } }
+                    least = std.f64.min(least, sum)
+                }
+            }
+            out.data[r * cols + c] = least
+        }
+    }
+    out
+}
+priv const RING_R: [i64; 16] = [0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1]
+priv const RING_C: [i64; 16] = [3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1, 0, 1, 2, 3]
+/// High where at least `n` pixels in a row on the circle around are all brighter or all darker by more than `threshold`.
+pub fn corner_fast(a: nd.Array<f64>, n: u64, threshold: f64) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let out = nd.full(a.shape, 0.0f64)
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    if rows < 7 || cols < 7 { return out }
+    let ring: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 3..rows - 3 {
+        for j in 3..cols - 3 {
+            let x = a.data[i * cols + j]
+            for k in 0..16u64 { ring[k] = a.data[((i.to_i64() + RING_R[k]) * cols.to_i64() + j.to_i64() + RING_C[k]).to_u64()] }
+            let bright: u64 = 0
+            let dark: u64 = 0
+            let found = false
+            for l in 0..15 + n {
+                let v = ring[l % 16]
+                bright = if v > x + threshold { bright + 1 } else { 0 }
+                dark = if v < x - threshold { dark + 1 } else { 0 }
+                if bright == n || dark == n {
+                    found = true
+                    break
+                }
+            }
+            if !found { continue }
+            let sum: f64 = 0.0
+            for v in ring { sum += std.f64.abs(v - x) }
+            out.data[i * cols + j] = sum
+        }
+    }
+    out
+}
+/// The direction from each corner to the centre of brightness of the pixels under the mask around it, in radians.
+pub fn corner_orientations(a: nd.Array<f64>, corners: nd.Array<i64>, mask: nd.Array<bool>) -> nd.Array<f64> requires mask.shape.len() == 2 {
+    let h = mask.shape[0].to_i64()
+    let w = mask.shape[1].to_i64()
+    assert h % 2 == 1 && w % 2 == 1
+    let rows = a.shape[0].to_i64()
+    let cols = a.shape[1].to_i64()
+    let out = Vec.new<f64>()
+    for i in 0..corners.shape[0] {
+        let down: f64 = 0.0
+        let right: f64 = 0.0
+        for y in 0..h {
+            let line: f64 = 0.0
+            for x in 0..w {
+                let r = corners.data[2 * i] + y - h / 2
+                let c = corners.data[2 * i + 1] + x - w / 2
+                if !mask.data[(y * w + x).to_u64()] || r < 0 || c < 0 || r >= rows || c >= cols { continue }
+                let v = a.data[(r * cols + c).to_u64()]
+                right += v * (x - w / 2).to_f64()
+                line += v
+            }
+            down += line * (y - h / 2).to_f64()
+        }
+        out.push(std.f64.atan2(down, right))
+    }
+    nd.list(out)
+}
+/// The peaks of a corner image, with none nearer than `min_distance` to another.
+pub fn corner_peaks(a: nd.Array<f64>, o: Peaks = Peaks {}) -> nd.Array<i64> {
+    let all = peak_local_max(a, Peaks { min_distance: o.min_distance, threshold: o.threshold, threshold_rel: o.threshold_rel, border: o.border.clone(), footprint: o.footprint.clone(), labels: o.labels.clone(), per_label: o.per_label })
+    let n = all.shape[0]
+    if n == 0 { return all }
+    let rank = all.shape[1]
+    let places = all.to_f64()
+    let tree = Points.new(places.data, rank)
+    let gone = std.Vec.filled(n, false)
+    let keep = Vec.new<i64>()
+    let far = o.min_distance.to_f64()
+    for i in 0..n {
+        if gone[i] { continue }
+        keep.push(i.to_i64())
+        let own = places.data[i * rank..(i + 1) * rank]
+        for j in tree.within(own, far, true) { if j != i && o.apart.between(own, places.data[j * rank..(j + 1) * rank]) <= far { gone[j] = true } }
+    }
+    if o.num_peaks is .Some(m) { keep.truncate(m) }
+    all.take(keep, 0)
+}
+/// ln of the gamma function (Lanczos).
+fn ln_gamma(x: f64) -> f64 requires x > 0.0 {
+    let c: [f64; 8] = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    let sum: f64 = 0.99999999999980993
+    let y = x - 1.0
+    for i in 0..8u64 { sum += c[i] / (y + i.to_f64() + 1.0) }
+    let t = y + 7.5
+    0.5 * std.f64.ln(2.0 * std.f64.PI) + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+/// The share of a beta distribution with both parameters `a` that lies below x (continued fraction of Lentz).
+fn beta_share(x: f64, a: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x > 0.5 { return 1.0 - beta_share(1.0 - x, a) }
+    let front = std.f64.exp(ln_gamma(2.0 * a) - 2.0 * ln_gamma(a) + a * std.f64.ln(x) + a * std.f64.ln(1.0 - x)) / a
+    let tiny = 1e-300
+    let c: f64 = 1.0
+    let d = 1.0 / (1.0 - 2.0 * a * x / (a + 1.0))
+    let h = d
+    for i in 1..400u64 {
+        let m = i.to_f64()
+        for even in [true, false] {
+            let k = if even { m * (a - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)) } else { -(a + m) * (2.0 * a + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0)) }
+            d = 1.0 + k * d
+            if std.f64.abs(d) < tiny { d = tiny }
+            c = 1.0 + k / c
+            if std.f64.abs(c) < tiny { c = tiny }
+            d = 1.0 / d
+            h *= d * c
+        }
+        if std.f64.abs(d * c - 1.0) < 1e-15 { break }
+    }
+    front * h
+}
+/// The number that an F distribution with twice `n` degrees of freedom exceeds with this probability.
+fn f_above(p: f64, n: f64) -> f64 {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0..80u64 {
+        let m = (low + high) / 2.0
+        if beta_share(m, n / 2.0) < 1.0 - p { low = m } else { high = m }
+    }
+    low / (1.0 - low)
+}
+/// The corners moved to where the edges around them meet or, for a dot, where they come from; NaN where neither is clear.
+pub fn corner_subpix(a: nd.Array<f64>, corners: nd.Array<i64>, size: u64, alpha: f64) -> nd.Array<f64> requires a.shape.len() == 2 && size >= 3 {
+    let w = ((size - 1) / 2).to_i64()
+    let rows = a.shape[0].to_i64()
+    let cols = a.shape[1].to_i64()
+    let free = (size * size).to_f64() - 2.0
+    let above_dot = f_above(1.0 - alpha, free)
+    let below_edge = f_above(alpha, free)
+    let n = (2 * w + 3).to_u64()
+    let out = Vec.new<f64>()
+    for i in 0..corners.shape[0] {
+        let y0 = corners.data[2 * i]
+        let x0 = corners.data[2 * i + 1]
+        let part = nd.from_fn([n, n]) { at =>
+            let r = y0 - w - 1 + at[0].to_i64()
+            let c = x0 - w - 1 + at[1].to_i64()
+            if r < 0 || c < 0 || r >= rows || c >= cols { 0.0 } else { a.data[(r * cols + c).to_u64()] }
+        }
+        let gy = ndimage.sobel(part, 0, mode: .Constant)
+        let gx = ndimage.sobel(part, 1, mode: .Constant)
+        // sums of the squared slopes, alone and times y or x
+        let s: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for r in 1..n - 1 {
+            for c in 1..n - 1 {
+                let y = r.to_f64() - (w + 1).to_f64()
+                let x = c.to_f64() - (w + 1).to_f64()
+                let u = gx.data[r * n + c]
+                let v = gy.data[r * n + c]
+                let k: u64 = 0
+                for q in [u * u, u * v, v * v] {
+                    s[k] += q
+                    s[k + 3] += q * y
+                    s[k + 6] += q * x
+                    k += 1
+                }
+            }
+        }
+        let det = s[0] * s[2] - s[1] * s[1]
+        if det == 0.0 {
+            out.push(std.f64.NAN)
+            out.push(std.f64.NAN)
+            continue
+        }
+        let b0 = s[3] - s[7]
+        let b1 = s[8] - s[4]
+        let dot_y = (s[2] * b0 + s[1] * b1) / det
+        let dot_x = (s[1] * b0 + s[0] * b1) / det
+        let c0 = s[5] + s[7]
+        let c1 = s[6] + s[4]
+        let edge_y = (s[0] * c0 - s[1] * c1) / det
+        let edge_x = (s[2] * c1 - s[1] * c0) / det
+        let dot: f64 = 0.0
+        let edge: f64 = 0.0
+        for r in 1..n - 1 {
+            for c in 1..n - 1 {
+                let y = r.to_f64() - (w + 1).to_f64()
+                let x = c.to_f64() - (w + 1).to_f64()
+                let u = gx.data[r * n + c]
+                let v = gy.data[r * n + c]
+                dot += sq(u * (y - dot_y) - v * (x - dot_x))
+                edge += sq(v * (y - edge_y) + u * (x - edge_x))
+            }
+        }
+        let t = if dot < std.f64.EPSILON && edge < std.f64.EPSILON { std.f64.NAN } else { edge / dot }
+        let (y, x) = if t < below_edge { (edge_y, edge_x) } else if t > above_dot { (dot_y, dot_x) } else { (std.f64.NAN, std.f64.NAN) }
+        out.push(y0.to_f64() + y)
+        out.push(x0.to_f64() + x)
+    }
+    nd.of([corners.shape[0], 2], out)
+}

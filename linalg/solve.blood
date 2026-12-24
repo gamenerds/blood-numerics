@@ -1,0 +1,335 @@
+namespace linalg
+
+pub enum Error {
+    /// A number on the diagonal came out as 0, so there is no answer.
+    Singular
+    NotPositiveDefinite
+    NotConverged
+}
+priv const BLOCK: u64 = 64
+
+/// A matrix as P L U: L below the diagonal (with ones on it), U on and above it.
+pub struct Lu {
+    pub n: u64
+    pub lu: Vec<f64>
+    /// Row i changed places with row `swaps[i]`, one after another.
+    pub swaps: Vec<u64>
+    pub singular: bool
+}
+@overflow(wrap)
+pub fn lu(a: [f64], n: u64) -> Lu requires a.len() == n * n {
+    let x = a.to_vec()
+    let swaps = Vec.with_capacity<u64>(n)
+    let singular = false
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + BLOCK, n)
+        for j in from..to {
+            let best = j
+            let best_v = std.f64.abs(x[j * n + j])
+            for i in j + 1..n {
+                let v = std.f64.abs(x[i * n + j])
+                if v > best_v { best = i; best_v = v }
+            }
+            swaps.push(best)
+            run_swap(mut x, j * n, best * n, n)
+            let p = x[j * n + j]
+            if p == 0.0 {
+                singular = true
+                continue
+            }
+            let inv_p = 1.0 / p
+            for i in j + 1..n {
+                let l = x[i * n + j] * inv_p
+                x[i * n + j] = l
+                if l != 0.0 { run_add(mut x, -l, j * n + j + 1, i * n + j + 1, to - j - 1) }
+            }
+        }
+        if to < n {
+            for i in from + 1..to {
+                for k in from..i {
+                    let by = -x[i * n + k]
+                    if by != 0.0 { run_add(mut x, by, k * n + to, i * n + to, n - to) }
+                }
+            }
+            let low = cut(x, n, to, n, from, to)
+            let up = cut(x, n, from, to, to, n)
+            add_product(mut x, to * n + to, n, -1.0, grid(low, to - from), grid(up, n - to), n - to, to - from, n - to)
+        }
+        from = to
+    }
+    Lu { n, lu: x, swaps, singular }
+}
+/// Rows r0..r1 and columns c0..c1 of a matrix with `cols` columns.
+@overflow(wrap)
+priv fn cut(a: [f64], cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) -> Vec<f64> {
+    let rows = r1 - r0
+    let w = c1 - c0
+    let out = std.Vec.filled(rows * w, 0.0f64)
+    for i in 0..rows {
+        let src = (r0 + i) * cols + c0
+        let _ = std.slice.copy_from(mut out.slice_mut(i * w, (i + 1) * w), a[src..src + w])
+    }
+    out
+}
+/// Solves T x = b in place for a triangle T of n rows and b of `cols` columns.
+/// `lower` says which triangle; `unit` that its diagonal counts as ones.
+@overflow(wrap)
+pub fn solve_triangle(t: Grid, lower: bool, unit: bool, n: u64, mut b: [f64], cols: u64) fails { Error } {
+    assert b.len() == n * cols
+    let done: u64 = 0
+    while done < n {
+        let size = std.num.min(BLOCK, n - done)
+        let from = if lower { done } else { n - done - size }
+        for step in 0..size {
+            let i = if lower { from + step } else { from + size - 1 - step }
+            for s in 0..step {
+                let k = if lower { from + s } else { from + size - 1 - s }
+                let by = t.data[t.start + i * t.down + k * t.along]
+                if by != 0.0 { run_add(mut b, -by, k * cols, i * cols, cols) }
+            }
+            if !unit {
+                let p = t.data[t.start + i * (t.down + t.along)]
+                if p == 0.0 { fail .Singular }
+                run_scale(mut b, 1.0 / p, i * cols, cols)
+            }
+        }
+        done += size
+        if done < n {
+            let part = b[from * cols..(from + size) * cols].to_vec()
+            let at = if lower { from + size } else { 0 }
+            let side = Grid { data: t.data, start: t.start + at * t.down + from * t.along, down: t.down, along: t.along }
+            add_product(mut b, at * cols, cols, -1.0, side, grid(part, cols), n - done, size, cols)
+        }
+    }
+}
+/// Sparsity-aware solve of L * Y = I (unit lower triangular L): only columns 0..to are non-zero in block `from..to`.
+@overflow(wrap)
+priv fn solve_lower_unit_id(lu_mat: [f64], n: u64) -> Vec<f64> {
+    let y = identity(n)
+    let from: u64 = 0
+    while from < n {
+        let size = std.num.min(BLOCK, n - from)
+        let to = from + size
+        for step in 0..size {
+            let i = from + step
+            for s in 0..step {
+                let k = from + s
+                let by = lu_mat[i * n + k]
+                if by != 0.0 { run_add(mut y, -by, k * n, i * n, k + 1) }
+            }
+        }
+        if to < n {
+            let part = cut(y, n, from, to, 0, to)
+            let side = Grid { data: lu_mat, start: to * n + from, down: n, along: 1 }
+            add_product(mut y, to * n, n, -1.0, side, grid(part, to), n - to, size, to)
+        }
+        from = to
+    }
+    y
+}
+/// x of A x = b, where b has `cols` columns.
+pub fn Lu.solve(f: Lu, b: [f64], cols: u64) -> Vec<f64> fails { Error } {
+    if f.singular { fail .Singular }
+    let x = b.to_vec()
+    for i in 0..f.n { run_swap(mut x, i * cols, f.swaps[i] * cols, cols) }
+    solve_triangle(grid(f.lu, f.n), true, true, f.n, mut x, cols)?
+    solve_triangle(grid(f.lu, f.n), false, false, f.n, mut x, cols)?
+    x
+}
+/// Fast matrix inverse exploiting lower-triangular sparsity of L^{-1}.
+@overflow(wrap)
+priv fn Lu.invert(f: Lu) -> Vec<f64> fails { Error } {
+    if f.singular { fail .Singular }
+    let n = f.n
+    let y = solve_lower_unit_id(f.lu, n)
+    solve_triangle(grid(f.lu, n), false, false, n, mut y, n)?
+    let perm = std.Vec.filled(n, 0u64)
+    for i in 0..n { perm[i] = i }
+    for i in 0..n { perm.swap(i, f.swaps[i]) }
+    let out = std.Vec.filled(n * n, 0.0f64)
+    for r in 0..n {
+        let base = r * n
+        for k in 0..n { out[base + perm[k]] = y[base + k] }
+    }
+    out
+}
+/// The sign of the determinant and the logarithm of its size.
+pub fn Lu.slogdet(f: Lu) -> (f64, f64) {
+    let sign: f64 = 1.0
+    let log: f64 = 0.0
+    for i in 0..f.n {
+        let d = f.lu[i * f.n + i]
+        if d == 0.0 { return (0.0, -std.f64.INFINITY) }
+        if f.swaps[i] != i { sign = -sign }
+        if d < 0.0 { sign = -sign }
+        log += std.f64.ln(std.f64.abs(d))
+    }
+    (sign, log)
+}
+pub fn Lu.det(f: Lu) -> f64 {
+    let out: f64 = 1.0
+    for i in 0..f.n { out *= if f.swaps[i] != i { -f.lu[i * f.n + i] } else { f.lu[i * f.n + i] } }
+    out
+}
+pub fn solve(a: [f64], b: [f64], n: u64, cols: u64) -> Vec<f64> fails { Error } { lu(a, n).solve(b, cols)? }
+pub fn inv(a: [f64], n: u64) -> Vec<f64> fails { Error } { lu(a, n).invert()? }
+pub fn det(a: [f64], n: u64) -> f64 { lu(a, n).det() }
+pub fn slogdet(a: [f64], n: u64) -> (f64, f64) { lu(a, n).slogdet() }
+
+/// L of A = L L^T. Reads the lower half of A alone.
+@overflow(wrap)
+pub fn cholesky(a: [f64], n: u64) -> Vec<f64> fails { Error } {
+    assert a.len() == n * n
+    let x = a.to_vec()
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + BLOCK, n)
+        for i in from..n {
+            for j in from..std.num.min(i + 1, to) {
+                let sum = x[i * n + j] - run_dot(x, i * n + from, x, j * n + from, j - from)
+                if i == j {
+                    if !(sum > 0.0) { fail .NotPositiveDefinite }
+                    x[i * n + i] = std.f64.sqrt(sum)
+                } else { x[i * n + j] = sum / x[j * n + j] }
+            }
+        }
+        if to < n {
+            let low = cut(x, n, to, n, from, to)
+            let w = to - from
+            let j = to
+            while j < n {
+                let end = std.num.min(j + BLOCK, n)
+                let left = Grid { data: low, start: (j - to) * w, down: w, along: 1 }
+                let right = Grid { data: low, start: (j - to) * w, down: 1, along: w }
+                add_product(mut x, j * n + j, n, -1.0, left, right, n - j, w, end - j)
+                j = end
+            }
+        }
+        from = to
+    }
+    for i in 0..n { for j in i + 1..n { x[i * n + j] = 0.0 } }
+    x
+}
+
+/// A as Q R: `q` is m by k and `r` k by n.
+pub struct Qr { pub q: Vec<f64>, pub r: Vec<f64>, pub k: u64 }
+
+/// Turns x into the mirror vector v with v[0] = 1, and gives (what is left of x, tau) as LAPACK's dlarfg.
+@overflow(wrap)
+priv fn mirror(mut x: [f64]) -> (f64, f64) {
+    let rest = if x.len() > 1 { run_length(x, 1, x.len() - 1) } else { 0.0 }
+    let a = x[0]
+    x[0] = 1.0
+    if rest == 0.0 { return (a, 0.0) }
+    let b = -std.f64.copysign(std.f64.hypot(a, rest), a)
+    run_scale(mut x, 1.0 / (a - b), 1, x.len() - 1)
+    (b, (b - a) / b)
+}
+/// Mirrors the rows from `top` on, columns `left..right`, of a matrix with `cols` columns.
+@overflow(wrap)
+priv fn reflect_cols(mut a: [f64], cols: u64, top: u64, left: u64, right: u64, v: [f64], tau: f64) {
+    if tau == 0.0 || left >= right { return }
+    let w = right - left
+    let sum = std.Vec.filled(w, 0.0f64)
+    for i in 0..v.len() { run_add_from(mut sum, 0, v[i], a, (top + i) * cols + left, w) }
+    for i in 0..v.len() { run_add_from(mut a, (top + i) * cols + left, -tau * v[i], sum, 0, w) }
+}
+/// Mirrors the rows from `top` on, columns from `left` on, of a matrix with `cols` columns.
+priv fn reflect(mut a: [f64], cols: u64, top: u64, left: u64, v: [f64], tau: f64) { reflect_cols(mut a, cols, top, left, cols, v, tau) }
+
+/// Builds the upper-triangular `nb x nb` Compact WY factor T from `rows x nb` unit-lower-trapezoidal V and `taus`.
+@overflow(wrap)
+priv fn build_wy_t(v: [f64], taus: [f64], rows: u64, nb: u64) -> Vec<f64> {
+    let t = std.Vec.filled(nb * nb, 0.0f64)
+    let z = std.Vec.filled(nb, 0.0f64)
+    for c in 0..nb {
+        let tau = taus[c]
+        t[c * nb + c] = tau
+        if tau == 0.0 || c == 0 { continue }
+        for p in 0..c { z[p] = 0.0 }
+        for i in c..rows {
+            let vc = v[i * nb + c]
+            if vc != 0.0 {
+                let row_off = i * nb
+                for p in 0..c { z[p] += v[row_off + p] * vc }
+            }
+        }
+        for p in 0..c { z[p] *= -tau }
+        for r in 0..c {
+            let sum: f64 = 0.0
+            for p in r..c { sum += t[r * nb + p] * z[p] }
+            t[r * nb + c] = sum
+        }
+    }
+    t
+}
+
+priv struct WyBlock { j0: u64, nb: u64, v: Vec<f64>, t: Vec<f64> }
+
+/// `complete` makes Q square; otherwise it has as many columns as the shorter side of A.
+/// Blocked Compact WY Householder QR (LAPACK dgeqrf + dorgqr) using Level-3 `add_product`.
+@overflow(wrap)
+pub fn qr(a: [f64], m: u64, n: u64, complete: bool) -> Qr requires a.len() == m * n {
+    let x = a.to_vec()
+    let few = std.num.min(m, n)
+    let k = if complete { m } else { few }
+    let nb_size: u64 = 48
+    let blocks = Vec.with_capacity<WyBlock>((few + nb_size - 1) / nb_size + 1)
+    let j0: u64 = 0
+    while j0 < few {
+        let j1 = std.num.min(j0 + nb_size, few)
+        let nb = j1 - j0
+        let rows = m - j0
+        let v_blk = std.Vec.filled(rows * nb, 0.0f64)
+        let taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let col = j0 + c
+            let len = m - col
+            let v = std.Vec.filled(len, 0.0f64)
+            for i in 0..len { v[i] = x[(col + i) * n + col] }
+            let (d, tau) = mirror(mut v)
+            x[col * n + col] = d
+            reflect_cols(mut x, n, col, col + 1, j1, v, tau)
+            for i in 0..len { v_blk[(c + i) * nb + c] = v[i] }
+            taus[c] = tau
+        }
+        let t_blk = build_wy_t(v_blk, taus, rows, nb)
+        if j1 < n {
+            let tc = n - j1
+            // A_trail -= V * (T^T * (V^T * A_trail))
+            let w = std.Vec.filled(nb * tc, 0.0f64)
+            add_product(mut w, 0, tc, 1.0, turned(v_blk, nb), Grid { data: x, start: j0 * n + j1, down: n, along: 1 }, nb, rows, tc)
+            let tw = std.Vec.filled(nb * tc, 0.0f64)
+            add_product(mut tw, 0, tc, 1.0, turned(t_blk, nb), grid(w, tc), nb, nb, tc)
+            add_product(mut x, j0 * n + j1, n, -1.0, grid(v_blk, nb), grid(tw, tc), rows, nb, tc)
+        }
+        blocks.push(WyBlock { j0, nb, v: move v_blk, t: move t_blk })
+        j0 = j1
+    }
+    let q = std.Vec.filled(m * k, 0.0f64)
+    for i in 0..k { q[i * k + i] = 1.0 }
+    let bi = blocks.len()
+    while bi > 0 {
+        bi -= 1
+        let blk = blocks[bi]
+        let bj = blk.j0
+        let nb = blk.nb
+        let rows = m - bj
+        let qc = k - bj
+        if qc > 0 {
+            // Q_sub -= V * (T * (V^T * Q_sub))
+            let w = std.Vec.filled(nb * qc, 0.0f64)
+            add_product(mut w, 0, qc, 1.0, turned(blk.v, nb), Grid { data: q, start: bj * k + bj, down: k, along: 1 }, nb, rows, qc)
+            let tw = std.Vec.filled(nb * qc, 0.0f64)
+            add_product(mut tw, 0, qc, 1.0, grid(blk.t, nb), grid(w, qc), nb, nb, qc)
+            add_product(mut q, bj * k + bj, k, -1.0, grid(blk.v, nb), grid(tw, qc), rows, nb, qc)
+        }
+    }
+    let r = std.Vec.filled(k * n, 0.0f64)
+    for i in 0..few {
+        let len = n - i
+        let _ = std.slice.copy_from(mut r.slice_mut(i * n + i, (i + 1) * n), x[i * n + i..i * n + i + len])
+    }
+    Qr { q, r, k }
+}

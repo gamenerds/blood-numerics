@@ -1,0 +1,156 @@
+namespace nd_check
+
+// Functions that numpy's own tests do not call by name; the calls are made for this check.
+
+priv fn alias(name: str) -> str {
+    match name {
+        "asin" => "arcsin",
+        "acos" => "arccos",
+        "atan" => "arctan",
+        "asinh" => "arcsinh",
+        "acosh" => "arccosh",
+        "atanh" => "arctanh",
+        "pow" => "power",
+        "concat" => "concatenate",
+        "permute_dims" => "transpose",
+        "bitwise_invert" => "invert",
+        "rad2deg" => "degrees",
+        "deg2rad" => "radians",
+        "atan2" => "arctan2",
+        "bitwise_left_shift" => "left_shift",
+        "bitwise_right_shift" => "right_shift",
+        "linalg.vecdot" => "vecdot",
+        _ => name.clone(),
+    }
+}
+priv fn method_op(c: Case) -> nd.Op fails { Skip } {
+    match c.text("how", "")? {
+        "add" => .Add,
+        "subtract" => .Sub,
+        "multiply" => .Mul,
+        "maximum" => .Max,
+        "minimum" => .Min,
+        "fmax" => .Fmax,
+        "fmin" => .Fmin,
+        _ => fail .Skip,
+    }
+}
+/// The methods of numpy's functions, on numbers of either type.
+priv fn run_method<T: nd.Num + Copy>(c: Case, a: nd.Array<T>, b: Option<nd.Array<T>>) -> nd.Array<T> fails { Skip } {
+    let op = method_op(c)?
+    let axis = c.int("axis", 0)?
+    match c.name {
+        "ufunc.reduce" => a.reduce(op, axis),
+        "ufunc.accumulate" => a.accumulate(op, axis),
+        "ufunc.reduceat" => a.reduce_at(op, as_places(c.get("at")?.list()?), axis),
+        "ufunc.outer" => if b is .Some(y) { nd.outer_with(op, a, y) } else { fail .Skip },
+        _ => {
+            let out = a.slice([])
+            if b is .Some(y) { out.join_at(op, as_places(c.get("at")?.list()?), y) }
+            out
+        }
+    }
+}
+/// Pairs of rows and columns where a square of marks is set.
+priv fn marked_places(m: nd.Array<bool>) -> Val {
+    let w = nd.argwhere(m).t()
+    .List([vi(w.slice([.At(0)])), vi(w.slice([.At(1)]))])
+}
+pub fn call_ways(c: Case) -> Val fails { Skip } {
+    if c.name.starts_with("ufunc.") {
+        let a = c.get("a")?.any()?
+        if a is .I64(x) {
+            let b: Option<nd.Array<i64>> = if c.has("b") { .Some(c.get("b")?.ints()?) } else { .None }
+            return vi(run_method(c, x, b)?)
+        }
+        let b: Option<nd.Array<f64>> = if c.has("b") { .Some(c.f("b")?) } else { .None }
+        return vf(run_method(c, a.to_f64(), b)?)
+    }
+    match c.name {
+        "left_shift" | "bitwise_left_shift" => vi(c.get("x1")?.ints()?.shift_left(c.get("x2")?.ints()?)),
+        "right_shift" | "bitwise_right_shift" => vi(c.get("x1")?.ints()?.shift_right(c.get("x2")?.ints()?)),
+        "modf" => {
+            let (part, whole) = c.f("x")?.modf()
+            .List([vf(part), vf(whole)])
+        }
+        "deg2rad" | "radians" => vf(c.f("x")?.radians()),
+        "rad2deg" | "degrees" => vf(c.f("x")?.degrees()),
+        "fabs" => vf(c.f("x")?.abs()),
+        "hypot" => vf(c.f("x1")?.hypot(c.f("x2")?)),
+        "arctan2" | "atan2" => vf(c.f("x1")?.atan2(c.f("x2")?)),
+        "heaviside" => vf(c.f("x1")?.heaviside(c.f("x2")?)),
+        "flatnonzero" => vi(nd.flatnonzero(c.f("a")?.map { x => x != 0.0 })),
+        "append" => {
+            let a = c.f("arr")?
+            let b = c.f("values")?
+            vf(if c.has("axis") { a.append(b, c.int("axis", 0)?) } else { a.ravel().append(b.ravel(), 0) })
+        }
+        "atleast_3d" => vf(c.f("x")?.atleast_3d()),
+        "polyadd" => vl(led(nd.poly_add(backwards(c.f("a1")?.data), backwards(c.f("a2")?.data)), c)?),
+        "polysub" => vl(led(nd.poly_sub(backwards(c.f("a1")?.data), backwards(c.f("a2")?.data)), c)?),
+        "diag_indices" | "diag_indices_from" => {
+            let n = if c.has("n") { c.int("n", 0)? } else { c.f("arr")?.shape[0].to_i64() }
+            let out = Vec.new<Val>()
+            for _ in 0..c.int("ndim", 2)? { out.push(vi(nd.range(0, n, 1))) }
+            .List(out)
+        }
+        "tril_indices_from" | "triu_indices_from" | "mask_indices" => {
+            let low = c.name == "tril_indices_from" || c.text("mask_func", "")? == "tril"
+            let n = c.int("n", 0)?.to_u64()
+            let x = if c.has("arr") { nd.ones(c.f("arr")?.shape) } else { nd.ones([n, n]) }
+            let k = c.int("k", 0)?
+            marked_places((if low { x.tril(k) } else { x.triu(k) }).map { y => y != 0.0 })
+        }
+        "fromfunction" => vf(nd.from_fn(c.get("shape")?.shape()?) { at => (at[0] * 3 + at[1]).to_f64() }),
+        "broadcast_shapes" => {
+            let out = Vec.new<u64>()
+            if c.get("*")? is .List(l) { for s in l { out = nd.broadcast_shapes(out, s.shape()?) } }
+            sizes(out)
+        }
+        "apply_along_axis" => {
+            let a = c.f("arr")?
+            let axis = c.int("axis", 0)?
+            if c.text("func", "")? == "sort" { return vf(a.along(axis) { x => nd.sorted(x) }) }
+            vf(a.along(axis) { x =>
+                let sum: f64 = 0.0
+                for v in x { sum += v }
+                let one: Vec<f64> = [sum]
+                one
+            }.squeeze_axis(axis))
+        }
+        "apply_over_axes" => {
+            let a = c.f("a")?
+            for d in c.get("axes")?.list()? { a = a.sum_axis(d).expand_dims(d) }
+            vf(a)
+        }
+        "chebyshev.chebinterpolate" => vl(nd.cheb_interpolate(c.int("deg", 0)?.to_u64()) { x => std.f64.exp(x) }),
+        "ndim" => .Int(c.get("a")?.any()?.shape().len().to_i64()),
+        "size" => .Int(c.get("a")?.any()?.shape()[c.int("axis", 0)?.to_u64()].to_i64()),
+        "shape" => sizes(c.get("a")?.any()?.shape()),
+        "format_float_positional" => .Text(nd.show_positional(c.num("x", 0.0)?)),
+        "format_float_scientific" => .Text(nd.show_scientific(c.num("x", 0.0)?)),
+        "array2string" => .Text(c.f("a")?.show()),
+        _ => {
+            let other = alias(c.name)
+            if other == c.name { fail .Skip }
+            call_all(Case { name: other, args: c.args.clone(), want: c.want.clone(), to: c.to.clone() })?
+        }
+    }
+}
+priv fn backwards(x: [f64]) -> Vec<f64> { nd.list(x).slice([.Step { step: -1 }]).data.clone() }
+priv fn as_places(x: [i64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in x { out.push(i.to_u64()) }
+    out
+}
+priv fn sizes(shape: [u64]) -> Val {
+    let out = Vec.new<Val>()
+    for n in shape { out.push(.Int(n.to_i64())) }
+    .List(out)
+}
+/// The highest power first, with the zeros in front that numpy's old functions keep.
+priv fn led(x: [f64], c: Case) -> Vec<f64> fails { Skip } {
+    let out = x.to_vec()
+    while out.len() < std.num.max(c.f("a1")?.data.len(), c.f("a2")?.data.len()) { out.push(0.0) }
+    backwards(out)
+}

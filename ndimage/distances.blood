@@ -1,0 +1,182 @@
+namespace ndimage
+
+@derive(Copy, Eq)
+pub enum Metric { Euclidean, Taxicab, Chessboard }
+
+/// For each marked place the nearest unmarked one: `nearest.data[d * n + i]` is its coordinate along dimension d for the i-th of n places.
+/// `apart` has the distance between neighbours along each dimension. Where nothing is unmarked, the first coordinate is -1.
+pub fn nearest_unmarked(a: nd.Array<bool>, apart: [f64]) -> nd.Array<i64> requires apart.len() == a.shape.len() {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let shape = led(rank, a.shape)
+    let out = std.Vec.filled(rank * n, 0i64)
+    let step = nd.strides(a.shape)
+    for i in 0..n {
+        if a.data[i] { out[i] = -1 } else { for d in 0..rank { out[d * n + i] = (i / step[d] % a.shape[d]).to_i64() } }
+    }
+    let place = std.Vec.filled(rank, 0i64)
+    for d in 0..rank {
+        let len = a.shape[d]
+        let line = std.Vec.filled(len * rank, 0i64)
+        let keep = std.Vec.filled(len, 0u64)
+        for i in 0..n {
+            if i / step[d] % len != 0 { continue }
+            for e in 0..rank { place[e] = (i / step[e] % a.shape[e]).to_i64() }
+            nearest_line(mut out, i, step[d], n, d, place, apart, mut line, mut keep)
+        }
+    }
+    nd.of(shape, out)
+}
+/// The nearest places along one line, out of those nearest within the dimensions before (Maurer, Qi and Raghavan 2003).
+priv fn nearest_line(mut out: [i64], from: u64, step: u64, n: u64, d: u64, place: [i64], apart: [f64], mut line: [i64], mut keep: [u64]) {
+    let rank = place.len()
+    let len = keep.len()
+    for i in 0..len { for e in 0..rank { line[i * rank + e] = out[e * n + from + i * step] } }
+    // how many of the places are kept
+    let count: u64 = 0
+    for i in 0..len {
+        if line[i * rank] < 0 { continue }
+        let fd = line[i * rank + d].to_f64()
+        let far = off(line[i * rank..(i + 1) * rank], place, d, apart)
+        while count >= 2 {
+            let p = keep[count - 1] * rank
+            let q = keep[count - 2] * rank
+            let x = line[p + d].to_f64()
+            let a = (x - line[q + d].to_f64()) * apart[d]
+            let b = (fd - x) * apart[d]
+            let c = a + b
+            let u = off(line[q..q + rank], place, d, apart)
+            let v = off(line[p..p + rank], place, d, apart)
+            if c * v - b * u - a * far - a * b * c <= 0.0 { break }
+            count -= 1
+        }
+        keep[count] = i
+        count += 1
+    }
+    if count == 0 { return }
+    let k: u64 = 0
+    for i in 0..len {
+        let near = away(line[keep[k] * rank..(keep[k] + 1) * rank], place, d, i, apart)
+        while k + 1 < count {
+            let next = away(line[keep[k + 1] * rank..(keep[k + 1] + 1) * rank], place, d, i, apart)
+            if near <= next { break }
+            near = next
+            k += 1
+        }
+        for e in 0..rank { out[e * n + from + i * step] = line[keep[k] * rank + e] }
+    }
+}
+/// The square of the distance to the line.
+priv fn off(p: [i64], place: [i64], d: u64, apart: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for e in 0..p.len() {
+        if e == d { continue }
+        let t = (p[e] - place[e]).to_f64() * apart[e]
+        sum += t * t
+    }
+    sum
+}
+priv fn away(p: [i64], place: [i64], d: u64, i: u64, apart: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for e in 0..p.len() {
+        let t = (p[e] - (if e == d { i.to_i64() } else { place[e] })).to_f64() * apart[e]
+        sum += t * t
+    }
+    sum
+}
+/// How far each marked place is from the nearest unmarked one, on a straight way.
+pub fn distance_transform_edt(a: nd.Array<bool>, apart: [f64]) -> nd.Array<f64> requires apart.len() == a.shape.len() {
+    let near = nearest_unmarked(a, apart)
+    let n = a.data.len()
+    let step = nd.strides(a.shape)
+    let out = std.Vec.filled(n, 0.0f64)
+    for d in 0..a.shape.len() {
+        for i in 0..n {
+            let t = (near.data[d * n + i] - (i / step[d] % a.shape[d]).to_i64()).to_f64() * apart[d]
+            out[i] += t * t
+        }
+    }
+    for x in mut out { x = std.f64.sqrt(x) }
+    nd.of(a.shape, out)
+}
+/// The distances and nearest places as `distance_transform_edt` has them, found by trying every place: slow, and for checking.
+/// Without unmarked places the distances are infinite. The places are indices into the list of numbers.
+pub fn distance_transform_bf(a: nd.Array<bool>, metric: Metric, apart: [f64]) -> (nd.Array<f64>, nd.Array<i64>) {
+    let rank = a.shape.len()
+    let grown = binary_dilation(a, generate_binary_structure(rank, rank))
+    let step = nd.strides(a.shape)
+    let edge = Vec.new<u64>()
+    for back in 0..a.data.len() {
+        let i = a.data.len() - 1 - back
+        if grown.data[i] && !a.data[i] { edge.push(i) }
+    }
+    let far = Vec.with_capacity<f64>(a.data.len())
+    let which = Vec.with_capacity<i64>(a.data.len())
+    for i in 0..a.data.len() {
+        if !a.data[i] {
+            far.push(0.0)
+            which.push(i.to_i64())
+            continue
+        }
+        let best = std.f64.INFINITY
+        let at: u64 = 0
+        for e in edge {
+            let sum: f64 = 0.0
+            for d in 0..rank {
+                let t = std.f64.abs((i / step[d] % a.shape[d]).to_f64() - (e / step[d] % a.shape[d]).to_f64())
+                match metric {
+                    .Euclidean => { sum += t * apart[d] * (t * apart[d]) }
+                    .Taxicab => { sum += t }
+                    .Chessboard => { sum = std.f64.max(sum, t) }
+                }
+            }
+            if sum < best {
+                best = sum
+                at = e
+            }
+        }
+        far.push(if metric is .Euclidean { std.f64.sqrt(best) } else { best })
+        which.push(at.to_i64())
+    }
+    (nd.of(a.shape, far), nd.of(a.shape, which))
+}
+/// How many steps lead from each marked place to the nearest unmarked one, and which one that is. `steps` marks the
+/// steps there are, in a box of 3 numbers along each dimension. -1 where no unmarked place is.
+pub fn distance_transform_cdt(a: nd.Array<bool>, steps: nd.Array<bool>) -> (nd.Array<i64>, nd.Array<i64>) {
+    let far = a.map { x => if x { -1i64 } else { 0i64 } }
+    let which = nd.range(0, a.data.len().to_i64(), 1).data
+    chamfer(mut far.data, mut which, a.shape, steps)
+    let far = flipped(far)
+    let which = flipped(nd.of(a.shape, which))
+    chamfer(mut far.data, mut which.data, a.shape, steps)
+    (flipped(far), flipped(which))
+}
+priv fn chamfer(mut far: [i64], mut which: [i64], shape: [u64], steps: nd.Array<bool>) {
+    let rank = shape.len()
+    let step = nd.strides(shape)
+    let own = nd.strides(steps.shape)
+    for i in 0..far.len() {
+        if far[i] == 0 { continue }
+        let best = far[i]
+        let from = i
+        for k in 0..steps.data.len() / 2 {
+            if !steps.data[k] { continue }
+            let at = i.to_i64()
+            let inside = true
+            for d in 0..rank {
+                let by = (k / own[d] % 3).to_i64() - 1
+                let x = (i / step[d] % shape[d]).to_i64() + by
+                if x < 0 || x >= shape[d].to_i64() { inside = false }
+                at += by * step[d].to_i64()
+            }
+            if !inside { continue }
+            let t = far[at.to_u64()]
+            if t >= 0 && (best < 0 || t + 1 < best) {
+                best = t + 1
+                from = at.to_u64()
+            }
+        }
+        far[i] = best
+        which[i] = which[from]
+    }
+}

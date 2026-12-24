@@ -1,0 +1,268 @@
+namespace image_check
+
+/// The border of a filter as scikit-image names it, which here are the names of scipy.
+fn border_of(c: nd_check.Case, other: str) -> ndimage.Filter fails { nd_check.Skip } { ndimage.Filter { mode: mode_of(c.text("mode", other)?)?, cval: c.num("cval", 0.0)? } }
+/// One number for each dimension of an image, 0 for that of its channels.
+fn each_width(c: nd_check.Case, name: str, rank: u64, other: f64) -> Vec<f64> fails { nd_check.Skip } {
+    let channels = axis_given(c)?
+    if !c.has(name) { return skimage.along_image(other, rank, channels) }
+    let x = c.f(name)?.data
+    if x.len() == 1 { return skimage.along_image(x[0], rank, channels) }
+    let out = Vec.new<f64>()
+    let k: u64 = 0
+    for d in 0..rank {
+        if channels is .Some(a) { if nd.axis_of(a, rank) == d { out.push(0.0); continue } }
+        if k >= x.len() { fail .Skip }
+        out.push(x[k])
+        k += 1
+    }
+    out
+}
+fn counted(c: nd_check.Case, bins: u64) -> skimage.Counts fails { nd_check.Skip } {
+    if !c.has("hist") { return skimage.histogram_of(c.f("image")?, kind_of(c, "image"), bins) }
+    let h = match c.get("hist")? {
+        .List(l) => {
+            if l.len() != 2 { fail .Skip }
+            skimage.Counts { counts: l[0].f()?, centers: l[1].f()? }
+        }
+        v => {
+            let n = v.f()?
+            skimage.Counts { counts: n.clone(), centers: nd.range(0, n.data.len().to_i64(), 1).to_f64() }
+        }
+    }
+    h.trimmed()
+}
+fn single(x: f64) -> nd_check.Val { nd_check.vf(nd.scalar(x)) }
+fn call_filters(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    let bins = c.int("nbins", 256)?.to_u64()
+    match n {
+        "gaussian" => {
+            let a = if c.flag("preserve_range", false)? { c.f("image")? } else { floats(c, "image")? }
+            return many(skimage.gaussian(a, each_width(c, "sigma", a.shape.len(), 1.0)?, border_of(c, "nearest")?, ndimage.Blur { truncate: c.num("truncate", 4.0)? }))
+        }
+        "difference_of_gaussians" => {
+            let a = floats(c, "image")?
+            let low = each_width(c, "low_sigma", a.shape.len(), 1.0)?
+            let high = Vec.new<f64>()
+            for s in low { high.push(s * 1.6) }
+            if c.has("high_sigma") { high = each_width(c, "high_sigma", a.shape.len(), 1.0)? }
+            return many(skimage.difference_of_gaussians(a, low, high, border_of(c, "nearest")?))
+        }
+        "butterworth" => {
+            let rank = c.get("image")?.c()?.shape.len()
+            let axes = Vec.new<i64>()
+            for d in 0..rank { axes.push(d.to_i64()) }
+            if axis_given(c)? is .Some(d) { let _ = axes.remove(nd.axis_of(d, rank)) ?? fail .Skip }
+            let b = skimage.Butterworth { cutoff: c.num("cutoff_frequency_ratio", 0.005)?, high_pass: c.flag("high_pass", true)?, order: c.num("order", 2.0)?, squared: c.flag("squared_butterworth", true)?, pad: c.int("npad", 0)?.to_u64() }
+            if is_complex(c, "image") { return nd_check.vc(skimage.butterworth_complex(c.get("image")?.c()?, axes, b)) }
+            return many(skimage.butterworth(c.f("image")?, axes, b))
+        }
+        "gabor" | "gabor_kernel" => {
+            let g = skimage.Gabor { frequency: c.num("frequency", 0.0)?, theta: c.num("theta", 0.0)?, bandwidth: c.num("bandwidth", 1.0)?, sigma_x: maybe(c, "sigma_x")?, sigma_y: maybe(c, "sigma_y")?, stds: c.num("n_stds", 3.0)?, offset: c.num("offset", 0.0)? }
+            if n == "gabor_kernel" { return nd_check.vc(skimage.gabor_kernel(g)) }
+            let (re, im) = skimage.gabor(c.f("image")?, g, border_of(c, "reflect")?)
+            return .List([many(re), many(im)])
+        }
+        "median" => {
+            let m: Option<nd.Array<bool>> = if c.has("footprint") { .Some(c.get("footprint")?.flags()?) } else { .None }
+            if c.text("behavior", "ndimage")? == "rank" { return many(skimage.rank(c.get("image")?.ints()?, m ?? nd.full([3u64, 3], true), .Median)) }
+            return many(skimage.median(c.f("image")?, m, border_of(c, "nearest")?))
+        }
+        "correlate_sparse" => {
+            if c.text("mode", "")? == "valid" { return many(skimage.correlate_valid(c.f("image")?, c.f("kernel")?)) }
+            return many(ndimage.correlate(c.f("image")?, c.f("kernel")?, border_of(c, "reflect")?))
+        }
+        "unsharp_mask" => {
+            let keep = c.flag("preserve_range", false)?
+            let a = if keep { c.f("image")? } else { floats(c, "image")? }
+            let range: Option<(f64, f64)> = if keep { .None } else if a.min() < 0.0 { .Some((-1.0, 1.0)) } else { .Some((0.0, 1.0)) }
+            return many(skimage.unsharp_mask(a, each_width(c, "radius", a.shape.len(), 1.0)?, c.num("amount", 1.0)?, range))
+        }
+        "window" => {
+            let t: skimage.Taper = match c.get("window_type")? {
+                .Text(t) => match t {
+                    "hann" => .Hann,
+                    "triang" => .Triangle,
+                    _ => fail .Skip,
+                },
+                .List(l) => if l[0] is .Text(t) { if t == "tukey" { .Tukey(l[1].num()?) } else { .Kaiser(l[1].num()?) } } else { fail .Skip },
+                v => .Kaiser(v.num()?),
+            }
+            return many(skimage.window(t, c.get("shape")?.shape()?))
+        }
+        "threshold_mean" => return single(c.f("image")?.mean()),
+        "threshold_otsu" => {
+            if c.has("image") {
+                let a = c.f("image")?
+                if a.min() == a.max() { return single(a.data[0]) }
+            }
+            return single(skimage.threshold_otsu(counted(c, bins)?))
+        }
+        "threshold_yen" => return single(skimage.threshold_yen(counted(c, bins)?)),
+        "threshold_isodata" => {
+            let t = skimage.thresholds_isodata(counted(c, bins)?)
+            return if c.flag("return_all", false)? { nd_check.vl(t) } else { single(t[0]) }
+        }
+        "threshold_li" => return single(skimage.threshold_li(c.f("image")?, kind_of(c, "image"), tolerance: maybe(c, "tolerance")?, start: maybe(c, "initial_guess")?)),
+        "threshold_minimum" => return single(skimage.threshold_minimum(counted(c, bins)?, 10000) ?? fail .Skip),
+        "threshold_triangle" => {
+            let a = c.f("image")?
+            if a.min() == a.max() { return single(a.data[0]) }
+            return single(skimage.threshold_triangle(skimage.histogram_of(a, kind_of(c, "image"), bins)))
+        }
+        "threshold_multiotsu" => return nd_check.vl(skimage.threshold_multiotsu(counted(c, bins)?, c.int("classes", 3)?.to_u64())),
+        "threshold_local" => {
+            let a = c.f("image")?
+            let block = wide(c, "block_size", a.shape.len(), 3)?
+            let how: skimage.Around = match c.text("method", "gaussian")? {
+                "mean" => .Mean,
+                "median" => .Median,
+                _ => .Gaussian(if c.has("param") { each_width(c, "param", a.shape.len(), 0.0)? } else { [] }),
+            }
+            return many(skimage.threshold_local(a, block, how, c.num("offset", 0.0)?, border_of(c, "reflect")?))
+        }
+        "threshold_niblack" | "threshold_sauvola" => {
+            let a = c.f("image")?
+            let size = wide(c, "window_size", a.shape.len(), 15)?
+            let k = c.num("k", 0.2)?
+            if n == "threshold_niblack" { return many(skimage.threshold_niblack(a, size, k)) }
+            let (low, high) = skimage.dtype_limits(kind_of(c, "image"), false)
+            return many(skimage.threshold_sauvola(a, size, k, c.num("r", 0.5 * (high - low))?))
+        }
+        "meijering" | "sato" | "frangi" | "hessian" => {
+            let o = skimage.Ridges { black: c.flag("black_ridges", true)?, mode: mode_of(c.text("mode", "reflect")?)?, alpha: maybe(c, "alpha")?, beta: c.num("beta", 0.5)?, gamma: maybe(c, "gamma")? }
+            if c.has("sigmas") { o.sigmas = c.f("sigmas")?.data.clone() }
+            let a = c.f("image")?
+            return many(match n {
+                "meijering" => skimage.meijering(a, o),
+                "sato" => skimage.sato(a, o),
+                "frangi" => skimage.frangi(a, o),
+                _ => skimage.hessian(a, o),
+            })
+        }
+        _ => {}
+    }
+    let a = floats(c, "image")?
+    let axes = skimage.all_axes(a.shape.len())
+    if c.has("axis") { axes = c.get("axis")?.list()? }
+    if n.ends_with("_h") { axes = [0] }
+    if n.ends_with("_v") { axes = [1] }
+    let o = border_of(c, "reflect")?
+    let out = match n.replace("_h", "").replace("_v", "") {
+        "sobel" => skimage.sobel(a, axes, o),
+        "scharr" => skimage.scharr(a, axes, o),
+        "prewitt" => skimage.prewitt(a, axes, o),
+        "farid" => skimage.farid(a, axes, o),
+        "roberts" => skimage.roberts(a),
+        "laplace" => skimage.laplace(a),
+        _ => fail .Skip,
+    }
+    many(if c.has("mask") { skimage.keep_inside(out, c.get("mask")?.flags()?) } else { out })
+}
+fn peaks_of(c: nd_check.Case, rank: u64) -> skimage.Peaks fails { nd_check.Skip } {
+    let o = skimage.Peaks { min_distance: c.int("min_distance", 1)?.to_u64(), threshold: maybe(c, "threshold_abs")?, threshold_rel: maybe(c, "threshold_rel")?, per_label: count_or_all(c, "num_peaks_per_label")?, num_peaks: count_or_all(c, "num_peaks")? }
+    if c.has("footprint") { o.footprint = .Some(c.get("footprint")?.flags()?) }
+    if c.has("labels") { o.labels = .Some(c.get("labels")?.ints()?) }
+    if c.has("exclude_border") {
+        let v = c.get("exclude_border")?
+        if v is .Flag(f) { if !f { o.border = .Some(std.Vec.filled(rank, 0u64)) } } else { o.border = .Some(wide(c, "exclude_border", rank, 0)?) }
+    }
+    let p = c.num("p_norm", std.f64.INFINITY)?
+    o.apart = if p == std.f64.INFINITY { .Chess } else if p == 2.0 { .Straight } else { .Power(p) }
+    o
+}
+fn count_or_all(c: nd_check.Case, name: str) -> Option<u64> fails { nd_check.Skip } {
+    let x = c.num(name, std.f64.INFINITY)?
+    if std.f64.is_finite(x) { .Some(x.to_u64()) } else { .None }
+}
+fn list_of(parts: [nd.Array<f64>]) -> nd_check.Val {
+    let out = Vec.new<nd_check.Val>()
+    for p in parts { out.push(many(p)) }
+    .List(out)
+}
+fn call_corners(c: nd_check.Case, n: str) -> nd_check.Val fails { nd_check.Skip } {
+    if n == "hessian_matrix_eigvals" || n == "structure_tensor_eigenvalues" { return many(skimage.tensor_eigenvalues(c.args[0].val.arrays()?)) }
+    let a = c.f("image")?
+    let rank = a.shape.len()
+    let real = floats(c, "image")?
+    let o = border_of(c, "constant")?
+    let sigma = c.num("sigma", 1.0) ?? 1.0
+    match n {
+        "structure_tensor" | "hessian_matrix" => {
+            let s = each_width(c, "sigma", rank, 1.0)?
+            let turned = c.text("order", "rc")? == "xy"
+            let parts = if n == "structure_tensor" { skimage.structure_tensor(real, s, o) } else { skimage.hessian_matrix(real, s, c.flag("use_gaussian_derivatives", false)?, o) }
+            if turned {
+                if rank != 2 { fail .Skip }
+                return .List([many(parts[2]), many(parts[1]), many(parts[0])])
+            }
+            list_of(parts)
+        }
+        "hessian_matrix_det" => many(skimage.hessian_matrix_det(real, each_width(c, "sigma", rank, 1.0)?, c.flag("approximate", true)?)),
+        "shape_index" => many(skimage.shape_index(real, sigma, o)),
+        "corner_kitchen_rosenfeld" => many(skimage.corner_kitchen_rosenfeld(a, o)),
+        "corner_harris" => many(skimage.corner_harris(real, if c.text("method", "k")? == "k" { .K(c.num("k", 0.05)?) } else { .Eps(c.num("eps", 1e-6)?) }, sigma)),
+        "corner_shi_tomasi" => many(skimage.corner_shi_tomasi(real, sigma)),
+        "corner_foerstner" => {
+            let (w, q) = skimage.corner_foerstner(real, sigma)
+            .List([many(w), many(q)])
+        }
+        "daisy" => {
+            let radius = c.int("radius", 15)?.to_f64()
+            let count = c.int("rings", 3)?.to_u64()
+            let rings = Vec.new<f64>()
+            for i in 0..count { rings.push(radius * (i + 1).to_f64() / count.to_f64()) }
+            if c.has("ring_radii") {
+                rings = c.f("ring_radii")?.data.clone()
+                radius = rings[rings.len() - 1]
+            }
+            let norm: skimage.DaisyNorm = match c.text("normalization", "l1")? {
+                "l2" => .L2,
+                "daisy" => .Daisy,
+                "off" => .Off,
+                _ => .L1,
+            }
+            let widths = if c.has("sigmas") { c.f("sigmas")?.data.clone() } else { Vec.new<f64>() }
+            many(skimage.daisy(real, step: c.int("step", 4)?.to_u64(), rings: rings, sigmas: widths, radius: radius.to_u64(), histograms: c.int("histograms", 8)?.to_u64(), orientations: c.int("orientations", 8)?.to_u64(), norm: norm))
+        }
+        "corner_moravec" => many(skimage.corner_moravec(real, c.int("window_size", 1)?.to_u64())),
+        "corner_fast" => many(skimage.corner_fast(real, c.int("n", 12)?.to_u64(), c.num("threshold", 0.15)?)),
+        "corner_orientations" => many(skimage.corner_orientations(real, c.get("corners")?.ints()?, c.f("mask")?.map { x => x != 0.0 })),
+        "corner_subpix" => many(skimage.corner_subpix(a, c.get("corners")?.ints()?, c.int("window_size", 11)?.to_u64(), c.num("alpha", 0.99)?)),
+        "peak_local_max" => nd_check.vi(skimage.peak_local_max(a, peaks_of(c, rank)?)),
+        "corner_peaks" => {
+            let at = skimage.corner_peaks(a, peaks_of(c, rank)?)
+            if c.flag("indices", true)? { return nd_check.vi(at) }
+            let out = nd.full(a.shape, false)
+            for i in 0..at.shape[0] { out.set(at.data[i * rank..(i + 1) * rank], true) }
+            nd_check.vb(out)
+        }
+        _ => fail .Skip,
+    }
+}
+/// How far apart the groups are that the thresholds make: more is better.
+fn split_worth(h: skimage.Counts, at: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    let first: f64 = 0.0
+    let k: u64 = 0
+    for i in 0..h.counts.data.len() {
+        count += h.counts.data[i]
+        first += h.counts.data[i] * h.centers.data[i]
+        if i + 1 == h.counts.data.len() || (k < at.len() && h.centers.data[i] == at[k]) {
+            if count > 0.0 { sum += first * first / count }
+            count = 0.0
+            first = 0.0
+            k += 1
+        }
+    }
+    sum
+}
+/// Whether my thresholds are at least as good as the recorded ones, which are the best in float32.
+fn better_split(c: nd_check.Case) -> bool fails { nd_check.Skip } {
+    let h = counted(c, c.int("nbins", 256)?.to_u64())?
+    let mine = skimage.threshold_multiotsu(h, c.int("classes", 3)?.to_u64())
+    let theirs = c.want.f()?.data
+    let best = split_worth(h, mine)
+    best >= split_worth(h, theirs) * (1.0 - 1e-15) && best <= split_worth(h, theirs) * (1.0 + 1e-6)
+}

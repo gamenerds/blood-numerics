@@ -1,0 +1,275 @@
+namespace nd
+
+/// The matrices in the last two dimensions multiplied, spreading the dimensions before them.
+/// A list on the left counts as a row, one on the right as a column.
+pub fn matmul<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    assert a.shape.len() > 0 && b.shape.len() > 0
+    if a.shape.len() == 1 { return matmul(a.expand_dims(0), b).squeeze_axis(if b.shape.len() == 1 { 0 } else { -2 }) }
+    if b.shape.len() == 1 { return matmul(a, b.expand_dims(1)).squeeze_axis(-1) }
+    let ra = a.shape.len()
+    let rb = b.shape.len()
+    let m = a.shape[ra - 2]
+    let k = a.shape[ra - 1]
+    let n = b.shape[rb - 1]
+    assert b.shape[rb - 2] == k
+    let front = broadcast_shapes(a.shape[0..ra - 2], b.shape[0..rb - 2])
+    let blocks = count(front)
+    let fa = spread(a.shape[0..ra - 2], front)
+    let fb = spread(b.shape[0..rb - 2], front)
+    let far = strides(front)
+    let out = std.Vec.filled(blocks * m * n, Num.zero<T>())
+    for i in 0..blocks {
+        let x: u64 = 0
+        let y: u64 = 0
+        for d in 0..front.len() {
+            x += i / far[d] % front[d] * fa[d]
+            y += i / far[d] % front[d] * fb[d]
+        }
+        Num.mat(mut out.slice_mut(i * m * n, (i + 1) * m * n), a.data[x * m * k..(x + 1) * m * k], b.data[y * k * n..(y + 1) * k * n], m, k, n)
+    }
+    let shape = front
+    shape.push(m)
+    shape.push(n)
+    of(shape, out)
+}
+/// Sums over the last `axes` dimensions of a and the first `axes` of b.
+pub fn tensordot<T: Num + Copy>(a: Array<T>, b: Array<T>, axes: u64) -> Array<T> {
+    let ra = a.shape.len()
+    let middle = count(b.shape[0..axes])
+    assert a.shape[ra - axes..ra] == b.shape[0..axes]
+    let shape = a.shape[0..ra - axes].to_vec()
+    for s in b.shape[axes..b.shape.len()] { shape.push(s) }
+    let left = count(a.shape[0..ra - axes])
+    let right = count(b.shape[axes..b.shape.len()])
+    let out = full(shape, Num.zero<T>())
+    Num.mat(mut out.data, a.data, b.data, left, middle, right)
+    out
+}
+/// Sums over the dimensions `da` of a and `db` of b, pair by pair.
+pub fn tensordot_axes<T: Num + Copy>(a: Array<T>, b: Array<T>, da: [i64], db: [i64]) -> Array<T> {
+    assert da.len() == db.len()
+    let x = Vec.new<i64>()
+    let y = Vec.new<i64>()
+    let ia = Vec.new<u64>()
+    let ib = Vec.new<u64>()
+    for d in da { ia.push(axis_of(d, a.shape.len())) }
+    for d in db {
+        ib.push(axis_of(d, b.shape.len()))
+        y.push(d)
+    }
+    for i in 0..a.shape.len() { if !ia.contains(i) { x.push(i.to_i64()) } }
+    for d in da { x.push(d) }
+    for i in 0..b.shape.len() { if !ib.contains(i) { y.push(i.to_i64()) } }
+    tensordot(a.transpose(x), b.transpose(y), da.len())
+}
+/// The last dimension of a with the last but one of b, as `numpy.dot`.
+pub fn Array.dot<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    if a.shape.len() == 0 || b.shape.len() == 0 { return a.mul(b) }
+    tensordot_axes(a, b, [-1], [if b.shape.len() == 1 { 0 } else { -2 }])
+}
+/// The last dimension of both.
+pub fn inner<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { tensordot_axes(a, b, [-1], [-1]) }
+pub fn outer<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { a.reshape([-1, 1]).mul(b.reshape([1, -1])) }
+pub fn kron<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    let rank = std.num.max(a.shape.len(), b.shape.len())
+    let sa = Vec.new<i64>()
+    let sb = Vec.new<i64>()
+    let shape = Vec.new<i64>()
+    for d in 0..rank {
+        let x = if d + a.shape.len() < rank { 1u64 } else { a.shape[d + a.shape.len() - rank] }
+        let y = if d + b.shape.len() < rank { 1u64 } else { b.shape[d + b.shape.len() - rank] }
+        sa.push(x.to_i64())
+        sa.push(1)
+        sb.push(1)
+        sb.push(y.to_i64())
+        shape.push((x * y).to_i64())
+    }
+    a.reshape(sa).mul(b.reshape(sb)).reshape(shape)
+}
+/// The cross product of the rows of 3 numbers. Rows of 2 count as having 0 for the third.
+pub fn cross<T: Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    let x = a.moveaxis(-1, 0)
+    let y = b.moveaxis(-1, 0)
+    if x.shape[0] == 2 { x = x.pad_first() }
+    if y.shape[0] == 2 { y = y.pad_first() }
+    assert x.shape[0] == 3 && y.shape[0] == 3
+    let part = Vec.new<Array<T>>()
+    for i in 0i64..3 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        part.push(x.slice([.At(j)]).mul(y.slice([.At(k)])).sub(x.slice([.At(k)]).mul(y.slice([.At(j)]))))
+    }
+    stack(part, -1)
+}
+priv fn Array.pad_first<T: Num + Copy>(a: Array<T>) -> Array<T> { concat([a.slice([]), full(a.slice([.At(0)]).expand_dims(0).shape, Num.zero<T>())], 0) }
+
+/// numpy's einsum: `nd.einsum("ij,jk->ik", [a, b])`. Without `->` the letters that come once stay, by the alphabet.
+pub fn einsum<T: Num + Copy>(plan: str, parts: [Array<T>]) -> Array<T> requires parts.len() > 0 {
+    let text = plan.replace(" ", "")
+    let sides = text.split("->")
+    let names = sides[0].split(",")
+    assert names.len() == parts.len()
+    let most: u64 = 0
+    let terms = Vec.new<Vec<u8>>()
+    for i in 0..parts.len() {
+        // `...` becomes signs above 200, counted from the last one
+        let letters = letters_of(names[i], parts[i].shape.len())
+        for c in letters { if c >= 200 { most = std.num.max(most, (c - 199).to_u64()) } }
+        terms.push(letters)
+    }
+    let goal = Vec.new<u8>()
+    if sides.len() > 1 {
+        goal = letters_of(sides[1], std.text.len(sides[1].replace("...", "")) + (if sides[1].contains("...") { most } else { 0 }))
+    } else {
+        for back in 0..most { goal.push((199 + most - back).to_u8()) }
+        for c in 65u8..123 {
+            let times: u64 = 0
+            for t in terms { for x in t { if x == c { times += 1 } } }
+            if times == 1 { goal.push(c) }
+        }
+    }
+    let have = parts[0].slice([])
+    let on = only(mut have, terms[0], terms[1..terms.len()], goal)
+    for i in 1..parts.len() {
+        let next = parts[i].slice([])
+        let with = only(mut next, terms[i], [], goal_and(goal, on, terms[i + 1..terms.len()]))
+        let kept = Vec.new<u8>()
+        for c in on { if has(goal, c) || in_any(terms[i + 1..terms.len()], c) { kept.push(c) } }
+        for c in with { if !has(kept, c) && (has(goal, c) || in_any(terms[i + 1..terms.len()], c)) { kept.push(c) } }
+        have = contract(have, on, next, with, kept)
+        on = kept
+    }
+    let axes = Vec.new<i64>()
+    let is_id = goal.len() == on.len()
+    for c in goal {
+        for i in 0..on.len() {
+            if on[i] == c {
+                if i != axes.len() { is_id = false }
+                axes.push(i.to_i64())
+            }
+        }
+    }
+    assert axes.len() == goal.len()
+    if is_id { have } else { have.transpose(axes) }
+}
+priv fn letters_of(name: str, rank: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    let n = std.text.len(name)
+    while i < n {
+        let c = std.text.byte(name, i)
+        if c == 46 {
+            let hidden = rank - (n - 3)
+            for back in 0..hidden { out.push((199 + hidden - back).to_u8()) }
+            i += 3
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    assert out.len() == rank
+    out
+}
+priv fn in_any(terms: [Vec<u8>], c: u8) -> bool {
+    for t in terms { if t.contains(c) { return true } }
+    false
+}
+priv fn goal_and(goal: [u8], more: [u8], terms: [Vec<u8>]) -> Vec<u8> {
+    let out = goal.to_vec()
+    for c in more { out.push(c) }
+    for t in terms { for c in t { out.push(c) } }
+    out
+}
+/// Takes the diagonal of letters that come twice and sums over those that nobody else needs.
+priv fn only<T: Num + Copy>(mut a: Array<T>, letters: [u8], others: [Vec<u8>], goal: [u8]) -> Vec<u8> {
+    let on = letters.to_vec()
+    let i: u64 = 0
+    while i < on.len() {
+        let j = i + 1
+        while j < on.len() && on[j] != on[i] { j += 1 }
+        if j < on.len() {
+            a = a.moveaxis(i.to_i64(), 0).moveaxis(j.to_i64(), 1).diagonal(0)
+            let c = on[i]
+            let left = Vec.new<u8>()
+            for k in 0..on.len() { if k != i && k != j { left.push(on[k]) } }
+            left.push(c)
+            on = left
+            i = 0
+        } else if !has(goal, on[i]) && !in_any(others, on[i]) {
+            a = a.sum_axis(i.to_i64())
+            let left = Vec.new<u8>()
+            for k in 0..on.len() { if k != i { left.push(on[k]) } }
+            on = left
+            i = 0
+        } else { i += 1 }
+    }
+    on
+}
+/// Two arrays with named dimensions to one with the dimensions `kept`, summed over the others.
+priv fn contract<T: Num + Copy>(a: Array<T>, on: [u8], b: Array<T>, with: [u8], kept: [u8]) -> Array<T> {
+    let both = Vec.new<u8>()
+    let gone = Vec.new<u8>()
+    let left = Vec.new<u8>()
+    let right = Vec.new<u8>()
+    for c in on { if !has(with, c) { left.push(c) } else if has(kept, c) { both.push(c) } else { gone.push(c) } }
+    for c in with { if !has(on, c) { right.push(c) } }
+    let xa = Vec.new<i64>()
+    let xb = Vec.new<i64>()
+    for group in [both.clone(), left.clone(), gone.clone()] { for c in group { for i in 0..on.len() { if on[i] == c { xa.push(i.to_i64()) } } } }
+    for group in [both.clone(), gone.clone(), right.clone()] { for c in group { for i in 0..with.len() { if with[i] == c { xb.push(i.to_i64()) } } } }
+    let same_xa = xa.len() == on.len()
+    for i in 0..xa.len() { if xa[i] != i.to_i64() { same_xa = false } }
+    let same_xb = xb.len() == with.len()
+    for i in 0..xb.len() { if xb[i] != i.to_i64() { same_xb = false } }
+    let x = if same_xa { a } else { a.transpose(xa) }
+    let y = if same_xb { b } else { b.transpose(xb) }
+    for g in 0..gone.len() {
+        let p = both.len() + left.len() + g
+        let q = both.len() + g
+        if x.shape[p] == 1 && y.shape[q] > 1 { x = x.repeat(y.shape[q], p.to_i64()) } else if y.shape[q] == 1 && x.shape[p] > 1 { y = y.repeat(x.shape[p], q.to_i64()) }
+    }
+    // a dimension of 1 stretches to that of the other array
+    let nb = both.len()
+    let shape = broadcast_shapes(x.shape[0..nb], y.shape[0..nb])
+    let sizes = Vec.new<i64>()
+    for s in shape { sizes.push(s.to_i64()) }
+    let sx = Vec.new<i64>()
+    let sy = Vec.new<i64>()
+    for s in x.shape[0..nb] { sx.push(s.to_i64()) }
+    for s in y.shape[0..nb] { sy.push(s.to_i64()) }
+    let nl = count(x.shape[nb..nb + left.len()])
+    let nr = count(y.shape[nb + gone.len()..y.shape.len()])
+    let ng = std.num.max(count(x.shape[nb + left.len()..x.shape.len()]), count(y.shape[nb..nb + gone.len()]))
+    for v in [nl.to_i64(), ng.to_i64()] { sx.push(v) }
+    for v in [ng.to_i64(), nr.to_i64()] { sy.push(v) }
+    for s in x.shape[nb..nb + left.len()] { sizes.push(s.to_i64()) }
+    for s in y.shape[nb + gone.len()..y.shape.len()] { sizes.push(s.to_i64()) }
+    let same_sx = sx.len() == x.shape.len()
+    if same_sx { for i in 0..sx.len() { if sx[i] != x.shape[i].to_i64() { same_sx = false } } }
+    let same_sy = sy.len() == y.shape.len()
+    if same_sy { for i in 0..sy.len() { if sy[i] != y.shape[i].to_i64() { same_sy = false } } }
+    let mx = if same_sx { x } else { x.reshape(sx) }
+    let my = if same_sy { y } else { y.reshape(sy) }
+    let prod = matmul(mx, my)
+    let same_sz = sizes.len() == prod.shape.len()
+    if same_sz { for i in 0..sizes.len() { if sizes[i] != prod.shape[i].to_i64() { same_sz = false } } }
+    let out = if same_sz { prod } else { prod.reshape(sizes) }
+    let have = both.clone()
+    for c in left { have.push(c) }
+    for c in right { have.push(c) }
+    let axes = Vec.new<i64>()
+    let same_out = kept.len() == have.len()
+    for c in kept {
+        for i in 0..have.len() {
+            if have[i] == c {
+                if i != axes.len() { same_out = false }
+                axes.push(i.to_i64())
+            }
+        }
+    }
+    if same_out { out } else { out.transpose(axes) }
+}
+priv fn has(list: [u8], c: u8) -> bool {
+    for x in list { if x == c { return true } }
+    false
+}

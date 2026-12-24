@@ -1,0 +1,472 @@
+namespace nd
+
+/// The numbers of every lane along a dimension side by side, lane after lane.
+priv fn lanes<T: Copy>(a: Array<T>, axis: i64) -> Array<T> { a.moveaxis(axis, -1) }
+
+/// What has an order: f64, f32, whole numbers of every width and complex numbers (by the real part, then by the imaginary part).
+pub trait Ordered {
+    /// Whether a stands before b; what is not a number stands behind all others.
+    fn before(a: Self, b: Self) -> bool from {};
+    fn line_up(line: [Self]) -> Vec<Self> from {};
+    /// Whether this is not a number.
+    fn is_none(x: Self) -> bool from {};
+    /// 0 for a number. What is not one stands behind all that have a lower grade.
+    fn grade(x: Self) -> u64 from {};
+}
+impl Ordered for f64 {
+    @inline fn is_none(x: Self) -> bool { x != x }
+    @inline fn grade(x: Self) -> u64 { if x != x { 1 } else { 0 } }
+    @inline fn before(a: Self, b: Self) -> bool { a < b || (b != b && a == a) }
+    fn line_up(line: [Self]) -> Vec<Self> {
+        let x = line.to_vec()
+        // nan has no place in an order, so it goes behind first
+        let end = x.len()
+        let i: u64 = 0
+        while i < end {
+            if std.f64.is_nan(x[i]) {
+                end -= 1
+                x.swap(i, end)
+            } else { i += 1 }
+        }
+        std.slice.sort_f64_stable(mut x[0..end])
+        x
+    }
+}
+impl Ordered for f32 {
+    @inline fn is_none(x: Self) -> bool { std.f32.is_nan(x) }
+    @inline fn grade(x: Self) -> u64 { if std.f32.is_nan(x) { 1 } else { 0 } }
+    @inline fn before(a: Self, b: Self) -> bool { a < b || (std.f32.is_nan(b) && !std.f32.is_nan(a)) }
+    fn line_up(line: [Self]) -> Vec<Self> {
+        let x = line.to_vec()
+        let end = x.len()
+        let i: u64 = 0
+        while i < end {
+            if std.f32.is_nan(x[i]) {
+                end -= 1
+                x.swap(i, end)
+            } else { i += 1 }
+        }
+        std.slice.sort_f32(mut x[0..end])
+        x
+    }
+}
+impl Ordered for i64 {
+    @inline fn is_none(x: Self) -> bool { false }
+    @inline fn grade(x: Self) -> u64 { 0 }
+    @inline fn before(a: Self, b: Self) -> bool { a < b }
+    fn line_up(line: [Self]) -> Vec<Self> {
+        let x = line.to_vec()
+        std.slice.sort_i64(mut x)
+        x
+    }
+}
+/// Puts the numbers along a dimension in order; what is not a number goes last.
+pub fn Array.sort<T: Ordered + Copy>(a: Array<T>, axis: i64) -> Array<T> {
+    if a.shape.len() == 1 {
+        let _ = axis_of(axis, 1)
+        return of(a.shape, sorted(a.data))
+    }
+    let d = axis_of(axis, a.shape.len())
+    if d + 1 == a.shape.len() {
+        let n = a.shape[d]
+        let out = Vec.with_capacity<T>(a.data.len())
+        if n > 0 { for k in 0..a.data.len() / n { for x in sorted(a.data[k * n..(k + 1) * n]) { out.push(x.clone()) } } }
+        return of(a.shape, out)
+    }
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let out = Vec.with_capacity<T>(a.data.len())
+    if n > 0 { for k in 0..a.data.len() / n { for x in sorted(from.data[k * n..(k + 1) * n]) { out.push(x.clone()) } } }
+    of(from.shape, out).moveaxis(-1, axis)
+}
+pub fn sorted<T: Ordered + Copy>(x: [T]) -> Vec<T> { Ordered.line_up(x) }
+@derive(Copy)
+priv struct KeyIdx<T: Copy> { val: T, idx: u32 }
+
+/// Stable insertion sort of `dst[lo..hi]` on contiguous (val, idx) pairs.
+@overflow(wrap)
+priv fn insert_pairs<T: Ordered + Copy>(mut dst: [KeyIdx<T>], lo: u64, hi: u64) {
+    let i = lo + 1
+    while i < hi {
+        let item = dst[i]
+        let j = i
+        while j > lo && Ordered.before(item.val, dst[j - 1].val) {
+            dst[j] = dst[j - 1]
+            j -= 1
+        }
+        dst[j] = item
+        i += 1
+    }
+}
+/// Stable merge of sorted runs `src[lo..mid]` and `src[mid..hi]` into `dst[lo..hi]`.
+@overflow(wrap)
+priv fn merge_run<T: Ordered + Copy>(src: [KeyIdx<T>], mut dst: [KeyIdx<T>], lo: u64, mid: u64, hi: u64) {
+    if !Ordered.before(src[mid].val, src[mid - 1].val) {
+        for k in lo..hi { dst[k] = src[k] }
+        return
+    }
+    let i = lo
+    let j = mid
+    let k = lo
+    while i < mid && j < hi {
+        if !Ordered.before(src[j].val, src[i].val) {
+            dst[k] = src[i]
+            i += 1
+        } else {
+            dst[k] = src[j]
+            j += 1
+        }
+        k += 1
+    }
+    while i < mid { dst[k] = src[i]; i += 1; k += 1 }
+    while j < hi { dst[k] = src[j]; j += 1; k += 1 }
+}
+/// Fast stable 11-bit LSD radix argsort for f64 arrays (NaNs placed last, preserving order).
+@overflow(wrap)
+pub fn argsort_f64(a: Array<f64>) -> Array<i64> {
+    let n = a.data.len()
+    if n == 0 { return of(a.shape, Vec.new<i64>()) }
+    if a.shape.len() > 1 { return a.argsort(-1) }
+    let src = a.data[0..n]
+    let keys = std.Vec.filled(n, 0u64)
+    let idx = std.Vec.filled(n, 0u32)
+    let c0 = std.Vec.filled(2048, 0u32)
+    let c1 = std.Vec.filled(2048, 0u32)
+    let c2 = std.Vec.filled(2048, 0u32)
+    let c3 = std.Vec.filled(2048, 0u32)
+    let c4 = std.Vec.filled(2048, 0u32)
+    let c5 = std.Vec.filled(512, 0u32)
+    for i in 0..n {
+        let x = src[i]
+        let bits = std.f64.to_bits(x)
+        let k: u64 = if x != x {
+            0xffffffffffffffffu64
+        } else if (bits >> 63) != 0 {
+            if bits == 0x8000000000000000u64 { 0x8000000000000000u64 } else { bits ^ 0xffffffffffffffffu64 }
+        } else {
+            bits ^ 0x8000000000000000u64
+        }
+        keys[i] = k
+        idx[i] = i.to_u32()
+        c0[k & 2047] += 1
+        c1[(k >> 11) & 2047] += 1
+        c2[(k >> 22) & 2047] += 1
+        c3[(k >> 33) & 2047] += 1
+        c4[(k >> 44) & 2047] += 1
+        c5[k >> 55] += 1
+    }
+    let s0: u32 = 0; let s1: u32 = 0; let s2: u32 = 0; let s3: u32 = 0; let s4: u32 = 0
+    for b in 0..2048 {
+        let v0 = c0[b]; c0[b] = s0; s0 += v0
+        let v1 = c1[b]; c1[b] = s1; s1 += v1
+        let v2 = c2[b]; c2[b] = s2; s2 += v2
+        let v3 = c3[b]; c3[b] = s3; s3 += v3
+        let v4 = c4[b]; c4[b] = s4; s4 += v4
+    }
+    let s5: u32 = 0
+    for b in 0..512 { let v5 = c5[b]; c5[b] = s5; s5 += v5 }
+    let tmp = std.Vec.filled(n, 0u32)
+    let ktmp = std.Vec.filled(n, 0u64)
+    for i in 0..n { let k = keys[i]; let b = k & 2047; let p = c0[b].to_u64(); c0[b] += 1; tmp[p] = idx[i]; ktmp[p] = k }
+    for i in 0..n { let k = ktmp[i]; let b = (k >> 11) & 2047; let p = c1[b].to_u64(); c1[b] += 1; idx[p] = tmp[i]; keys[p] = k }
+    for i in 0..n { let k = keys[i]; let b = (k >> 22) & 2047; let p = c2[b].to_u64(); c2[b] += 1; tmp[p] = idx[i]; ktmp[p] = k }
+    for i in 0..n { let k = ktmp[i]; let b = (k >> 33) & 2047; let p = c3[b].to_u64(); c3[b] += 1; idx[p] = tmp[i]; keys[p] = k }
+    for i in 0..n { let k = keys[i]; let b = (k >> 44) & 2047; let p = c4[b].to_u64(); c4[b] += 1; tmp[p] = idx[i]; ktmp[p] = k }
+    let out = std.Vec.filled(n, 0i64)
+    for i in 0..n { let k = ktmp[i]; let b = k >> 55; let p = c5[b].to_u64(); c5[b] += 1; out[p] = tmp[i].to_i64() }
+    of(a.shape, out)
+}
+/// The indexes that put a list in order; equal numbers keep theirs.
+@overflow(wrap)
+pub fn order_of<T: Ordered + Copy>(x: [T]) -> Vec<u64> {
+    let n = x.len()
+    if n == 0 { return Vec.new<u64>() }
+    if n <= 4294967295 {
+        let init = KeyIdx { val: x[0], idx: 0u32 }
+        let cur = std.Vec.filled(n, init)
+        let spare = std.Vec.filled(n, init)
+        for i in 0..n { cur[i] = KeyIdx { val: x[i], idx: i.to_u32() } }
+        // Insertion-sort 24-element runs first, then merge runs iteratively.
+        let run: u64 = 24
+        let p: u64 = 0
+        while p < n {
+            let hi = std.num.min(p + run, n)
+            insert_pairs(mut cur, p, hi)
+            p = hi
+        }
+        let size = run
+        while size < n {
+            let from: u64 = 0
+            while from < n {
+                let mid = std.num.min(from + size, n)
+                let end = std.num.min(from + 2 * size, n)
+                if mid < end {
+                    merge_run(cur, mut spare, from, mid, end)
+                } else {
+                    for k in from..end { spare[k] = cur[k].clone() }
+                }
+                from = end
+            }
+            let done = spare
+            spare = cur
+            cur = done
+            size *= 2
+        }
+        let out = std.Vec.filled(n, 0u64)
+        for i in 0..n { out[i] = cur[i].idx.to_u64() }
+        return out
+    }
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    let spare = out.clone()
+    let size: u64 = 1
+    while size < n {
+        let from: u64 = 0
+        while from < n {
+            let middle = std.num.min(from + size, n)
+            let end = std.num.min(from + 2 * size, n)
+            let i = from
+            let j = middle
+            for k in from..end {
+                if i < middle && (j >= end || !Ordered.before(x[out[j]].clone(), x[out[i]].clone())) {
+                    spare[k] = out[i]
+                    i += 1
+                } else {
+                    spare[k] = out[j]
+                    j += 1
+                }
+            }
+            from = end
+        }
+        let done = spare
+        spare = out
+        out = done
+        size *= 2
+    }
+    out
+}
+@overflow(wrap)
+pub fn Array.argsort<T: Ordered + Copy>(a: Array<T>, axis: i64) -> Array<i64> {
+    let d = axis_of(axis, a.shape.len())
+    if d + 1 == a.shape.len() {
+        let n = a.shape[d]
+        let total = a.data.len()
+        let out = std.Vec.filled(total, 0i64)
+        if n > 0 {
+            let rows = total / n
+            for k in 0..rows {
+                let ord = order_of(a.data[k * n..(k + 1) * n])
+                let base = k * n
+                for i in 0..n { out[base + i] = ord[i].to_i64() }
+            }
+        }
+        return of(a.shape, out)
+    }
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let out = Vec.with_capacity<i64>(from.data.len())
+    if n > 0 { for k in 0..from.data.len() / n { for i in order_of(from.data[k * n..(k + 1) * n]) { out.push(i.to_i64()) } } }
+    of(from.shape, out).moveaxis(-1, axis)
+}
+/// The order by the last list, among equals by the one before it, and so on.
+pub fn lexsort<T: Ordered + Copy>(keys: [Array<T>]) -> Array<i64> requires keys.len() > 0 {
+    let at = Vec.new<i64>()
+    for i in 0..keys[0].data.len() { at.push(i.to_i64()) }
+    for k in keys {
+        let next = Vec.with_capacity<i64>(at.len())
+        for i in order_of(k.take(at, 0).data) { next.push(at[i]) }
+        at = next
+    }
+    list(at)
+}
+@overflow(wrap)
+priv fn best<T: Ordered + Copy>(x: [T], largest: bool) -> u64 {
+    let n = x.len()
+    assert n > 0
+    let cur = x[0].clone()
+    if Ordered.is_none(cur.clone()) { return 0 }
+    let out: u64 = 0
+    let i: u64 = 1
+    if largest {
+        while i + 4 <= n {
+            if Ordered.before(cur.clone(), x[i].clone())
+                || Ordered.before(cur.clone(), x[i + 1].clone())
+                || Ordered.before(cur.clone(), x[i + 2].clone())
+                || Ordered.before(cur.clone(), x[i + 3].clone())
+            {
+                for j in i..i + 4 {
+                    let v = x[j].clone()
+                    if Ordered.before(cur.clone(), v.clone()) {
+                        out = j
+                        cur = v
+                        if Ordered.is_none(cur.clone()) { return out }
+                    }
+                }
+            }
+            i += 4
+        }
+        while i < n {
+            let v = x[i].clone()
+            if Ordered.before(cur.clone(), v.clone()) {
+                out = i
+                cur = v
+                if Ordered.is_none(cur.clone()) { return out }
+            }
+            i += 1
+        }
+    } else {
+        while i + 4 <= n {
+            if Ordered.before(x[i].clone(), cur.clone())
+                || Ordered.before(x[i + 1].clone(), cur.clone())
+                || Ordered.before(x[i + 2].clone(), cur.clone())
+                || Ordered.before(x[i + 3].clone(), cur.clone())
+                || Ordered.is_none(x[i].clone())
+                || Ordered.is_none(x[i + 1].clone())
+                || Ordered.is_none(x[i + 2].clone())
+                || Ordered.is_none(x[i + 3].clone())
+            {
+                for j in i..i + 4 {
+                    let v = x[j].clone()
+                    if Ordered.is_none(v.clone()) { return j }
+                    if Ordered.before(v.clone(), cur.clone()) {
+                        out = j
+                        cur = v
+                    }
+                }
+            }
+            i += 4
+        }
+        while i < n {
+            let v = x[i].clone()
+            if Ordered.is_none(v.clone()) { return i }
+            if Ordered.before(v.clone(), cur.clone()) {
+                out = i
+                cur = v
+            }
+            i += 1
+        }
+    }
+    out
+}
+/// The place of the largest number in `a.data`, the first of equals; a nan wins.
+pub fn Array.argmax<T: Ordered + Copy>(a: Array<T>) -> u64 { best(a.data, true) }
+pub fn Array.argmin<T: Ordered + Copy>(a: Array<T>) -> u64 { best(a.data, false) }
+priv fn best_axis<T: Ordered + Copy>(a: Array<T>, axis: i64, largest: bool, keep: bool) -> Array<i64> {
+    let from = lanes(a, axis)
+    let n = from.shape[from.shape.len() - 1]
+    let shape = without(a.shape, axis_of(axis, a.shape.len()), keep)
+    let out = Vec.new<i64>()
+    for k in 0..count(shape) { out.push(best(from.data[k * n..(k + 1) * n], largest).to_i64()) }
+    of(shape, out)
+}
+pub fn Array.argmax_axis<T: Ordered + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<i64> { best_axis(a, axis, true, o.keepdims) }
+pub fn Array.argmin_axis<T: Ordered + Copy>(a: Array<T>, axis: i64, o: Keep = Keep {}) -> Array<i64> { best_axis(a, axis, false, o.keepdims) }
+
+/// Where x goes in a list in order: before its equals, or behind them when `right`.
+@overflow(wrap)
+pub fn search<T: Ordered + Copy>(list: [T], x: T, right: bool) -> u64 {
+    let n = list.len()
+    if n == 0 { return 0 }
+    let base: u64 = 0
+    let len = n
+    if !right {
+        while len > 1 {
+            let half = len >> 1
+            let mid = base + half
+            if Ordered.before(list[mid].clone(), x.clone()) { base = mid }
+            len -= half
+        }
+        if Ordered.before(list[base].clone(), x.clone()) { base + 1 } else { base }
+    } else {
+        while len > 1 {
+            let half = len >> 1
+            let mid = base + half
+            if !Ordered.before(x.clone(), list[mid].clone()) { base = mid }
+            len -= half
+        }
+        if !Ordered.before(x.clone(), list[base].clone()) { base + 1 } else { base }
+    }
+}
+@overflow(wrap)
+pub fn searchsorted<T: Ordered + Copy>(list: Array<T>, x: Array<T>, right: bool) -> Array<i64> {
+    let n = x.data.len()
+    let out = std.Vec.filled(n, 0i64)
+    let src = x.data[0..n]
+    let lst = list.data[0..list.data.len()]
+    for i in 0..n { out[i] = search(lst, src[i].clone(), right).to_i64() }
+    of(x.shape, out)
+}
+/// The bin of every number, where `bins` go up or go down. `right` counts the upper end in.
+pub fn digitize<T: Ordered + Copy>(x: Array<T>, bins: Array<T>, right: bool) -> Array<i64> {
+    let n = bins.data.len()
+    if n > 1 && Ordered.before(bins.data[n - 1].clone(), bins.data[0].clone()) {
+        let up = bins.flip(0)
+        return searchsorted(up, x, !right).map { i => n.to_i64() - i }
+    }
+    searchsorted(bins, x, !right)
+}
+
+/// The different numbers in order, where each came first, which one stands at every place, and how many there are.
+pub struct Unique<T> { pub values: Array<T>, pub index: Array<i64>, pub inverse: Array<i64>, pub counts: Array<i64> }
+/// Without `equal_nan` every nan counts as a number of its own.
+pub struct Alike { pub equal_nan: bool = true }
+pub fn unique_all<T: Ordered + Copy>(a: Array<T>, o: Alike = Alike {}) -> Unique<T> {
+    let order = order_of(a.data)
+    let values = Vec.new<T>()
+    let index = Vec.new<i64>()
+    let inverse = std.Vec.filled(a.data.len(), 0i64)
+    let counts = Vec.new<i64>()
+    for i in order {
+        let x = a.data[i].clone()
+        let last = values.len()
+        if last == 0 || other(values[last - 1].clone(), x.clone(), o.equal_nan) {
+            values.push(x)
+            index.push(i.to_i64())
+            counts.push(0)
+        }
+        inverse[i] = values.len().to_i64() - 1
+        counts[values.len() - 1] += 1
+    }
+    Unique { values: list(values), index: list(index), inverse: of(a.shape, inverse), counts: list(counts) }
+}
+@inline
+priv fn other<T: Ordered + Copy>(last: T, x: T, equal_nan: bool) -> bool { if Ordered.is_none(last) { !equal_nan } else { Ordered.before(last, x) } }
+pub fn unique<T: Ordered + Copy>(a: Array<T>, o: Alike = Alike {}) -> Array<T> {
+    let line = sorted(a.data)
+    let out = Vec.new<T>()
+    for x in line { if out.len() == 0 || other(out[out.len() - 1].clone(), x.clone(), o.equal_nan) { out.push(x.clone()) } }
+    // of several nans the first one stays
+    if o.equal_nan && out.len() > 0 { if Ordered.is_none(out[out.len() - 1].clone()) {
+        for x in a.data { if Ordered.is_none(x.clone()) {
+            out[out.len() - 1] = x.clone()
+            break
+        } }
+    } }
+    list(out)
+}
+pub fn is_in<T: Ordered + Copy>(a: Array<T>, others: Array<T>) -> Array<bool> {
+    let line = sorted(others.data)
+    let out = Vec.with_capacity<bool>(a.data.len())
+    for x in a.data {
+        let i = search(line, x.clone(), false)
+        out.push(i < line.len() && !Ordered.is_none(x.clone()) && !Ordered.before(x.clone(), line[i].clone()))
+    }
+    of(a.shape, out)
+}
+pub fn union1d<T: Ordered + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { unique(concat([a.ravel(), b.ravel()], 0)) }
+pub fn intersect1d<T: Ordered + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    let x = unique(a)
+    x.compress(is_in(x, b))
+}
+/// The numbers that both lists have, and where each first stands in either.
+pub fn intersect_all<T: Ordered + Copy>(a: Array<T>, b: Array<T>) -> (Array<T>, Array<i64>, Array<i64>) {
+    let x = unique_all(a)
+    let y = unique_all(b)
+    let both = x.values.compress(is_in(x.values, y.values))
+    (both, x.index.take(searchsorted(x.values, both, false).data, 0), y.index.take(searchsorted(y.values, both, false).data, 0))
+}
+pub fn setdiff1d<T: Ordered + Copy>(a: Array<T>, b: Array<T>) -> Array<T> {
+    let x = unique(a)
+    x.compress(is_in(x, b).map { y => !y })
+}
+pub fn setxor1d<T: Ordered + Copy>(a: Array<T>, b: Array<T>) -> Array<T> { union1d(setdiff1d(a, b), setdiff1d(b, a)) }

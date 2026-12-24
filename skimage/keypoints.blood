@@ -1,0 +1,264 @@
+namespace skimage
+
+/// Places that are easy to find again in another image, and what they look like.
+pub struct Keypoints {
+    /// A row and a column each, in the image that was given
+    pub points: nd.Array<f64>
+    /// How large each is
+    pub scales: Vec<f64> = []
+    /// Which way each is turned, in radians
+    pub orientations: Vec<f64> = []
+    pub responses: Vec<f64> = []
+    /// For SIFT: the octave and the scale in it
+    pub octaves: Vec<u64> = []
+    pub layers: Vec<u64> = []
+    pub sigmas: Vec<f64> = []
+    /// A row of numbers for each; bits as 0 and 1
+    pub descriptors: nd.Array<f64>
+}
+/// Which points lie at least this far from the border.
+fn away_from_border(shape: [u64], points: nd.Array<i64>, far: i64) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    for i in 0..points.shape[0] {
+        let r = points.data[2 * i]
+        let c = points.data[2 * i + 1]
+        out.push(far - 1 < r && r < shape[0].to_i64() - far + 1 && far - 1 < c && c < shape[1].to_i64() - far + 1)
+    }
+    out
+}
+pub struct Brief { pub size: u64 = 256, pub patch: u64 = 49, pub uniform: bool = false, pub sigma: f64 = 1.0, pub seed: u64 = 1 }
+/// A row of bits for each point: which of two pixels nearby is the brighter one, for many pairs. The mask says which points lay far enough from the border to get one.
+pub fn brief(a: nd.Array<f64>, points: nd.Array<i64>, o: Brief = Brief {}) -> (nd.Array<bool>, Vec<bool>) {
+    let g = nprand.default_rng(o.seed)
+    let smooth = ndimage.gaussian_filter(a, [o.sigma, o.sigma])
+    let half = (o.patch / 2).to_i64()
+    let least = nd.whole_div(-(o.patch.to_i64() - 2), 2)
+    let at = Vec.new<i64>()
+    if o.uniform {
+        for _ in 0..o.size * 4 { at.push(g.integers(least, half + 1)) }
+    } else {
+        for _ in 0..o.size * 8 {
+            let x = (o.patch.to_f64() / 5.0 * g.standard_normal()).to_i64()
+            if x < half && x > least { at.push(x) }
+        }
+    }
+    let mask = away_from_border(a.shape, points, half)
+    // these pairs reach one pixel farther down and to the right, where scikit-image 0.26 reads outside of the image
+    if o.uniform { for i in 0..mask.len() { mask[i] = mask[i] && points.data[2 * i] + half < a.shape[0].to_i64() && points.data[2 * i + 1] + half < a.shape[1].to_i64() } }
+    let out = Vec.new<bool>()
+    let cols = a.shape[1].to_i64()
+    let rows: u64 = 0
+    for i in 0..points.shape[0] {
+        if !mask[i] { continue }
+        rows += 1
+        let r = points.data[2 * i]
+        let c = points.data[2 * i + 1]
+        for k in 0..o.size {
+            let p = 2 * k
+            let q = 2 * (o.size + k)
+            out.push(smooth.data[((r + at[p]) * cols + c + at[p + 1]).to_u64()] < smooth.data[((r + at[q]) * cols + c + at[q + 1]).to_u64()])
+        }
+    }
+    (nd.of([rows, o.size], out), mask)
+}
+
+pub struct Orb { pub downscale: f64 = 1.2, pub scales: u64 = 8, pub points: u64 = 500, pub fast_n: u64 = 9, pub fast_threshold: f64 = 0.08, pub harris_k: f64 = 0.04 }
+/// The pairs of pixels that ORB compares: row and column of the one, then of the other.
+priv const ORB_PAIRS: [i64; 1024] = [
+    8, -3, 9, 5, 4, 2, 7, -12, -11, 9, -8, 2, 7, -12, 12, -13, 2, -13, 2, 12, 1, -7, 1, 6, -2, -10, -2, -4, -13, -13, -11, -8,
+    -13, -3, -12, -9, 10, 4, 11, 9, -13, -8, -8, -9, -11, 7, -9, 12, 7, 7, 12, 6, -4, -5, -3, 0, -13, 2, -12, -3, -9, 0, -7, 5,
+    12, -6, 12, -1, -3, 6, -2, 12, -6, -13, -4, -8, 11, -13, 12, -8, 4, 7, 5, 1, 5, -3, 10, -3, 3, -7, 6, 12, -8, -7, -6, -2,
+    -2, 11, -1, -10, -13, 12, -8, 10, -7, 3, -5, -3, -4, 2, -3, 7, -10, -12, -6, 11, 5, -12, 6, -7, 5, -6, 7, -1, 1, 0, 4, -5,
+    9, 11, 11, -13, 4, 7, 4, 12, 2, -1, 4, 4, -4, -12, -2, 7, -8, -5, -7, -10, 4, 11, 9, 12, 0, -8, 1, -13, -13, -2, -8, 2,
+    -3, -2, -2, 3, -6, 9, -4, -9, 8, 12, 10, 7, 0, 9, 1, 3, 7, -5, 11, -10, -13, -6, -11, 0, 10, 7, 12, 1, -6, -3, -6, 12,
+    10, -9, 12, -4, -13, 8, -8, -12, -13, 0, -8, -4, 3, 3, 7, 8, 5, 7, 10, -7, -1, 7, 1, -12, 3, -10, 5, 6, 2, -4, 3, -10,
+    -13, 0, -13, 5, -13, -7, -12, 12, -13, 3, -11, 8, -7, 12, -4, 7, 6, -10, 12, 8, -9, -1, -7, -6, -2, -5, 0, 12, -12, 5, -7, 5,
+    3, -10, 8, -13, -7, -7, -4, 5, -3, -2, -1, -7, 2, 9, 5, -11, -11, -13, -5, -13, -1, 6, 0, -1, 5, -3, 5, 2, -4, -13, -4, 12,
+    -9, -6, -9, 6, -12, -10, -8, -4, 10, 2, 12, -3, 7, 12, 12, 12, -7, -13, -6, 5, -4, 9, -3, 4, 7, -1, 12, 2, -7, 6, -5, 1,
+    -13, 11, -12, 5, -3, 7, -2, -6, 7, -8, 12, -7, -13, -7, -11, -12, 1, -3, 12, 12, 2, -6, 3, 0, -4, 3, -2, -13, -1, -13, 1, 9,
+    7, 1, 8, -6, 1, -1, 3, 12, 9, 1, 12, 6, -1, -9, -1, 3, -13, -13, -10, 5, 7, 7, 10, 12, 12, -5, 12, 9, 6, 3, 7, 11,
+    5, -13, 6, 10, 2, -12, 2, 3, 3, 8, 4, -6, 2, 6, 12, -13, 9, -12, 10, 3, -8, 4, -7, 9, -11, 12, -4, -6, 1, 12, 2, -8,
+    6, -9, 7, -4, 2, 3, 3, -2, 6, 3, 11, 0, 3, -3, 8, -8, 7, 8, 9, 3, -11, -5, -6, -4, -10, 11, -5, 10, -5, -8, -3, 12,
+    -10, 5, -9, 0, 8, -1, 12, -6, 4, -6, 6, -11, -10, 12, -8, 7, 4, -2, 6, 7, -2, 0, -2, 12, -5, -8, -5, 2, 7, -6, 10, 12,
+    -9, -13, -8, -8, -5, -13, -5, -2, 8, -8, 9, -13, -9, -11, -9, 0, 1, -8, 1, -2, 7, -4, 9, 1, -2, 1, -1, -4, 11, -6, 12, -11,
+    -12, -9, -6, 4, 3, 7, 7, 12, 5, 5, 10, 8, 0, -4, 2, 8, -9, 12, -5, -13, 0, 7, 2, 12, -1, 2, 1, 7, 5, 11, 7, -9,
+    3, 5, 6, -8, -13, -4, -8, 9, -5, 9, -3, -3, -4, -7, -3, -12, 6, 5, 8, 0, -7, 6, -6, 12, -13, 6, -5, -2, 1, -10, 3, 10,
+    4, 1, 8, -4, -2, -2, 2, -13, 2, -12, 12, 12, -2, -13, 0, -6, 4, 1, 9, 3, -6, -10, -3, -5, -3, -13, -1, 1, 7, 5, 12, -11,
+    4, -2, 5, -7, -13, 9, -9, -5, 7, 1, 8, 6, 7, -8, 7, 6, -7, -4, -7, 1, -8, 11, -7, -8, -13, 6, -12, -8, 2, 4, 3, 9,
+    10, -5, 12, 3, -6, -5, -6, 7, 8, -3, 9, -8, 2, -12, 2, 8, -11, -2, -10, 3, -12, -13, -7, -9, -11, 0, -10, -5, 5, -3, 11, 8,
+    -2, -13, -1, 12, -1, -8, 0, 9, -13, -11, -12, -5, -10, -2, -10, 11, -3, 9, -2, -13, 2, -3, 3, 2, -9, -13, -4, 0, -4, 6, -3, -10,
+    -4, 12, -2, -7, -6, -11, -4, 9, 6, -3, 6, 11, -13, 11, -5, 5, 11, 11, 12, 6, 7, -5, 12, -2, -1, 12, 0, 7, -4, -8, -3, -2,
+    -7, 1, -6, 7, -13, -12, -8, -13, -7, -2, -6, -8, -8, 5, -6, -9, -5, -1, -4, 5, -13, 7, -8, 10, 1, 5, 5, -13, 1, 0, 10, -13,
+    9, 12, 10, -1, 5, -8, 10, -9, -1, 11, 1, -13, -9, -3, -6, 2, -1, -10, 1, 12, -13, 1, -8, -10, 8, -11, 10, -6, 2, -13, 3, -6,
+    7, -13, 12, -9, -10, -10, -5, -7, -10, -8, -8, -13, 4, -6, 8, 5, 3, 12, 8, -13, -4, 2, -3, -3, 5, -13, 10, -12, 4, -13, 5, -1,
+    -9, 9, -4, 3, 0, 3, 3, -9, -12, 1, -6, 1, 3, 2, 4, -8, -10, -10, -10, 9, 8, -13, 12, 12, -8, -12, -6, -5, 2, 2, 3, 7,
+    10, 6, 11, -8, 6, 8, 8, -12, -7, 10, -6, 5, -3, -9, -3, 9, -1, -13, -1, 5, -3, -7, -3, 4, -8, -2, -8, 3, 4, 2, 12, 12,
+    2, -5, 3, 11, 6, -9, 11, -13, 3, -1, 7, 12, 11, -1, 12, 4, -3, 0, -3, 6, 4, -11, 4, 12, 2, -4, 2, 1, -10, -6, -8, 1,
+    -13, 7, -11, 1, -13, 12, -11, -13, 6, 0, 11, -13, 0, -1, 1, 4, -13, 3, -9, -2, -9, 8, -6, -3, -13, -6, -8, -2, 5, -9, 8, 10,
+    2, 7, 3, -9, -1, -6, -1, -1, 9, 5, 11, -2, 11, -3, 12, -8, 3, 0, 3, 5, -1, 4, 0, 10, 3, -6, 4, 5, -13, 0, -10, 5,
+    5, 8, 12, 11, 8, 9, 9, -6, 7, -4, 8, -12, -10, 4, -10, 9, 7, 3, 12, 4, 9, -7, 10, -2, 7, 0, 12, -2, -1, -6, 0, -11
+]
+priv const ORB_REACH: [i64; 16] = [15, 15, 15, 15, 14, 14, 14, 13, 13, 12, 11, 10, 9, 8, 6, 3]
+/// Corners at several sizes of the image, each with its direction and 256 bits.
+pub fn orb(a: nd.Array<f64>, o: Orb = Orb {}) -> Keypoints requires a.shape.len() == 2 {
+    let mask = nd.from_fn([31, 31]) { at => std.i64.abs(at[0].to_i64() - 15) <= ORB_REACH[std.i64.abs(at[1].to_i64() - 15).to_u64()] }
+    let points = Vec.new<f64>()
+    let out = Keypoints { points: nd.zeros([0, 2]), descriptors: nd.zeros([0, 256]) }
+    let bits = Vec.new<f64>()
+    let octave: u64 = 0
+    for image in pyramid_gaussian(a, .Some(o.scales - 1), o.downscale, .None, .None) {
+        if image.shape[0] == 1 || image.shape[1] == 1 { break }
+        let by = std.f64.pow(o.downscale, octave.to_f64())
+        octave += 1
+        let peaks = corner_peaks(corner_fast(image, o.fast_n, o.fast_threshold))
+        if peaks.shape[0] == 0 { continue }
+        // 16 for the direction, 20 for the bits
+        let far = away_from_border(image.shape, peaks, 20)
+        let own = Vec.new<i64>()
+        for i in 0..far.len() { if far[i] { own.push(i.to_i64()) } }
+        let peaks = peaks.take(own, 0)
+        let turns = corner_orientations(image, peaks, mask)
+        let strong = corner_harris(image, .K(o.harris_k), 1.0)
+        let cols = image.shape[1].to_i64()
+        for i in 0..peaks.shape[0] {
+            let r = peaks.data[2 * i]
+            let c = peaks.data[2 * i + 1]
+            points.push(r.to_f64() * by)
+            points.push(c.to_f64() * by)
+            out.scales.push(by)
+            out.orientations.push(turns.data[i])
+            out.responses.push(strong.data[(r * cols + c).to_u64()])
+            let s = std.f64.sin(turns.data[i])
+            let k = std.f64.cos(turns.data[i])
+            for j in 0..256u64 {
+                let pair: [f64; 2] = [0.0, 0.0]
+                for e in 0..2u64 {
+                    let y = ORB_PAIRS[4 * j + 2 * e].to_f64()
+                    let x = ORB_PAIRS[4 * j + 2 * e + 1].to_f64()
+                    pair[e] = image.data[((r + std.f64.round(s * y + k * x).to_i64()) * cols + c + std.f64.round(k * y - s * x).to_i64()).to_u64()]
+                }
+                bits.push(if pair[0] < pair[1] { 1.0 } else { 0.0 })
+            }
+        }
+    }
+    let n = out.scales.len()
+    out.points = nd.of([n, 2], points)
+    out.descriptors = nd.of([n, 256], bits)
+    if n < o.points { return out }
+    let best = Vec.new<i64>()
+    let order = nd.order_of(out.responses)
+    for i in 0..o.points { best.push(order[n - 1 - i].to_i64()) }
+    out.picked(best)
+}
+fn Keypoints.picked(k: Keypoints, at: [i64]) -> Keypoints {
+    let out = Keypoints { points: k.points.take(at, 0), descriptors: if k.descriptors.shape[0] == 0 { k.descriptors.clone() } else { k.descriptors.take(at, 0) } }
+    for i in at {
+        let i = i.to_u64()
+        if k.scales.len() > 0 { out.scales.push(k.scales[i]) }
+        if k.orientations.len() > 0 { out.orientations.push(k.orientations[i]) }
+        if k.responses.len() > 0 { out.responses.push(k.responses[i]) }
+        if k.octaves.len() > 0 { out.octaves.push(k.octaves[i]) }
+        if k.layers.len() > 0 { out.layers.push(k.layers[i]) }
+        if k.sigmas.len() > 0 { out.sigmas.push(k.sigmas[i]) }
+    }
+    out
+}
+
+pub enum DaisyNorm { L1, L2, Daisy, Off }
+pub struct Daisy {
+    pub step: u64 = 4
+    /// How far each ring lies from the middle
+    pub rings: Vec<f64> = [5.0, 10.0, 15.0]
+    /// The width of the blur for the middle and the first ring, then for each next one; half of the ring radii by default
+    pub sigmas: Vec<f64> = []
+    pub radius: u64 = 15
+    pub histograms: u64 = 8
+    pub orientations: u64 = 8
+    pub norm: DaisyNorm = .L1
+}
+/// Sine and cosine that are off by hardly more than the rounding. Those of `std.f64` can be a whole bit off, which moves a place that is half a pixel exactly, as a sixth of a turn gives.
+priv fn sin_cos(t: f64) -> (f64, f64) {
+    let quarters = std.f64.round_ties_even(t / 1.5707963267948966)
+    // a quarter turn in two parts, so that the first product is exact; `rest` is what x has lost
+    let left = t - quarters * 1.5707963267341256
+    let more = quarters * 6.077100506506192e-11
+    let x = left - more
+    let rest = (left - x) - more
+    let z = x * x
+    let s: f64 = 0.0
+    let c: f64 = 0.0
+    for k in 0..8 {
+        let n = (18 - 2 * k).to_f64()
+        s = (1.0 - s) * z / (n * (n + 1.0))
+        c = (1.0 - c) * z / (n * (n - 1.0))
+    }
+    // the series up to here are x (1 - z/6 (1 - s)) and 1 - z/2 (1 - c)
+    let half = z / 2.0
+    let sin = x + (rest * (1.0 - half) - x * (z / 6.0 * (1.0 - s)))
+    let top = 1.0 - half
+    let cos = top + (((1.0 - top) - half) + (half * c - x * rest))
+    match nd.modulo(quarters, 4.0).to_i64() {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    }
+}
+/// What the slopes around each place are like, in rings: (row, column, number).
+pub fn daisy(a: nd.Array<f64>, o: Daisy = Daisy {}) -> nd.Array<f64> requires a.shape.len() == 2 {
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let n = o.rings.len()
+    let widths = o.sigmas.clone()
+    if widths.len() == 0 { for r in o.rings { widths.push(r / 2.0) } }
+    let first = widths[0]
+    let layers = Vec.new<nd.Array<f64>>()
+    let maps = Vec.new<nd.Array<f64>>()
+    for k in 0..o.orientations {
+        let t = 2.0 * k.to_f64() * std.f64.PI / o.orientations.to_f64() - std.f64.PI
+        maps.push(nd.from_fn(a.shape) { at =>
+            let i = at[0] * cols + at[1]
+            let x = if at[1] + 1 < cols { a.data[i + 1] - a.data[i] } else { 0.0 }
+            let y = if at[0] + 1 < rows { a.data[i + cols] - a.data[i] } else { 0.0 }
+            std.f64.exp(o.orientations.to_f64() / std.f64.PI * std.f64.cos(std.f64.atan2(y, x) - t)) * std.f64.sqrt(x * x + y * y)
+        })
+    }
+    for r in 0..n + 1 {
+        let s = if r == 0 { first } else { widths[r - 1] }
+        for m in maps { layers.push(ndimage.gaussian_filter(m, [s, s])) }
+    }
+    let count = (n * o.histograms + 1) * o.orientations
+    let shape = [(rows - 2 * o.radius + o.step - 1) / o.step, (cols - 2 * o.radius + o.step - 1) / o.step, count]
+    let turns = Vec.with_capacity<(f64, f64)>(o.histograms)
+    for h in 0..o.histograms { turns.push(sin_cos(2.0 * std.f64.PI * h.to_f64() / o.histograms.to_f64())) }
+    let out = Vec.with_capacity<f64>(nd.count(shape))
+    for i in 0..shape[0] {
+        for j in 0..shape[1] {
+            let y = (o.radius + i * o.step).to_i64()
+            let x = (o.radius + j * o.step).to_i64()
+            let own = Vec.with_capacity<f64>(count)
+            for k in 0..o.orientations { own.push(layers[k].data[(y * cols.to_i64() + x).to_u64()]) }
+            for r in 0..n {
+                for h in 0..o.histograms {
+                    let (sin, cos) = turns[h]
+                    let v = y + near(o.rings[r] * sin)
+                    let u = x + near(o.rings[r] * cos)
+                    for k in 0..o.orientations { own.push(layers[(r + 1) * o.orientations + k].data[(v * cols.to_i64() + u).to_u64()]) }
+                }
+            }
+            if !(o.norm is .Off) { for v in mut own { v += 1e-10 } }
+            let part = if o.norm is .Daisy { o.orientations } else { count }
+            for p in 0..count / part {
+                let sum: f64 = 0.0
+                for v in own[p * part..(p + 1) * part] { sum += if o.norm is .L1 { v } else { v * v } }
+                let by = match o.norm {
+                    .L1 => sum,
+                    .Off => 1.0,
+                    _ => std.f64.sqrt(sum),
+                }
+                for v in own[p * part..(p + 1) * part] { out.push(v / by) }
+            }
+        }
+    }
+    nd.of(shape, out)
+}

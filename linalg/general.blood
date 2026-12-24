@@ -1,0 +1,510 @@
+namespace linalg
+
+/// The eigenvalues of any square matrix, re[i] + im[i] * i, in no order. A pair of complex ones stands together,
+/// the one with im > 0 first. Row i of `re_rows` and `im_rows` is the vector of value i, of length 1.
+pub struct Eig {
+    pub re: Vec<f64>
+    pub im: Vec<f64>
+    pub re_rows: Vec<f64>
+    pub im_rows: Vec<f64>
+}
+
+/// EISPACK's balanc, orthes and hqr2.
+pub fn eig(a: [f64], n: u64) -> Eig fails { Error } {
+    assert a.len() == n * n
+    let h = a.to_vec()
+    for x in h { if !std.f64.is_finite(x) { fail .NotConverged } }
+    let by = balance(mut h, n)
+    let v = identity(n)
+    hessenberg(mut h, mut v, n)
+    let re = std.Vec.filled(n, 0.0f64)
+    let im = std.Vec.filled(n, 0.0f64)
+    schur_values(mut h, mut v, mut re, mut im, n)?
+    vectors_back(mut h, mut v, re, im, n)
+
+    let re_rows = std.Vec.filled(n * n, 0.0f64)
+    let im_rows = std.Vec.filled(n * n, 0.0f64)
+    let j: u64 = 0
+    while j < n {
+        for i in 0..n { re_rows[j * n + i] = v[i * n + j] * by[i] }
+        if im[j] == 0.0 {
+            let long = run_length(re_rows, j * n, n)
+            run_scale(mut re_rows, 1.0 / long, j * n, n)
+            j += 1
+            continue
+        }
+        for i in 0..n { im_rows[j * n + i] = v[i * n + j + 1] * by[i] }
+        let long = std.f64.hypot(run_length(re_rows, j * n, n), run_length(im_rows, j * n, n))
+        // turned so that its largest number is real, as LAPACK does
+        let best = j * n
+        for i in j * n..(j + 1) * n { if std.f64.hypot(re_rows[i], im_rows[i]) > std.f64.hypot(re_rows[best], im_rows[best]) { best = i } }
+        let size = std.f64.hypot(re_rows[best], im_rows[best])
+        let c = re_rows[best] / size / long
+        let s = im_rows[best] / size / long
+        for i in j * n..(j + 1) * n {
+            let x = re_rows[i]
+            let y = im_rows[i]
+            re_rows[i] = c * x + s * y
+            im_rows[i] = c * y - s * x
+        }
+        im_rows[best] = 0.0
+        for i in 0..n {
+            re_rows[(j + 1) * n + i] = re_rows[j * n + i]
+            im_rows[(j + 1) * n + i] = -im_rows[j * n + i]
+        }
+        j += 2
+    }
+    Eig { re, im, re_rows, im_rows }
+}
+/// Scales rows and columns by powers of 2 till they are alike in size; gives the scales.
+priv fn balance(mut h: [f64], n: u64) -> Vec<f64> {
+    let by = std.Vec.filled(n, 1.0f64)
+    let more = true
+    while more {
+        more = false
+        for i in 0..n {
+            let c: f64 = 0.0
+            let r: f64 = 0.0
+            for j in 0..n {
+                if j != i {
+                    c += std.f64.abs(h[j * n + i])
+                    r += std.f64.abs(h[i * n + j])
+                }
+            }
+            if c == 0.0 || r == 0.0 { continue }
+            let f: f64 = 1.0
+            let s = c + r
+            while c < r / 2.0 {
+                f *= 2.0
+                c *= 4.0
+            }
+            while c >= r * 2.0 {
+                f /= 2.0
+                c /= 4.0
+            }
+            if (c + r) / f < 0.95 * s {
+                more = true
+                by[i] *= f
+                for j in 0..n { h[i * n + j] /= f }
+                for j in 0..n { h[j * n + i] *= f }
+            }
+        }
+    }
+    by
+}
+@overflow(wrap)
+priv fn hessenberg(mut h: [f64], mut v: [f64], n: u64) {
+    if n < 3 { return }
+    let taus = std.Vec.filled(n, 0.0f64)
+    let mirrors = Vec.with_capacity<Vec<f64>>(n)
+    let work = std.Vec.filled(n, 0.0f64)
+    for m in 1..n - 1 {
+        let len = n - m
+        let u = std.Vec.filled(len, 0.0f64)
+        for i in 0..len { u[i] = h[(m + i) * n + m - 1] }
+        let (left, tau) = mirror(mut u)
+        h[m * n + m - 1] = left
+        for i in m + 1..n { h[i * n + m - 1] = 0.0 }
+        if tau != 0.0 {
+            // Left reflector on H[m..n, m..n]
+            for j in 0..len { work[j] = 0.0 }
+            for i in 0..len { run_add_from(mut work, 0, u[i], h, (m + i) * n + m, len) }
+            for i in 0..len { run_add_from(mut h, (m + i) * n + m, -tau * u[i], work, 0, len) }
+            // Right reflector on H[0..n, m..n] (4 rows at a time!)
+            let i: u64 = 0
+            while i + 4 <= n {
+                let r0 = i * n + m
+                let r1 = r0 + n
+                let r2 = r1 + n
+                let r3 = r2 + n
+                let a0 = std.simd.f64x4.splat(0.0)
+                let a1 = a0; let a2 = a0; let a3 = a0
+                let q: u64 = 0
+                while q + 4 <= len {
+                    let uk = std.simd.f64x4.load_slice(u, q)
+                    a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(h, r0 + q), uk, a0)
+                    a1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(h, r1 + q), uk, a1)
+                    a2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(h, r2 + q), uk, a2)
+                    a3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(h, r3 + q), uk, a3)
+                    q += 4
+                }
+                let s0 = std.simd.f64x4.reduce_add(a0)
+                let s1 = std.simd.f64x4.reduce_add(a1)
+                let s2 = std.simd.f64x4.reduce_add(a2)
+                let s3 = std.simd.f64x4.reduce_add(a3)
+                while q < len {
+                    let uk = u[q]
+                    s0 = std.f64.fma(h[r0 + q], uk, s0)
+                    s1 = std.f64.fma(h[r1 + q], uk, s1)
+                    s2 = std.f64.fma(h[r2 + q], uk, s2)
+                    s3 = std.f64.fma(h[r3 + q], uk, s3)
+                    q += 1
+                }
+                run_add_from(mut h, r0, -tau * s0, u, 0, len)
+                run_add_from(mut h, r1, -tau * s1, u, 0, len)
+                run_add_from(mut h, r2, -tau * s2, u, 0, len)
+                run_add_from(mut h, r3, -tau * s3, u, 0, len)
+                i += 4
+            }
+            while i < n {
+                let t = run_dot(h, i * n + m, u, 0, len)
+                run_add_from(mut h, i * n + m, -tau * t, u, 0, len)
+                i += 1
+            }
+        }
+        taus[m] = tau
+        mirrors.push(u)
+    }
+    // Blocked Compact WY accumulation of V backwards in blocks of 48 using Level-3 add_product.
+    let nb_size: u64 = 48
+    let end_m = n - 1
+    while end_m > 1 {
+        let start_m = if end_m > 1 + nb_size { end_m - nb_size } else { 1 }
+        let nb = end_m - start_m
+        let rows = n - start_m
+        let v_blk = std.Vec.filled(rows * nb, 0.0f64)
+        let b_taus = std.Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let m = start_m + c
+            b_taus[c] = taus[m]
+            let u = mirrors[m - 1]
+            for i in 0..u.len() { v_blk[(c + i) * nb + c] = u[i] }
+        }
+        let t_blk = build_wy_t(v_blk, b_taus, rows, nb)
+        let w = std.Vec.filled(nb * rows, 0.0f64)
+        add_product(mut w, 0, rows, 1.0, turned(v_blk, nb), Grid { data: v, start: start_m * n + start_m, down: n, along: 1 }, nb, rows, rows)
+        let tw = std.Vec.filled(nb * rows, 0.0f64)
+        add_product(mut tw, 0, rows, 1.0, grid(t_blk, nb), grid(w, rows), nb, nb, rows)
+        add_product(mut v, start_m * n + start_m, n, -1.0, grid(v_blk, nb), grid(tw, rows), rows, nb, rows)
+        end_m = start_m
+    }
+}
+/// x and y of (x + y i) = (a + b i) / (c + d i).
+priv fn over(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    if std.f64.abs(c) > std.f64.abs(d) {
+        let r = d / c
+        let e = c + r * d
+        return ((a + r * b) / e, (b - r * a) / e)
+    }
+    let r = c / d
+    let e = d + r * c
+    ((r * a + b) / e, (r * b - a) / e)
+}
+/// Turns columns j and j + 1 for the rows below `rows`.
+@overflow(wrap)
+priv fn turn_columns(mut h: [f64], n: u64, rows: u64, j: u64, p: f64, q: f64) {
+    for i in 0..rows {
+        let at = i * n + j
+        let x = h[at]
+        let y = h[at + 1]
+        h[at] = q * x + p * y
+        h[at + 1] = q * y - p * x
+    }
+}
+@overflow(wrap)
+priv fn mirror_columns(mut h: [f64], n: u64, rows: u64, k: u64, three: bool, x: f64, y: f64, z: f64, q: f64, r: f64) {
+    if three {
+        let i: u64 = 0
+        while i + 2 <= rows {
+            let a0 = i * n + k
+            let a1 = a0 + n
+            let p0 = x * h[a0] + y * h[a0 + 1] + z * h[a0 + 2]
+            let p1 = x * h[a1] + y * h[a1 + 1] + z * h[a1 + 2]
+            h[a0] -= p0; h[a0 + 1] -= p0 * q; h[a0 + 2] -= p0 * r
+            h[a1] -= p1; h[a1 + 1] -= p1 * q; h[a1 + 2] -= p1 * r
+            i += 2
+        }
+        if i < rows {
+            let at = i * n + k
+            let p = x * h[at] + y * h[at + 1] + z * h[at + 2]
+            h[at] -= p; h[at + 1] -= p * q; h[at + 2] -= p * r
+        }
+    } else {
+        for i in 0..rows {
+            let at = i * n + k
+            let p = x * h[at] + y * h[at + 1]
+            h[at] -= p
+            h[at + 1] -= p * q
+        }
+    }
+}
+@overflow(wrap)
+priv fn mirror_rows_schur(mut h: [f64], n: u64, k: u64, three: bool, mx: f64, my: f64, mz: f64, q: f64, r: f64) {
+    let r0 = k * n
+    let r1 = r0 + n
+    let j = k
+    if three {
+        let r2 = r1 + n
+        let vq = std.simd.f64x4.splat(q)
+        let vr = std.simd.f64x4.splat(r)
+        let vmx = std.simd.f64x4.splat(-mx)
+        let vmy = std.simd.f64x4.splat(-my)
+        let vmz = std.simd.f64x4.splat(-mz)
+        while j + 4 <= n {
+            let h0 = std.simd.f64x4.load_slice(h, r0 + j)
+            let h1 = std.simd.f64x4.load_slice(h, r1 + j)
+            let h2 = std.simd.f64x4.load_slice(h, r2 + j)
+            let t = std.simd.f64x4.fma(vr, h2, std.simd.f64x4.fma(vq, h1, h0))
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(t, vmx, h0), mut h, r0 + j)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(t, vmy, h1), mut h, r1 + j)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(t, vmz, h2), mut h, r2 + j)
+            j += 4
+        }
+        while j < n {
+            let t = h[r0 + j] + q * h[r1 + j] + r * h[r2 + j]
+            h[r0 + j] -= t * mx
+            h[r1 + j] -= t * my
+            h[r2 + j] -= t * mz
+            j += 1
+        }
+    } else {
+        let vq = std.simd.f64x4.splat(q)
+        let vmx = std.simd.f64x4.splat(-mx)
+        let vmy = std.simd.f64x4.splat(-my)
+        while j + 4 <= n {
+            let h0 = std.simd.f64x4.load_slice(h, r0 + j)
+            let h1 = std.simd.f64x4.load_slice(h, r1 + j)
+            let t = std.simd.f64x4.fma(vq, h1, h0)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(t, vmx, h0), mut h, r0 + j)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(t, vmy, h1), mut h, r1 + j)
+            j += 4
+        }
+        while j < n {
+            let t = h[r0 + j] + q * h[r1 + j]
+            h[r0 + j] -= t * mx
+            h[r1 + j] -= t * my
+            j += 1
+        }
+    }
+}
+@overflow(wrap)
+priv fn schur_values(mut h: [f64], mut v: [f64], mut re: [f64], mut im: [f64], n: u64) fails { Error } {
+    let norm: f64 = 0.0
+    for i in 0..n { for j in (if i > 0 { i - 1 } else { 0 })..n { norm += std.f64.abs(h[i * n + j]) } }
+    let left = n
+    let shift: f64 = 0.0
+    let tries: u64 = 0
+    while left > 0 {
+        let e = left - 1
+        let l = e
+        while l > 0 {
+            let s = std.f64.abs(h[(l - 1) * n + l - 1]) + std.f64.abs(h[l * n + l])
+            if s == 0.0 { s = norm }
+            if std.f64.abs(h[l * n + l - 1]) < EPS * s || h[l * n + l - 1] == 0.0 { break }
+            l -= 1
+        }
+        if l == e {
+            h[e * n + e] += shift
+            re[e] = h[e * n + e]
+            im[e] = 0.0
+            left -= 1
+            tries = 0
+            continue
+        }
+        if l + 1 == e {
+            let w = h[e * n + e - 1] * h[(e - 1) * n + e]
+            let p = (h[(e - 1) * n + e - 1] - h[e * n + e]) / 2.0
+            let q = p * p + w
+            let z = std.f64.sqrt(std.f64.abs(q))
+            h[e * n + e] += shift
+            h[(e - 1) * n + e - 1] += shift
+            let x = h[e * n + e]
+            if q >= 0.0 {
+                z = if p >= 0.0 { p + z } else { p - z }
+                re[e - 1] = x + z
+                re[e] = if z != 0.0 { x - w / z } else { x + z }
+                im[e - 1] = 0.0
+                im[e] = 0.0
+                x = h[e * n + e - 1]
+                let r = std.f64.hypot(x, z)
+                p = x / r
+                q = z / r
+                run_turn(mut h, (e - 1) * n + e - 1, e * n + e - 1, n - e + 1, q, p)
+                turn_columns(mut h, n, e + 1, e - 1, p, q)
+                turn_columns(mut v, n, n, e - 1, p, q)
+            } else {
+                re[e - 1] = x + p
+                re[e] = x + p
+                im[e - 1] = z
+                im[e] = -z
+            }
+            left -= 2
+            tries = 0
+            continue
+        }
+        let x = h[e * n + e]
+        let y = h[(e - 1) * n + e - 1]
+        let w = h[e * n + e - 1] * h[(e - 1) * n + e]
+        if tries > 0 && tries % 10 == 0 {
+            // a shift out of the ordinary, when the usual ones go round in circles
+            if tries >= 100 { fail .NotConverged }
+            shift += x
+            for i in 0..left { h[i * n + i] -= x }
+            let s = std.f64.abs(h[e * n + e - 1]) + std.f64.abs(h[(e - 1) * n + e - 2])
+            x = 0.75 * s
+            y = x
+            w = -0.4375 * s * s
+        }
+        tries += 1
+        let m = e - 2
+        let p: f64 = 0.0
+        let q: f64 = 0.0
+        let r: f64 = 0.0
+        while true {
+            let z = h[m * n + m]
+            let a = x - z
+            let b = y - z
+            p = (a * b - w) / h[(m + 1) * n + m] + h[m * n + m + 1]
+            q = h[(m + 1) * n + m + 1] - z - a - b
+            r = h[(m + 2) * n + m + 1]
+            let s = std.f64.abs(p) + std.f64.abs(q) + std.f64.abs(r)
+            p /= s
+            q /= s
+            r /= s
+            if m == l { break }
+            if std.f64.abs(h[m * n + m - 1]) * (std.f64.abs(q) + std.f64.abs(r)) < EPS * (std.f64.abs(p) * (std.f64.abs(h[(m - 1) * n + m - 1]) + std.f64.abs(z) + std.f64.abs(h[(m + 1) * n + m + 1]))) { break }
+            m -= 1
+        }
+        for i in m + 2..left {
+            h[i * n + i - 2] = 0.0
+            if i > m + 2 { h[i * n + i - 3] = 0.0 }
+        }
+        for k in m..e {
+            let three = k + 1 != e
+            let size: f64 = 1.0
+            if k != m {
+                p = h[k * n + k - 1]
+                q = h[(k + 1) * n + k - 1]
+                r = if three { h[(k + 2) * n + k - 1] } else { 0.0 }
+                size = std.f64.abs(p) + std.f64.abs(q) + std.f64.abs(r)
+                if size == 0.0 { continue }
+                p /= size
+                q /= size
+                r /= size
+            }
+            let s = std.f64.copysign(std.f64.sqrt(p * p + q * q + r * r), p)
+            if s == 0.0 { continue }
+            if k != m { h[k * n + k - 1] = -s * size } else if l != m { h[k * n + k - 1] = -h[k * n + k - 1] }
+            p += s
+            let mx = p / s
+            let my = q / s
+            let mz = r / s
+            q /= p
+            r /= p
+            mirror_rows_schur(mut h, n, k, three, mx, my, mz, q, r)
+            mirror_columns(mut h, n, std.num.min(e, k + 3) + 1, k, three, mx, my, mz, q, r)
+            mirror_columns(mut v, n, n, k, three, mx, my, mz, q, r)
+        }
+    }
+}
+/// The vectors of the triangle that is left, turned back by v.
+priv fn vectors_back(mut h: [f64], mut v: [f64], re: [f64], im: [f64], n: u64) {
+    let norm: f64 = 0.0
+    for i in 0..n { for j in (if i > 0 { i - 1 } else { 0 })..n { norm += std.f64.abs(h[i * n + j]) } }
+    if norm == 0.0 { return }
+    for back in 0..n {
+        let c = n - 1 - back
+        let p = re[c]
+        let q = im[c]
+        if q > 0.0 { continue }
+        let z: f64 = 0.0
+        let s: f64 = 0.0
+        let r: f64 = 0.0
+        if q == 0.0 {
+            let l = c
+            h[c * n + c] = 1.0
+            for up in 0..c {
+                let i = c - 1 - up
+                let w = h[i * n + i] - p
+                let sum: f64 = 0.0
+                for j in l..c + 1 { sum += h[i * n + j] * h[j * n + c] }
+                if im[i] < 0.0 {
+                    z = w
+                    s = sum
+                    continue
+                }
+                r = sum
+                l = i
+                if im[i] == 0.0 {
+                    h[i * n + c] = -r / (if w != 0.0 { w } else { EPS * norm })
+                } else {
+                    let x = h[i * n + i + 1]
+                    let y = h[(i + 1) * n + i]
+                    let t = (x * s - z * r) / ((re[i] - p) * (re[i] - p) + im[i] * im[i])
+                    h[i * n + c] = t
+                    h[(i + 1) * n + c] = if std.f64.abs(x) > std.f64.abs(z) { (-r - w * t) / x } else { (-s - y * t) / z }
+                }
+                let t = std.f64.abs(h[i * n + c])
+                if EPS * t * t > 1.0 { for j in i..c + 1 { h[j * n + c] /= t } }
+            }
+            continue
+        }
+        // a pair: the real part goes to column b, the imaginary part to column c
+        let b = c - 1
+        let l = b
+        if std.f64.abs(h[c * n + b]) > std.f64.abs(h[b * n + c]) {
+            h[b * n + b] = q / h[c * n + b]
+            h[b * n + c] = -(h[c * n + c] - p) / h[c * n + b]
+        } else {
+            let (x, y) = over(0.0, -h[b * n + c], h[b * n + b] - p, q)
+            h[b * n + b] = x
+            h[b * n + c] = y
+        }
+        h[c * n + b] = 0.0
+        h[c * n + c] = 1.0
+        for up in 0..b {
+            let i = b - 1 - up
+            let ra: f64 = 0.0
+            let sa: f64 = 0.0
+            for j in l..c + 1 {
+                ra += h[i * n + j] * h[j * n + b]
+                sa += h[i * n + j] * h[j * n + c]
+            }
+            let w = h[i * n + i] - p
+            if im[i] < 0.0 {
+                z = w
+                r = ra
+                s = sa
+                continue
+            }
+            l = i
+            if im[i] == 0.0 {
+                let (g, k) = over(-ra, -sa, w, q)
+                h[i * n + b] = g
+                h[i * n + c] = k
+            } else {
+                let x = h[i * n + i + 1]
+                let y = h[(i + 1) * n + i]
+                let vr = (re[i] - p) * (re[i] - p) + im[i] * im[i] - q * q
+                let vi = (re[i] - p) * 2.0 * q
+                if vr == 0.0 && vi == 0.0 { vr = EPS * norm * (std.f64.abs(w) + std.f64.abs(q) + std.f64.abs(x) + std.f64.abs(y) + std.f64.abs(z)) }
+                let (g, k) = over(x * r - z * ra + q * sa, x * s - z * sa - q * ra, vr, vi)
+                h[i * n + b] = g
+                h[i * n + c] = k
+                if std.f64.abs(x) > std.f64.abs(z) + std.f64.abs(q) {
+                    h[(i + 1) * n + b] = (-ra - w * g + q * k) / x
+                    h[(i + 1) * n + c] = (-sa - w * k - q * g) / x
+                } else {
+                    let (g2, k2) = over(-r - y * g, -s - y * k, z, q)
+                    h[(i + 1) * n + b] = g2
+                    h[(i + 1) * n + c] = k2
+                }
+            }
+            let t = std.f64.max(std.f64.abs(h[i * n + b]), std.f64.abs(h[i * n + c]))
+            if EPS * t * t > 1.0 {
+                for j in i..c + 1 {
+                    h[j * n + b] /= t
+                    h[j * n + c] /= t
+                }
+            }
+        }
+    }
+    // Zero strictly lower triangle of h (keep upper triangle of eigenvectors) and compute v = v * h via Level-3 add_product!
+    for i in 1..n {
+        let base = i * n
+        for j in 0..i { h[base + j] = 0.0 }
+    }
+    let out = std.Vec.filled(n * n, 0.0f64)
+    add_product(mut out, 0, n, 1.0, grid(v, n), grid(h, n), n, n, n)
+    let _ = std.slice.copy_from(mut v, out)
+}

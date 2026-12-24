@@ -1,0 +1,339 @@
+namespace nd
+
+// numpy.linalg for f64 and complex numbers. The matrix is in the last two dimensions; those before it are a stack of them.
+
+/// The sizes before the last `own` dimensions, and how many matrices that makes.
+priv fn front_of(shape: [u64], own: u64) -> (Vec<u64>, u64) {
+    assert shape.len() >= own
+    let front = shape[0..shape.len() - own].to_vec()
+    let many = count(front)
+    (front, many)
+}
+priv fn with_sizes(front: [u64], sizes: [u64]) -> Vec<u64> {
+    let out = front.to_vec()
+    for s in sizes { out.push(s) }
+    out
+}
+priv fn square_of(shape: [u64]) -> u64 {
+    assert shape.len() >= 2 && shape[shape.len() - 1] == shape[shape.len() - 2]
+    shape[shape.len() - 1]
+}
+/// The x of A x = b. A `b` of one dimension is one list of numbers; otherwise its last two are a matrix.
+pub fn solve<T: Field + Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> fails { linalg.Error } {
+    let n = square_of(a.shape)
+    if b.shape.len() == 1 { return solve(a, b.expand_dims(1))?.squeeze_axis(-1) }
+    let (fa, _) = front_of(a.shape, 2)
+    let (fb, _) = front_of(b.shape, 2)
+    let front = broadcast_shapes(fa, fb)
+    let cols = b.shape[b.shape.len() - 1]
+    assert b.shape[b.shape.len() - 2] == n
+    let x = a.broadcast_to(with_sizes(front, [n, n]))
+    let y = b.broadcast_to(with_sizes(front, [n, cols]))
+    let out = Vec.with_capacity<T>(y.data.len())
+    for i in 0..count(front) { for v in Field.solve_of(x.data[i * n * n..(i + 1) * n * n], y.data[i * n * cols..(i + 1) * n * cols], n, cols)? { out.push(v.clone()) } }
+    of(y.shape, out)
+}
+pub fn identity<T: Num + Copy>(n: u64) -> Array<T> {
+    let out = full([n, n], Num.zero<T>())
+    for i in 0..n { out.data[i * n + i] = Num.one() }
+    out
+}
+pub fn inv<T: Field + Num + Copy>(a: Array<T>) -> Array<T> fails { linalg.Error } { solve(a, identity<T>(square_of(a.shape)))? }
+/// The sign (a number of length 1, or 0) and the logarithm of the size of the determinant.
+pub fn slogdet<T: Field + Num + Copy>(a: Array<T>) -> (Array<T>, Array<f64>) {
+    let n = square_of(a.shape)
+    let (front, many) = front_of(a.shape, 2)
+    let signs = Vec.with_capacity<T>(many)
+    let sizes = Vec.with_capacity<f64>(many)
+    for i in 0..many {
+        let (s, l) = Field.det_of(a.data[i * n * n..(i + 1) * n * n], n)
+        signs.push(s)
+        sizes.push(l)
+    }
+    (of(front, signs), of(front, sizes))
+}
+pub fn det<T: Field + Num + Copy>(a: Array<T>) -> Array<T> {
+    let (s, l) = slogdet(a)
+    let out = s.data.clone()
+    for i in 0..out.len() { out[i] = Field.grown(out[i].clone(), std.f64.exp(l.data[i])) }
+    of(s.shape, out)
+}
+/// The lower triangle L with A = L L^H.
+pub fn cholesky<T: Field + Num + Copy>(a: Array<T>) -> Array<T> fails { linalg.Error } {
+    let n = square_of(a.shape)
+    let out = Vec.with_capacity<T>(a.data.len())
+    let (_, many) = front_of(a.shape, 2)
+    for i in 0..many { for v in Field.cholesky_of(a.data[i * n * n..(i + 1) * n * n], n)? { out.push(v.clone()) } }
+    of(a.shape, out)
+}
+pub struct Whole { pub complete: bool = false }
+/// A = Q R. Q has as many columns as the shorter side of A, or is square when `complete`.
+pub fn qr<T: Field + Num + Copy>(a: Array<T>, o: Whole = Whole {}) -> (Array<T>, Array<T>) {
+    let (front, many) = front_of(a.shape, 2)
+    let m = a.shape[a.shape.len() - 2]
+    let n = a.shape[a.shape.len() - 1]
+    let qs = Vec.new<T>()
+    let rs = Vec.new<T>()
+    for i in 0..many {
+        let (q, r, _) = Field.qr_of(a.data[i * m * n..(i + 1) * m * n], m, n, o.complete)
+        for v in q { qs.push(v.clone()) }
+        for v in r { rs.push(v.clone()) }
+    }
+    let k = if o.complete { m } else { std.num.min(m, n) }
+    (of(with_sizes(front, [m, k]), qs), of(with_sizes(front, [k, n]), rs))
+}
+/// The eigenvalues of a matrix that is its own mirror image, from the smallest up, and the vectors as columns. Reads the lower half.
+pub fn eigh<T: Field + Num + Copy>(a: Array<T>) -> (Array<f64>, Array<T>) fails { linalg.Error } {
+    let n = square_of(a.shape)
+    let (front, many) = front_of(a.shape, 2)
+    let values = Vec.new<f64>()
+    let vectors = Vec.new<T>()
+    for i in 0..many {
+        let (s, v) = Field.eigh_of(a.data[i * n * n..(i + 1) * n * n], n)?
+        for x in s { values.push(x) }
+        for x in v { vectors.push(x.clone()) }
+    }
+    (of(with_sizes(front, [n]), values), of(a.shape, vectors))
+}
+/// The eigenvalues of any square matrix, in no order, and the vectors as columns.
+pub fn eig<T: Field + Num + Copy>(a: Array<T>) -> (Array<fourier.Complex>, Array<fourier.Complex>) fails { linalg.Error } {
+    let n = square_of(a.shape)
+    let (front, many) = front_of(a.shape, 2)
+    let values = Vec.new<fourier.Complex>()
+    let vectors = Vec.new<fourier.Complex>()
+    for i in 0..many {
+        let (s, v) = Field.eig_of(a.data[i * n * n..(i + 1) * n * n], n)?
+        for x in s { values.push(x) }
+        for x in v { vectors.push(x) }
+    }
+    (of(with_sizes(front, [n]), values), of(a.shape, vectors))
+}
+/// A = u * s @ vh, the largest of `s` first. u and vh have as many columns and rows as `s`, or are square when `complete`.
+pub fn svd<T: Field + Num + Copy>(a: Array<T>, o: Whole = Whole {}) -> (Array<T>, Array<f64>, Array<T>) fails { linalg.Error } {
+    let (front, many) = front_of(a.shape, 2)
+    let m = a.shape[a.shape.len() - 2]
+    let n = a.shape[a.shape.len() - 1]
+    let few = std.num.min(m, n)
+    let us = Vec.new<T>()
+    let ss = Vec.new<f64>()
+    let vs = Vec.new<T>()
+    let ku = if o.complete { m } else { few }
+    let kv = if o.complete { n } else { few }
+    for i in 0..many {
+        let (u, s, vh) = Field.svd_of(a.data[i * m * n..(i + 1) * m * n], m, n)?
+        for x in s { ss.push(x) }
+        if ku == few { for x in u { us.push(x.clone()) } } else { for x in of([m, m], basis(of([m, few], u.clone()).t().data, m, m)).t().data { us.push(x.clone()) } }
+        if kv == few { for x in vh { vs.push(x.clone()) } } else { for x in basis(vh, n, n) { vs.push(x.clone()) } }
+    }
+    (of(with_sizes(front, [m, ku]), us), of(with_sizes(front, [few]), ss), of(with_sizes(front, [kv, n]), vs))
+}
+pub fn svdvals<T: Field + Num + Copy>(a: Array<T>) -> Array<f64> fails { linalg.Error } {
+    let (_, s, _) = svd(a)?
+    s
+}
+pub struct Rcond { pub rcond: f64 = 1e-15 }
+/// The Moore and Penrose inverse. Singular values below `rcond` times the largest count as 0.
+pub fn pinv<T: Field + Num + Copy>(a: Array<T>, o: Rcond = Rcond {}) -> Array<T> fails { linalg.Error } {
+    let m = a.shape[a.shape.len() - 2]
+    let n = a.shape[a.shape.len() - 1]
+    let (front, _) = front_of(a.shape, 2)
+    if a.data.len() == 0 { return full(with_sizes(front, [n, m]), Num.zero<T>()) }
+    let (u, s, vh) = svd(a)?
+    let few = std.num.min(m, n)
+    // v / s @ u^H
+    let v = turn_h(vh)
+    for i in 0..v.data.len() {
+        let at = i / (n * few) * few
+        let x = s.data[at + i % few]
+        v.data[i] = Field.grown(v.data[i].clone(), if x > o.rcond * s.data[at] { 1.0 / x } else { 0.0 })
+    }
+    matmul(v, turn_h(u))
+}
+/// The matrices turned over, with the signs of the imaginary parts changed.
+pub fn turn_h<T: Field + Num + Copy>(a: Array<T>) -> Array<T> {
+    let out = a.swapaxes(-1, -2)
+    for i in 0..out.data.len() { out.data[i] = Field.mirror(out.data[i].clone()) }
+    out
+}
+/// How many singular values are more than rounding errors, or than `tol` when it is given.
+pub fn matrix_rank<T: Field + Num + Copy>(a: Array<T>, tol: Option<f64>) -> Array<i64> fails { linalg.Error } {
+    let most = std.num.max(a.shape[a.shape.len() - 1], a.shape[a.shape.len() - 2]).to_f64()
+    svdvals(a)?.fold(-1, false) { s =>
+        let least = if tol is .Some(t) { t } else if s.len() == 0 { 0.0 } else { s[0] * most * TINY }
+        let n: i64 = 0
+        for x in s { if x > least { n += 1 } }
+        n
+    }
+}
+/// The matrix times itself `power` times; a power below 0 takes the inverse.
+pub fn matrix_power<T: Field + Num + Copy>(a: Array<T>, power: i64) -> Array<T> fails { linalg.Error } {
+    let x = if power < 0 { inv(a)? } else { a.slice([]) }
+    let left = if power < 0 { -power } else { power }
+    let out = identity<T>(square_of(a.shape)).broadcast_to(a.shape)
+    while left > 0 {
+        if left % 2 == 1 { out = matmul(out, x) }
+        left /= 2
+        if left > 0 { x = matmul(x, x) }
+    }
+    out
+}
+priv fn sizes_of_none(shape: [u64]) -> bool { count(shape) == 0 }
+/// The size of every matrix.
+pub fn matrix_norm<T: Field + Num + Copy>(a: Array<T>, kind: linalg.Norm) -> Array<f64> fails { linalg.Error } {
+    let sizes = Vec.with_capacity<f64>(a.data.len())
+    for x in a.data { sizes.push(Field.size(x.clone())) }
+    let b = of(a.shape, sizes)
+    let (front, many) = front_of(a.shape, 2)
+    if many > 0 && sizes_of_none(a.shape) { return zeros(front) }
+    match kind {
+        .Frobenius => b.square().sum_axis(-1).sum_axis(-1).sqrt(),
+        .One => b.sum_axis(-2).max_axis(-1),
+        .MinusOne => b.sum_axis(-2).min_axis(-1),
+        .Inf => b.sum_axis(-1).max_axis(-1),
+        .MinusInf => b.sum_axis(-1).min_axis(-1),
+        .Nuclear => svdvals(a)?.sum_axis(-1),
+        .Two => svdvals(a)?.max_axis(-1),
+        .MinusTwo => svdvals(a)?.min_axis(-1),
+    }
+}
+/// (the sum of |x|^p)^(1/p) along a dimension; p may be infinite, and 0 counts what is not 0.
+pub fn vector_norm<T: Field + Num + Copy>(a: Array<T>, p: f64, axis: i64) -> Array<f64> {
+    let sizes = Vec.with_capacity<f64>(a.data.len())
+    for x in a.data { sizes.push(Field.size(x.clone())) }
+    let b = of(a.shape, sizes)
+    b.fold(axis, false) { x =>
+        if x.len() == 0 { 0.0 } else if p == 2.0 { std.f64.sqrt(dot(x, x)) } else if p == 1.0 { Num.total(x) } else if p == std.f64.INFINITY { list(x).max() } else if p == -std.f64.INFINITY { list(x).min() } else if p == 0.0 { count_true(list(x).map { y => y != 0.0 }).to_f64() } else { std.f64.pow(list(x).map { y => std.f64.pow(y, p) }.sum(), 1.0 / p) }
+    }
+}
+/// How much an error in b can grow in the x of A x = b.
+pub fn cond<T: Field + Num + Copy>(a: Array<T>, kind: linalg.Norm) -> Array<f64> fails { linalg.Error } {
+    let broken = a.map { x => std.f64.is_nan(Field.size(x)) }
+    let had_nan = any_axis(any_axis(broken, -1), -1)
+    // nan has no singular values, so its matrices are set aside
+    let sound = a.slice([])
+    let size = a.shape[a.shape.len() - 1] * a.shape[a.shape.len() - 2]
+    for i in 0..sound.data.len() { if had_nan.data[i / size] { sound.data[i] = Num.zero() } }
+    let out = if kind is .Two || kind is .MinusTwo {
+        let s = svdvals(sound)?
+        if kind is .Two { s.max_axis(-1).div(s.min_axis(-1)) } else { s.min_axis(-1).div(s.max_axis(-1)) }
+    } else {
+        // a matrix without an inverse has the condition inf
+        let n = square_of(a.shape)
+        let (front, many) = front_of(a.shape, 2)
+        let backs = Vec.with_capacity<f64>(many)
+        for i in 0..many {
+            let one = of([n, n], sound.data[i * n * n..(i + 1) * n * n].to_vec())
+            backs.push(match try { inv(one)? } {
+                .Ok(b) => matrix_norm(b, kind)?.item(),
+                .Err(_) => std.f64.INFINITY,
+            })
+        }
+        matrix_norm(sound, kind)?.mul(of(front, backs))
+    }
+    out.zip(had_nan) { x, bad => if bad { std.f64.NAN } else if std.f64.is_nan(x) { std.f64.INFINITY } else { x } }
+}
+/// The x of least length that brings A x nearest to b, the squared distances left (when A has full rank and more
+/// rows than columns), the rank and the singular values.
+pub struct Fit<T> { pub x: Array<T>, pub left: Array<f64>, pub rank: u64, pub values: Array<f64> }
+/// Singular values below `rcond` times the largest count as 0; without it the limit is that of rounding errors.
+pub fn lstsq<T: Field + Num + Copy>(a: Array<T>, b: Array<T>, rcond: Option<f64>) -> Fit<T> fails { linalg.Error } requires a.shape.len() == 2 && b.shape.len() <= 2 {
+    let m = a.shape[0]
+    let n = a.shape[1]
+    let limit = if rcond is .Some(r) { if r < 0.0 { TINY / 2.0 } else { r } } else { std.num.max(m, n).to_f64() * TINY }
+    let (u, s, vh) = svd(a)?
+    let y = matmul(turn_h(u), b)
+    let rank: u64 = 0
+    let few = s.data.len()
+    let cols = count(b.shape[1..b.shape.len()])
+    for i in 0..few {
+        let by: f64 = 0.0
+        if s.data[i] > limit * s.data[0] {
+            rank += 1
+            by = 1.0 / s.data[i]
+        }
+        for k in 0..cols { y.data[i * cols + k] = Field.grown(y.data[i * cols + k].clone(), by) }
+    }
+    let x = matmul(turn_h(vh), y)
+    let left = Vec.new<f64>()
+    if rank == n && m > n {
+        let rest = b.sub(matmul(a, x))
+        for k in 0..cols {
+            let sum: f64 = 0.0
+            for i in 0..m { sum += std.f64.pow(Field.size(rest.data[i * cols + k].clone()), 2.0) }
+            left.push(sum)
+        }
+    }
+    Fit { x, left: list(left), rank, values: s }
+}
+/// Several matrices multiplied, in the order that takes the fewest steps.
+pub fn multi_dot<T: Num + Copy>(parts: [Array<T>]) -> Array<T> requires parts.len() > 0 {
+    let k = parts.len()
+    if k == 1 { return parts[0].slice([]) }
+    // sizes[i] by sizes[i + 1] is part i; a list at an end is a row or a column
+    let sizes = Vec.new<u64>()
+    sizes.push(if parts[0].shape.len() == 1 { 1u64 } else { parts[0].shape[0] })
+    for i in 0..k { sizes.push(if i == k - 1 && parts[i].shape.len() == 1 { 1u64 } else { parts[i].shape[parts[i].shape.len() - 1] }) }
+    let cost = std.Vec.filled(k * k, 0.0f64)
+    let cut = std.Vec.filled(k * k, 0u64)
+    for long in 1..k {
+        for i in 0..k - long {
+            let j = i + long
+            let best = std.f64.INFINITY
+            for at in i..j {
+                let c = cost[i * k + at] + cost[(at + 1) * k + j] + (sizes[i] * sizes[at + 1] * sizes[j + 1]).to_f64()
+                if c < best {
+                    best = c
+                    cut[i * k + j] = at
+                }
+            }
+            cost[i * k + j] = best
+        }
+    }
+    chained(parts, cut, 0, k - 1)
+}
+priv fn chained<T: Num + Copy>(parts: [Array<T>], cut: [u64], i: u64, j: u64) -> Array<T> {
+    if i == j { return parts[i].slice([]) }
+    let at = cut[i * parts.len() + j]
+    chained(parts, cut, i, at).dot(chained(parts, cut, at + 1, j))
+}
+/// What `qr` is made of, as LAPACK keeps it: R on and above the diagonal, below it the mirrors without their leading 1, and how much
+/// each mirror counts. (numpy's mode 'raw' gives the first one turned over.)
+pub fn qr_raw(a: Array<f64>) -> (Array<f64>, Array<f64>) requires a.shape.len() == 2 {
+    let m = a.shape[0]
+    let n = a.shape[1]
+    let x = a.data.clone()
+    let by = Vec.new<f64>()
+    for k in 0..std.num.min(m, n) {
+        let below: f64 = 0.0
+        for i in k + 1..m { below = std.f64.hypot(below, x[i * n + k]) }
+        if below == 0.0 {
+            by.push(0.0)
+            continue
+        }
+        let first = x[k * n + k]
+        let long = -std.f64.copysign(std.f64.hypot(first, below), first)
+        let tau = (long - first) / long
+        for i in k + 1..m { x[i * n + k] /= first - long }
+        x[k * n + k] = long
+        by.push(tau)
+        for j in k + 1..n {
+            let sum = x[k * n + j]
+            for i in k + 1..m { sum += x[i * n + k] * x[i * n + j] }
+            x[k * n + j] -= tau * sum
+            for i in k + 1..m { x[i * n + j] -= tau * sum * x[i * n + k] }
+        }
+    }
+    (of([m, n], x), list(by))
+}
+/// The x with tensordot(a, x) = b.
+pub fn tensorsolve<T: Field + Num + Copy>(a: Array<T>, b: Array<T>) -> Array<T> fails { linalg.Error } {
+    let shape = a.shape[b.shape.len()..a.shape.len()].to_vec()
+    let n = b.data.len()
+    assert count(shape) == n
+    of(shape, Field.solve_of(a.data, b.data, n, 1)?)
+}
+/// The inverse for tensordot over the first `own` dimensions of a.
+pub fn tensorinv<T: Field + Num + Copy>(a: Array<T>, own: u64) -> Array<T> fails { linalg.Error } {
+    let n = count(a.shape[0..own])
+    of(with_sizes(a.shape[own..a.shape.len()], a.shape[0..own]), inv(of([n, n], a.data.clone()))?.data.clone())
+}

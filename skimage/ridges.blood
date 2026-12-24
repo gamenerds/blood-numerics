@@ -1,0 +1,104 @@
+namespace skimage
+
+pub struct Ridges {
+    pub sigmas: Vec<f64> = [1.0, 3.0, 5.0, 7.0, 9.0]
+    /// Looks for dark ridges on a bright ground, or else for bright ones.
+    pub black: bool = true
+    pub mode: ndimage.Mode = .Reflect
+    pub cval: f64 = 0.0
+    /// Meijering: how much the other directions count; 1 / (dimensions + 1) by default. Frangi: how much a plate counts less than a line.
+    pub alpha: Option<f64> = .None
+    /// Frangi: how much a blob counts less than a line.
+    pub beta: f64 = 0.5
+    /// Frangi: how strong the structure has to be; half of the greatest found by default.
+    pub gamma: Option<f64> = .None
+}
+priv fn Ridges.eigenvalues(o: Ridges, a: nd.Array<f64>, sigma: f64) -> nd.Array<f64> {
+    tensor_eigenvalues(hessian_matrix(if o.black { a.slice([]) } else { a.neg() }, std.Vec.filled(a.shape.len(), sigma), true, mode: o.mode, cval: o.cval))
+}
+/// How much each pixel lies on a line such as a neurite.
+pub fn meijering(a: nd.Array<f64>, o: Ridges = Ridges {}) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let alpha = o.alpha ?? 1.0 / (rank + 1).to_f64()
+    let out = nd.full(a.shape, 0.0f64)
+    for sigma in o.sigmas {
+        let e = o.eigenvalues(a, sigma)
+        let v = Vec.with_capacity<f64>(n)
+        let top: f64 = 0.0
+        for i in 0..n {
+            let most: f64 = 0.0
+            for d in 0..rank {
+                let x = e.data[d * n + i]
+                for k in 0..rank { if k != d { x += alpha * e.data[k * n + i] } }
+                if d == 0 || std.f64.abs(x) > std.f64.abs(most) { most = x }
+            }
+            v.push(std.f64.max(most, 0.0))
+            top = std.f64.max(top, v[i])
+        }
+        for i in 0..n { out.data[i] = std.f64.max(out.data[i], if top > 0.0 { v[i] / top } else { v[i] }) }
+    }
+    out
+}
+/// How much each pixel lies in a tube.
+pub fn sato(a: nd.Array<f64>, o: Ridges = Ridges {}) -> nd.Array<f64> {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let out = nd.full(a.shape, 0.0f64)
+    for sigma in o.sigmas {
+        let e = o.eigenvalues(a, sigma)
+        for i in 0..n {
+            let x: f64 = 1.0
+            for d in 0..rank - 1 { x *= std.f64.max(e.data[d * n + i], 0.0) }
+            out.data[i] = std.f64.max(out.data[i], sigma * sigma * std.f64.pow(x, 1.0 / (rank - 1).to_f64()))
+        }
+    }
+    out
+}
+/// How much each pixel lies in a vessel.
+pub fn frangi(a: nd.Array<f64>, o: Ridges = Ridges {}) -> nd.Array<f64> requires a.shape.len() == 2 || a.shape.len() == 3 {
+    let rank = a.shape.len()
+    let n = a.data.len()
+    let alpha = o.alpha ?? 0.5
+    let out = nd.full(a.shape, 0.0f64)
+    let gamma = o.gamma
+    for sigma in o.sigmas {
+        let e = o.eigenvalues(a, sigma)
+        let strength = Vec.with_capacity<f64>(n)
+        let top: f64 = 0.0
+        for i in 0..n {
+            let sum: f64 = 0.0
+            for d in 0..rank { sum += sq(e.data[d * n + i]) }
+            strength.push(std.f64.sqrt(sum))
+            top = std.f64.max(top, strength[i])
+        }
+        // the greatest strength of the first sigma counts for all, as in scikit-image
+        let g = gamma ?? (if top == 0.0 { 1.0 } else { top / 2.0 })
+        gamma = .Some(g)
+        for i in 0..n {
+            let x: [f64; 3] = [0.0, 0.0, 0.0]
+            for d in 0..rank {
+                let v = e.data[d * n + i]
+                let at = d
+                while at > 0 && std.f64.abs(x[at - 1]) > std.f64.abs(v) {
+                    x[at] = x[at - 1]
+                    at -= 1
+                }
+                x[at] = v
+            }
+            let l2 = std.f64.max(x[1], 1e-10)
+            let l3 = std.f64.max(x[2], 1e-10)
+            let plate = if rank == 2 { 1.0 } else { 1.0 - std.f64.exp(-sq(l2 / l3) / (2.0 * alpha * alpha)) }
+            let blob = std.f64.abs(x[0]) / (if rank == 2 { l2 } else { std.f64.sqrt(l2 * l3) })
+            let v = plate * std.f64.exp(-sq(blob) / (2.0 * o.beta * o.beta)) * (1.0 - std.f64.exp(-sq(strength[i]) / (2.0 * g * g)))
+            out.data[i] = std.f64.max(out.data[i], v)
+        }
+    }
+    out
+}
+/// As `frangi`, with 1 where there is nothing. Its gamma is 15 when none is given.
+pub fn hessian(a: nd.Array<f64>, o: Ridges = Ridges {}) -> nd.Array<f64> {
+    let own = o.clone()
+    if own.gamma is .None { own.gamma = .Some(15.0) }
+    frangi(a, own).map { x => if x <= 0.0 { 1.0 } else { x } }
+}

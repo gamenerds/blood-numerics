@@ -1,0 +1,394 @@
+namespace skimage
+
+/// What lies outside of the image
+pub enum Rim {
+    /// Nothing: only pixels of the image count.
+    Ignore
+    As(ndimage.Filter)
+}
+priv fn Rim.filter(r: Rim, high: bool) -> ndimage.Filter {
+    match r {
+        .As(o) => o.clone(),
+        .Ignore => ndimage.Filter { mode: .Constant, cval: if high { std.f64.INFINITY } else { -std.f64.INFINITY } },
+    }
+}
+priv const MIRRORED: Rim = .As(ndimage.Filter {})
+/// The least number under the footprint.
+pub fn erosion(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> {
+    let out = a.slice([])
+    let o = rim.filter(true)
+    for p in f.padded(false).parts { for _ in 0..p.times { out = ndimage.minimum_filter(out, .Marked(p.mark.clone()), o) } }
+    out
+}
+/// The greatest number under the footprint.
+pub fn dilation(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> {
+    let out = a.slice([])
+    let o = rim.filter(false)
+    for p in f.padded(false).parts { for _ in 0..p.times { out = ndimage.maximum_filter(out, .Marked(p.mark.clone()), o) } }
+    out
+}
+/// Takes away what is bright and smaller than the footprint.
+pub fn opening(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> {
+    let g = f.padded(false)
+    dilation(erosion(a, g, rim), g.mirrored(), rim)
+}
+/// Fills what is dark and smaller than the footprint.
+pub fn closing(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> {
+    let g = f.padded(false)
+    erosion(dilation(a, g, rim), g.mirrored(), rim)
+}
+/// The bright details that an opening takes away.
+pub fn white_tophat(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> { a.sub(opening(a, f, rim)) }
+/// The dark details that a closing fills.
+pub fn black_tophat(a: nd.Array<f64>, f: Footprint, rim: Rim = MIRRORED) -> nd.Array<f64> { closing(a, f, rim).sub(a) }
+
+// ---- with a disk of any radius, by distances ----
+
+pub fn isotropic_erosion(a: nd.Array<bool>, radius: f64, apart: [f64]) -> nd.Array<bool> { ndimage.distance_transform_edt(a, apart).map { d => d > radius } }
+pub fn isotropic_dilation(a: nd.Array<bool>, radius: f64, apart: [f64]) -> nd.Array<bool> { ndimage.distance_transform_edt(a.map { x => !x }, apart).map { d => d <= radius } }
+pub fn isotropic_opening(a: nd.Array<bool>, radius: f64, apart: [f64]) -> nd.Array<bool> { isotropic_dilation(isotropic_erosion(a, radius, apart), radius, apart) }
+pub fn isotropic_closing(a: nd.Array<bool>, radius: f64, apart: [f64]) -> nd.Array<bool> { isotropic_erosion(isotropic_dilation(a, radius, apart), radius, apart) }
+
+// ---- by size ----
+
+/// Labels with at most this many pixels become 0.
+pub fn remove_small_labels(labels: nd.Array<i64>, max_size: u64) -> nd.Array<i64> {
+    if max_size == 0 || labels.data.len() == 0 { return labels.slice([]) }
+    let count = nd.bincount(labels.ravel(), 0)
+    labels.map { l => if count.data[l.to_u64()] <= max_size.to_i64() { 0 } else { l } }
+}
+/// Groups of at most this many marked pixels go away.
+pub fn remove_small_objects(a: nd.Array<bool>, max_size: u64, connectivity: u64) -> nd.Array<bool> {
+    if max_size == 0 { return a.slice([]) }
+    remove_small_labels(ndimage.label(a, ndimage.generate_binary_structure(a.shape.len(), connectivity)).0, max_size).map { l => l != 0 }
+}
+/// Holes of at most this many pixels are filled.
+pub fn remove_small_holes(a: nd.Array<bool>, max_size: u64, connectivity: u64) -> nd.Array<bool> { remove_small_objects(a.map { x => !x }, max_size, connectivity).map { x => !x } }
+/// Of objects nearer to each other than this only the one with the highest priority stays, by default the largest. `apart` says how far the pixels lie from each other along each dimension.
+pub fn remove_objects_by_distance(labels: nd.Array<i64>, min_distance: f64, priority: Option<Vec<f64>>, p: Apart, apart: [f64]) -> nd.Array<i64> {
+    let rank = labels.shape.len()
+    let out = labels.slice([])
+    if labels.data.len() == 0 { return out }
+    let even = true
+    for x in apart { if x != apart[0] { even = false } }
+    let soft = match p {
+        .Straight => true,
+        .Power(q) => q <= 2.0,
+        .Chess => false,
+    }
+    let mark = ndimage.generate_binary_structure(rank, if even && soft { 1 } else { rank })
+    let wide = labels.to_f64()
+    let high = ndimage.maximum_filter(wide, .Marked(mark.clone()))
+    let low = ndimage.minimum_filter(wide, .Marked(mark.clone()))
+    let far = nd.strides(labels.shape)
+    let places = Vec.new<f64>()
+    let owner = Vec.new<u64>()
+    for i in 0..labels.data.len() {
+        if labels.data[i] == 0 || high.data[i] == low.data[i] { continue }
+        for d in 0..rank { places.push((i / far[d] % labels.shape[d]).to_f64() * apart[d]) }
+        owner.push(labels.data[i].to_u64())
+    }
+    if owner.len() == 0 { return out }
+    let count = labels.max().to_u64() + 1
+    let own = Vec.new<Vec<u64>>()
+    for _ in 0..count { own.push([]) }
+    for i in 0..owner.len() { own[owner[i]].push(i) }
+    let weights = priority ?? nd.bincount(labels.ravel(), 0).to_f64().data.clone()
+    let gone = std.Vec.filled(count, false)
+    let tree = Points.new(places, rank)
+    let order = nd.order_of(weights[0..count])
+    for k in 0..count {
+        let l = order[count - 1 - k]
+        if l == 0 || gone[l] { continue }
+        for i in own[l] {
+            let x = places[i * rank..(i + 1) * rank]
+            for j in tree.within(x, min_distance, true) { if owner[j] != l && !gone[owner[j]] && p.between(x, places[j * rank..(j + 1) * rank]) <= min_distance { gone[owner[j]] = true } }
+        }
+    }
+    out.map { l => if gone[l.to_u64()] { 0 } else { l } }
+}
+
+// ---- plateaus ----
+
+/// How far away the marked neighbours lie in an image laid out row after row, the nearest first; the middle is left out.
+fn neighbours(mark: nd.Array<bool>, shape: [u64]) -> Vec<i64> {
+    let middle = Vec.new<u64>()
+    for n in mark.shape { middle.push(n / 2) }
+    neighbours_from(mark, shape, middle)
+}
+/// The same with another place as the middle of the mark.
+fn neighbours_from(mark: nd.Array<bool>, shape: [u64], middle: [u64]) -> Vec<i64> {
+    let rank = shape.len()
+    let far = nd.strides(shape)
+    let own = nd.strides(mark.shape)
+    let at = Vec.new<i64>()
+    let apart = Vec.new<f64>()
+    for i in 0..mark.data.len() {
+        if !mark.data[i] { continue }
+        let sum: i64 = 0
+        let size: f64 = 0.0
+        for d in 0..rank {
+            let x = (i / own[d] % mark.shape[d]).to_i64() - middle[d].to_i64()
+            sum += x * far[d].to_i64()
+            size += sq(x.to_f64())
+        }
+        if size == 0.0 { continue }
+        at.push(sum)
+        apart.push(size)
+    }
+    let out = Vec.new<i64>()
+    for k in nd.order_of(apart) { out.push(at[k]) }
+    out
+}
+/// Whether each number lies in a border this wide.
+fn border_of(shape: [u64], by: [u64]) -> Vec<bool> {
+    let far = nd.strides(shape)
+    let out = std.Vec.filled(nd.count(shape), false)
+    for i in 0..out.len() { for d in 0..shape.len() { let x = i / far[d] % shape[d]; if x < by[d] || x + by[d] >= shape[d] { out[i] = true } } }
+    out
+}
+/// Every pixel or plateau that is higher than all around it. The mark is at most 3 wide. Without `borders` nothing that touches the border counts.
+pub fn local_maxima(a: nd.Array<f64>, mark: nd.Array<bool>, borders: bool) -> nd.Array<bool> {
+    if a.data.len() == 0 { return nd.full(a.shape, false) }
+    let rank = a.shape.len()
+    if !borders { for n in a.shape { if n < 3 { return nd.full(a.shape, false) } } }
+    let pad: u64 = if borders { 1 } else { 0 }
+    let wide = a.pad(std.Vec.filled(rank, (pad, pad)), a.min())
+    let edge = border_of(wide.shape, std.Vec.filled(rank, 1u64))
+    let by = neighbours(mark, wide.shape)
+    let n = wide.data.len()
+    let seen = std.Vec.filled(n, false)
+    let high = nd.full(wide.shape, false)
+    for i in 0..n {
+        if seen[i] || edge[i] { continue }
+        let flat = Vec.new<u64>()
+        flat.push(i)
+        seen[i] = true
+        let height = wide.data[i]
+        let top = true
+        let k: u64 = 0
+        while k < flat.len() {
+            for d in by {
+                let j = (flat[k].to_i64() + d).to_u64()
+                if wide.data[j] == height {
+                    if edge[j] { top = false } else if !seen[j] {
+                        seen[j] = true
+                        flat.push(j)
+                    }
+                } else if wide.data[j] > height { top = false }
+            }
+            k += 1
+        }
+        if top { for j in flat { high.data[j] = true } }
+    }
+    if !borders { return high }
+    crop(high, std.Vec.filled(rank, (1u64, 1u64)))
+}
+pub fn local_minima(a: nd.Array<f64>, mark: nd.Array<bool>, borders: bool) -> nd.Array<bool> { local_maxima(a.neg(), mark, borders) }
+/// Raises the seed under the mask: it grows from each pixel to those under the footprint, and nowhere above the mask. `offset` is where the middle of the footprint lies.
+pub fn reconstruction(seed: nd.Array<f64>, mask: nd.Array<f64>, mark: nd.Array<bool>, offset: Option<Vec<u64>>) -> nd.Array<f64> {
+    assert seed.shape == mask.shape
+    let rank = seed.shape.len()
+    let middle = Vec.new<u64>()
+    for n in mark.shape { middle.push(n / 2) }
+    if offset is .Some(o) { middle = o.clone() }
+    let by = Vec.new<(u64, u64)>()
+    for d in 0..rank { by.push((mark.shape[d], mark.shape[d])) }
+    let out = seed.pad(by, seed.min())
+    let low = seed.min()
+    let roof = mask.pad(by, -std.f64.INFINITY)
+    let far = nd.strides(out.shape)
+    let own = nd.strides(mark.shape)
+    let steps = Vec.new<i64>()
+    for i in 0..mark.data.len() {
+        let sum: i64 = 0
+        for d in 0..rank { sum += ((i / own[d] % mark.shape[d]).to_i64() - middle[d].to_i64()) * far[d].to_i64() }
+        if mark.data[i] && sum != 0 { steps.push(sum) }
+    }
+    let heap = Heap.new()
+    for i in 0..out.data.len() { if roof.data[i] > -std.f64.INFINITY && out.data[i] > low { heap.push(Entry { key: -out.data[i], age: 0, at: i }) } }
+    loop {
+        let e = match heap.pop() {
+            .Some(e) => e,
+            .None => break,
+        }
+        if out.data[e.at] != -e.key { continue }
+        for d in steps {
+            let j = (e.at.to_i64() + d).to_u64()
+            let x = std.f64.min(-e.key, roof.data[j])
+            if x > out.data[j] {
+                out.data[j] = x
+                heap.push(Entry { key: -x, age: 0, at: j })
+            }
+        }
+    }
+    crop(out, by)
+}
+/// The same from above: the seed sinks, and nowhere below the mask.
+pub fn reconstruction_down(seed: nd.Array<f64>, mask: nd.Array<f64>, mark: nd.Array<bool>, offset: Option<Vec<u64>>) -> nd.Array<f64> { reconstruction(seed.neg(), mask.neg(), mark, offset).neg() }
+/// Every maximum that stands at least `h` above what lies between it and a higher one.
+pub fn h_maxima(a: nd.Array<f64>, h: f64, k: Kind, mark: nd.Array<bool>) -> nd.Array<bool> {
+    if h > a.ptp() { return nd.full(a.shape, false) }
+    let whole = k != .Float && std.f64.trunc(h) == h
+    let least = dtype_limits(k, false).0
+    let low = a.map { x => if whole { std.f64.max(x - h, least) } else { x - h - 2e-15 * std.f64.abs(x) } }
+    a.zip(reconstruction(low, a, mark, .None)) { x, y => x - y >= h }
+}
+pub fn h_minima(a: nd.Array<f64>, h: f64, k: Kind, mark: nd.Array<bool>) -> nd.Array<bool> {
+    if h > a.ptp() { return nd.full(a.shape, false) }
+    let whole = k != .Float && std.f64.trunc(h) == h
+    let most = dtype_limits(k, false).1
+    let high = a.map { x => if whole { std.f64.min(x + h, most) } else { x + h + 2e-15 * std.f64.abs(x) } }
+    a.zip(reconstruction_down(high, a, mark, .None)) { x, y => y - x >= h }
+}
+/// The pixels around the seed that have its number, or one at most `tolerance` away, and are joined to it.
+pub fn flood(a: nd.Array<f64>, seed: [i64], mark: nd.Array<bool>, tolerance: f64) -> nd.Array<bool> {
+    if a.data.len() == 0 { return nd.full(a.shape, false) }
+    let rank = a.shape.len()
+    let by = Vec.new<u64>()
+    let pads = Vec.new<(u64, u64)>()
+    for n in mark.shape {
+        by.push(n / 2)
+        pads.push((n / 2, n / 2))
+    }
+    let wide = a.pad(pads, 0.0)
+    let done = border_of(wide.shape, by)
+    let steps = neighbours(mark, wide.shape)
+    let far = nd.strides(wide.shape)
+    let from: u64 = 0
+    for d in 0..rank { from += ((if seed[d] < 0 { seed[d] + a.shape[d].to_i64() } else { seed[d] }).to_u64() + by[d]) * far[d] }
+    let out = nd.full(wide.shape, false)
+    let x = wide.data[from]
+    let todo = Vec.new<u64>()
+    todo.push(from)
+    done[from] = true
+    while (try todo.pop()) is .Ok(i) {
+        out.data[i] = true
+        for d in steps {
+            let j = (i.to_i64() + d).to_u64()
+            if done[j] || !(wide.data[j] == x || std.f64.abs(wide.data[j] - x) <= tolerance) { continue }
+            done[j] = true
+            todo.push(j)
+        }
+    }
+    crop(out, pads)
+}
+pub fn flood_fill(a: nd.Array<f64>, seed: [i64], x: f64, mark: nd.Array<bool>, tolerance: f64) -> nd.Array<f64> { a.zip(flood(a, seed, mark, tolerance)) { v, m => if m { x } else { v } } }
+
+// ---- the tree of all regions above each brightness ----
+
+pub struct MaxTree {
+    pub image: nd.Array<f64>
+    /// For each pixel one of the region around it that is darker, or of its own
+    pub parent: Vec<u64>
+    /// The pixels from dark to bright, parents first
+    pub order: Vec<u64>
+}
+pub fn max_tree(a: nd.Array<f64>, connectivity: u64) -> MaxTree {
+    let n = a.data.len()
+    let order = nd.order_of(a.data)
+    let steps = neighbours(ndimage.generate_binary_structure(a.shape.len(), connectivity), a.shape)
+    let wide = a.pad(std.Vec.filled(a.shape.len(), (1u64, 1u64)), 0.0)
+    // the same neighbours in an image with a border tell which of them are inside
+    let around = neighbours(ndimage.generate_binary_structure(a.shape.len(), connectivity), wide.shape)
+    let edge = border_of(wide.shape, std.Vec.filled(a.shape.len(), 1u64))
+    let places = Vec.with_capacity<u64>(n)
+    for i in 0..edge.len() { if !edge[i] { places.push(i) } }
+    let parent = std.Vec.filled(n, 0u64)
+    let root = std.Vec.filled(n, 0u64)
+    let seen = std.Vec.filled(n, false)
+    for k in 0..n {
+        let p = order[n - 1 - k]
+        parent[p] = p
+        root[p] = p
+        seen[p] = true
+        for s in 0..steps.len() {
+            if edge[(places[p].to_i64() + around[s]).to_u64()] { continue }
+            let q = (p.to_i64() + steps[s]).to_u64()
+            if !seen[q] { continue }
+            while root[q] != root[root[q]] { root[q] = root[root[q]] }
+            let r = root[q]
+            if r != p {
+                root[r] = p
+                parent[r] = p
+            }
+        }
+    }
+    for p in order {
+        let q = parent[p]
+        if a.data[q] == a.data[parent[q]] { parent[p] = parent[q] }
+    }
+    MaxTree { image: a.slice([]), parent, order }
+}
+/// How many pixels the region of each has.
+pub fn MaxTree.areas(t: MaxTree) -> Vec<f64> {
+    let n = t.order.len()
+    let out = std.Vec.filled(n, 1.0f64)
+    for k in 1..n { let p = t.order[n - k]; out[t.parent[p]] += out[p] }
+    out
+}
+/// The longest side of the box around the region of each pixel.
+pub fn MaxTree.extents(t: MaxTree) -> Vec<f64> {
+    let n = t.order.len()
+    let rank = t.image.shape.len()
+    let far = nd.strides(t.image.shape)
+    let low = Vec.with_capacity<u64>(n * rank)
+    for i in 0..n { for d in 0..rank { low.push(i / far[d] % t.image.shape[d]) } }
+    let high = low.clone()
+    let out = std.Vec.filled(n, 1.0f64)
+    for k in 1..n {
+        let p = t.order[n - k]
+        let q = t.parent[p]
+        let most: u64 = 0
+        for d in 0..rank {
+            high[q * rank + d] = std.num.max(high[q * rank + d], high[p * rank + d])
+            low[q * rank + d] = std.num.min(low[q * rank + d], low[p * rank + d])
+            most = std.num.max(most, high[q * rank + d] - low[q * rank + d])
+        }
+        out[q] = (most + 1).to_f64()
+    }
+    out
+}
+/// The image with each region that has a lower score than `least` as dark as what lies around it.
+pub fn MaxTree.filtered(t: MaxTree, scores: [f64], least: f64) -> nd.Array<f64> {
+    let a = t.image.data
+    let out = t.image.slice([])
+    if t.order.len() == 0 { return out }
+    let first = t.order[0]
+    out.data[first] = if scores[first] < least { 0.0 } else { a[first] }
+    for k in 1..t.order.len() {
+        let p = t.order[k]
+        let q = t.parent[p]
+        out.data[p] = if a[p] == a[q] || scores[p] < least { out.data[q] } else { a[p] }
+    }
+    out
+}
+/// A number of its own for each maximum, 0 elsewhere.
+pub fn MaxTree.local_maxima(t: MaxTree) -> nd.Array<i64> {
+    let a = t.image.data
+    let n = t.order.len()
+    let out = std.Vec.filled(n, 1i64)
+    let label: i64 = 1
+    for k in 1..n {
+        let p = t.order[n - k]
+        if a[p] == a[t.parent[p]] { continue }
+        out[t.parent[p]] = 0
+        if out[p] > 0 {
+            out[p] = label
+            label += 1
+        }
+    }
+    for k in 1..n { let p = t.order[n - k]; if a[p] == a[t.parent[p]] { out[p] = out[t.parent[p]] } }
+    nd.of(t.image.shape, out)
+}
+/// Bright regions with fewer pixels become as dark as what lies around them.
+pub fn area_opening(a: nd.Array<f64>, area: f64, connectivity: u64) -> nd.Array<f64> {
+    let t = max_tree(a, connectivity)
+    t.filtered(t.areas(), area)
+}
+pub fn diameter_opening(a: nd.Array<f64>, diameter: f64, connectivity: u64) -> nd.Array<f64> {
+    let t = max_tree(a, connectivity)
+    t.filtered(t.extents(), diameter)
+}
+pub fn area_closing(a: nd.Array<f64>, area: f64, connectivity: u64) -> nd.Array<f64> { area_opening(a.neg(), area, connectivity).neg() }
+pub fn diameter_closing(a: nd.Array<f64>, diameter: f64, connectivity: u64) -> nd.Array<f64> { diameter_opening(a.neg(), diameter, connectivity).neg() }

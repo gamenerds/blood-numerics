@@ -1,0 +1,155 @@
+namespace ndimage
+
+/// The box of 3 numbers along each dimension, marked where at most `connectivity` steps lead to it from the middle.
+pub fn generate_binary_structure(rank: u64, connectivity: u64) -> nd.Array<bool> {
+    let n = nd.count(std.Vec.filled(rank, 3u64))
+    let out = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let steps: u64 = 0
+        let rest = i
+        for _ in 0..rank {
+            if rest % 3 != 1 { steps += 1 }
+            rest /= 3
+        }
+        out.push(steps <= std.num.max(connectivity, 1))
+    }
+    nd.of(std.Vec.filled(rank, 3u64), out)
+}
+/// What a marked shape grows to when it is grown by itself again and again.
+pub fn iterate_structure(s: nd.Array<bool>, times: u64) -> nd.Array<bool> {
+    if times < 2 { return s.slice([]) }
+    let by = Vec.new<(u64, u64)>()
+    for n in s.shape {
+        let more = (times - 1) * (n - 1)
+        let before = (times - 1) * (n / 2)
+        by.push((before, more - before))
+    }
+    binary_dilation(s.pad(by, false), s, Marks { iterations: times - 1 })
+}
+pub struct Marks {
+    /// How often; 0 goes on until nothing changes.
+    pub iterations: u64 = 1
+    /// Only the marked places change; all of them when there is none.
+    pub mask: Option<nd.Array<bool>> = .None
+    /// What lies outside the image.
+    pub border: bool = false
+    /// How far the shape is moved along each dimension.
+    pub origins: Vec<i64> = []
+}
+/// Takes away what the shape does not fit into. With `invert` it works on the unmarked places instead.
+priv fn erode(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks, origins: [i64], invert: bool) -> nd.Array<bool> {
+    let rank = a.shape.len()
+    assert s.shape.len() == rank
+    if a.data.len() == 0 { return a.slice([]) }
+    let by = Vec.new<(u64, u64)>()
+    let middle: u64 = 0
+    let own = nd.strides(s.shape)
+    for d in 0..rank {
+        let from = (s.shape[d] / 2).to_i64() + origins[d]
+        assert from >= 0 && from < s.shape[d].to_i64()
+        by.push((from.to_u64(), s.shape[d] - 1 - from.to_u64()))
+        middle += from.to_u64() * own[d]
+    }
+    // kept: 1 where the image is still marked, with the border around it
+    let kept = a.map { x => x != invert }.pad(by, o.border != invert)
+    let apart = nd.strides(kept.shape)
+    let first: u64 = 0
+    for d in 0..rank { first += by[d].0 * apart[d] }
+    let at = Vec.new<u64>()
+    for i in 0..s.data.len() {
+        if !s.data[i] { continue }
+        let sum: u64 = 0
+        for d in 0..rank { sum += i / own[d] % s.shape[d] * apart[d] }
+        at.push(sum)
+    }
+    // the places of the image in `kept`, less `first`
+    let places = Vec.with_capacity<u64>(a.data.len())
+    let steps = nd.strides(a.shape)
+    for i in 0..a.data.len() {
+        let sum: u64 = 0
+        for d in 0..rank { sum += i / steps[d] % a.shape[d] * apart[d] }
+        places.push(sum)
+    }
+    let free = match o.mask {
+        .Some(m) => {
+            assert m.shape == a.shape
+            m.pad(by, false).data
+        }
+        .None => nd.full(a.shape, true).pad(by, false).data,
+    }
+    let gone = Vec.new<u64>()
+    let round: u64 = 0
+    let central = s.data[middle]
+    while o.iterations == 0 || round < o.iterations {
+        let next = Vec.new<u64>()
+        let back = Vec.new<u64>()
+        if round == 0 || !central {
+            for p in places {
+                if !free[p + first] || (central && !kept.data[p + first]) { continue }
+                let fits = true
+                for k in at { if !kept.data[p + k] { fits = false } }
+                if fits != kept.data[p + first] { if fits { back.push(p + first) } else { next.push(p + first) } }
+            }
+        } else {
+            // only the places whose shape reaches one that has just gone
+            for g in gone {
+                for k in at {
+                    if g + first < k { continue }
+                    let p = g + first - k
+                    if p < kept.data.len() && free[p] && kept.data[p] {
+                        kept.data[p] = false
+                        next.push(p)
+                    }
+                }
+            }
+        }
+        for p in next { kept.data[p] = false }
+        for p in back { kept.data[p] = true }
+        round += 1
+        if next.len() + back.len() == 0 { break }
+        gone = next
+    }
+    let out = Vec.with_capacity<bool>(a.data.len())
+    for p in places { out.push(kept.data[p + first] != invert) }
+    nd.of(a.shape, out)
+}
+priv fn own_origins(o: Marks, rank: u64) -> Vec<i64> { if o.origins.len() == 0 { std.Vec.filled(rank, 0i64) } else { o.origins.clone() } }
+/// Takes away the places where the shape does not fit into the marked ones.
+pub fn binary_erosion(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks = Marks {}) -> nd.Array<bool> { erode(a, s, o, own_origins(o, a.shape.len()), false) }
+/// Marks everything that the shape covers when it is put on each marked place.
+pub fn binary_dilation(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks = Marks {}) -> nd.Array<bool> {
+    let origins = own_origins(o, a.shape.len())
+    for d in 0..origins.len() { origins[d] = -origins[d] - (if s.shape[d] % 2 == 0 { 1 } else { 0 }) }
+    erode(a, flipped(s), o, origins, true)
+}
+/// An erosion and then a dilation: small marks go.
+pub fn binary_opening(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks = Marks {}) -> nd.Array<bool> { binary_dilation(binary_erosion(a, s, o), s, o) }
+/// A dilation and then an erosion: small holes go.
+pub fn binary_closing(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks = Marks {}) -> nd.Array<bool> { binary_erosion(binary_dilation(a, s, o), s, o) }
+/// Marks where the first shape fits into the marked places and the second into the others.
+pub fn binary_hit_or_miss(a: nd.Array<bool>, hit: nd.Array<bool>, miss: nd.Array<bool>, hit_origins: [i64], miss_origins: [i64]) -> nd.Array<bool> {
+    let x = erode(a, hit, Marks {}, hit_origins, false)
+    let y = erode(a, miss, Marks {}, miss_origins, true)
+    x.zip(y) { p, q => p && !q }
+}
+/// Grows the marked places inside the mask until nothing changes.
+pub fn binary_propagation(a: nd.Array<bool>, s: nd.Array<bool>, o: Marks = Marks {}) -> nd.Array<bool> { binary_dilation(a, s, Marks { iterations: 0, mask: o.mask.clone(), border: o.border, origins: o.origins.clone() }) }
+/// Marks the unmarked places that no way leads to from outside.
+pub fn binary_fill_holes(a: nd.Array<bool>, s: nd.Array<bool>, origins: Vec<i64> = []) -> nd.Array<bool> {
+    let free = a.map { x => !x }
+    binary_dilation(nd.full(a.shape, false), s, Marks { iterations: 0, mask: .Some(free), border: true, origins: origins.clone() }).map { x => !x }
+}
+
+pub fn grey_erosion(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { minimum_filter(a, w, o) }
+pub fn grey_dilation(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> {
+    let shape = w.shape()
+    maximum_filter(a, w.turned(), turned_filter(o, a.shape.len()) { d => shape[d] })
+}
+pub fn grey_opening(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { grey_dilation(grey_erosion(a, w, o), w, o) }
+pub fn grey_closing(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { grey_erosion(grey_dilation(a, w, o), w, o) }
+pub fn morphological_gradient(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { grey_dilation(a, w, o).sub(grey_erosion(a, w, o)) }
+pub fn morphological_laplace(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { grey_dilation(a, w, o).add(grey_erosion(a, w, o)).sub(a).sub(a) }
+/// What an opening takes away.
+pub fn white_tophat(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { a.sub(grey_opening(a, w, o)) }
+/// What a closing adds.
+pub fn black_tophat(a: nd.Array<f64>, w: Window, o: Filter = Filter {}) -> nd.Array<f64> { grey_closing(a, w, o).sub(a) }

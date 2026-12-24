@@ -1,0 +1,195 @@
+namespace skimage
+
+pub struct Counts { pub counts: nd.Array<f64>, pub centers: nd.Array<f64> }
+/// How often each number occurs, for whole numbers from `low` to `high`.
+pub fn histogram_whole(a: nd.Array<f64>, low: i64, high: i64) -> Counts requires low <= high {
+    let counts = std.Vec.filled((high - low + 1).to_u64(), 0.0f64)
+    for x in a.data {
+        let at = x.to_i64() - low
+        if at >= 0 && at <= high - low { counts[at.to_u64()] += 1.0 }
+    }
+    Counts { counts: nd.list(counts), centers: nd.range(low, high + 1, 1).to_f64() }
+}
+/// How many floats fall into each of `bins` equal parts of the range, by default that of the image.
+pub fn histogram(a: nd.Array<f64>, bins: u64, range: Option<(f64, f64)>) -> Counts {
+    let edges = nd.bin_edges(a.ravel(), .Count(bins), range)
+    let centers = Vec.with_capacity<f64>(bins)
+    for i in 0..bins { centers.push((edges.data[i] + edges.data[i + 1]) / 2.0) }
+    Counts { counts: nd.histogram(a.ravel(), edges).to_f64(), centers: nd.list(centers) }
+}
+/// The histogram as scikit-image takes it: number by number for whole numbers, in `bins` parts for floats.
+pub fn histogram_of(a: nd.Array<f64>, k: Kind, bins: u64) -> Counts {
+    if k == .Float || k == .Bool { histogram(a, bins, .None) } else { histogram_whole(a, a.min().to_i64(), a.max().to_i64()) }
+}
+/// The share of the numbers up to each bin.
+pub fn cumulative_distribution(h: Counts) -> nd.Array<f64> {
+    let sum = h.counts.cumsum(0)
+    let all = sum.data[sum.data.len() - 1]
+    sum.map { x => x / all }
+}
+/// Spreads the numbers so that each brightness is about as frequent. `from` gives the numbers that count, such as those under a mask.
+pub fn equalize_hist(a: nd.Array<f64>, k: Kind, bins: u64, from: nd.Array<f64>) -> nd.Array<f64> {
+    let h = histogram_of(from, k, bins)
+    nd.interp(a, h.centers.data, cumulative_distribution(h).data)
+}
+/// Stretches the numbers between the first pair to the second pair; those outside are cut off.
+pub fn rescale_intensity(a: nd.Array<f64>, from: (f64, f64), to: (f64, f64)) -> nd.Array<f64> {
+    let (a0, a1) = from
+    let (b0, b1) = to
+    if a0 == a1 { return a.clip(a0, a1).clip(b0, b1) }
+    a.clip(a0, a1).map { x => (x - a0) / (a1 - a0) * (b1 - b0) + b0 }
+}
+pub fn adjust_gamma(a: nd.Array<f64>, k: Kind, gamma: f64, gain: f64) -> nd.Array<f64> {
+    let top = dtype_limits(k, true).1
+    if k == .U8 { return a.map { x => std.f64.min(std.f64.round_ties_even(255.0 * gain * std.f64.pow(x / 255.0, gamma)), 255.0) } }
+    a.map { x => std.f64.pow(x / top, gamma) * top * gain }
+}
+pub fn adjust_log(a: nd.Array<f64>, k: Kind, gain: f64, inv: bool) -> nd.Array<f64> {
+    let top = dtype_limits(k, true).1
+    if inv { return a.map { x => (std.f64.pow(2.0, x / top) - 1.0) * top * gain } }
+    a.map { x => std.f64.log2(1.0 + x / top) * top * gain }
+}
+pub fn adjust_sigmoid(a: nd.Array<f64>, k: Kind, cutoff: f64, gain: f64, inv: bool) -> nd.Array<f64> {
+    let top = dtype_limits(k, true).1
+    a.map { x =>
+        let y = 1.0 / (1.0 + std.f64.exp(gain * (cutoff - x / top)))
+        (if inv { 1.0 - y } else { y }) * top
+    }
+}
+/// Whether nearly all numbers lie in a small part of the range that the type has.
+pub fn is_low_contrast(gray: nd.Array<f64>, k: Kind, share: f64, lower_percent: f64, upper_percent: f64) -> bool {
+    if k == .Bool { return !(gray.max() == 1.0 && gray.min() == 0.0) }
+    let (low, high) = dtype_limits(k, false)
+    let span = gray.quantile(upper_percent / 100.0, .Linear) - gray.quantile(lower_percent / 100.0, .Linear)
+    span / (high - low) < share
+}
+fn shares(c: nd.Array<i64>) -> nd.Array<f64> {
+    let n = c.sum().to_f64()
+    c.cumsum(0).map { x => x.to_f64() / n }
+}
+/// Changes the numbers of an image so that they are distributed as those of another.
+pub fn match_histograms(a: nd.Array<f64>, model: nd.Array<f64>) -> nd.Array<f64> {
+    let own = nd.unique_all(a.ravel())
+    let other = nd.unique_all(model.ravel())
+    let to = nd.interp(shares(own.counts), shares(other.counts).data, other.values.data)
+    let out = Vec.with_capacity<f64>(a.data.len())
+    for i in own.inverse.data { out.push(to.data[i.to_u64()]) }
+    nd.of(a.shape, out)
+}
+priv const GRAYS: i64 = 16384
+/// Cuts the peaks of a histogram and spreads what was cut over the rest.
+fn clip_histogram(mut h: [i64], limit: i64) {
+    let n = h.len().to_i64()
+    let extra: i64 = 0
+    for x in h { if x > limit { extra += x - limit } }
+    for x in mut h { x = std.num.min(x, limit) }
+    let more = extra.div_floor(n)
+    let upper = limit - more
+    for x in mut h {
+        if x < upper {
+            x += more
+            extra -= more
+        }
+        if x >= upper && x < limit {
+            extra += x - limit
+            x = limit
+        }
+    }
+    while extra > 0 {
+        let before = extra
+        for from in 0..h.len() {
+            let low: i64 = 0
+            for x in h { if x < limit { low += 1 } }
+            let step = std.num.max(1, low / extra).to_u64()
+            let i = from
+            while i < h.len() {
+                if h[i] < limit {
+                    h[i] += 1
+                    extra -= 1
+                }
+                i += step
+            }
+            if extra <= 0 { break }
+        }
+        if before == extra { break }
+    }
+}
+/// Contrast limited equalizing in each part of the image, mixed in between (CLAHE). The numbers come out from 0 to 1.
+pub fn equalize_adapthist(a: nd.Array<f64>, k: Kind, kernel: [u64], clip_limit: f64, bins: u64) -> nd.Array<f64> requires kernel.len() == a.shape.len() {
+    let rank = a.shape.len()
+    let top = (GRAYS - 1).to_f64()
+    let u = img_as_uint(a, k)
+    let grays = rescale_intensity(u, (u.min(), u.max()), (0.0, top)).rint()
+    let by = Vec.new<(u64, u64)>()
+    for d in 0..rank {
+        let n = kernel[d]
+        assert n > 0
+        by.push((n / 2, (n - a.shape[d] % n) % n + (n + 1) / 2))
+    }
+    let width = 1 + GRAYS / bins.to_i64()
+    let wide = grays.pad_with(by, .Reflect).map { x => (x.to_i64() / width).to_u64() }
+    let far = nd.strides(wide.shape)
+    // the histogram of each block, with a border of the outermost ones around
+    let blocks = Vec.new<u64>()
+    for d in 0..rank { blocks.push(wide.shape[d] / kernel[d] - 1) }
+    let size = nd.count(kernel)
+    let limit = if clip_limit > 0.0 { std.f64.max(clip_limit * size.to_f64(), 1.0).to_i64() } else { size.to_i64() }
+    let own = nd.strides(kernel)
+    let places = nd.strides(blocks)
+    let maps = std.Vec.filled(nd.count(blocks) * bins, 0.0f64)
+    for b in 0..nd.count(blocks) {
+        let h = std.Vec.filled(bins, 0i64)
+        let from: u64 = 0
+        for d in 0..rank { from += (kernel[d] / 2 + b / places[d] % blocks[d] * kernel[d]) * far[d] }
+        for i in 0..size {
+            let at = from
+            for d in 0..rank { at += i / own[d] % kernel[d] * far[d] }
+            h[wide.data[at]] += 1
+        }
+        clip_histogram(mut h, limit)
+        let sum: i64 = 0
+        for i in 0..bins {
+            sum += h[i]
+            maps[b * bins + i] = std.f64.trunc(std.f64.min(sum.to_f64() * (top / size.to_f64()), top))
+        }
+    }
+    // each number: the maps of the blocks around it, the nearer the more
+    let out = Vec.with_capacity<f64>(a.data.len())
+    let steps = nd.strides(a.shape)
+    let corner = std.Vec.filled(rank, 0u64)
+    let share = std.Vec.filled(rank, 0.0f64)
+    for i in 0..a.data.len() {
+        let at: u64 = 0
+        for d in 0..rank {
+            let x = i / steps[d] % a.shape[d] + by[d].0
+            at += x * far[d]
+            corner[d] = x / kernel[d]
+            share[d] = (x % kernel[d]).to_f64() / kernel[d].to_f64()
+        }
+        let gray = wide.data[at]
+        let sum: f64 = 0.0
+        for e in 0..(1u64 << rank) {
+            let weight: f64 = 1.0
+            let block: u64 = 0
+            for k in 0..rank {
+                let d = rank - 1 - k
+                let far_side = (e >> k) & 1
+                weight *= if far_side == 1 { share[d] } else { 1.0 - share[d] }
+                let c = corner[d] + far_side
+                block += std.num.min(if c == 0 { 0 } else { c - 1 }, blocks[d] - 1) * places[d]
+            }
+            sum = (sum + (maps[block * bins + gray] * weight).to_f32().to_f64()).to_f32().to_f64()
+        }
+        out.push(std.f64.trunc(sum))
+    }
+    let r = nd.of(a.shape, out)
+    rescale_intensity(r, (r.min(), r.max()), (0.0, 1.0))
+}
+/// Changes only how bright the colours of an image are, with a function for gray images.
+@inline
+pub fn adapt_value(rgb: nd.Array<f64>, f: |nd.Array<f64>| -> nd.Array<f64> from {}) -> nd.Array<f64> {
+    let hsv = rgb2hsv(rgb)
+    let v = f(hsv.slice([.Rest, .At(2)]))
+    for i in 0..v.data.len() { hsv.data[3 * i + 2] = v.data[i] }
+    hsv2rgb(hsv)
+}

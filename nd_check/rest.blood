@@ -1,0 +1,708 @@
+namespace nd_check
+
+// The rarer options, and what nd does for complex numbers as for real ones.
+
+/// The bits of a whole number of 64 bits, with or without a sign.
+priv fn to_unsigned(x: i64) -> u64 { if x >= 0 { x.to_u64() } else { x.wrapping_sub(-9223372036854775808).to_u64() + 9223372036854775808 } }
+priv fn from_unsigned(x: u64) -> i64 { if x < 9223372036854775808 { x.to_i64() } else { (x - 9223372036854775808).to_i64().wrapping_add(-9223372036854775808) } }
+priv trait Narrow {
+    fn made(x: i64, y: f64) -> Self from {};
+    fn back(x: Self) -> i64 from {};
+}
+priv fn narrowed<T: Narrow + Copy>(v: Val) -> nd.Array<T> fails { Skip } {
+    let out = Vec.new<T>()
+    let a = v.any()?
+    if a is .F64(x) { for y in x.data { out.push(Narrow.made(0, y)) } } else { for y in v.ints()?.data { out.push(Narrow.made(y, y.to_f64())) } }
+    nd.of(a.shape(), out)
+}
+priv fn widened<T: Narrow + nd.Real + Copy>(a: nd.Array<T>, whole: bool) -> Val {
+    if !whole { return vf(a.to_f64()) }
+    let out = Vec.new<i64>()
+    for x in a.data { out.push(Narrow.back(x.clone())) }
+    vi(nd.of(a.shape, out))
+}
+priv fn op_of(name: str) -> Option<nd.Op> {
+    match name {
+        "add" => .Some(.Add),
+        "subtract" => .Some(.Sub),
+        "multiply" => .Some(.Mul),
+        "divide" | "true_divide" => .Some(.Div),
+        "floor_divide" => .Some(.FloorDiv),
+        "remainder" | "mod" => .Some(.Mod),
+        "power" | "float_power" => .Some(.Pow),
+        "maximum" => .Some(.Max),
+        "minimum" => .Some(.Min),
+        "fmax" => .Some(.Fmax),
+        "fmin" => .Some(.Fmin),
+        _ => .None,
+    }
+}
+priv fn is_of(name: str) -> Option<nd.Is> {
+    match name {
+        "less" => .Some(.Less),
+        "less_equal" => .Some(.LessEqual),
+        "equal" => .Some(.Equal),
+        "not_equal" => .Some(.NotEqual),
+        "greater_equal" => .Some(.GreaterEqual),
+        "greater" => .Some(.Greater),
+        _ => .None,
+    }
+}
+/// The functions that work on every kind of number, on one that is neither f64, i64 nor complex.
+priv fn call_narrow<T: Narrow + nd.Num + nd.Ordered + nd.Real + std.Ord + std.Eq + Copy>(c: Case, whole: bool) -> Val fails { Skip } {
+    if op_of(c.name) is .Some(op) {
+        c.only(["x1", "x2"])?
+        if whole && (op == nd.Op.Div || (op == nd.Op.Pow && c.name != "power")) { fail .Skip }
+        return widened(narrowed<T>(c.get("x1")?)?.op(op, narrowed<T>(c.get("x2")?)?), whole)
+    }
+    if is_of(c.name) is .Some(how) {
+        c.only(["x1", "x2"])?
+        // a plain number may not fit into the kind of the array
+        if c.kind("x1") != c.kind("x2") { fail .Skip }
+        return vb(narrowed<T>(c.get("x1")?)?.is(how, narrowed<T>(c.get("x2")?)?))
+    }
+    match c.name {
+        "divmod" => {
+            c.only(["x1", "x2"])?
+            let x = narrowed<T>(c.get("x1")?)?
+            let y = narrowed<T>(c.get("x2")?)?
+            .List([widened(x.op(.FloorDiv, y), whole), widened(x.op(.Mod, y), whole)])
+        }
+        "negative" => {
+            c.only(["x"])?
+            let x = narrowed<T>(c.get("x")?)?
+            // -0.0 needs a product, not a difference
+            if whole { widened(nd.scalar(nd.Num.zero<T>()).op(.Sub, x), true) } else { widened(x.op(.Mul, nd.scalar(Narrow.made(-1, -1.0))), false) }
+        }
+        "square" => {
+            c.only(["x"])?
+            let x = narrowed<T>(c.get("x")?)?
+            widened(x.op(.Mul, x), whole)
+        }
+        "sort" => {
+            c.only(["a", "axis", "descending"])?
+            let a = narrowed<T>(c.get("a")?)?
+            let d = c.int("axis", -1)?
+            if none_axis(c) { a = a.ravel() }
+            widened(if c.flag("descending", false)? { a.sort_down(d) } else { a.sort(d) }, whole)
+        }
+        "argsort" => {
+            c.only(["a", "axis", "descending"])?
+            let a = narrowed<T>(c.get("a")?)?
+            let d = c.int("axis", -1)?
+            if none_axis(c) { a = a.ravel() }
+            let got = if c.flag("descending", false)? { a.argsort_down(d) } else { a.argsort(d) }
+            // the order of equal numbers is free
+            if !c.flag("stable", false)? && a.take_along(got, d) == a.take_along(c.want.ints()?, d) { return c.want.clone() }
+            vi(got)
+        }
+        "max" | "min" | "amax" | "amin" => {
+            c.only(["a", "axis", "keepdims"])?
+            let a = narrowed<T>(c.get("a")?)?
+            let axes = axes_of(c, a.shape.len())?
+            let x = a.over(axes)
+            let out = if c.name.contains("max") { x.max_axis(-1) } else { x.min_axis(-1) }
+            widened(if c.flag("keepdims", false)? { out.reshape(kept_shape(a.shape, axes)) } else { out }, whole)
+        }
+        "argmax" | "argmin" => {
+            c.only(["a", "axis", "keepdims"])?
+            let a = narrowed<T>(c.get("a")?)?
+            if !c.has("axis") && !c.has("keepdims") { return .Int((if c.name == "argmax" { a.argmax() } else { a.argmin() }).to_i64()) }
+            let axes = axes_of(c, a.shape.len())?
+            let x = a.over(axes)
+            let out = if c.name == "argmax" { x.argmax_axis(-1) } else { x.argmin_axis(-1) }
+            vi(if c.flag("keepdims", false)? { out.reshape(kept_shape(a.shape, axes)) } else { out })
+        }
+        "searchsorted" => {
+            c.only(["a", "v", "side"])?
+            vi(nd.searchsorted(narrowed<T>(c.get("a")?)?, narrowed<T>(c.get("v")?)?, c.text("side", "left")? == "right"))
+        }
+        "unique_values" => widened(nd.unique(narrowed<T>(c.args[0].val)?, equal_nan: false), whole),
+        "partition" => {
+            c.only(["a", "kth", "axis"])?
+            let a = narrowed<T>(c.get("a")?)?
+            parted(c, a, whole)?
+        }
+        "matmul" | "dot" | "inner" | "outer" | "vdot" => {
+            c.only(["a", "b", "x1", "x2"])?
+            // sums that need more bits are made with i64
+            if whole && c.to != c.from { fail .Skip }
+            let a = narrowed<T>(c.args[0].val)?
+            let b = narrowed<T>(c.args[1].val)?
+            widened(match c.name {
+                "matmul" => nd.matmul(a, b),
+                "dot" => a.dot(b),
+                "inner" => if a.shape.len() == 0 || b.shape.len() == 0 { a.op(.Mul, b) } else { nd.inner(a, b) },
+                "outer" => nd.outer(a, b),
+                _ => nd.scalar(nd.dot(a.data, b.data)),
+            }, whole)
+        }
+        "einsum" => {
+            c.only(["*"])?
+            let (plan, parts) = einsum_parts(c)?
+            let own = Vec.new<nd.Array<T>>()
+            for p in parts { own.push(narrowed<T>(p)?) }
+            widened(nd.einsum(plan, own), whole)
+        }
+        "sum" | "prod" | "cumsum" | "cumprod" => {
+            c.only(["a", "axis", "keepdims"])?
+            // numpy adds up whole numbers in 64 bits
+            if whole { fail .Skip }
+            let a = narrowed<T>(c.get("a")?)?
+            if c.name.starts_with("cum") {
+                if !c.has("axis") { a = a.ravel() }
+                let d = c.int("axis", 0)?
+                return widened(if c.name == "cumsum" { a.cumsum(d) } else { a.cumprod(d) }, whole)
+            }
+            let axes = axes_of(c, a.shape.len())?
+            let x = a.over(axes)
+            let out = if c.name == "sum" { x.sum_axis(-1) } else { x.prod_axis(-1) }
+            widened(if c.flag("keepdims", false)? { out.reshape(kept_shape(a.shape, axes)) } else { out }, whole)
+        }
+        _ => fail .Skip,
+    }
+}
+priv fn none_axis(c: Case) -> bool {
+    for x in c.args { if x.name == "axis" && x.val is .None { return true } }
+    false
+}
+/// Any order in which the numbers `kth` stand right is a right answer.
+priv fn parted<T: Narrow + nd.Num + nd.Ordered + nd.Real + std.Eq + Copy>(c: Case, a: nd.Array<T>, whole: bool) -> Val fails { Skip } {
+    let x = if none_axis(c) { a.ravel() } else { a.slice([]) }
+    let d = c.int("axis", -1)?
+    let ks = c.get("kth")?.list()?
+    if x.shape.len() == 0 { return widened(x, whole) }
+    if ks.len() == 0 || x.data.len() == 0 { return widened(x, whole) }
+    let got = x.partition(ks, d)
+    if is_parted(got, x, ks, d) { c.want.clone() } else { widened(got, whole) }
+}
+priv fn is_parted<T: nd.Ordered + nd.Num + Copy>(got: nd.Array<T>, from: nd.Array<T>, ks: [i64], d: i64) -> bool {
+    if got.shape != from.shape { return false }
+    let line = got.moveaxis(d, -1)
+    let whole = from.sort(d).moveaxis(d, -1)
+    let again = got.sort(d).moveaxis(d, -1)
+    let n = line.shape[line.shape.len() - 1]
+    for i in 0..line.data.len() { if apart(again.data[i].clone(), whole.data[i].clone()) { return false } }
+    for lane in 0..line.data.len() / n { for k in ks {
+        let at = nd.axis_of(k, n)
+        let mid = line.data[lane * n + at].clone()
+        if apart(mid.clone(), whole.data[lane * n + at].clone()) { return false }
+        for i in 0..n {
+            let x = line.data[lane * n + i].clone()
+            if if i < at { nd.Ordered.before(mid.clone(), x) } else { nd.Ordered.before(x, mid.clone()) } { return false }
+        }
+    } }
+    true
+}
+priv fn apart<T: nd.Ordered + Copy>(a: T, b: T) -> bool { nd.Ordered.before(a.clone(), b.clone()) || nd.Ordered.before(b, a) }
+/// The plan and the parts of an einsum call, whether it came with letters or with lists of numbers.
+priv fn einsum_parts(c: Case) -> (str, Vec<Val>) fails { Skip } {
+    let l = if c.get("*")? is .List(x) { x.clone() } else { fail .Skip }
+    let parts = Vec.new<Val>()
+    if l[0] is .Text(t) {
+        for x in l[1..l.len()] { parts.push(x.clone()) }
+        return (t.clone(), parts)
+    }
+    let terms = Vec.new<Vec<i64>>()
+    for i in 0..l.len() / 2 {
+        parts.push(l[2 * i].clone())
+        terms.push(places_in(l[2 * i + 1])?)
+    }
+    let goal: Option<Vec<i64>> = if l.len() % 2 == 1 { .Some(places_in(l[l.len() - 1])?) } else { .None }
+    (nd.plan_of(terms, goal), parts)
+}
+priv fn places_in(v: Val) -> Vec<i64> fails { Skip } {
+    let out = Vec.new<i64>()
+    if v is .List(l) {
+        for x in l { out.push(if x is .Text(_) { -1 } else { x.int()? }) }
+        return out
+    }
+    v.list()?
+}
+
+priv fn is_reduction(name: str) -> bool { one_of(["sum", "prod", "max", "min", "amax", "amin", "mean", "var", "std", "median"], name.replace("nan", "")) }
+priv fn reduce_real(c: Case, a: nd.Array<f64>) -> Val fails { Skip } {
+    let nans = c.name.starts_with("nan")
+    let what = if nans { c.name[3..std.text.len(c.name)].clone() } else { c.name.clone() }
+    c.only(["a", "axis", "keepdims", "ddof", "correction", "where", "initial", "mean"])?
+    let axes = axes_of(c, a.shape.len())?
+    let mask = if c.has("where") { c.get("where")?.flags()? } else { nd.scalar(true) }
+    if nans { mask = a.present().zip(mask) { p, q => p && q } }
+    let keep = c.flag("keepdims", false)?
+    let ddof = c.num("ddof", 0.0)? + c.num("correction", 0.0)?
+    let start = if c.has("initial") { join_all<f64>(c.get("initial")?)?.data.clone() } else { Vec.new<f64>() }
+    if what == "var" || what == "std" {
+        return vf(a.fold_where(axes, mask, keep) { x =>
+            let v = if nans && x.len().to_f64() <= ddof { std.f64.NAN } else { nd.variance_by(x, ddof) }
+            if what == "std" { std.f64.sqrt(v) } else { v }
+        })
+    }
+    vals(a.fold_where(axes, mask, keep) { x => one_of_lane(what, x, start) })
+}
+priv fn reduce_complex(c: Case, a: nd.Array<fourier.Complex>) -> Val fails { Skip } {
+    let nans = c.name.starts_with("nan")
+    let what = if nans { c.name[3..std.text.len(c.name)].clone() } else { c.name.clone() }
+    c.only(["a", "axis", "keepdims", "ddof", "correction", "where", "initial", "mean"])?
+    let axes = axes_of(c, a.shape.len())?
+    let mask = if c.has("where") { c.get("where")?.flags()? } else { nd.scalar(true) }
+    if nans { mask = a.present().zip(mask) { p, q => p && q } }
+    let keep = c.flag("keepdims", false)?
+    let ddof = c.num("ddof", 0.0)? + c.num("correction", 0.0)?
+    let start = if c.has("initial") { join_all<fourier.Complex>(c.get("initial")?)?.data.clone() } else { Vec.new<fourier.Complex>() }
+    if what == "var" || what == "std" {
+        return vf(a.fold_where(axes, mask, keep) { x =>
+            let v = if nans && x.len().to_f64() <= ddof { std.f64.NAN } else { nd.variance_by(x, ddof) }
+            if what == "std" { std.f64.sqrt(v) } else { v }
+        })
+    }
+    vals(a.fold_where(axes, mask, keep) { x => one_of_lane(what, x, start) })
+}
+/// The functions that nd has alike for f64 and complex numbers. The first argument is the array.
+priv fn call_field<T: nd.Field + nd.Num + nd.Ordered + nd.Maths + Copy>(c: Case, a: nd.Array<T>) -> Val fails { Skip } {
+    let rank = a.shape.len()
+    let nans = c.name.starts_with("nan")
+    let what = if nans { c.name[3..std.text.len(c.name)].clone() } else { c.name.clone() }
+    match what {
+        "cumsum" | "cumprod" | "cumulative_sum" | "cumulative_prod" => {
+            c.only(["a", "x", "axis", "include_initial"])?
+            let prod = what.contains("prod")
+            let x = a.slice([])
+            let first = if prod { nd.Num.one<T>() } else { nd.Num.zero<T>() }
+            if nans { x = nd.where(a.present(), a, nd.scalar(first.clone())) }
+            if !c.has("axis") && (what.starts_with("cums") || what == "cumprod") && !what.contains("ulative") { x = x.ravel() }
+            let d = c.int("axis", 0)?
+            let out = if prod { x.cumprod(d) } else { x.cumsum(d) }
+            if c.flag("include_initial", false)? {
+                let front = out.shape.clone()
+                front[nd.axis_of(d, front.len())] = 1
+                out = nd.concat([nd.full(front, first), out], d)
+            }
+            vals(out)
+        }
+        "argmax" | "argmin" => {
+            c.only(["a", "axis", "keepdims"])?
+            let top = what == "argmax"
+            let x = a.slice([])
+            if nans { x = nd.where(a.present(), a, nd.scalar(nd.Field.join<T>(if top { -std.f64.INFINITY } else { std.f64.INFINITY }, 0.0))) }
+            if !c.has("axis") && !c.has("keepdims") { return .Int((if top { x.argmax() } else { x.argmin() }).to_i64()) }
+            let axes = axes_of(c, rank)?
+            let y = x.over(axes)
+            let out = if top { y.argmax_axis(-1) } else { y.argmin_axis(-1) }
+            vi(if c.flag("keepdims", false)? { out.reshape(kept_shape(a.shape, axes)) } else { out })
+        }
+        "average" => {
+            c.only(["a", "axis", "weights", "keepdims", "returned"])?
+            let axes = axes_of(c, rank)?
+            let w = if c.has("weights") { c.f("weights")? } else { nd.ones(a.shape) }
+            if w.shape != a.shape {
+                // one weight for every place along the axes
+                let order = Vec.new<i64>()
+                for d in axes { order.push(nd.axis_of(d, rank).to_i64()) }
+                w = w.transpose(nd.list(order).argsort(-1).data)
+                let wide = std.Vec.filled(rank, 1i64)
+                for d in order { wide[d.to_u64()] = a.shape[d.to_u64()].to_i64() }
+                w = w.reshape(wide)
+            }
+            let (mean, sums) = nd.average_over(a, w, axes, keepdims: c.flag("keepdims", false)?)
+            if c.flag("returned", false)? { .List([vals(mean), vf(sums)]) } else { vals(mean) }
+        }
+        "sort" => {
+            c.only(["a", "axis", "descending"])?
+            let x = if none_axis(c) { a.ravel() } else { a.slice([]) }
+            let d = c.int("axis", -1)?
+            vals(if c.flag("descending", false)? { x.sort_down(d) } else { x.sort(d) })
+        }
+        "argsort" => {
+            c.only(["a", "axis", "descending"])?
+            let x = if none_axis(c) { a.ravel() } else { a.slice([]) }
+            let d = c.int("axis", -1)?
+            let got = if c.flag("descending", false)? { x.argsort_down(d) } else { x.argsort(d) }
+            let theirs = c.want.ints()?
+            // the order of equal numbers is free
+            if !c.flag("stable", false)? && theirs.shape == got.shape && agree(vals(x.take_along(got, d)), vals(x.take_along(theirs, d))) { return c.want.clone() }
+            vi(got)
+        }
+        "partition" => {
+            c.only(["a", "kth", "axis"])?
+            let x = if none_axis(c) { a.ravel() } else { a.slice([]) }
+            let ks = c.get("kth")?.list()?
+            if rank == 0 || ks.len() == 0 || x.data.len() == 0 { return vals(x) }
+            let d = c.int("axis", -1)?
+            let got = x.partition(ks, d)
+            if is_parted(got, x, ks, d) { c.want.clone() } else { vals(got) }
+        }
+        "argpartition" => {
+            c.only(["a", "kth", "axis"])?
+            let x = if none_axis(c) { a.ravel() } else { a.slice([]) }
+            let ks = c.get("kth")?.list()?
+            let d = c.int("axis", -1)?
+            if x.data.len() == 0 || x.shape.len() == 0 { return vi(nd.of(x.shape, std.Vec.filled(x.data.len(), 0i64))) }
+            let got = x.argpartition(ks, d)
+            if is_parted(x.take_along(got, d), x, ks, d) { c.want.clone() } else { vi(got) }
+        }
+        "unique" | "unique_values" | "unique_counts" | "unique_inverse" | "unique_all" => {
+            c.only(["ar", "x", "axis", "return_index", "return_inverse", "return_counts", "equal_nan", "sorted"])?
+            if c.args.len() == 1 && (c.name == "unique" || c.name == "unique_values") { return vals(nd.unique(a, equal_nan: c.name == "unique")) }
+            let same = c.flag("equal_nan", c.name == "unique")?
+            let u = if c.has("axis") { nd.unique_layers(a, c.int("axis", 0)?) } else { nd.unique_all(a, equal_nan: same) }
+            let out: Vec<Val> = [vals(u.values)]
+            if c.name == "unique_all" || c.flag("return_index", false)? { out.push(vi(u.index)) }
+            if c.name == "unique_all" || c.name == "unique_inverse" || c.flag("return_inverse", false)? {
+                // along a dimension numpy keeps the others with length 1
+                let i = u.inverse.slice([])
+                if want_at(c.want, out.len()) is .Some(w) { if w.any()?.shape() != i.shape && nd.count(w.any()?.shape()) == i.data.len() && c.has("axis") { i = nd.of(w.any()?.shape(), i.data.clone()) } }
+                out.push(vi(i))
+            }
+            if c.name == "unique_all" || c.name == "unique_counts" || c.flag("return_counts", false)? { out.push(vi(u.counts)) }
+            if out.len() == 1 { out[0].clone() } else { .List(out) }
+        }
+        "pad" => {
+            c.only(["array", "pad_width", "mode", "end_values", "stat_length", "constant_values", "reflect_type"])?
+            let w = c.get("pad_width")?.ints()?
+            let by = Vec.new<(u64, u64)>()
+            let wide = w.broadcast_to([rank, 2])
+            for d in 0..rank { by.push((wide.data[2 * d].to_u64(), wide.data[2 * d + 1].to_u64())) }
+            let mode = c.text("mode", "constant")?
+            if mode == "empty" {
+                // the new places hold anything
+                let mask = nd.full(a.shape, true).pad(by, false)
+                let want = join_all<T>(c.want)?
+                return vals(nd.where(mask, a.pad(by, nd.Num.zero()), want))
+            }
+            if c.text("reflect_type", "even")? == "odd" { return vals(a.pad_odd(by, if mode == "reflect" { .Reflect } else { .Symmetric })) }
+            let ends = if mode == "linear_ramp" { "end_values" } else { "constant_values" }
+            if mode == "constant" || mode == "linear_ramp" {
+                let x = if c.has(ends) { join_all<T>(c.get(ends)?)? } else { nd.scalar(nd.Num.zero<T>()) }
+                let each = x.broadcast_to([rank, 2])
+                // an own number at every end: one end after the other
+                let out = a.slice([])
+                for d in 0..rank { for side in 0..2 {
+                    let one = std.Vec.filled(rank, (0u64, 0u64))
+                    one[d] = if side == 0 { (by[d].0, 0u64) } else { (0u64, by[d].1) }
+                    let y = each.data[2 * d + side].clone()
+                    out = if mode == "constant" { out.pad(one, y) } else { out.pad_by(one, .Ramp(y)) }
+                } }
+                return vals(out)
+            }
+            if mode == "edge" { return vals(a.pad_with(by, .Edge)) }
+            if mode == "reflect" { return vals(a.pad_with(by, .Reflect)) }
+            if mode == "symmetric" { return vals(a.pad_with(by, .Symmetric)) }
+            if mode == "wrap" { return vals(a.pad_with(by, .Wrap)) }
+            // the numbers made of the nearest ones, each end with its own count of them
+            let near: Vec<Option<u64>> = [.None, .None]
+            let counts: Option<nd.Array<i64>> = if c.has("stat_length") { .Some(c.get("stat_length")?.ints()?.broadcast_to([rank, 2])) } else { .None }
+            let out = a.slice([])
+            for d in 0..rank { for side in 0..2 {
+                if counts is .Some(k) { near[side] = .Some(k.data[2 * d + side].to_u64()) }
+                let one = std.Vec.filled(rank, (0u64, 0u64))
+                one[d] = if side == 0 { (by[d].0, 0u64) } else { (0u64, by[d].1) }
+                let part = out.slice([])
+                // the front must not count into what the back is made of
+                if side == 1 && counts is .None { part = out.take(nd.range(by[d].0.to_i64(), out.shape[d].to_i64(), 1).data, d.to_i64()) }
+                let got = part.pad_by(one, match mode {
+                    "mean" => .Mean(near[side]),
+                    "median" => .Median(near[side]),
+                    "maximum" => .Max(near[side]),
+                    "minimum" => .Min(near[side]),
+                    _ => fail .Skip,
+                })
+                out = if side == 1 && counts is .None { nd.concat([out.take(nd.range(0, by[d].0.to_i64(), 1).data, d.to_i64()), got], d.to_i64()) } else { got }
+            } }
+            vals(out)
+        }
+        "geomspace" | "logspace" | "linspace" => {
+            c.only(["start", "stop", "num", "endpoint", "base", "axis", "retstep"])?
+            let n = c.int("num", 50)?.to_u64()
+            let b = join_all<T>(c.get("stop")?)?
+            let end = c.flag("endpoint", true)?
+            let out = match what {
+                "geomspace" => nd.geomspace_of(a, b, n, endpoint: end),
+                "logspace" => nd.logspace_of(a, b, n, if c.has("base") { join_all<T>(c.get("base")?)? } else { nd.scalar(nd.Field.join<T>(10.0, 0.0)) }, endpoint: end),
+                _ => nd.linspace_of(a, b, n, endpoint: end),
+            }
+            if c.has("axis") { out = out.moveaxis(0, c.int("axis", 0)?) }
+            if c.flag("retstep", false)? {
+                let parts = if end { n.to_f64() - 1.0 } else { n.to_f64() }
+                return .List([vals(out), vals(b.sub(a).div(nd.scalar(nd.Field.join<T>(parts, 0.0))))])
+            }
+            vals(out)
+        }
+        "trim_zeros" => {
+            c.only(["filt", "trim", "axis"])?
+            let t = c.text("trim", "fb")?.replace("F", "f").replace("B", "b")
+            let got = a.trim_zeros(t.contains("f"), t.contains("b"), if c.has("axis") { c.get("axis")?.list()? } else { a.axes() })
+            // a list gives a list
+            if c.want is .List(l) { if l.len() == got.data.len() { return listed(got) } }
+            vals(got)
+        }
+        "diff" => {
+            c.only(["a", "n", "axis"])?
+            let got = a.diff(c.int("n", 1)?.to_u64(), c.int("axis", -1)?)
+            if c.want is .List(l) { return listed(got) }
+            vals(got)
+        }
+        "take" => {
+            c.only(["a", "indices", "axis", "mode"])?
+            let at = c.get("indices")?.ints()?
+            let x = if c.has("axis") { a.slice([]) } else { a.ravel() }
+            let d = nd.axis_of(c.int("axis", 0)?, x.shape.len())
+            let how = outside_of(c)?
+            let places = Vec.new<i64>()
+            for i in at.data { places.push(if how is .Stop { i } else { how.index(i, x.shape[d]).to_i64() }) }
+            let out = x.take(places, d.to_i64())
+            let shape = x.shape[0..d].to_vec()
+            for s in at.shape { shape.push(s) }
+            for s in x.shape[d + 1..x.shape.len()] { shape.push(s) }
+            vals(nd.of(shape, out.data.clone()))
+        }
+        "take_along_axis" => {
+            c.only(["arr", "indices", "axis"])?
+            let at = c.get("indices")?.ints()?
+            if none_axis(c) { return vals(a.ravel().take_along(at, 0)) }
+            let d = c.int("axis", -1)?
+            let (x, i) = side_by_side(a, at, d)
+            vals(x.take_along(i, d))
+        }
+        "put_along_axis" => {
+            c.only(["arr", "indices", "values", "axis"])?
+            let at = c.get("indices")?.ints()?
+            let b = join_all<T>(c.get("values")?)?
+            let x = a.slice([])
+            if none_axis(c) {
+                x = a.ravel()
+                x.put_along(at, 0, b)
+                return vals(nd.of(a.shape, x.data.clone()))
+            }
+            let d = c.int("axis", 0)?
+            let (_, i) = side_by_side(a, at, d)
+            x.put_along(i, d, b)
+            vals(x)
+        }
+        "put" => {
+            c.only(["a", "ind", "v", "mode"])?
+            let x = a.slice([])
+            x.put_flat(c.get("ind")?.ints()?.data, join_all<T>(c.get("v")?)?.data, outside_of(c)?)
+            vals(x)
+        }
+        "place" => {
+            c.only(["arr", "mask", "vals"])?
+            let x = a.slice([])
+            x.put_where(c.get("mask")?.flags()?, join_all<T>(c.get("vals")?)?.data)
+            vals(x)
+        }
+        "putmask" => {
+            c.only(["a", "mask", "values"])?
+            let v = join_all<T>(c.get("values")?)?
+            if v.data.len() == 0 { return vals(a) }
+            vals(nd.where(c.get("mask")?.flags()?.broadcast_to(a.shape), v.resize(a.shape), a))
+        }
+        "copyto" => {
+            c.only(["dst", "src", "where"])?
+            let mask = if c.has("where") { c.get("where")?.flags()? } else { nd.scalar(true) }
+            vals(nd.where(mask.broadcast_to(a.shape), join_all<T>(c.get("src")?)?.broadcast_to(a.shape), a))
+        }
+        "fill_diagonal" => {
+            c.only(["a", "val", "wrap"])?
+            let x = a.slice([])
+            x.fill_diagonal(join_all<T>(c.get("val")?)?.data, c.flag("wrap", false)?)
+            vals(x)
+        }
+        "corrcoef" => {
+            c.only(["x", "y", "rowvar"])?
+            let m = a.atleast_2d()
+            if !c.flag("rowvar", true)? && rank > 1 { m = m.t() }
+            if c.has("y") { m = nd.vstack([m, join_all<T>(c.get("y")?)?]) }
+            vals(nd.corrcoef(m).squeeze())
+        }
+        "cov" => {
+            c.only(["m", "y", "ddof", "bias", "rowvar", "fweights", "aweights"])?
+            let m = a.atleast_2d()
+            if !c.flag("rowvar", true)? && rank > 1 { m = m.t() }
+            if c.has("y") { m = nd.vstack([m, join_all<T>(c.get("y")?)?]) }
+            let ddof = c.int("ddof", if c.flag("bias", false)? { 0 } else { 1 })?.to_u64()
+            if !c.has("fweights") && !c.has("aweights") { return vals(nd.cov(m, ddof).squeeze()) }
+            let one = nd.ones([m.shape[1]])
+            vals(nd.cov_weighted(m, if c.has("fweights") { c.f("fweights")? } else { one.slice([]) }, if c.has("aweights") { c.f("aweights")? } else { one.slice([]) }, ddof).squeeze())
+        }
+        "vander" => {
+            c.only(["x", "N", "increasing"])?
+            vals(nd.vander(a.data, c.int("N", a.data.len().to_i64())?.to_u64(), c.flag("increasing", false)?))
+        }
+        "piecewise" => {
+            c.only(["x", "condlist", "funclist"])?
+            let masks = Vec.new<nd.Array<bool>>()
+            let conds = c.get("condlist")?
+            if conds is .List(l) { for m in l { masks.push(m.flags()?) } } else {
+                let m = conds.flags()?
+                if m.shape.len() == 0 || (m.shape.len() == rank && rank != 0) { masks.push(m) } else { for i in 0..m.shape[0] { masks.push(m.slice([.At(i.to_i64())])) } }
+            }
+            let values = join_all<T>(c.get("funclist")?)?
+            let other = nd.Num.zero<T>()
+            if values.data.len() == masks.len() + 1 { other = values.data[masks.len()].clone() }
+            for i in 0..masks.len() { masks[i] = masks[i].broadcast_to(a.shape) }
+            vals(nd.piecewise(masks, values.data[0..masks.len()], other))
+        }
+        "select" => fail .Skip,
+        "tile" => vals(a.tile(c.get("reps")?.shape()?)),
+        "expand_dims" => vals(a.expand_axes(c.get("axis")?.list()?)),
+        "copy" | "asarray_chkfinite" | "positive" => {
+            c.only(["a", "x"])?
+            vals(a)
+        }
+        "astype" => {
+            c.only(["x", "dtype"])?
+            vals(a)
+        }
+        "sinc" => {
+            c.only(["x"])?
+            let y = a.mul(nd.scalar(nd.Field.join<T>(std.f64.PI, 0.0)))
+            let out = y.through(.Sin).div(y)
+            for i in 0..out.data.len() { if nd.Field.size(y.data[i].clone()) == 0.0 { out.data[i] = nd.Num.one() } }
+            vals(out)
+        }
+        "diagonal" | "linalg.diagonal" | "trace" | "linalg.trace" => {
+            c.only(["a", "x", "offset", "axis1", "axis2"])?
+            let last = c.name.starts_with("linalg")
+            let i = nd.axis_of(c.int("axis1", if last { -2 } else { 0 })?, rank).to_i64()
+            let j = nd.axis_of(c.int("axis2", if last { -1 } else { 1 })?, rank).to_i64()
+            let out = a.moveaxes([i, j], [0, 1]).diagonal(c.int("offset", 0)?)
+            vals(if c.name.contains("trace") { out.sum_axis(-1) } else { out })
+        }
+        "linalg.pinv" => {
+            c.only(["a", "rtol", "rcond", "hermitian"])?
+            vals(nd.pinv(a, rcond: c.num("rtol", c.num("rcond", 1e-15)?)?) ?? fail .Skip)
+        }
+        "polyfit" => {
+            c.only(["x", "y", "deg", "w", "cov"])?
+            let w = if c.has("w") { c.f("w")? } else { nd.ones(a.shape) }
+            let deg = c.int("deg", 0)?.to_u64()
+            if c.has("cov") {
+                let how = c.get("cov")?
+                let (p, v) = nd.polyfit_cov(c.f("x")?, c.f("y")?, w, deg, !(how is .Text(_))) ?? fail .Skip
+                return .List([vf(p), vf(v)])
+            }
+            let all = Vec.new<u64>()
+            for d in 0..deg + 1 { all.push(d) }
+            vals((nd.Family.Power.fit_degrees(a, join_all<T>(c.get("y")?)?, w, all) ?? fail .Skip).flip(0))
+        }
+        _ => fail .Skip,
+    }
+}
+priv fn want_at(v: Val, i: u64) -> Option<Val> {
+    if v is .List(l) { if i < l.len() { return .Some(l[i].clone()) } }
+    .None
+}
+priv fn listed<T: nd.Field + Copy>(a: nd.Array<T>) -> Val {
+    let out = Vec.new<Val>()
+    for x in a.data {
+        let (re, im) = nd.Field.halves(x.clone())
+        out.push(if im == 0.0 { .Num(re) } else { vc(nd.scalar(fourier.Complex { re, im })) })
+    }
+    .List(out)
+}
+priv fn one_of_lane<T: nd.Field + nd.Num + nd.Ordered + Copy>(what: str, x: [T], start: [T]) -> T {
+    match what {
+        "sum" | "prod" => {
+            let y = x.to_vec()
+            for s in start { y.push(s.clone()) }
+            if what == "sum" { nd.Num.total(y) } else { nd.list(y).prod() }
+        }
+        "mean" => nd.mean_of(x),
+        "median" => nd.median_of(x),
+        _ => {
+            let y = x.to_vec()
+            for s in start { y.push(s.clone()) }
+            if y.len() == 0 { nd.Field.join(std.f64.NAN, 0.0) } else { nd.Num.peak(y, what.contains("max")) }
+        }
+    }
+}
+priv fn join_all<T: nd.Field + Copy>(v: Val) -> nd.Array<T> fails { Skip } {
+    let z = v.c()?
+    let out = Vec.with_capacity<T>(z.data.len())
+    for x in z.data { out.push(nd.Field.join(x.re, x.im)) }
+    nd.of(z.shape, out)
+}
+priv fn outside_of(c: Case) -> nd.Outside fails { Skip } {
+    match c.text("mode", "raise")? {
+        "raise" => .Stop,
+        "wrap" => .Wrap,
+        "clip" => .Clip,
+        _ => fail .Skip,
+    }
+}
+/// Both spread over each other everywhere but along the dimension d.
+priv fn side_by_side<T: Copy>(a: nd.Array<T>, at: nd.Array<i64>, d: i64) -> (nd.Array<T>, nd.Array<i64>) {
+    let k = nd.axis_of(d, a.shape.len())
+    let p = a.shape.clone()
+    let q = at.shape.clone()
+    p[k] = 1
+    q[k] = 1
+    let whole = nd.broadcast_shapes(p, q)
+    let x = whole.clone()
+    let y = whole
+    x[k] = a.shape[k]
+    y[k] = at.shape[k]
+    (a.broadcast_to(x), at.broadcast_to(y))
+}
+priv impl Narrow for i32 {
+    fn made(x: i64, y: f64) -> Self { x.to_i32() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for i16 {
+    fn made(x: i64, y: f64) -> Self { x.to_i16() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for i8 {
+    fn made(x: i64, y: f64) -> Self { x.to_i8() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for u32 {
+    fn made(x: i64, y: f64) -> Self { x.to_u32() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for u16 {
+    fn made(x: i64, y: f64) -> Self { x.to_u16() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for u8 {
+    fn made(x: i64, y: f64) -> Self { x.to_u8() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+priv impl Narrow for u64 {
+    fn made(x: i64, y: f64) -> Self { to_unsigned(x) }
+    fn back(x: Self) -> i64 { from_unsigned(x) }
+}
+priv impl Narrow for f32 {
+    fn made(x: i64, y: f64) -> Self { y.to_f32() }
+    fn back(x: Self) -> i64 { x.to_i64() }
+}
+
+/// Everything of this file; tried before the rest.
+pub fn call_rest(c: Case) -> Val fails { Skip } {
+    if !c.mixed && (c.to == c.from || c.to == "b" || c.to == "i") {
+        let got = match c.from {
+            "i4" => try { call_narrow<i32>(c, true)? },
+            "i2" => try { call_narrow<i16>(c, true)? },
+            "i1" => try { call_narrow<i8>(c, true)? },
+            "u4" => try { call_narrow<u32>(c, true)? },
+            "u2" => try { call_narrow<u16>(c, true)? },
+            "u1" => try { call_narrow<u8>(c, true)? },
+            "u8" => try { call_narrow<u64>(c, true)? },
+            "f4" => try { call_narrow<f32>(c, false)? },
+            _ => try { call_none()? },
+        }
+        if got is .Ok(v) { return v.clone() }
+    }
+    if (try call_plain(c)) is .Ok(v) { return v.clone() }
+    if c.args.len() == 0 { fail .Skip }
+    if is_reduction(c.name) { return if any_complex(c) { reduce_complex(c, c.args[0].val.c()?)? } else { reduce_real(c, c.args[0].val.f()?)? } }
+    let got = if any_complex(c) { call_field(c, c.args[0].val.c()?)? } else { call_field(c, c.args[0].val.f()?)? }
+    // whole numbers stay whole: a ramp is cut, a mean or median rounded
+    if c.name == "pad" && c.args[0].val.any()? is .I64(_) { if (c.text("mode", "constant") ?? "") != "linear_ramp" { return vf(got.c()?.re().rint()) } }
+    got
+}
+priv fn call_none() -> Val fails { Skip } { fail .Skip }
+priv fn any_complex(c: Case) -> bool {
+    for a in c.args { if has_complex(a.val) { return true } }
+    false
+}

@@ -1,0 +1,206 @@
+namespace nd
+
+/// Which way is divided by the length: only back, both by its root, or only there.
+@derive(Copy, Eq)
+pub enum Scale { Backward, Ortho, Forward }
+/// `n` cuts the dimension or fills it with zeros before the transform.
+pub struct Fft { pub n: Option<u64> = .None, pub axis: i64 = -1, pub norm: Scale = .Backward }
+
+priv fn fft_scale(n: u64, back: bool, norm: Scale) -> f64 {
+    match norm {
+        .Backward => 1.0,
+        .Ortho => if back { std.f64.sqrt(n.to_f64()) } else { 1.0 / std.f64.sqrt(n.to_f64()) },
+        .Forward => if back { n.to_f64() } else { 1.0 / n.to_f64() },
+    }
+}
+
+priv fn run_fft(a: Array<fourier.Complex>, back: bool, o: Fft) -> Array<fourier.Complex> {
+    let rank = a.shape.len()
+    let d = axis_of(o.axis, rank)
+    let n = if o.n is .Some(k) { k } else { a.shape[d] }
+    assert n > 0
+    let plan = fourier.Plan.new(n)
+    let by = fft_scale(n, back, o.norm)
+    if d + 1 == rank {
+        let in_cols = a.shape[d]
+        let rows = if in_cols == 0 { 0 } else { a.data.len() / in_cols }
+        let out_shape = a.shape.clone()
+        out_shape[d] = n
+        let out = std.Vec.filled(rows * n, fourier.Complex { re: 0.0, im: 0.0 })
+        if rows > 0 { plan.run_batch(a.data, in_cols, mut out, rows, back) }
+        if by != 1.0 {
+            for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } }
+        }
+        return Array { data: out, shape: out_shape }
+    }
+    let moved = a.moveaxis(o.axis, -1)
+    let in_cols = moved.shape[rank - 1]
+    let rows = if in_cols == 0 { 0 } else { moved.data.len() / in_cols }
+    let out_shape = moved.shape.clone()
+    out_shape[rank - 1] = n
+    let out = std.Vec.filled(rows * n, fourier.Complex { re: 0.0, im: 0.0 })
+    if rows > 0 { plan.run_batch(moved.data, in_cols, mut out, rows, back) }
+    if by != 1.0 {
+        for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } }
+    }
+    Array { data: out, shape: out_shape }.moveaxis(-1, o.axis)
+}
+pub fn fft(a: Array<fourier.Complex>, o: Fft = Fft {}) -> Array<fourier.Complex> { run_fft(a, false, o) }
+pub fn ifft(a: Array<fourier.Complex>, o: Fft = Fft {}) -> Array<fourier.Complex> { run_fft(a, true, o) }
+/// Only the n / 2 + 1 frequencies from 0 up: the others mirror them.
+pub fn rfft(a: Array<f64>, o: Fft = Fft {}) -> Array<fourier.Complex> {
+    let rank = a.shape.len()
+    let d = axis_of(o.axis, rank)
+    let n = if o.n is .Some(k) { k } else { a.shape[d] }
+    assert n > 0
+    if n >= 2 && n % 2 == 0 {
+        let plan = fourier.RealPlan.new(n)
+        let by = fft_scale(n, false, o.norm)
+        let out_cols = n / 2 + 1
+        if d + 1 == rank {
+            let in_cols = a.shape[d]
+            let rows = if in_cols == 0 { 0 } else { a.data.len() / in_cols }
+            let out_shape = a.shape.clone()
+            out_shape[d] = out_cols
+            let out = std.Vec.filled(rows * out_cols, fourier.Complex { re: 0.0, im: 0.0 })
+            if rows > 0 { plan.rfft_batch(a.data, in_cols, mut out, rows) }
+            if by != 1.0 {
+                for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } }
+            }
+            return Array { data: out, shape: out_shape }
+        }
+        let moved = a.moveaxis(o.axis, -1)
+        let in_cols = moved.shape[rank - 1]
+        let rows = if in_cols == 0 { 0 } else { moved.data.len() / in_cols }
+        let out_shape = moved.shape.clone()
+        out_shape[rank - 1] = out_cols
+        let out = std.Vec.filled(rows * out_cols, fourier.Complex { re: 0.0, im: 0.0 })
+        if rows > 0 { plan.rfft_batch(moved.data, in_cols, mut out, rows) }
+        if by != 1.0 {
+            for i in 0..out.len() { out[i] = fourier.Complex { re: out[i].re * by, im: out[i].im * by } }
+        }
+        return Array { data: out, shape: out_shape }.moveaxis(-1, o.axis)
+    }
+    let whole = run_fft(a.to_complex(), false, o)
+    whole.take(upto(whole.shape[d] / 2 + 1), o.axis)
+}
+/// Back from `rfft`; without `n` to an even length.
+pub fn irfft(a: Array<fourier.Complex>, o: Fft = Fft {}) -> Array<f64> {
+    let rank = a.shape.len()
+    let d = axis_of(o.axis, rank)
+    let n = if o.n is .Some(k) { k } else { 2 * (a.shape[d] - 1) }
+    assert n > 0
+    if n >= 2 && n % 2 == 0 {
+        let plan = fourier.RealPlan.new(n)
+        let by = fft_scale(n, true, o.norm)
+        if d + 1 == rank {
+            let in_cols = a.shape[d]
+            let rows = if in_cols == 0 { 0 } else { a.data.len() / in_cols }
+            let out_shape = a.shape.clone()
+            out_shape[d] = n
+            let out = std.Vec.filled(rows * n, 0.0f64)
+            if rows > 0 { plan.irfft_batch(a.data, in_cols, mut out, rows) }
+            if by != 1.0 {
+                for i in 0..out.len() { out[i] *= by }
+            }
+            return Array { data: out, shape: out_shape }
+        }
+        let moved = a.moveaxis(o.axis, -1)
+        let in_cols = moved.shape[rank - 1]
+        let rows = if in_cols == 0 { 0 } else { moved.data.len() / in_cols }
+        let out_shape = moved.shape.clone()
+        out_shape[rank - 1] = n
+        let out = std.Vec.filled(rows * n, 0.0f64)
+        if rows > 0 { plan.irfft_batch(moved.data, in_cols, mut out, rows) }
+        if by != 1.0 {
+            for i in 0..out.len() { out[i] *= by }
+        }
+        return Array { data: out, shape: out_shape }.moveaxis(-1, o.axis)
+    }
+    let whole = a.along(o.axis) { x =>
+        let y = std.Vec.filled(n, fourier.Complex { re: 0.0, im: 0.0 })
+        for i in 0..std.num.min(n / 2 + 1, x.len()) {
+            if i == 0 || 2 * i == n { y[i] = fourier.Complex { re: x[i].re, im: 0.0 } } else {
+                y[i] = x[i]
+                y[n - i] = fourier.Complex { re: x[i].re, im: -x[i].im }
+            }
+        }
+        y
+    }
+    run_fft(whole, true, Fft { n: .None, axis: o.axis, norm: o.norm }).re()
+}
+/// Over several dimensions, one after another.
+pub fn fftn(a: Array<fourier.Complex>, axes: [i64], norm: Scale) -> Array<fourier.Complex> {
+    if a.shape.len() == 2 && axes.len() == 2 {
+        let d0 = axis_of(axes[0], 2)
+        let d1 = axis_of(axes[1], 2)
+        if d0 != d1 {
+            // Transform rows directly, transpose once, transform cols directly, transpose back.
+            let t1 = run_fft(a, false, Fft { axis: 1, norm })
+            let t2 = run_fft(t1.t(), false, Fft { axis: 1, norm })
+            return t2.t()
+        }
+    }
+    let out = a.slice([])
+    for d in axes { out = run_fft(out, false, Fft { axis: d, norm }) }
+    out
+}
+pub fn ifftn(a: Array<fourier.Complex>, axes: [i64], norm: Scale) -> Array<fourier.Complex> {
+    if a.shape.len() == 2 && axes.len() == 2 {
+        let d0 = axis_of(axes[0], 2)
+        let d1 = axis_of(axes[1], 2)
+        if d0 != d1 {
+            let t1 = run_fft(a, true, Fft { axis: 1, norm })
+            let t2 = run_fft(t1.t(), true, Fft { axis: 1, norm })
+            return t2.t()
+        }
+    }
+    let out = a.slice([])
+    for d in axes { out = run_fft(out, true, Fft { axis: d, norm }) }
+    out
+}
+/// The last of the axes keeps the half of `rfft`.
+pub fn rfftn(a: Array<f64>, axes: [i64], norm: Scale) -> Array<fourier.Complex> requires axes.len() > 0 {
+    let last = axes[axes.len() - 1]
+    fftn(rfft(a, axis: last, norm: norm), axes[0..axes.len() - 1], norm)
+}
+pub fn irfftn(a: Array<fourier.Complex>, last_size: u64, axes: [i64], norm: Scale) -> Array<f64> requires axes.len() > 0 {
+    let last = axes[axes.len() - 1]
+    irfft(ifftn(a, axes[0..axes.len() - 1], norm), n: .Some(last_size), axis: last, norm: norm)
+}
+/// Cuts the dimensions `axes`, or fills them with zeros, to the lengths `sizes`: what numpy's `s=` does before a transform.
+pub fn Array.fitted<T: Num + Copy>(a: Array<T>, sizes: [u64], axes: [i64]) -> Array<T> requires sizes.len() == axes.len() {
+    let out = a.slice([])
+    for i in 0..axes.len() {
+        let d = axis_of(axes[i], a.shape.len())
+        let n = out.shape[d]
+        if sizes[i] < n { out = out.take(upto(sizes[i]), axes[i]) } else if sizes[i] > n {
+            let more = out.shape.clone()
+            more[d] = sizes[i] - n
+            out = concat([out, full(more, Num.zero<T>())], axes[i])
+        }
+    }
+    out
+}
+/// The frequency of every place of `fft`, in cycles per unit when numbers are d apart.
+pub fn fftfreq(n: u64, d: f64) -> Array<f64> {
+    let out = std.Vec.filled(n, 0.0f64)
+    let by = 1.0 / (n.to_f64() * d)
+    for i in 0..n { out[i] = fourier.frequency(i, n).to_f64() * by }
+    of([n], out)
+}
+pub fn rfftfreq(n: u64, d: f64) -> Array<f64> {
+    let by = 1.0 / (n.to_f64() * d)
+    range(0, (n / 2 + 1).to_i64(), 1).map { i => i.to_f64() * by }
+}
+/// Puts frequency 0 in the middle.
+pub fn fftshift<T: Copy>(a: Array<T>, axes: [i64]) -> Array<T> {
+    let out = a.slice([])
+    for d in axes { out = out.roll((a.shape[axis_of(d, a.shape.len())] / 2).to_i64(), d) }
+    out
+}
+pub fn ifftshift<T: Copy>(a: Array<T>, axes: [i64]) -> Array<T> {
+    let out = a.slice([])
+    for d in axes { out = out.roll(-(a.shape[axis_of(d, a.shape.len())] / 2).to_i64(), d) }
+    out
+}

@@ -1,0 +1,133 @@
+namespace skimage
+
+/// What an end of a snake may do
+@derive(Eq, Copy)
+pub enum SnakeEnd { Periodic, Free, Fixed, Any }
+pub struct Snake {
+    /// More makes it contract faster.
+    pub alpha: f64 = 0.01
+    /// More makes it smoother.
+    pub beta: f64 = 0.1
+    /// Above 0 it goes to bright pixels, below 0 to dark ones.
+    pub line: f64 = 0.0
+    /// The same for edges
+    pub edge: f64 = 1.0
+    /// How large the steps in time are
+    pub gamma: f64 = 0.01
+    pub most_move: f64 = 1.0
+    pub rounds: u64 = 2500
+    /// Stops when it moves by less than this.
+    pub still: f64 = 0.1
+    pub first: SnakeEnd = .Periodic
+    pub last: SnakeEnd = .Periodic
+}
+/// Three splines of degree 2 that are not 0 at x, and their slopes: the first one's number, then values and slopes.
+priv struct Patch { from: u64, v: [f64; 3], slope: [f64; 3] }
+priv fn knot(i: u64, n: u64) -> f64 { if i < 3 { 0.0 } else if i >= n { (n - 1).to_f64() } else { i.to_f64() - 1.5 } }
+priv fn patch_at(x: f64, n: u64) -> Patch {
+    let x = std.f64.clamp(x, 0.0, (n - 1).to_f64())
+    // the piece between two knots
+    let k = std.num.max(2u64, std.num.min(n - 1, (x + 1.5).to_u64()))
+    if x < 1.5 { k = 2 }
+    let t0 = knot(k - 1, n)
+    let t1 = knot(k, n)
+    let t2 = knot(k + 1, n)
+    let t3 = knot(k + 2, n)
+    let a = (t2 - x) / (t2 - t1)
+    let b = (x - t1) / (t2 - t1)
+    let l = a / (t2 - t0)
+    let r = b / (t3 - t1)
+    let v: [f64; 3] = [(t2 - x) * l, (x - t0) * l + (t3 - x) * r, (x - t1) * r]
+    let s0 = 2.0 * a / (t2 - t0)
+    let s1 = 2.0 * b / (t3 - t1)
+    Patch { from: k - 2, v, slope: [-s0, s0 - s1, s1] }
+}
+/// The weights of the splines that go through all numbers of each column.
+priv fn spline_weights(a: nd.Array<f64>) -> nd.Array<f64> {
+    let n = a.shape[0]
+    let m = Band.new(n, 2)
+    for i in 0..n {
+        let p = patch_at(i.to_f64(), n)
+        for j in 0..3u64 { m.add(i, p.from + j, p.v[j]) }
+    }
+    m.solve(a.data, a.shape[1])
+}
+/// Pulls a line of points (rows of row and column) to the edges or the bright parts of an image, while it stays short and smooth.
+pub fn active_contour(a: nd.Array<f64>, start: nd.Array<f64>, o: Snake = Snake {}) -> nd.Array<f64> requires start.shape.len() == 2 && start.shape[1] == 2 && (a.shape.len() == 2 || a.shape.len() == 3) {
+    let force = nd.zeros([a.shape[0], a.shape[1]])
+    for k in 0..(if a.shape.len() == 3 { a.shape[2] } else { 1u64 }) {
+        let one = if a.shape.len() == 3 { a.slice([.Rest, .At(k.to_i64())]) } else { a.slice([]) }
+        force = force.add(one.with(.Mul, o.line))
+        if o.edge != 0.0 { force = force.add(sobel(one, [0, 1]).with(.Mul, o.edge)) }
+    }
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let weights = spline_weights(spline_weights(force).t())
+    let n = start.shape[0]
+    let m = nd.zeros([n, n])
+    for i in 0..n {
+        let near1 = (i + 1) % n
+        let near2 = (i + 2) % n
+        m.data[i * n + i] += 2.0 * o.alpha + 6.0 * o.beta
+        for (p, q) in [(i, near1), (near1, i)] { m.data[p * n + q] += -o.alpha - 4.0 * o.beta }
+        for (p, q) in [(i, near2), (near2, i)] { m.data[p * n + q] += o.beta }
+    }
+    for (end, one, two, far) in [(o.first, 0u64, 1u64, 0u64), (o.last, n - 1, n - 2, n - 4)] {
+        if end == .Periodic || end == .Any { continue }
+        for c in 0..n {
+            m.data[one * n + c] = 0.0
+            m.data[two * n + c] = 0.0
+        }
+        let three = if one == 0 { 0 } else { n - 3 }
+        let bent: [f64; 3] = [1.0, -2.0, 1.0]
+        for c in 0..3u64 { m.data[(if end == .Fixed { two } else { one }) * n + three + c] = bent[c] }
+        let turned: [f64; 4] = [-1.0, 3.0, -3.0, 1.0]
+        if end == .Free { for c in 0..4u64 { m.data[two * n + far + c] = turned[c] } }
+    }
+    for i in 0..n { m.data[i * n + i] += o.gamma }
+    let inverse = linalg.inv(m.data, n) ?? return start.slice([])
+    let x = start.slice([.All, .At(1)]).data.clone()
+    let y = start.slice([.All, .At(0)]).data.clone()
+    let past = Vec.new<Vec<f64>>()
+    for round in 0..o.rounds {
+        let fx = Vec.with_capacity<f64>(n)
+        let fy = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let p = patch_at(x[i], cols)
+            let q = patch_at(y[i], rows)
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            for u in 0..3u64 {
+                for v in 0..3u64 {
+                    let w = weights.data[(p.from + u) * rows + q.from + v]
+                    sx += w * p.slope[u] * q.v[v]
+                    sy += w * p.v[u] * q.slope[v]
+                }
+            }
+            let by = if (i == 0 && o.first == .Free) || (i + 1 == n && o.last == .Free) { 2.0 } else if (i == 0 && o.first == .Fixed) || (i + 1 == n && o.last == .Fixed) { 0.0 } else { 1.0 }
+            fx.push(o.gamma * x[i] + sx * by)
+            fy.push(o.gamma * y[i] + sy * by)
+        }
+        let nx = linalg.matvec(inverse, fx, n, n)
+        let ny = linalg.matvec(inverse, fy, n, n)
+        for i in 0..n {
+            if (i == 0 && o.first == .Fixed) || (i + 1 == n && o.last == .Fixed) { continue }
+            x[i] += o.most_move * std.f64.tanh(nx[i] - x[i])
+            y[i] += o.most_move * std.f64.tanh(ny[i] - y[i])
+        }
+        if round % 11 < 10 {
+            let both = x.clone()
+            for v in y { both.push(v) }
+            if past.len() < 10 { past.push(both) } else { past[round % 11] = both }
+            continue
+        }
+        let least = std.f64.INFINITY
+        for p in past {
+            let most: f64 = 0.0
+            for i in 0..n { most = std.f64.max(most, std.f64.abs(p[i] - x[i]) + std.f64.abs(p[n + i] - y[i])) }
+            least = std.f64.min(least, most)
+        }
+        if least < o.still { break }
+    }
+    nd.from_fn([n, 2]) { at => if at[1] == 0 { y[at[0]] } else { x[at[0]] } }
+}

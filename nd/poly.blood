@@ -1,0 +1,483 @@
+namespace nd
+
+// Sums c[0] P0(x) + c[1] P1(x) + ... for the families of numpy.polynomial, the lowest degree first.
+// numpy's older functions (polyval, polyfit, roots) have the highest first; so do those with that name here.
+
+@derive(Copy, Eq)
+pub enum Family { Power, Chebyshev, Legendre, Laguerre, Hermite, HermiteE }
+
+/// P(k + 1) = (a x + b) P(k) + c P(k - 1)
+priv fn Family.next(f: Family, k: u64) -> (f64, f64, f64) {
+    let n = k.to_f64()
+    match f {
+        .Power => (1.0, 0.0, 0.0),
+        .Chebyshev => (if k == 0 { 1.0 } else { 2.0 }, 0.0, if k == 0 { 0.0 } else { -1.0 }),
+        .Legendre => ((2.0 * n + 1.0) / (n + 1.0), 0.0, -n / (n + 1.0)),
+        .Laguerre => (-1.0 / (n + 1.0), (2.0 * n + 1.0) / (n + 1.0), -n / (n + 1.0)),
+        .Hermite => (2.0, 0.0, -2.0 * n),
+        .HermiteE => (1.0, 0.0, -n),
+    }
+}
+pub fn trimmed(c: [f64]) -> Vec<f64> {
+    let n = c.len()
+    while n > 1 && c[n - 1] == 0.0 { n -= 1 }
+    c[0..n].to_vec()
+}
+pub fn Family.val(f: Family, x: Array<f64>, c: [f64]) -> Array<f64> requires c.len() > 0 {
+    x.map { v =>
+        // Clenshaw's way, from the highest degree down
+        let b1: f64 = 0.0
+        let b2: f64 = 0.0
+        let k = c.len()
+        while k > 0 {
+            k -= 1
+            let (a, b, _) = f.next(k)
+            let (_, _, g) = f.next(k + 1)
+            let y = c[k] + (a * v + b) * b1 + g * b2
+            b2 = b1
+            b1 = y
+        }
+        b1
+    }
+}
+/// The values of P0 to P`deg` at every x, as the last dimension.
+pub fn Family.vander<T: Num + Field + Copy>(f: Family, x: Array<T>, deg: u64) -> Array<T> {
+    let out = Vec.with_capacity<T>(x.data.len() * (deg + 1))
+    for v in x.data {
+        let last: T = Num.zero()
+        let now: T = Num.one()
+        for k in 0..deg + 1 {
+            out.push(now.clone())
+            let (a, b, g) = f.next(k)
+            // (a v + b) now + g last
+            let y = Num.plus(Num.times(Num.plus(Field.grown(v.clone(), a), Field.join(b, 0.0)), now.clone()), Field.grown(last, g))
+            last = now
+            now = y
+        }
+    }
+    let shape = x.shape.clone()
+    shape.push(deg + 1)
+    of(shape, out)
+}
+pub fn poly_add(a: [f64], b: [f64]) -> Vec<f64> {
+    let out = std.Vec.filled(std.num.max(a.len(), b.len()), 0.0f64)
+    for i in 0..a.len() { out[i] += a[i] }
+    for i in 0..b.len() { out[i] += b[i] }
+    trimmed(out)
+}
+pub fn poly_sub(a: [f64], b: [f64]) -> Vec<f64> {
+    let c = b.to_vec()
+    for i in 0..c.len() { c[i] = -c[i] }
+    poly_add(a, c)
+}
+/// The series times x.
+pub fn Family.mulx(f: Family, c: [f64]) -> Vec<f64> {
+    let out = std.Vec.filled(c.len() + 1, 0.0f64)
+    for k in 0..c.len() {
+        // x P(k) = (P(k + 1) - b P(k) - g P(k - 1)) / a
+        let (a, b, g) = f.next(k)
+        out[k + 1] += c[k] / a
+        out[k] -= c[k] * b / a
+        if k > 0 { out[k - 1] -= c[k] * g / a }
+    }
+    trimmed(out)
+}
+pub fn Family.mul(f: Family, a: [f64], b: [f64]) -> Vec<f64> {
+    if f is .Power { return trimmed(convolve(a, b, .Full)) }
+    // the fewer steps, the fewer rounding errors
+    if b.len() > a.len() { return f.mul(b, a) }
+    let last: Vec<f64> = [0.0]
+    let now = a.to_vec()
+    let out: Vec<f64> = [0.0]
+    for k in 0..b.len() {
+        out = poly_add(out, scaled(now, b[k]))
+        let (p, q, g) = f.next(k)
+        let y = poly_add(poly_add(scaled(f.mulx(now), p), scaled(now, q)), scaled(last, g))
+        last = now
+        now = y
+    }
+    trimmed(out)
+}
+priv fn scaled(c: [f64], by: f64) -> Vec<f64> {
+    let out = c.to_vec()
+    for i in 0..out.len() { out[i] *= by }
+    out
+}
+/// What a times b would need to be: the whole part and the rest of a / b.
+pub fn Family.divmod(f: Family, a: [f64], b: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let d = trimmed(b)
+    assert d[d.len() - 1] != 0.0
+    let rest = a.to_vec()
+    if rest.len() < d.len() { return ([0.0], rest) }
+    let whole = std.Vec.filled(rest.len() - d.len() + 1, 0.0f64)
+    while rest.len() >= d.len() {
+        let k = rest.len() - d.len()
+        let one = std.Vec.filled(k + 1, 0.0f64)
+        one[k] = 1.0
+        let p = f.mul(one, d)
+        let by = rest[rest.len() - 1] / p[p.len() - 1]
+        whole[k] = by
+        for i in 0..rest.len() - 1 { rest[i] -= by * p[i] }
+        rest.truncate(rest.len() - 1)
+    }
+    if rest.len() == 0 { rest.push(0.0) }
+    (whole, trimmed(rest))
+}
+pub fn Family.pow(f: Family, c: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = [1.0]
+    for _ in 0..n { out = f.mul(out, c) }
+    out
+}
+pub fn Family.from_power(f: Family, c: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    for back in 0..c.len() { out = poly_add(f.mulx(out), [c[c.len() - 1 - back]]) }
+    out
+}
+pub fn Family.to_power(f: Family, c: [f64]) -> Vec<f64> {
+    let last: Vec<f64> = [0.0]
+    let now: Vec<f64> = [1.0]
+    let out: Vec<f64> = [0.0]
+    for k in 0..c.len() {
+        out = poly_add(out, scaled(now, c[k]))
+        let (a, b, g) = f.next(k)
+        let y = poly_add(poly_add(scaled(Family.Power.mulx(now), a), scaled(now, b)), scaled(last, g))
+        last = now
+        now = y
+    }
+    trimmed(out)
+}
+/// Without the last numbers that are not above `least`.
+pub fn trimmed_to<T: Field + Copy>(c: [T], least: f64) -> Vec<T> {
+    let n = c.len()
+    while n > 0 && Field.size(c[n - 1].clone()) <= least { n -= 1 }
+    if n == 0 { [Field.grown(c[0].clone(), 0.0)] } else { c[0..n].to_vec() }
+}
+/// The derivative, taken m times.
+pub fn Family.der(f: Family, c: [f64], m: u64) -> Vec<f64> {
+    let now = c.to_vec()
+    for _ in 0..m {
+        let n = now.len()
+        if n < 2 { return [0.0] }
+        let out = std.Vec.filled(n - 1, 0.0f64)
+        for back in 1..n {
+            let k = n - back
+            let v = k.to_f64()
+            match f {
+                .Power => { out[k - 1] = v * now[k] }
+                .Hermite => { out[k - 1] = 2.0 * v * now[k] }
+                .HermiteE => { out[k - 1] = v * now[k] }
+                .Legendre => {
+                    out[k - 1] = (2.0 * v - 1.0) * now[k]
+                    if k > 2 { now[k - 2] += now[k] }
+                }
+                .Chebyshev => {
+                    out[k - 1] = (if k == 1 { 1.0 } else { 2.0 * v }) * now[k]
+                    if k > 2 { now[k - 2] += v * now[k] / (v - 2.0) }
+                }
+                .Laguerre => {
+                    out[k - 1] = -now[k]
+                    if k > 1 { now[k - 1] += now[k] }
+                }
+            }
+        }
+        now = out
+    }
+    now
+}
+/// The integral that is 0 at 0.
+pub fn Family.integral(f: Family, c: [f64]) -> Vec<f64> {
+    let n = c.len()
+    if n == 1 && c[0] == 0.0 { return [0.0] }
+    let out = std.Vec.filled(n + 1, 0.0f64)
+    for k in 0..n {
+        let v = k.to_f64()
+        match f {
+            .Power => { out[k + 1] = c[k] / (v + 1.0) }
+            .Hermite => { out[k + 1] = c[k] / (2.0 * (v + 1.0)) }
+            .HermiteE => { out[k + 1] = c[k] / (v + 1.0) }
+            .Legendre => {
+                out[k + 1] += c[k] / (2.0 * v + 1.0)
+                if k > 0 { out[k - 1] -= c[k] / (2.0 * v + 1.0) }
+            }
+            .Chebyshev => {
+                out[k + 1] += if k == 0 { c[k] } else { c[k] / (2.0 * (v + 1.0)) }
+                if k > 1 { out[k - 1] -= c[k] / (2.0 * (v - 1.0)) }
+            }
+            .Laguerre => {
+                out[k] += c[k]
+                out[k + 1] -= c[k]
+            }
+        }
+    }
+    out[0] -= f.val(list([0.0]), out).data[0]
+    out
+}
+/// The series of degree `deg` that fits the points best, by least squares.
+pub fn Family.fit(f: Family, x: Array<f64>, y: Array<f64>, deg: u64) -> Vec<f64> fails { linalg.Error } { f.fit_weighted(x, y, ones(x.shape), deg)?.data.clone() }
+/// The same, where `weights` tell how much each distance counts. Every column of a matrix `y` gets a column of the answer.
+pub fn Family.fit_weighted(f: Family, x: Array<f64>, y: Array<f64>, weights: Array<f64>, deg: u64) -> Array<f64> fails { linalg.Error } {
+    let v = f.vander(x, deg).mul(weights.expand_dims(1))
+    let m = x.data.len()
+    let n = deg + 1
+    // columns of length 1 make the best of f64
+    let size = std.Vec.filled(n, 0.0f64)
+    for i in 0..m { for j in 0..n { size[j] += v.data[i * n + j] * v.data[i * n + j] } }
+    for j in 0..n { size[j] = if size[j] == 0.0 { 1.0 } else { std.f64.sqrt(size[j]) } }
+    for i in 0..m { for j in 0..n { v.data[i * n + j] /= size[j] } }
+    let far = if y.shape.len() == 1 { y.mul(weights) } else { y.mul(weights.expand_dims(1)) }
+    let cols = count(y.shape[1..y.shape.len()])
+    let c = linalg.lstsq(v.data, far.data, m, n, cols, m.to_f64() * std.f64.EPSILON)?.x.clone()
+    for j in 0..n { for k in 0..cols { c[j * cols + k] /= size[j] } }
+    let shape = y.shape.clone()
+    shape[0] = n
+    of(shape, c)
+}
+/// The same with the chosen `degrees` alone, for complex numbers too. The others get the number 0.
+pub fn Family.fit_degrees<T: Num + Field + Copy>(f: Family, x: Array<T>, y: Array<T>, weights: Array<f64>, degrees: [u64]) -> Array<T> fails { linalg.Error } requires degrees.len() > 0 {
+    let most: u64 = 0
+    let at = Vec.new<i64>()
+    for d in degrees {
+        most = std.num.max(most, d)
+        at.push(d.to_i64())
+    }
+    let v = scaled_by(f.vander(x, most).take(at, 1), weights.expand_dims(1), false)
+    let size = zeros([degrees.len()])
+    for i in 0..v.data.len() { size.data[i % degrees.len()] += Field.square(v.data[i].clone()) }
+    size = size.map { s => if s == 0.0 { 1.0 } else { std.f64.sqrt(s) } }
+    let far = scaled_by(y, if y.shape.len() == 1 { weights.slice([]) } else { weights.expand_dims(1) }, false)
+    let c = lstsq(scaled_by(v, size, true), far, .Some(x.data.len().to_f64() * TINY))?.x.clone()
+    let shape = y.shape.clone()
+    shape[0] = most + 1
+    let out = full(shape, Num.zero<T>())
+    out.put_layers(at, 0, scaled_by(c, if y.shape.len() == 1 { size } else { size.expand_dims(1) }, true))
+    out
+}
+/// The matrix whose eigenvalues are the places where the series is 0, made as even as numpy makes it.
+pub fn Family.companion(f: Family, c: [f64]) -> Array<f64> {
+    let t = trimmed(c)
+    let n = t.len() - 1
+    assert n > 0
+    if n == 1 {
+        let x = t[0] / t[1]
+        return full([1, 1], match f {
+            .Laguerre => 1.0 + x,
+            .Hermite => -0.5 * x,
+            _ => -x,
+        })
+    }
+    // row k has the length of P(k), by which it is divided
+    let long = std.Vec.filled(n, 1.0f64)
+    for k in 1..n {
+        let v = k.to_f64()
+        long[k] = match f {
+            .Power | .Laguerre => 1.0,
+            .Chebyshev => std.f64.sqrt(0.5),
+            .Legendre => 1.0 / std.f64.sqrt(2.0 * v + 1.0),
+            .Hermite => long[k - 1] * std.f64.sqrt(2.0 * v),
+            .HermiteE => long[k - 1] * std.f64.sqrt(v),
+        }
+    }
+    let m = zeros([n, n])
+    for k in 0..n {
+        let v = k.to_f64()
+        if f is .Laguerre { m.data[k * n + k] = 2.0 * v + 1.0 }
+        if k == 0 { continue }
+        let side = match f {
+            .Power => 1.0,
+            .Laguerre => -v,
+            .Chebyshev => if k == 1 { std.f64.sqrt(0.5) } else { 0.5 },
+            .Legendre => v * long[k - 1] * long[k],
+            .Hermite => std.f64.sqrt(0.5 * v),
+            .HermiteE => std.f64.sqrt(v),
+        }
+        m.data[k * n + k - 1] = side
+        if !(f is .Power) { m.data[(k - 1) * n + k] = side }
+    }
+    let v = n.to_f64()
+    for k in 0..n {
+        let x = t[k] / t[n]
+        m.data[k * n + n - 1] -= match f {
+            .Power => x,
+            .Laguerre => -x * v,
+            .Chebyshev => x * (long[k] / long[n - 1]) * 0.5,
+            .Legendre => x * (long[k] / long[n - 1]) * (v / (2.0 * v - 1.0)),
+            .Hermite => x * long[k] / long[n - 1] / 2.0,
+            .HermiteE => x * long[k] / long[n - 1],
+        }
+    }
+    m
+}
+/// The places where the Chebyshev series of degree n is 0.
+pub fn chebyshev_points(n: u64) -> Array<f64> requires n > 0 {
+    let by = 0.5 * std.f64.PI / n.to_f64()
+    range(1 - n.to_i64(), n.to_i64() + 1, 2).map { i => std.f64.sin(by * i.to_f64()) }
+}
+/// The places where the Chebyshev series of degree n - 1 is largest and smallest, with both ends.
+pub fn chebyshev_ends(n: u64) -> Array<f64> requires n > 1 { linspace(-std.f64.PI, 0.0, n).cos() }
+/// The sum over c[i, j, ...] P`i`(x) P`j`(y) ... at the points whose places are given dimension by dimension.
+pub fn Family.val_nd(f: Family, at: [Array<f64>], c: Array<f64>) -> Array<f64> requires at.len() == c.shape.len() {
+    let out = Vec.with_capacity<f64>(at[0].data.len())
+    for p in 0..at[0].data.len() {
+        let left = c.slice([])
+        for d in 0..at.len() { left = matmul(f.vander(list([at[d].data[p]]), left.shape[0] - 1).squeeze_axis(0), left.reshape([left.shape[0].to_i64(), -1])).reshape(rest_of(left.shape)) }
+        out.push(left.item())
+    }
+    of(at[0].shape, out)
+}
+priv fn rest_of(shape: [u64]) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for s in shape[1..shape.len()] { out.push(s.to_i64()) }
+    out
+}
+/// The same at every combination of the places.
+pub fn Family.grid_nd(f: Family, at: [Array<f64>], c: Array<f64>) -> Array<f64> requires at.len() == c.shape.len() {
+    let out = c.slice([])
+    // each dimension of c turns into those of its places, which go behind the others
+    for d in 0..at.len() { out = tensordot_axes(out, f.vander(at[d], c.shape[d] - 1), [0], [-1]) }
+    out
+}
+/// The columns P`i`(x) P`j`(y) ... for the degrees up to `deg`.
+pub fn Family.vander_nd(f: Family, at: [Array<f64>], deg: [u64]) -> Array<f64> requires at.len() == deg.len() {
+    let out = f.vander(at[0], deg[0])
+    let front = std.Vec.filled(at[0].shape.len(), 0i64)
+    for i in 0..front.len() { front[i] = at[0].shape[i].to_i64() }
+    for d in 1..at.len() {
+        let shape = front.clone()
+        shape.push(-1)
+        out = out.expand_dims(-1).mul(f.vander(at[d], deg[d]).expand_dims(-2)).reshape(shape)
+    }
+    out
+}
+/// Places and weights with which a sum gives the integral of f times `weight` exactly, for any f of degree below 2 n.
+pub fn Family.gauss(f: Family, n: u64) -> (Array<f64>, Array<f64>) fails { linalg.Error } requires n > 0 && f != Family.Power {
+    if f is .Chebyshev {
+        let by = std.f64.PI / n.to_f64()
+        return (range(0, n.to_i64(), 1).map { i => std.f64.cos(by * (i.to_f64() + 0.5)) }, full([n], by))
+    }
+    let m = std.Vec.filled(n * n, 0.0f64)
+    for k in 0..n {
+        let (a, b, _) = f.next(k)
+        m[k * n + k] = -b / a
+        if k > 0 {
+            let (p, _, _) = f.next(k - 1)
+            let (q, _, g) = f.next(k)
+            m[k * n + k - 1] = std.f64.sqrt(-g / (p * q))
+        }
+    }
+    let x = list(linalg.eigh(m, n)?.values)
+    let c = std.Vec.filled(n + 1, 0.0f64)
+    c[n] = 1.0
+    // one step of Newton makes them sharper
+    let slope = f.val(x, f.der(c, 1))
+    x = x.sub(f.val(x, c).div(slope))
+    let low = f.val(x, c[1..n + 1])
+    low = low.div(scalar(low.abs().max()))
+    slope = slope.div(scalar(slope.abs().max()))
+    let w = low.mul(slope).reciprocal()
+    if f is .Legendre || f is .Hermite || f is .HermiteE {
+        // both sides are the same
+        w = w.add(w.flip(0)).map { v => v / 2.0 }
+        x = x.sub(x.flip(0)).map { v => v / 2.0 }
+    }
+    let whole = match f {
+        .Legendre => 2.0,
+        .Hermite => std.f64.sqrt(std.f64.PI),
+        .HermiteE => std.f64.sqrt(std.f64.TAU),
+        _ => 1.0,
+    }
+    let by = whole / w.sum()
+    (x, w.map { v => v * by })
+}
+/// The function with which the family's members are at right angles to each other.
+pub fn Family.weight(f: Family, x: Array<f64>) -> Array<f64> {
+    x.map { v => match f {
+        .Power | .Legendre => 1.0,
+        .Chebyshev => 1.0 / (std.f64.sqrt(1.0 + v) * std.f64.sqrt(1.0 - v)),
+        .Laguerre => std.f64.exp(-v),
+        .Hermite => std.f64.exp(-v * v),
+        .HermiteE => std.f64.exp(-0.5 * v * v),
+    } }
+}
+/// Where the series is 0, real parts first: the eigenvalues of its companion matrix.
+pub fn Family.roots(f: Family, c: [f64]) -> Array<fourier.Complex> fails { linalg.Error } {
+    let t = trimmed(c)
+    let n = t.len() - 1
+    if n == 0 { return of([0], Vec.new<fourier.Complex>()) }
+    // row k holds x P(k) in terms of P(0)..P(n - 1), P(n) being what the others leave
+    let m = std.Vec.filled(n * n, 0.0f64)
+    for k in 0..n {
+        let (a, b, g) = f.next(k)
+        if k + 1 < n { m[k * n + k + 1] += 1.0 / a } else { for j in 0..n { m[k * n + j] -= t[j] / t[n] / a } }
+        m[k * n + k] -= b / a
+        if k > 0 { m[k * n + k - 1] -= g / a }
+    }
+    let e = linalg.eig(m, n)?
+    let order = lexsort([list(e.im), list(e.re)])
+    complex(list(e.re).take(order.data, 0), list(e.im).take(order.data, 0))
+}
+/// The series that is 0 at the given places.
+pub fn Family.from_roots(f: Family, x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = [1.0]
+    for r in x { out = poly_sub(f.mulx(out), scaled(out, r)) }
+    out
+}
+
+/// c[0] x^n + c[1] x^(n - 1) + ... + c[n]
+pub fn polyval(c: [f64], x: Array<f64>) -> Array<f64> {
+    x.map { v =>
+        let y: f64 = 0.0
+        for a in c { y = y * v + a }
+        y
+    }
+}
+pub fn polyfit(x: Array<f64>, y: Array<f64>, deg: u64) -> Vec<f64> fails { linalg.Error } {
+    let c = Family.Power.fit(x, y, deg)?
+    c.reverse()
+    c
+}
+/// `polyfit`, and how the numbers it found vary together. With `scaled` this follows from how far the points lie from the curve,
+/// otherwise the weights are taken as 1 / sigma of the points. A matrix `y` gets one such matrix per column, as the last dimension.
+pub fn polyfit_cov(x: Array<f64>, y: Array<f64>, weights: Array<f64>, deg: u64, scaled: bool) -> (Array<f64>, Array<f64>) fails { linalg.Error } {
+    let c = Family.Power.fit_weighted(x, y, weights, deg)?.flip(0)
+    let v = Family.Power.vander(x, deg).flip(1).mul(weights.expand_dims(1))
+    let size = v.square().sum_axis(0).sqrt()
+    v = v.div(size)
+    let base = inv(matmul(v.t(), v))?.div(outer(size, size))
+    let rest = if y.shape.len() == 1 { y.expand_dims(1) } else { y.slice([]) }
+    let cols = rest.shape[1].to_i64()
+    let k = (deg + 1).to_i64()
+    rest = rest.mul(weights.expand_dims(1)).sub(matmul(Family.Power.vander(x, deg).flip(1).mul(weights.expand_dims(1)), c.reshape([k, cols])))
+    let by = if scaled { rest.square().sum_axis(0).map { s => s / (x.data.len().to_i64() - k).to_f64() } } else { ones([cols.to_u64()]) }
+    let cov = base.expand_dims(2).mul(by)
+    (c, if y.shape.len() == 1 { cov.reshape([k, k]) } else { cov })
+}
+/// The places where c[0] x^n + ... + c[n] is 0.
+pub fn roots(c: [f64]) -> Array<fourier.Complex> fails { linalg.Error } {
+    let from: u64 = 0
+    while from < c.len() && c[from] == 0.0 { from += 1 }
+    if from == c.len() { return of([0], Vec.new<fourier.Complex>()) }
+    let low = c[from..c.len()].to_vec()
+    low.reverse()
+    Family.Power.roots(low)?
+}
+/// The derivative of a polynomial, highest power first; that of a constant has no numbers.
+pub fn polyder<T: Num + Field + Copy>(p: [T], m: u64) -> Array<T> {
+    let x = p.to_vec()
+    for _ in 0..m {
+        let n = x.len()
+        let out = Vec.new<T>()
+        for i in 0..n - std.num.min(n, 1) { out.push(scalar(x[i].clone()).mul(scalar(Field.join<T>((n - 1 - i).to_f64(), 0.0))).item()) }
+        x = out
+    }
+    list(x)
+}
+/// The integral that is 0 at 0, highest power first.
+pub fn polyint<T: Num + Field + Copy>(p: [T], m: u64) -> Array<T> {
+    let x = p.to_vec()
+    for _ in 0..m {
+        let n = x.len()
+        for i in 0..n { x[i] = Field.shared(x[i].clone(), (n - i).to_f64()) }
+        x.push(Num.zero<T>())
+    }
+    list(x)
+}

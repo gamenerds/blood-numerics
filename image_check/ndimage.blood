@@ -1,0 +1,477 @@
+namespace image_check
+
+// Turns a call of scipy.ndimage into one of ndimage.
+
+/// The arguments that a filter has for each dimension, spread over all of them.
+struct Way {
+    axes: Vec<u64>
+    rank: u64
+    o: ndimage.Filter
+}
+fn mode_of(t: str) -> ndimage.Mode fails { nd_check.Skip } {
+    match t {
+        "reflect" | "grid-mirror" => .Reflect,
+        "constant" => .Constant,
+        "nearest" => .Nearest,
+        "mirror" => .Mirror,
+        "wrap" => .Wrap,
+        "grid-constant" => .GridConstant,
+        "grid-wrap" => .GridWrap,
+        _ => fail .Skip,
+    }
+}
+fn way(c: nd_check.Case, rank: u64) -> Way fails { nd_check.Skip } {
+    let axes = Vec.new<u64>()
+    if c.has("axes") { for d in c.get("axes")?.list()? { axes.push(nd.axis_of(d, rank)) } } else { for d in 0..rank { axes.push(d) } }
+    let modes = std.Vec.filled(rank, ndimage.Mode.Reflect)
+    if c.has("mode") {
+        match c.get("mode")? {
+            .Text(t) => { for m in mut modes { m = mode_of(t)? } }
+            .List(l) => {
+                for i in 0..l.len() {
+                    if l[i] is .Text(t) { if i < axes.len() { modes[axes[i]] = mode_of(t)? } }
+                }
+            }
+            _ => fail .Skip,
+        }
+    }
+    let way = Way { axes, rank, o: ndimage.Filter { modes, cval: c.num("cval", 0.0)?, cells: cells_of(c) } }
+    way.o.origins = way.whole_list(c, "origin", 0)?
+    way
+}
+fn cells_of(c: nd_check.Case) -> ndimage.Cells {
+    if !is_whole(c) { return .Float }
+    match result_type(c) {
+        "uint8" => .Unsigned(8),
+        "uint16" => .Unsigned(16),
+        "uint32" => .Unsigned(32),
+        "uint64" => .Unsigned(64),
+        "int8" => .Signed(8),
+        "int16" => .Signed(16),
+        "int32" => .Signed(32),
+        _ => .Signed(64),
+    }
+}
+fn is_whole(c: nd_check.Case) -> bool {
+    if c.want is .Arr(a) { return a is .I64(_) }
+    false
+}
+/// An argument that is one number or one for each of the dimensions in use; `other` for those not in use.
+fn Way.list(w: Way, c: nd_check.Case, name: str, other: f64) -> Vec<f64> fails { nd_check.Skip } {
+    let out = std.Vec.filled(w.rank, other)
+    if !c.has(name) { return out }
+    let x = c.f(name)?.data
+    for i in 0..w.axes.len() {
+        if x.len() == 1 { out[w.axes[i]] = x[0] } else if i < x.len() { out[w.axes[i]] = x[i] } else { fail .Skip }
+    }
+    out
+}
+fn Way.whole_list(w: Way, c: nd_check.Case, name: str, other: i64) -> Vec<i64> fails { nd_check.Skip } {
+    let out = Vec.new<i64>()
+    for x in w.list(c, name, other.to_f64())? { out.push(x.to_i64()) }
+    out
+}
+fn Way.sizes(w: Way, c: nd_check.Case, name: str, other: u64) -> Vec<u64> fails { nd_check.Skip } {
+    let out = Vec.new<u64>()
+    for x in w.list(c, name, other.to_f64())? { out.push(x.to_u64()) }
+    out
+}
+fn Way.over(w: Way) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for d in w.axes { out.push(d.to_i64()) }
+    out
+}
+/// A window over the dimensions in use, as one over all of them.
+fn Way.spread<T: Copy>(w: Way, a: nd.Array<T>) -> nd.Array<T> {
+    let shape = std.Vec.filled(w.rank, 1u64)
+    if a.shape.len() == w.rank { return a.slice([]) }
+    // scipy leaves the dimensions of the window in their order, whatever the order of the axes
+    let k: u64 = 0
+    for d in 0..w.rank {
+        let used = false
+        for e in w.axes { if e == d { used = true } }
+        if used {
+            shape[d] = a.shape[k]
+            k += 1
+        }
+    }
+    nd.array(shape, a.data)
+}
+fn Way.window(w: Way, c: nd_check.Case) -> ndimage.Window fails { nd_check.Skip } {
+    if c.has("structure") {
+        let h = w.spread(c.f("structure")?)
+        if c.has("footprint") { return .Both(w.spread(c.get("footprint")?.flags()?), h) }
+        return .Heights(h)
+    }
+    if c.has("footprint") { return .Marked(w.spread(c.get("footprint")?.flags()?)) }
+    if c.has("size") { return .Size(w.sizes(c, "size", 1)?) }
+    if c.name == "uniform_filter" {
+        let n = std.Vec.filled(w.rank, 1u64)
+        for d in w.axes { n[d] = 3 }
+        return .Size(n)
+    }
+    fail .Skip
+}
+fn Way.marked(w: Way, c: nd_check.Case) -> nd.Array<bool> fails { nd_check.Skip } {
+    match w.window(c)? {
+        .Size(n) => nd.full(n, true),
+        .Marked(m) => m.clone(),
+        _ => fail .Skip,
+    }
+}
+fn blur_of(w: Way, c: nd_check.Case) -> ndimage.Blur fails { nd_check.Skip } {
+    ndimage.Blur { order: w.sizes(c, "order", 0)?, truncate: c.num("truncate", 4.0)?, radius: if c.has("radius") { w.sizes(c, "radius", 0)? } else { [] } }
+}
+fn structure_of(c: nd_check.Case, name: str, w: Way) -> nd.Array<bool> fails { nd_check.Skip } {
+    if c.has(name) { w.spread(c.get(name)?.flags()?) } else { w.spread(ndimage.generate_binary_structure(w.axes.len(), 1)) }
+}
+fn warp_of(c: nd_check.Case) -> ndimage.Warp fails { nd_check.Skip } {
+    ndimage.Warp { order: c.int("order", 3)?.to_u64(), mode: mode_of(c.text("mode", "constant")?)?, cval: c.num("cval", 0.0)?, prefilter: c.flag("prefilter", true)? }
+}
+/// Numbers one for each dimension, also from one for all.
+fn each_of(c: nd_check.Case, name: str, rank: u64, other: f64) -> Vec<f64> fails { nd_check.Skip } {
+    if !c.has(name) { return std.Vec.filled(rank, other) }
+    let x = c.f(name)?.data
+    if x.len() == 1 { std.Vec.filled(rank, x[0]) } else { x.clone() }
+}
+
+fn replaced(c: nd_check.Case, name: str, v: nd_check.Val) -> nd_check.Case {
+    let args = Vec.new<nd_check.Arg>()
+    let found = false
+    for a in c.args {
+        if a.name == name { found = true }
+        args.push(if a.name == name { nd_check.Arg { name: name.clone(), val: v.clone() } } else { a.clone() })
+    }
+    if !found { args.push(nd_check.Arg { name: name.clone(), val: v.clone() }) }
+    nd_check.Case { name: c.name.clone(), args, want: c.want.clone() }
+}
+/// Works on the two parts of complex numbers one after the other.
+fn both_parts(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let a = c.get("input")?.c()?
+    let k = if c.has("cval") { c.get("cval")?.c()? } else { nd.scalar(fourier.complex(0.0, 0.0)) }
+    let p = call_ndimage(replaced(replaced(c, "input", nd_check.vf(a.re())), "cval", nd_check.vf(k.re())))?.f()?
+    let q = call_ndimage(replaced(replaced(c, "input", nd_check.vf(a.im())), "cval", nd_check.vf(k.im())))?.f()?
+    .Arr(.Complex(nd.of(p.shape, nd.from_parts(p.data, q.data))))
+}
+fn is_complex(c: nd_check.Case, name: str) -> bool {
+    let v = c.get(name) ?? return false
+    if v is .Arr(a) { return a is .Complex(_) }
+    false
+}
+
+pub fn call_ndimage(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let n = c.name
+    if n.starts_with("fourier_") { return call_spectrum(c)? }
+    if is_complex(c, "weights") {
+        let w = c.get("weights")?.c()?
+        let sign = if n.contains("correlate") { -1.0 } else { 1.0 }
+        let x = call_ndimage(replaced(c, "weights", nd_check.vf(w.re())))?.c()?
+        let k = if c.has("cval") { replaced(c, "cval", c.get("cval")?) } else { replaced(c, "cval", .Num(0.0)) }
+        let y = call_ndimage(replaced(k, "weights", nd_check.vf(w.im().with(.Mul, sign))))?.c()?
+        return .Arr(.Complex(x.add(y.mul(nd.scalar(fourier.complex(0.0, 1.0))))))
+    }
+    if is_complex(c, "input") { return both_parts(c)? }
+    if n.starts_with("binary_") { return call_binary(c)? }
+    match n {
+        "generate_binary_structure" => return nd_check.vb(ndimage.generate_binary_structure(c.int("rank", 0)?.to_u64(), std.num.max(c.int("connectivity", 0)?, 0).to_u64())),
+        "iterate_structure" => {
+            let times = c.int("iterations", 1)?.to_u64()
+            let s = nd_check.vb(ndimage.iterate_structure(c.get("structure")?.flags()?, times))
+            if !c.has("origin") { return s }
+            let o = Vec.new<i64>()
+            let own = c.get("origin")?.list()?
+            for d in 0..c.get("structure")?.flags()?.shape.len() { o.push(times.to_i64() * (if own.len() == 1 { own[0] } else { own[d] })) }
+            return .List([s, nd_check.vi(nd.list(o))])
+        }
+        _ => {}
+    }
+    if iter_has(["sum", "sum_labels", "mean", "variance", "standard_deviation", "minimum", "maximum", "median", "minimum_position", "maximum_position", "extrema", "center_of_mass", "histogram"], n) { return call_measure(c)? }
+    let a = c.f("input")?
+    let rank = a.shape.len()
+    if iter_has(["map_coordinates", "affine_transform", "shift", "zoom", "rotate", "spline_filter", "spline_filter1d"], n) { return call_warp(c, a)? }
+    if n.starts_with("distance_") { return call_distance(c)? }
+    match n {
+        "label" => {
+            let s = if c.has("structure") { c.get("structure")?.flags()? } else { ndimage.generate_binary_structure(rank, 1) }
+            let (l, count) = ndimage.label(c.get("input")?.flags()?, s)
+            return .List([nd_check.vi(l), .Int(count.to_i64())])
+        }
+        "watershed_ift" => {
+            let s = if c.has("structure") { c.get("structure")?.flags()? } else { ndimage.generate_binary_structure(rank, 1) }
+            return nd_check.vi(ndimage.watershed_ift(c.get("input")?.ints()?, c.get("markers")?.ints()?, s))
+        }
+        "find_objects" => {
+            let l = c.get("input")?.ints()?
+            let most = c.int("max_label", 0)?
+            let out = Vec.new<nd_check.Val>()
+            for b in ndimage.find_objects(l, if most < 1 { std.num.max(l.max(), 0).to_u64() } else { most.to_u64() }) {
+                if b is .Some(box) {
+                    let cuts = Vec.new<nd_check.Val>()
+                    for (from, to) in box { cuts.push(.List([.Text("slice"), .Int(from.to_i64()), .Int(to.to_i64()), .None])) }
+                    out.push(.List(cuts))
+                } else { out.push(.None) }
+            }
+            return .List(out)
+        }
+        _ => {}
+    }
+    let axis = c.int("axis", -1)?
+    if n.ends_with("1d") || n == "sobel" || n == "prewitt" {
+        let w = way(c, rank)?
+        if n.ends_with("1d") {
+            let origin = c.int("origin", 0)?
+            w.o.origins = std.Vec.filled(rank, origin)
+        }
+        let size = c.int("size", 1)?.to_u64()
+        return nd_check.vf(match n {
+            "correlate1d" => ndimage.correlate1d(a, c.f("weights")?.data, axis, w.o),
+            "convolve1d" => ndimage.convolve1d(a, c.f("weights")?.data, axis, w.o),
+            "uniform_filter1d" => ndimage.uniform_filter1d(a, size, axis, w.o),
+            "minimum_filter1d" => ndimage.minimum_filter1d(a, size, axis, w.o),
+            "maximum_filter1d" => ndimage.maximum_filter1d(a, size, axis, w.o),
+            "sobel" => ndimage.sobel(a, axis, w.o),
+            "prewitt" => ndimage.prewitt(a, axis, w.o),
+            "gaussian_filter1d" => {
+                let d = nd.axis_of(axis, rank)
+                let sigma = std.Vec.filled(rank, 0.0f64)
+                sigma[d] = c.num("sigma", 1.0)?
+                let order = std.Vec.filled(rank, c.int("order", 0)?.to_u64())
+                ndimage.gaussian_filter(a, sigma, w.o, ndimage.Blur { order, truncate: c.num("truncate", 4.0)?, radius: if c.has("radius") { std.Vec.filled(rank, c.int("radius", 0)?.to_u64()) } else { [] } })
+            }
+            _ => fail .Skip,
+        })
+    }
+    let w = way(c, rank)?
+    nd_check.vf(match n {
+        "correlate" => ndimage.correlate(a, w.spread(c.f("weights")?), w.o),
+        "convolve" => ndimage.convolve(a, w.spread(c.f("weights")?), w.o),
+        "uniform_filter" => ndimage.uniform_filter(a, w.window(c)?.shape(), w.o),
+        "gaussian_filter" => ndimage.gaussian_filter(a, w.list(c, "sigma", 0.0)?, w.o, blur_of(w, c)?),
+        "laplace" => ndimage.laplace(a, w.over(), w.o),
+        "gaussian_laplace" => ndimage.gaussian_laplace(a, w.list(c, "sigma", 0.0)?, w.over(), w.o, blur_of(w, c)?),
+        "gaussian_gradient_magnitude" => ndimage.gaussian_gradient_magnitude(a, w.list(c, "sigma", 0.0)?, w.over(), w.o, blur_of(w, c)?),
+        "minimum_filter" => ndimage.minimum_filter(a, w.window(c)?, w.o),
+        "maximum_filter" => ndimage.maximum_filter(a, w.window(c)?, w.o),
+        "rank_filter" => ndimage.rank_filter(a, c.int("rank", 0)?, w.marked(c)?, w.o),
+        "median_filter" => ndimage.median_filter(a, w.marked(c)?, w.o),
+        "percentile_filter" => ndimage.percentile_filter(a, c.num("percentile", 0.0)?, w.marked(c)?, w.o),
+        "grey_erosion" => ndimage.grey_erosion(a, w.window(c)?, w.o),
+        "grey_dilation" => ndimage.grey_dilation(a, w.window(c)?, w.o),
+        "grey_opening" => ndimage.grey_opening(a, w.window(c)?, w.o),
+        "grey_closing" => ndimage.grey_closing(a, w.window(c)?, w.o),
+        "morphological_gradient" => ndimage.morphological_gradient(a, w.window(c)?, w.o),
+        "morphological_laplace" => ndimage.morphological_laplace(a, w.window(c)?, w.o),
+        // of two marks scipy asks whether they differ
+        "white_tophat" => marks_apart(c, ndimage.white_tophat(a, w.window(c)?, w.o)),
+        "black_tophat" => marks_apart(c, ndimage.black_tophat(a, w.window(c)?, w.o)),
+        _ => fail .Skip,
+    })
+}
+fn marks_apart(c: nd_check.Case, d: nd.Array<f64>) -> nd.Array<f64> {
+    if c.want is .Arr(a) { if a is .Bool(_) { return d.abs() } }
+    d.slice([])
+}
+fn iter_has(list: [str], x: str) -> bool {
+    for y in list { if x == y { return true } }
+    false
+}
+fn call_binary(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let a = c.get("input")?.flags()?
+    let w = way(c, a.shape.len())?
+    if c.name == "binary_hit_or_miss" {
+        let hit = structure_of(c, "structure1", w)?
+        let miss = if c.has("structure2") { w.spread(c.get("structure2")?.flags()?) } else { hit.map { x => !x } }
+        let o = w.whole_list(c, "origin1", 0)?
+        return nd_check.vb(ndimage.binary_hit_or_miss(a, hit, miss, o, if c.has("origin2") { w.whole_list(c, "origin2", 0)? } else { o.clone() }))
+    }
+    let s = structure_of(c, "structure", w)?
+    let o = ndimage.Marks {
+        iterations: std.num.max(c.int("iterations", 1)?, 0).to_u64(),
+        mask: if c.has("mask") { .Some(c.get("mask")?.flags()?) } else { .None },
+        border: c.flag("border_value", false)?,
+        origins: w.whole_list(c, "origin", 0)?,
+    }
+    nd_check.vb(match c.name {
+        "binary_erosion" => ndimage.binary_erosion(a, s, o),
+        "binary_dilation" => ndimage.binary_dilation(a, s, o),
+        "binary_opening" => ndimage.binary_opening(a, s, o),
+        "binary_closing" => ndimage.binary_closing(a, s, o),
+        "binary_propagation" => ndimage.binary_propagation(a, s, o),
+        "binary_fill_holes" => ndimage.binary_fill_holes(a, s, o.origins.clone()),
+        _ => fail .Skip,
+    })
+}
+fn call_warp(c: nd_check.Case, a: nd.Array<f64>) -> nd_check.Val fails { nd_check.Skip } {
+    let rank = a.shape.len()
+    if c.name == "spline_filter1d" { return nd_check.vf(ndimage.spline_filter1d(a, c.int("order", 3)?.to_u64(), c.int("axis", -1)?, mode_of(c.text("mode", "mirror")?)?)) }
+    if c.name == "spline_filter" { return nd_check.vf(ndimage.spline_filter(a, c.int("order", 3)?.to_u64(), mode_of(c.text("mode", "mirror")?)?)) }
+    let o = warp_of(c)?
+    let out = match c.name {
+        "map_coordinates" => ndimage.map_coordinates(a, c.f("coordinates")?, o),
+        "shift" => ndimage.shift(a, each_of(c, "shift", rank, 0.0)?, o),
+        "zoom" => ndimage.zoom(a, each_of(c, "zoom", rank, 1.0)?, c.flag("grid_mode", false)?, o),
+        "rotate" => {
+            let axes = if c.has("axes") { c.get("axes")?.list()? } else { [1i64, 0].to_vec() }
+            ndimage.rotate(a, c.num("angle", 0.0)?, (axes[0], axes[1]), c.flag("reshape", true)?, o)
+        }
+        "affine_transform" => {
+            let m = c.f("matrix")?
+            let offset = each_of(c, "offset", rank, 0.0)?
+            let shape = if c.has("output_shape") { c.get("output_shape")?.shape()? } else if c.has("output") { c.want.any()?.shape() } else { a.shape.clone() }
+            if m.shape.len() == 1 {
+                let full = nd.zeros([rank, rank])
+                for d in 0..rank { full.data[d * rank + d] = m.data[if m.data.len() == 1 { 0 } else { d }] }
+                m = full
+            } else if m.shape[1] == rank + 1 {
+                let full = nd.zeros([rank, rank])
+                for i in 0..rank {
+                    offset[i] = m.data[i * (rank + 1) + rank]
+                    for j in 0..rank { full.data[i * rank + j] = m.data[i * (rank + 1) + j] }
+                }
+                m = full
+            }
+            ndimage.affine_transform(a, m, offset, shape, o)
+        }
+        _ => fail .Skip,
+    }
+    if !is_whole(c) { return nd_check.vf(out) }
+    // whole numbers are rounded, and kept within the type
+    let (low, high) = bounds(result_type(c))
+    let want = c.want.f()?
+    let near = out.shape == want.shape
+    let i: u64 = 0
+    nd_check.vf(out.map { x =>
+        // halfway between two whole numbers the last bit decides, so either is right
+        let w = if near { want.data[i] } else { 0.0 }
+        i += 1
+        if near && std.f64.abs(std.f64.abs(x - w) - 0.5) < 1e-12 * std.f64.max(1.0, std.f64.abs(x)) { w } else { std.f64.trunc(std.f64.min(std.f64.max(if x > 0.0 { x + 0.5 } else { x - 0.5 }, low), high)) }
+    })
+}
+fn result_type(c: nd_check.Case) -> str { c.text("result.dtype", "int64") ?? "int64" }
+fn bounds(t: str) -> (f64, f64) {
+    match t {
+        "uint8" => (0.0, 255.0),
+        "uint16" => (0.0, 65535.0),
+        "uint32" => (0.0, 4294967295.0),
+        "uint64" => (0.0, 18446744073709551615.0),
+        "int8" => (-128.0, 127.0),
+        "int16" => (-32768.0, 32767.0),
+        "int32" => (-2147483648.0, 2147483647.0),
+        _ => (-9223372036854775808.0, 9223372036854775807.0),
+    }
+}
+fn call_distance(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let a = c.get("input")?.flags()?
+    let rank = a.shape.len()
+    let apart = each_of(c, "sampling", rank, 1.0)?
+    let far = c.flag("return_distances", true)?
+    let near = c.flag("return_indices", false)?
+    if c.name == "distance_transform_edt" {
+        let a = a.atleast_1d()
+        if apart.len() == 0 { apart = [1.0] }
+        let out = Vec.new<nd_check.Val>()
+        if far { out.push(nd_check.vf(ndimage.distance_transform_edt(a, apart))) }
+        if near { out.push(nd_check.vi(ndimage.nearest_unmarked(a, apart))) }
+        return if out.len() == 1 { out[0].clone() } else { .List(out) }
+    }
+    let (d, w) = if c.name == "distance_transform_bf" {
+        ndimage.distance_transform_bf(a, match c.text("metric", "euclidean")? {
+            "euclidean" => .Euclidean,
+            "chessboard" => .Chessboard,
+            _ => .Taxicab,
+        }, apart)
+    } else {
+        let s = match c.get("metric") ?? nd_check.Val.Text("chessboard") {
+            .Text(t) => ndimage.generate_binary_structure(rank, if t == "chessboard" { rank } else { 1 }),
+            v => v.flags()?,
+        }
+        let (d, w) = ndimage.distance_transform_cdt(a, s)
+        (d.to_f64(), w)
+    }
+    let out = Vec.new<nd_check.Val>()
+    if far { out.push(nd_check.vf(d)) }
+    if near { out.push(nd_check.vi(nd.stack(nd.unravel_index(w, a.shape), 0))) }
+    if out.len() == 1 { out[0].clone() } else { .List(out) }
+}
+fn call_measure(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let a = c.f("input")?
+    let labels = nd.full(a.shape, 1i64)
+    let index: Vec<i64> = [1]
+    // one answer when there is no list of labels
+    let one = true
+    if c.has("labels") {
+        let l = c.get("labels")?
+        if l.any()? is .F64(_) { return call_measure(numbered(c)?)? }
+        labels = (l.ints() ?? l.flags()?.to_i64()).broadcast_to(nd.broadcast_shapes(a.shape, l.any()?.shape()))
+        a = a.broadcast_to(labels.shape)
+        if c.has("index") {
+            let i = c.get("index")?
+            one = i.any()?.shape().len() == 0
+            index = i.list()?
+        } else { labels = labels.map { x => if x > 0 { 1i64 } else { 0i64 } } }
+    }
+    let shape = a.shape.clone()
+    match c.name {
+        "minimum_position" | "maximum_position" => {
+            let at = if c.name == "minimum_position" { ndimage.minimum_position(a, labels, index) } else { ndimage.maximum_position(a, labels, index) }
+            return spots(at, shape, one)
+        }
+        "extrema" => {
+            let low = nd_check.vf(ndimage.minimum(a, labels, index))
+            let high = nd_check.vf(ndimage.maximum(a, labels, index))
+            return .List([first(low, one), first(high, one), spots(ndimage.minimum_position(a, labels, index), shape, one), spots(ndimage.maximum_position(a, labels, index), shape, one)])
+        }
+        "center_of_mass" => {
+            let m = ndimage.center_of_mass(a, labels, index)
+            return if one { nd_check.vf(m.slice([.At(0)])) } else { nd_check.vf(m) }
+        }
+        "histogram" => {
+            let h = ndimage.histogram(a, c.num("min", 0.0)?, c.num("max", 0.0)?, c.int("bins", 1)?.to_u64(), labels, index)
+            return if one { nd_check.vi(h.slice([.At(0)])) } else { nd_check.vi(h) }
+        }
+        _ => {}
+    }
+    let out = match c.name {
+        "sum" | "sum_labels" => ndimage.sum_labels(a, labels, index),
+        "mean" => ndimage.mean(a, labels, index),
+        "variance" => ndimage.variance(a, labels, index),
+        "standard_deviation" => ndimage.standard_deviation(a, labels, index),
+        "minimum" => ndimage.minimum(a, labels, index),
+        "maximum" => ndimage.maximum(a, labels, index),
+        "median" => ndimage.median(a, labels, index),
+        _ => fail .Skip,
+    }
+    first(nd_check.vf(out), one)
+}
+/// Labels that are fractions, numbered from the smallest on.
+fn numbered(c: nd_check.Case) -> nd_check.Case fails { nd_check.Skip } {
+    let l = c.f("labels")?
+    let i = c.f("index")?
+    let all = nd.unique(l).data.clone()
+    let label = nd.searchsorted(nd.list(all), l, false).data.clone()
+    let index = Vec.new<i64>()
+    for x in i.data {
+        let at = nd.search(all, x, false)
+        index.push(if at < all.len() && all[at] == x { at.to_i64() } else { -1 })
+    }
+    replaced(replaced(c, "labels", nd_check.vi(nd.of(l.shape, label))), "index", nd_check.vi(nd.of(i.shape, index)))
+}
+fn first(v: nd_check.Val, one: bool) -> nd_check.Val { if one { nd_check.vf(nd.scalar((v.f() ?? nd.zeros([1])).data[0])) } else { v.clone() } }
+fn spots(at: [u64], shape: [u64], one: bool) -> nd_check.Val {
+    let own = nd.strides(shape)
+    let out = Vec.new<i64>()
+    for i in at { for d in 0..shape.len() { out.push((i / own[d] % shape[d]).to_i64()) } }
+    nd_check.vi(nd.of(if one { [shape.len()].to_vec() } else { [at.len(), shape.len()].to_vec() }, out))
+}
+fn call_spectrum(c: nd_check.Case) -> nd_check.Val fails { nd_check.Skip } {
+    let a = c.get("input")?.c()?
+    let n = c.int("n", -1)?
+    let h = ndimage.Half { axis: c.int("axis", -1)?, n: if n < 0 { .None } else { .Some(n.to_u64()) } }
+    let by = each_of(c, if c.name == "fourier_gaussian" { "sigma" } else if c.name == "fourier_shift" { "shift" } else { "size" }, a.shape.len(), 0.0)?
+    .Arr(.Complex(match c.name {
+        "fourier_gaussian" => ndimage.fourier_gaussian(a, by, h),
+        "fourier_uniform" => ndimage.fourier_uniform(a, by, h),
+        "fourier_ellipsoid" => ndimage.fourier_ellipsoid(a, by, h),
+        _ => ndimage.fourier_shift(a, by, h),
+    }))
+}

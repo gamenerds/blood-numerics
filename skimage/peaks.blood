@@ -1,0 +1,196 @@
+namespace skimage
+
+/// How far apart peaks have to be.
+pub enum Apart {
+    /// The greatest difference along one dimension counts.
+    Chess
+    /// The straight distance
+    Straight
+    /// The sum of the differences to this power, and the root of it
+    Power(f64)
+}
+fn Apart.between(p: Apart, a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for d in 0..a.len() {
+        let x = std.f64.abs(a[d] - b[d])
+        match p {
+            .Chess => { sum = std.f64.max(sum, x) }
+            .Straight => { sum += x * x }
+            .Power(q) => { sum += std.f64.pow(x, q) }
+        }
+    }
+    match p {
+        .Chess => sum,
+        .Straight => std.f64.sqrt(sum),
+        .Power(q) => std.f64.pow(sum, 1.0 / q),
+    }
+}
+/// Goes through the points in their order and keeps those that are not nearer than `spacing` to one kept before.
+pub fn ensure_spacing(points: nd.Array<f64>, spacing: f64, p: Apart, most: Option<u64>) -> nd.Array<f64> requires points.shape.len() == 2 {
+    let n = points.shape[0]
+    let rank = points.shape[1]
+    if n == 0 { return points.slice([]) }
+    // points of a grid whose cells are as wide as the spacing: whatever is near lies in the cells around, unless the measure is a power below 1
+    let tree = Points.new(points.data, rank)
+    let gone = std.Vec.filled(n, false)
+    let kept = Vec.new<i64>()
+    for i in 0..n {
+        if gone[i] { continue }
+        if most is .Some(m) { if kept.len() >= m { break } }
+        kept.push(i.to_i64())
+        let own = points.data[i * rank..(i + 1) * rank]
+        for j in tree.within(own, spacing, true) { if j > i && p.between(own, points.data[j * rank..(j + 1) * rank]) < spacing { gone[j] = true } }
+    }
+    points.take(kept, 0)
+}
+pub struct Peaks {
+    pub min_distance: u64 = 1
+    /// Only numbers above this; the least number of the image when there is none.
+    pub threshold: Option<f64> = .None
+    /// Only numbers above this share of the greatest one.
+    pub threshold_rel: Option<f64> = .None
+    /// How wide a border has no peaks, for each dimension; `min_distance` when there is none.
+    pub border: Option<Vec<u64>> = .None
+    pub num_peaks: Option<u64> = .None
+    /// What counts as around a number; a box of `min_distance` to all sides when there is none.
+    pub footprint: Option<nd.Array<bool>> = .None
+    /// Peaks are looked for in each region of these alone.
+    pub labels: Option<nd.Array<i64>> = .None
+    pub per_label: Option<u64> = .None
+    pub apart: Apart = .Chess
+}
+priv fn highest(a: nd.Array<f64>, mask: nd.Array<bool>, most: Option<u64>, o: Peaks) -> nd.Array<i64> {
+    let at = nd.flatnonzero(mask)
+    let heights = Vec.with_capacity<f64>(at.data.len())
+    for i in at.data { heights.push(-a.data[i.to_u64()]) }
+    let rank = a.shape.len()
+    let far = nd.strides(a.shape)
+    let out = Vec.with_capacity<f64>(at.data.len() * rank)
+    for k in nd.order_of(heights) { for d in 0..rank { out.push((at.data[k].to_u64() / far[d] % a.shape[d]).to_f64()) } }
+    let points = nd.of([at.data.len(), rank], out)
+    if o.min_distance > 1 { points = ensure_spacing(points, o.min_distance.to_f64(), o.apart, most) }
+    if most is .Some(m) { if points.shape[0] > m { points = points.slice([.To(m.to_i64())]) } }
+    points.to_i64()
+}
+priv fn peak_mask(a: nd.Array<f64>, footprint: nd.Array<bool>, threshold: f64, mask: Option<nd.Array<bool>>) -> nd.Array<bool> {
+    if footprint.data.len() == 1 || a.data.len() == 1 { return a.map { x => x > threshold } }
+    let high = ndimage.maximum_filter(a, .Marked(footprint.clone()), mode: .Nearest)
+    let out = a.zip(high) { x, y => x == y }
+    let flat = true
+    for i in 0..out.data.len() {
+        let counts = if mask is .Some(m) { m.data[i] } else { true }
+        if counts && !out.data[i] { flat = false }
+    }
+    if flat {
+        out = nd.full(a.shape, false)
+        if mask is .Some(m) { out = m.zip(ndimage.binary_opening(m, ndimage.generate_binary_structure(m.shape.len(), 1))) { x, y => x != y } }
+    }
+    out.zip(a) { p, x => p && x > threshold }
+}
+fn clear_edges<T: Copy>(mut a: nd.Array<T>, border: [u64], x: T) {
+    let far = nd.strides(a.shape)
+    for i in 0..a.data.len() {
+        for d in 0..border.len() {
+            let at = i / far[d] % a.shape[d]
+            if at < border[d] || at + border[d] >= a.shape[d] { a.data[i] = x.clone() }
+        }
+    }
+}
+/// The places that are higher than what lies around them, the highest first; one a row.
+pub fn peak_local_max(a: nd.Array<f64>, o: Peaks = Peaks {}) -> nd.Array<i64> {
+    let rank = a.shape.len()
+    let border = o.border ?? std.Vec.filled(rank, o.min_distance)
+    let threshold = o.threshold ?? (if a.data.len() == 0 { 0.0 } else { a.min() })
+    if o.threshold_rel is .Some(r) { threshold = std.f64.max(threshold, r * a.max()) }
+    let footprint = o.footprint ?? nd.full(std.Vec.filled(rank, 2 * o.min_distance + 1), true)
+    let l: nd.Array<i64> = match o.labels {
+        .None => {
+            let mask = peak_mask(a, footprint, threshold, .None)
+            clear_edges(mut mask, border, false)
+            return highest(a, mask, o.num_peaks, o)
+        }
+        .Some(l) => l.clone(),
+    }
+    let inner = l.clone()
+    clear_edges(mut inner, border, 0)
+    let parts = Vec.new<nd.Array<i64>>()
+    let label: i64 = 0
+    let all: u64 = 0
+    for box in ndimage.find_objects(inner, std.num.max(inner.max(), 0).to_u64()) {
+        label += 1
+        let at = box ?? continue
+        let cuts = Vec.new<nd.Cut>()
+        for (from, to) in at { cuts.push(.Span(from.to_i64(), to.to_i64())) }
+        let own = l.slice(cuts).map { x => x == label }
+        let part = a.slice(cuts).zip(own) { x, m => if m { x } else { -std.f64.INFINITY } }
+        let p = highest(part, peak_mask(part, footprint, threshold, .Some(own)), o.per_label, o)
+        for i in 0..p.data.len() { p.data[i] += at[i % rank].0.to_i64() }
+        all += p.shape[0]
+        parts.push(p)
+    }
+    if parts.len() == 0 { return nd.full([0, 2], 0i64) }
+    let out = nd.concat(parts, 0)
+    if o.num_peaks is .Some(m) {
+        if all > m {
+            let mask = nd.full(a.shape, false)
+            for i in 0..out.shape[0] {
+                let place = Vec.new<i64>()
+                for d in 0..rank { place.push(out.data[i * rank + d]) }
+                mask.set(place, true)
+            }
+            return highest(a, mask, .Some(m), o)
+        }
+    }
+    out
+}
+pub struct Prominent { pub heights: Vec<f64> = [], pub cols: Vec<i64> = [], pub rows: Vec<i64> = [] }
+/// The highest places of an accumulator, the highest first, with those around each left out. An angle past the last column goes on in the first.
+fn prominent_peaks(a: nd.Array<f64>, dx: u64, dy: u64, threshold: Option<f64>, most: Option<u64>) -> Prominent {
+    let rows = a.shape[0].to_i64()
+    let cols = a.shape[1].to_i64()
+    let least = threshold ?? 0.5 * a.max()
+    let high = ndimage.maximum_filter1d(ndimage.maximum_filter1d(a, 2 * dy + 1, 0, mode: .Constant), 2 * dx + 1, 1, mode: .Constant)
+    let (labels, n) = ndimage.label(a.zip(high) { x, y => x == y && x > least }, nd.full([3, 3], true))
+    let sum = std.Vec.filled(n * 2, 0.0f64)
+    let count = std.Vec.filled(n, 0.0f64)
+    let top = std.Vec.filled(n, 0.0f64)
+    for i in 0..a.data.len() {
+        if labels.data[i] == 0 { continue }
+        let k = (labels.data[i] - 1).to_u64()
+        sum[k * 2] += (i / a.shape[1]).to_f64()
+        sum[k * 2 + 1] += (i % a.shape[1]).to_f64()
+        count[k] += 1.0
+        top[k] = high.data[i]
+    }
+    let order = nd.order_of(top)
+    let out = Prominent {}
+    for i in 0..n {
+        let k = order[n - 1 - i]
+        let y = near(sum[k * 2] / count[k])
+        let x = near(sum[k * 2 + 1] / count[k])
+        let height = high.at([y, x])
+        if !(height > least) { continue }
+        for v in y - dy.to_i64()..y + dy.to_i64() + 1 {
+            if v <= 0 || v >= rows { continue }
+            for u in x - dx.to_i64()..x + dx.to_i64() + 1 {
+                if u < 0 { high.set([rows - v, u + cols], 0.0) } else if u >= cols { high.set([rows - v, u - cols], 0.0) } else { high.set([v, u], 0.0) }
+            }
+        }
+        out.heights.push(height)
+        out.rows.push(y)
+        out.cols.push(x)
+    }
+    if most is .Some(m) { if out.heights.len() > m { return out.pick(nd.order_of(out.heights), m) } }
+    out
+}
+/// The m highest of an ascending order.
+fn Prominent.pick(p: Prominent, order: [u64], m: u64) -> Prominent {
+    let out = Prominent {}
+    for i in 0..std.num.min(m, order.len()) {
+        let k = order[order.len() - 1 - i]
+        out.heights.push(p.heights[k])
+        out.rows.push(p.rows[k])
+        out.cols.push(p.cols[k])
+    }
+    out
+}

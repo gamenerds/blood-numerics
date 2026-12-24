@@ -1,0 +1,221 @@
+namespace skimage
+
+/// Which pixels hang together where four of them touch in one point
+@derive(Eq, Copy)
+pub enum Touch { Low, High }
+priv struct Joint { r: f64, c: f64 }
+priv fn joint_key(p: (f64, f64)) -> (u64, u64) { ((p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits()) }
+/// The lines on which an image has this height, each as rows of places. Closed ones end where they start. The lower side lies to the left. Squares with a corner outside of the mask are left out.
+pub fn find_contours(a: nd.Array<f64>, level: f64, touch: Touch, mask: Option<nd.Array<bool>>) -> Vec<nd.Array<f64>> requires a.shape.len() == 2 {
+    let rows = a.shape[0]
+    let cols = a.shape[1]
+    let from = Vec.new<(f64, f64)>()
+    let to = Vec.new<(f64, f64)>()
+    if rows < 2 || cols < 2 { return [] }
+    for r in 0..rows - 1 {
+        for c in 0..cols - 1 {
+            let i = r * cols + c
+            if mask is .Some(m) { if !(m.data[i] && m.data[i + 1] && m.data[i + cols] && m.data[i + cols + 1]) { continue } }
+            let ul = a.data[i]
+            let ur = a.data[i + 1]
+            let ll = a.data[i + cols]
+            let lr = a.data[i + cols + 1]
+            if std.f64.is_nan(ul) || std.f64.is_nan(ur) || std.f64.is_nan(ll) || std.f64.is_nan(lr) { continue }
+            let kind: u64 = (if ul > level { 1u64 } else { 0 }) + (if ur > level { 2u64 } else { 0 }) + (if ll > level { 4u64 } else { 0 }) + (if lr > level { 8u64 } else { 0 })
+            if kind == 0 || kind == 15 { continue }
+            let y = r.to_f64()
+            let x = c.to_f64()
+            let top = (y, x + share_to(ul, ur, level))
+            let bottom = (y + 1.0, x + share_to(ll, lr, level))
+            let left = (y + share_to(ul, ll, level), x)
+            let right = (y + share_to(ur, lr, level), x + 1.0)
+            let high = touch == .High
+            let (p, q) = match kind {
+                1 => (top, left),
+                2 => (right, top),
+                3 => (right, left),
+                4 => (left, bottom),
+                5 => (top, bottom),
+                6 => if high { (left, top) } else { (right, top) },
+                7 => (right, bottom),
+                8 => (bottom, right),
+                9 => if high { (top, right) } else { (top, left) },
+                10 => (bottom, top),
+                11 => (bottom, left),
+                12 => (left, right),
+                13 => (top, right),
+                _ => (left, top),
+            }
+            from.push(p)
+            to.push(q)
+            if kind == 6 {
+                from.push(if high { right } else { left })
+                to.push(bottom)
+            } else if kind == 9 {
+                from.push(bottom)
+                to.push(if high { left } else { right })
+            }
+        }
+    }
+    joined_lines(from, to)
+}
+priv fn share_to(a: f64, b: f64, level: f64) -> f64 { if a == b { 0.0 } else { (level - a) / (b - a) } }
+/// Short lines put together to long ones, in the order in which their first parts come.
+priv fn joined_lines(from: [(f64, f64)], to: [(f64, f64)]) -> Vec<nd.Array<f64>> {
+    // each line is kept as the parts it is made of, and each part knows the next one
+    let n = from.len()
+    let none = n
+    let next = std.Vec.filled(n, none)
+    let last = std.Vec.filled(n, none)
+    let first = std.Vec.filled(n, none)
+    // for the first and the last part of a line: its number
+    let number = std.Vec.filled(n, 0u64)
+    let starts = std.Map.new<(u64, u64), u64>()
+    let ends = std.Map.new<(u64, u64), u64>()
+    let heads = Vec.new<u64>()
+    for i in 0..n {
+        let p = joint_key(from[i])
+        let q = joint_key(to[i])
+        if p.0 == q.0 && p.1 == q.1 { continue }
+        let tail = starts.get(q) ?? none
+        let head = ends.get(p) ?? none
+        if tail != none { let _ = starts.remove(q) ?? none }
+        if head != none { let _ = ends.remove(p) ?? none }
+        if tail != none && head != none {
+            next[head] = i
+            if first[head] == tail {
+                // closed
+                last[tail] = i
+                continue
+            }
+            next[i] = tail
+            let begin = first[head]
+            let end = last[tail]
+            let a = number[begin]
+            let b = number[tail]
+            let keep = std.num.min(a, b)
+            heads[std.num.max(a, b)] = none
+            heads[keep] = begin
+            number[begin] = keep
+            number[end] = keep
+            last[begin] = end
+            first[end] = begin
+        } else if tail == none && head == none {
+            first[i] = i
+            last[i] = i
+            number[i] = heads.len()
+            heads.push(i)
+            starts.insert(p, i)
+            ends.insert(q, i)
+        } else if head == none {
+            next[i] = tail
+            last[i] = last[tail]
+            first[last[tail]] = i
+            number[i] = number[tail]
+            heads[number[i]] = i
+            starts.insert(p, i)
+        } else {
+            next[head] = i
+            first[i] = first[head]
+            last[first[head]] = i
+            number[i] = number[head]
+            ends.insert(q, i)
+        }
+    }
+    let out = Vec.new<nd.Array<f64>>()
+    for h in heads {
+        if h == none { continue }
+        let x: Vec<f64> = [from[h].0, from[h].1]
+        let i = h
+        while i != none {
+            x.push(to[i].0)
+            x.push(to[i].1)
+            i = next[i]
+        }
+        out.push(nd.of([x.len() / 2, 2], x))
+    }
+    out
+}
+/// A polygon or a line with fewer points, none of the others farther away from it than this. Rows of places.
+pub fn approximate_polygon(points: nd.Array<f64>, tolerance: f64) -> nd.Array<f64> requires points.shape.len() == 2 && points.shape[1] == 2 {
+    let n = points.shape[0]
+    if tolerance <= 0.0 || n < 2 { return points.slice([]) }
+    let p = points.data
+    let keep = std.Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let todo = Vec.new<(u64, u64)>()
+    todo.push((0u64, n - 1))
+    while (try todo.pop()) is .Ok(span) {
+        let (from, to) = span
+        let dr = p[2 * to] - p[2 * from]
+        let dc = p[2 * to + 1] - p[2 * from + 1]
+        let turn = -std.f64.atan2(dr, dc)
+        let s = std.f64.sin(turn)
+        let c = std.f64.cos(turn)
+        let line = p[2 * from + 1] * s + p[2 * from] * c
+        let most = tolerance
+        let at = from
+        for i in from + 1..to {
+            let r0 = p[2 * i] - p[2 * from]
+            let c0 = p[2 * i + 1] - p[2 * from + 1]
+            let r1 = p[2 * i] - p[2 * to]
+            let c1 = p[2 * i + 1] - p[2 * to + 1]
+            let far = if r0 * dr + c0 * dc > 0.0 && -r1 * dr - c1 * dc > 0.0 { std.f64.abs(p[2 * i] * c + p[2 * i + 1] * s - line) } else { std.f64.min(std.f64.sqrt(r0 * r0 + c0 * c0), std.f64.sqrt(r1 * r1 + c1 * c1)) }
+            if far > most {
+                most = far
+                at = i
+            }
+        }
+        if at > from {
+            keep[at] = true
+            todo.push((at, to))
+            todo.push((from, at))
+        }
+    }
+    let out = Vec.new<f64>()
+    for i in 0..n {
+        if keep[i] {
+            out.push(p[2 * i])
+            out.push(p[2 * i + 1])
+        }
+    }
+    nd.of([out.len() / 2, 2], out)
+}
+/// A smoother line with twice as many points: a spline of a degree from 1 to 7. `keep_ends`: a line that is not closed still starts and ends in its first and last point.
+pub fn subdivide_polygon(points: nd.Array<f64>, degree: u64, keep_ends: bool) -> nd.Array<f64> requires degree >= 1 && degree <= 7 && points.shape.len() == 2 && points.shape[1] == 2 && points.shape[0] > 1 {
+    let (even, odd): (Vec<f64>, Vec<f64>) = match degree {
+        1 => ([1.0, 1.0], [1.0, 1.0]),
+        2 => ([3.0, 1.0], [1.0, 3.0]),
+        3 => ([1.0, 6.0, 1.0], [0.0, 4.0, 4.0]),
+        4 => ([5.0, 10.0, 1.0], [1.0, 10.0, 5.0]),
+        5 => ([1.0, 15.0, 15.0, 1.0], [0.0, 6.0, 20.0, 6.0]),
+        6 => ([7.0, 35.0, 21.0, 1.0], [1.0, 21.0, 35.0, 7.0]),
+        _ => ([1.0, 28.0, 70.0, 28.0, 1.0], [0.0, 8.0, 56.0, 56.0, 8.0]),
+    }
+    let all = points.shape[0]
+    let closed = points.data[0] == points.data[2 * all - 2] && points.data[1] == points.data[2 * all - 1]
+    let n = if closed { all - 1 } else { all }
+    let k = even.len()
+    let by = nd.int_power(2, degree.to_i64()).to_f64()
+    let out = Vec.new<f64>()
+    if !closed && keep_ends { for d in 0..2u64 { out.push(points.data[d]) } }
+    let count = if closed { n } else { n + 1 - std.num.min(k, n + 1) }
+    for i in 0..count {
+        for turn in 0..2u64 {
+            let mask = if turn == 0 { odd.clone() } else { even.clone() }
+            for d in 0..2u64 {
+                let sum: f64 = 0.0
+                for j in 0..k {
+                    // a closed line goes on from its other end
+                    let at = if closed { (i.to_i64() + ((k - 1) / 2).to_i64() - j.to_i64()).rem_floor(n.to_i64()).to_u64() } else { i + k - 1 - j }
+                    sum += mask[j] / by * points.data[2 * at + d]
+                }
+                out.push(sum)
+            }
+        }
+    }
+    if closed { for d in 0..2u64 { out.push(out[d]) } }
+    if !closed && keep_ends { for d in 0..2u64 { out.push(points.data[2 * all - 2 + d]) } }
+    nd.of([out.len() / 2, 2], out)
+}

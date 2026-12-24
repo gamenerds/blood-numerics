@@ -1,0 +1,447 @@
+namespace nd
+
+// Matrices of complex numbers. Those of f64 are the work of the package `linalg`.
+
+const TINY: f64 = 2.220446049250313e-16
+
+/// What the functions of linear.blood need of a kind of number. All matrices are row after row.
+pub trait Field {
+    fn solve_of(a: [Self], b: [Self], n: u64, cols: u64) -> Vec<Self> fails { linalg.Error };
+    /// The sign (of length 1, or 0) and the logarithm of the size.
+    fn det_of(a: [Self], n: u64) -> (Self, f64) from {};
+    fn cholesky_of(a: [Self], n: u64) -> Vec<Self> fails { linalg.Error };
+    /// q is m by k, r is k by n, and k is m when `complete`, or the shorter side.
+    fn qr_of(a: [Self], m: u64, n: u64, complete: bool) -> (Vec<Self>, Vec<Self>, u64) from {};
+    /// The values from the smallest up and the vectors as columns.
+    fn eigh_of(a: [Self], n: u64) -> (Vec<f64>, Vec<Self>) fails { linalg.Error };
+    /// A = u s vh with few columns in u and few rows in vh.
+    fn svd_of(a: [Self], m: u64, n: u64) -> (Vec<Self>, Vec<f64>, Vec<Self>) fails { linalg.Error };
+    /// The values and the vectors as columns.
+    fn eig_of(a: [Self], n: u64) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) fails { linalg.Error };
+    fn mirror(a: Self) -> Self from {};
+    fn halves(a: Self) -> (f64, f64) from {};
+    fn join(re: f64, im: f64) -> Self from {};
+    fn grown(a: Self, by: f64) -> Self from {};
+    fn shared(a: Self, by: f64) -> Self from {};
+    fn square(a: Self) -> f64 from {};
+    fn size(a: Self) -> f64 from {};
+}
+impl Field for f64 {
+    fn solve_of(a: [Self], b: [Self], n: u64, cols: u64) -> Vec<Self> fails { linalg.Error } { linalg.solve(a, b, n, cols)? }
+    fn det_of(a: [Self], n: u64) -> (Self, f64) { linalg.slogdet(a, n) }
+    fn cholesky_of(a: [Self], n: u64) -> Vec<Self> fails { linalg.Error } { linalg.cholesky(a, n)? }
+    fn qr_of(a: [Self], m: u64, n: u64, complete: bool) -> (Vec<Self>, Vec<Self>, u64) {
+        let f = linalg.qr(a, m, n, complete)
+        (f.q.clone(), f.r.clone(), f.k)
+    }
+    fn eigh_of(a: [Self], n: u64) -> (Vec<f64>, Vec<Self>) fails { linalg.Error } {
+        let f = linalg.eigh(a, n)?
+        (f.values.clone(), linalg.transposed(f.rows, n, n))
+    }
+    fn svd_of(a: [Self], m: u64, n: u64) -> (Vec<Self>, Vec<f64>, Vec<Self>) fails { linalg.Error } {
+        let f = linalg.svd(a, m, n)?
+        (linalg.transposed(f.u, f.few, m), f.values.clone(), f.v.clone())
+    }
+    fn eig_of(a: [Self], n: u64) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) fails { linalg.Error } {
+        let f = linalg.eig(a, n)?
+        (from_parts(f.re, f.im), from_parts(linalg.transposed(f.re_rows, n, n), linalg.transposed(f.im_rows, n, n)))
+    }
+    @inline fn mirror(a: Self) -> Self { a }
+    @inline fn halves(a: Self) -> (f64, f64) { (a, 0.0) }
+    @inline fn join(re: f64, im: f64) -> Self { re }
+    @inline fn grown(a: Self, by: f64) -> Self { a * by }
+    @inline fn shared(a: Self, by: f64) -> Self { a / by }
+    @inline fn square(a: Self) -> f64 { a * a }
+    @inline fn size(a: Self) -> f64 { std.f64.abs(a) }
+}
+impl Field for fourier.Complex {
+    fn solve_of(a: [Self], b: [Self], n: u64, cols: u64) -> Vec<Self> fails { linalg.Error } {
+        let (x, swaps) = c_lu(a, n)
+        let y = b.to_vec()
+        for j in 0..n {
+            if is_zero(x[j * n + j]) { fail .Singular }
+            for c in 0..cols { y.swap(j * cols + c, swaps[j] * cols + c) }
+        }
+        for i in 0..n { for k in 0..i { c_run(mut y, neg(x[i * n + k]), k * cols, i * cols, cols) } }
+        for back in 0..n {
+            let i = n - 1 - back
+            for k in i + 1..n { c_run(mut y, neg(x[i * n + k]), k * cols, i * cols, cols) }
+            let p = c_div(c(1.0, 0.0), x[i * n + i])
+            for c in 0..cols { y[i * cols + c] = y[i * cols + c].mul(p) }
+        }
+        y
+    }
+    fn det_of(a: [Self], n: u64) -> (Self, f64) {
+        let (x, swaps) = c_lu(a, n)
+        let sign = c(1.0, 0.0)
+        let size: f64 = 0.0
+        for j in 0..n {
+            let p = x[j * n + j]
+            let h = c_abs(p)
+            if h == 0.0 { return (c(0.0, 0.0), -std.f64.INFINITY) }
+            sign = sign.mul(p.scale(1.0 / h))
+            if swaps[j] != j { sign = neg(sign) }
+            size += std.f64.ln(h)
+        }
+        (sign, size)
+    }
+    fn cholesky_of(a: [Self], n: u64) -> Vec<Self> fails { linalg.Error } {
+        let l = std.Vec.filled(n * n, c(0.0, 0.0))
+        for i in 0..n {
+            for j in 0..i + 1 {
+                let s = a[i * n + j]
+                for k in 0..j { s = s.sub(l[i * n + k].mul(conj_of(l[j * n + k]))) }
+                if i == j {
+                    if !(s.re > 0.0) { fail .NotPositiveDefinite }
+                    l[i * n + i] = c(std.f64.sqrt(s.re), 0.0)
+                } else { l[i * n + j] = s.scale(1.0 / l[j * n + j].re) }
+            }
+        }
+        l
+    }
+    fn qr_of(a: [Self], m: u64, n: u64, complete: bool) -> (Vec<Self>, Vec<Self>, u64) {
+        let k = if complete { m } else { std.num.min(m, n) }
+        let x = a.to_vec()
+        let turns = Vec.new<Vec<fourier.Complex>>()
+        for j in 0..std.num.min(m, n) {
+            let v = Vec.with_capacity<fourier.Complex>(m - j)
+            for i in j..m { v.push(x[i * n + j]) }
+            let keep = house(mut v)
+            for t in j..n { reflect(mut x, v, j * n + t, n) }
+            x[j * n + j] = keep
+            for i in j + 1..m { x[i * n + j] = c(0.0, 0.0) }
+            turns.push(v)
+        }
+        let q = std.Vec.filled(m * k, c(0.0, 0.0))
+        for i in 0..k { q[i * k + i] = c(1.0, 0.0) }
+        for back in 0..turns.len() {
+            let j = turns.len() - 1 - back
+            for t in 0..k { reflect(mut q, turns[j], j * k + t, k) }
+        }
+        let r = std.Vec.filled(k * n, c(0.0, 0.0))
+        for i in 0..std.num.min(k, n) { for j in i..n { r[i * n + j] = x[i * n + j] } }
+        (q, r, k)
+    }
+    /// Jacobi's turns.
+    fn eigh_of(a: [Self], n: u64) -> (Vec<f64>, Vec<Self>) fails { linalg.Error } {
+        // the lower half alone is read
+        let x = a.to_vec()
+        for i in 0..n {
+            x[i * n + i].im = 0.0
+            for j in i + 1..n { x[i * n + j] = conj_of(x[j * n + i]) }
+        }
+        let v = std.Vec.filled(n * n, c(0.0, 0.0))
+        for i in 0..n { v[i * n + i] = c(1.0, 0.0) }
+        let tries: u64 = 0
+        let going = true
+        while going {
+            going = false
+            tries += 1
+            if tries > 60 { fail .NotConverged }
+            for p in 0..n {
+                for q in p + 1..n {
+                    let g = x[p * n + q]
+                    let h = c_abs(g)
+                    let pp = x[p * n + p].re
+                    let qq = x[q * n + q].re
+                    if h <= 1e-300 || h <= 1e-17 * std.f64.sqrt(std.f64.abs(pp)) * std.f64.sqrt(std.f64.abs(qq)) {
+                        x[p * n + q] = c(0.0, 0.0)
+                        x[q * n + p] = c(0.0, 0.0)
+                        continue
+                    }
+                    going = true
+                    let (co, si) = turn_for(pp, qq, h)
+                    let phase = g.scale(1.0 / h)
+                    // columns p and q of x and of v, then rows p and q of x
+                    for i in 0..n {
+                        turn_pair(mut x, i * n + p, i * n + q, co, si, phase)
+                        turn_pair(mut v, i * n + p, i * n + q, co, si, phase)
+                    }
+                    for i in 0..n { turn_pair(mut x, p * n + i, q * n + i, co, si, conj_of(phase)) }
+                    x[p * n + q] = c(0.0, 0.0)
+                    x[q * n + p] = c(0.0, 0.0)
+                }
+            }
+        }
+        let values = Vec.with_capacity<f64>(n)
+        for i in 0..n { values.push(x[i * n + i].re) }
+        let order = list(values).argsort(-1)
+        (list(values).take(order.data, 0).data.clone(), of([n, n], v).take(order.data, 1).data.clone())
+    }
+    /// Turns of pairs of columns until each stands at right angles to all others.
+    fn svd_of(a: [Self], m: u64, n: u64) -> (Vec<Self>, Vec<f64>, Vec<Self>) fails { linalg.Error } {
+        if m < n {
+            let (u, s, vh) = Field.svd_of(turned_over(a, m, n), n, m)?
+            return (turned_over(vh, m, m), s, turned_over(u, n, m))
+        }
+        // rows are easier to turn than columns
+        let x = Vec.with_capacity<fourier.Complex>(m * n)
+        for j in 0..n { for i in 0..m { x.push(a[i * n + j]) } }
+        let v = std.Vec.filled(n * n, c(0.0, 0.0))
+        for i in 0..n { v[i * n + i] = c(1.0, 0.0) }
+        let tries: u64 = 0
+        let going = true
+        while going {
+            going = false
+            tries += 1
+            if tries > 60 { fail .NotConverged }
+            for p in 0..n {
+                for q in p + 1..n {
+                    let pp: f64 = 0.0
+                    let qq: f64 = 0.0
+                    let g = c(0.0, 0.0)
+                    for i in 0..m {
+                        let y = x[p * m + i]
+                        let z = x[q * m + i]
+                        pp += y.re * y.re + y.im * y.im
+                        qq += z.re * z.re + z.im * z.im
+                        g = g.add(conj_of(y).mul(z))
+                    }
+                    let h = c_abs(g)
+                    if h <= 1e-300 || h <= 1e-15 * std.f64.sqrt(pp) * std.f64.sqrt(qq) { continue }
+                    going = true
+                    let (co, si) = turn_for(pp, qq, h)
+                    let phase = g.scale(1.0 / h)
+                    for i in 0..m { turn_pair(mut x, p * m + i, q * m + i, co, si, phase) }
+                    for i in 0..n { turn_pair(mut v, p * n + i, q * n + i, co, si, phase) }
+                }
+            }
+        }
+        let s = Vec.with_capacity<f64>(n)
+        for j in 0..n { s.push(-length_of(x[j * m..(j + 1) * m])) }
+        let order = list(s).argsort(-1)
+        let values = Vec.with_capacity<f64>(n)
+        let us = Vec.new<fourier.Complex>()
+        let vh = Vec.with_capacity<fourier.Complex>(n * n)
+        for at in order.data {
+            let j = at.to_u64()
+            let size = -s[j]
+            values.push(size)
+            if size > values[0] * 1e-300 && size > 0.0 { for z in x[j * m..(j + 1) * m] { us.push(z.scale(1.0 / size)) } }
+            for z in v[j * n..(j + 1) * n] { vh.push(conj_of(z)) }
+        }
+        let rows = basis(us, m, n)
+        let u = Vec.with_capacity<fourier.Complex>(m * n)
+        for i in 0..m { for j in 0..n { u.push(rows[j * m + i]) } }
+        (u, values, vh)
+    }
+    /// Householder's form with one diagonal below the main one, then turns with a shift; the vectors from the triangle left.
+    fn eig_of(a: [Self], n: u64) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) fails { linalg.Error } {
+        let h = a.to_vec()
+        let z = std.Vec.filled(n * n, c(0.0, 0.0))
+        for i in 0..n { z[i * n + i] = c(1.0, 0.0) }
+        if n > 2 {
+            for j in 0..n - 2 {
+                let v = Vec.with_capacity<fourier.Complex>(n - j - 1)
+                for i in j + 1..n { v.push(h[i * n + j]) }
+                house(mut v)
+                for t in j..n { reflect(mut h, v, (j + 1) * n + t, n) }
+                for t in 0..n {
+                    reflect_right(mut h, v, t * n + j + 1)
+                    reflect_right(mut z, v, t * n + j + 1)
+                }
+                for i in j + 2..n { h[i * n + j] = c(0.0, 0.0) }
+            }
+        }
+        let size: f64 = 0.0
+        for x in h { size = std.f64.max(size, c_abs(x)) }
+        let top = n
+        let tries: u64 = 0
+        while top > 1 {
+            let k = top - 1
+            while k > 0 {
+                let near = c_abs(h[k * n + k]) + c_abs(h[(k - 1) * n + k - 1])
+                if c_abs(h[k * n + k - 1]) <= TINY * (if near == 0.0 { size } else { near }) {
+                    h[k * n + k - 1] = c(0.0, 0.0)
+                    break
+                }
+                k -= 1
+            }
+            if k == top - 1 {
+                top -= 1
+                tries = 0
+                continue
+            }
+            tries += 1
+            if tries > 100 { fail .NotConverged }
+            let d = h[(top - 1) * n + top - 1]
+            let shift = d
+            if tries % 11 == 10 { shift = c(c_abs(h[(top - 1) * n + top - 2]) + c_abs(d), 0.0) } else {
+                // the eigenvalue of the last 2 by 2 that is nearer to its corner
+                let p = h[(top - 2) * n + top - 2]
+                let bc = h[(top - 2) * n + top - 1].mul(h[(top - 1) * n + top - 2])
+                let half = p.sub(d).scale(0.5)
+                let root = c_sqrt(half.mul(half).add(bc))
+                let one = half.add(root)
+                let two = half.sub(root)
+                let far = if c_abs(one) > c_abs(two) { one } else { two }
+                if !is_zero(far) { shift = d.sub(c_div(bc, far)) }
+            }
+            for i in k..top { h[i * n + i] = h[i * n + i].sub(shift) }
+            let turns = Vec.new<(f64, fourier.Complex)>()
+            for j in k..top - 1 {
+                let f = h[j * n + j]
+                let g = h[(j + 1) * n + j]
+                let r = std.f64.hypot(c_abs(f), c_abs(g))
+                let co: f64 = 1.0
+                let si = c(0.0, 0.0)
+                if r > 0.0 {
+                    let fa = c_abs(f)
+                    let phase = if fa == 0.0 { c(1.0, 0.0) } else { f.scale(1.0 / fa) }
+                    co = fa / r
+                    si = phase.mul(conj_of(g)).scale(1.0 / r)
+                }
+                for t in j..n {
+                    let x = h[j * n + t]
+                    let y = h[(j + 1) * n + t]
+                    h[j * n + t] = x.scale(co).add(si.mul(y))
+                    h[(j + 1) * n + t] = y.scale(co).sub(conj_of(si).mul(x))
+                }
+                turns.push((co, si))
+            }
+            for j in k..top - 1 {
+                let (co, si) = turns[j - k]
+                for t in 0..std.num.min(j + 2, top) { turn_back(mut h, t * n + j, co, si) }
+                for t in 0..n { turn_back(mut z, t * n + j, co, si) }
+            }
+            for i in k..top { h[i * n + i] = h[i * n + i].add(shift) }
+        }
+        let values = Vec.with_capacity<fourier.Complex>(n)
+        for i in 0..n { values.push(h[i * n + i]) }
+        // T y = value y from the bottom up
+        let y = std.Vec.filled(n * n, c(0.0, 0.0))
+        for k in 0..n {
+            y[k * n + k] = c(1.0, 0.0)
+            for back in 0..k {
+                let i = k - 1 - back
+                let sum = c(0.0, 0.0)
+                for j in i + 1..k + 1 { sum = sum.add(h[i * n + j].mul(y[j * n + k])) }
+                let d = values[k].sub(values[i])
+                if c_abs(d) < TINY * size { d = c(TINY * size, 0.0) }
+                y[i * n + k] = if is_zero(sum) { sum } else { c_div(sum, d) }
+            }
+        }
+        let rows = std.Vec.filled(n * n, c(0.0, 0.0))
+        Num.mat(mut rows, z, y, n, n, n)
+        for k in 0..n {
+            let s: f64 = 0.0
+            for i in 0..n { s = std.f64.hypot(s, c_abs(rows[i * n + k])) }
+            for i in 0..n { rows[i * n + k] = rows[i * n + k].scale(1.0 / s) }
+        }
+        (values, rows)
+    }
+    @inline fn halves(a: Self) -> (f64, f64) { (a.re, a.im) }
+    @inline fn join(re: f64, im: f64) -> Self { c(re, im) }
+    @inline fn mirror(a: Self) -> Self { fourier.Complex { re: a.re, im: -a.im } }
+    @inline fn grown(a: Self, by: f64) -> Self { a.scale(by) }
+    @inline fn shared(a: Self, by: f64) -> Self { fourier.Complex { re: a.re / by, im: a.im / by } }
+    @inline fn square(a: Self) -> f64 { a.re * a.re + a.im * a.im }
+    @inline fn size(a: Self) -> f64 { c_abs(a) }
+}
+priv fn is_zero(x: fourier.Complex) -> bool { x.re == 0.0 && x.im == 0.0 }
+@inline priv fn neg(x: fourier.Complex) -> fourier.Complex { fourier.Complex { re: -x.re, im: -x.im } }
+@inline priv fn conj_of(x: fourier.Complex) -> fourier.Complex { fourier.Complex { re: x.re, im: -x.im } }
+priv fn length_of(x: [fourier.Complex]) -> f64 {
+    let top: f64 = 0.0
+    for z in x { top = std.f64.max(top, std.f64.max(std.f64.abs(z.re), std.f64.abs(z.im))) }
+    if top == 0.0 { return 0.0 }
+    let sum: f64 = 0.0
+    for z in x { sum += (z.re / top) * (z.re / top) + (z.im / top) * (z.im / top) }
+    top * std.f64.sqrt(sum)
+}
+/// x[to..] += by x[from..]
+priv fn c_run(mut x: [fourier.Complex], by: fourier.Complex, from: u64, to: u64, n: u64) { for i in 0..n { x[to + i] = x[to + i].add(by.mul(x[from + i])) } }
+priv fn c_lu(a: [fourier.Complex], n: u64) -> (Vec<fourier.Complex>, Vec<u64>) {
+    let x = a.to_vec()
+    let swaps = Vec.with_capacity<u64>(n)
+    for j in 0..n {
+        let best = j
+        for i in j + 1..n { if c_abs(x[i * n + j]) > c_abs(x[best * n + j]) { best = i } }
+        swaps.push(best)
+        if best != j { for t in 0..n { x.swap(j * n + t, best * n + t) } }
+        if is_zero(x[j * n + j]) { continue }
+        for i in j + 1..n {
+            let l = c_div(x[i * n + j], x[j * n + j])
+            x[i * n + j] = l
+            c_run(mut x, neg(l), j * n + j + 1, i * n + j + 1, n - j - 1)
+        }
+    }
+    (x, swaps)
+}
+/// Makes v the direction of a mirror that leaves only the first of its numbers, and gives that number.
+/// The mirror is 1 - 2 v v^H; v has length 1, or is all 0 when nothing is to be done.
+priv fn house(mut v: Vec<fourier.Complex>) -> fourier.Complex {
+    let first = v[0]
+    let size = length_of(v)
+    if size == 0.0 { return first }
+    let h = c_abs(first)
+    let phase = if h == 0.0 { c(1.0, 0.0) } else { first.scale(1.0 / h) }
+    v[0] = first.add(phase.scale(size))
+    let long = length_of(v)
+    for i in 0..v.len() { v[i] = v[i].scale(1.0 / long) }
+    neg(phase.scale(size))
+}
+/// Mirrors the numbers x[from], x[from + step], ...
+priv fn reflect(mut x: Vec<fourier.Complex>, v: [fourier.Complex], from: u64, step: u64) {
+    let s = c(0.0, 0.0)
+    for i in 0..v.len() { s = s.add(conj_of(v[i]).mul(x[from + i * step])) }
+    s = s.scale(2.0)
+    for i in 0..v.len() { x[from + i * step] = x[from + i * step].sub(v[i].mul(s)) }
+}
+priv fn reflect_right(mut x: Vec<fourier.Complex>, v: [fourier.Complex], from: u64) {
+    let s = c(0.0, 0.0)
+    for i in 0..v.len() { s = s.add(x[from + i].mul(v[i])) }
+    s = s.scale(2.0)
+    for i in 0..v.len() { x[from + i] = x[from + i].sub(s.mul(conj_of(v[i]))) }
+}
+/// The cosine and sine that make the off-diagonal number h of [pp h; h qq] 0.
+priv fn turn_for(pp: f64, qq: f64, h: f64) -> (f64, f64) {
+    let t = (qq - pp) / (2.0 * h)
+    let tan = (if t >= 0.0 { 1.0 } else { -1.0 }) / (std.f64.abs(t) + std.f64.hypot(t, 1.0))
+    let co = 1.0 / std.f64.hypot(tan, 1.0)
+    (co, co * tan)
+}
+@inline
+priv fn turn_pair(mut x: Vec<fourier.Complex>, p: u64, q: u64, co: f64, si: f64, phase: fourier.Complex) {
+    let a = x[p]
+    let b = x[q].mul(conj_of(phase))
+    x[p] = a.scale(co).sub(b.scale(si))
+    x[q] = a.scale(si).add(b.scale(co))
+}
+@inline
+priv fn turn_back(mut x: Vec<fourier.Complex>, p: u64, co: f64, si: fourier.Complex) {
+    let a = x[p]
+    let b = x[p + 1]
+    x[p] = a.scale(co).add(conj_of(si).mul(b))
+    x[p + 1] = b.scale(co).sub(si.mul(a))
+}
+/// The matrix turned over, with the signs of the imaginary parts changed.
+priv fn turned_over(a: [fourier.Complex], m: u64, n: u64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(m * n)
+    for j in 0..n { for i in 0..m { out.push(conj_of(a[i * n + j])) } }
+    out
+}
+/// Rows of length 1 at right angles, `m` numbers each, with more such rows after them until there are `want`.
+pub fn basis<T: Field + Num + Copy>(have: [T], m: u64, want: u64) -> Vec<T> requires want <= m {
+    let out = Vec.with_capacity<T>(want * m)
+    for x in have { out.push(x.clone()) }
+    let next: u64 = 0
+    while out.len() < want * m {
+        let v = std.Vec.filled(m, Num.zero<T>())
+        v[next] = Num.one<T>()
+        next += 1
+        for _ in 0..2 {
+            for r in 0..out.len() / m {
+                let s = Num.zero<T>()
+                for i in 0..m { s = Num.plus(s, Num.times(Field.mirror(out[r * m + i].clone()), v[i].clone())) }
+                let back = Field.grown(s, -1.0)
+                for i in 0..m { v[i] = Num.plus(v[i].clone(), Num.times(back.clone(), out[r * m + i].clone())) }
+            }
+        }
+        let size: f64 = 0.0
+        for x in v { size = std.f64.hypot(size, Field.size(x.clone())) }
+        // of the m unit vectors one at least stands out this far
+        if size > 0.5 / std.f64.sqrt(m.to_f64()) { for x in v { out.push(Field.grown(x.clone(), 1.0 / size)) } }
+    }
+    out
+}

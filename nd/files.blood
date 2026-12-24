@@ -1,0 +1,206 @@
+namespace nd
+
+/// What a .npy file may hold. Narrower whole numbers come as i64, f16 and f32 as f64.
+pub enum Any {
+    F64(Array<f64>)
+    I64(Array<i64>)
+    Bool(Array<bool>)
+    Complex(Array<fourier.Complex>)
+}
+pub enum FileError {
+    /// It does not begin or end like a .npy file.
+    NotNpy
+    /// Python objects, text, or a kind of number that is not known here.
+    Kind { descr: str }
+    Zip(zip.Error)
+    Number { line: u64 }
+}
+pub fn Any.shape(a: Any) -> Vec<u64> {
+    match a {
+        .F64(x) => x.shape.clone(),
+        .I64(x) => x.shape.clone(),
+        .Bool(x) => x.shape.clone(),
+        .Complex(x) => x.shape.clone(),
+    }
+}
+/// As numbers of f64; a complex one keeps its real part.
+pub fn Any.to_f64(a: Any) -> Array<f64> {
+    match a {
+        .F64(x) => x.slice([]),
+        .I64(x) => x.to_f64(),
+        .Bool(x) => x.to_f64(),
+        .Complex(x) => x.re(),
+    }
+}
+
+priv fn head(descr: str, shape: [u64]) -> Vec<u8> {
+    let sizes = ""
+    for s in shape { sizes = "$sizes$s, " }
+    if shape.len() == 1 { sizes = sizes.replace(", ", ",") } else if shape.len() > 1 { sizes = sizes[0..std.text.len(sizes) - 2].clone() }
+    let text = "{'descr': '$descr', 'fortran_order': False, 'shape': ($sizes), }"
+    // the whole head is a multiple of 64 long and ends in a new line
+    let pad = 64 - (10 + std.text.len(text) + 1) % 64
+    let out: Vec<u8> = [0x93, 78, 85, 77, 80, 89, 1, 0]
+    out.push_u16_le((std.text.len(text) + pad % 64 + 1).to_u16())
+    for i in 0..std.text.len(text) { out.push(std.text.byte(text, i)) }
+    for _ in 0..pad % 64 { out.push(32) }
+    out.push(10)
+    out
+}
+/// The bytes of a .npy file, the same as numpy writes.
+pub fn Any.npy(a: Any) -> Vec<u8> {
+    match a {
+        .F64(x) => {
+            let out = head("<f8", x.shape)
+            for v in x.data { out.push_u64_le(std.f64.to_bits(v)) }
+            out
+        }
+        .I64(x) => {
+            let out = head("<i8", x.shape)
+            for v in x.data { out.push_u64_le(v.cast_unsigned()) }
+            out
+        }
+        .Bool(x) => {
+            let out = head("|b1", x.shape)
+            for v in x.data { out.push(if v { 1 } else { 0 }) }
+            out
+        }
+        .Complex(x) => {
+            let out = head("<c16", x.shape)
+            for v in x.data {
+                out.push_u64_le(std.f64.to_bits(v.re))
+                out.push_u64_le(std.f64.to_bits(v.im))
+            }
+            out
+        }
+    }
+}
+priv fn little(b: [u8], at: u64, n: u64, swapped: bool) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { out = (out << 8) | b[if swapped { at + i } else { at + n - 1 - i }].to_u64() }
+    out
+}
+priv fn half_float(b: u64) -> f64 {
+    let e = (b >> 10) & 31
+    let m = (b & 1023).to_f64()
+    let x = if e == 31 { if m == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else if e == 0 { m / 16777216.0 } else { (1.0 + m / 1024.0) * std.f64.exp2(e.to_f64() - 15.0) }
+    if b >> 15 == 1 { -x } else { x }
+}
+pub fn read_npy(b: [u8]) -> Any fails { FileError } {
+    let magic: [u8; 6] = [0x93, 78, 85, 77, 80, 89]
+    if b.len() < 12 { fail .NotNpy }
+    for i in 0..6 { if b[i] != magic[i] { fail .NotNpy } }
+    let wide: u64 = if b[6] == 1 { 2 } else { 4 }
+    let start = 8 + wide + little(b, 8, wide, false)
+    if start > b.len() { fail .NotNpy }
+    let text = std.text.from_utf8_lossy(b[8 + wide..start])
+    let descr = between(text, "'descr': '", "'")?
+    let turned = between(text, "'fortran_order': ", ",")?
+    let shape = Vec.new<u64>()
+    for part in between(text, "'shape': (", ")")?.split(",") { if part.trim() != "" { shape.push(std.num.parse_u64(part.trim()) ?? fail .NotNpy) } }
+    let n = count(shape)
+    if std.text.len(descr) < 3 { fail .Kind { descr } }
+    let swapped = std.text.byte(descr, 0) == 62
+    let kind = std.text.byte(descr, 1)
+    let size = std.num.parse_u64(descr[2..std.text.len(descr)]) ?? fail .Kind { descr }
+    if start + n * size > b.len() { fail .NotNpy }
+    // columns first: read as the turned shape, then turn
+    let fortran = turned.trim() == "True"
+    if fortran { shape.reverse() }
+    if kind == 102 && (size == 2 || size == 4 || size == 8) {
+        let out = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let x = little(b, start + i * size, size, swapped)
+            out.push(if size == 8 { std.f64.from_bits(x) } else if size == 4 { std.f32.from_bits(x.to_u32()).to_f64() } else { half_float(x) })
+        }
+        let a = of(shape, out)
+        return .F64(if fortran { a.t() } else { a })
+    }
+    if (kind == 105 || kind == 117) && size <= 8 {
+        let out = Vec.with_capacity<i64>(n)
+        for i in 0..n {
+            let x = little(b, start + i * size, size, swapped)
+            let y = x.cast_signed()
+            if kind == 105 && size < 8 && (x >> (8 * size - 1)) & 1 == 1 { y -= 1i64 << (8 * size).to_i64() }
+            out.push(y)
+        }
+        let a = of(shape, out)
+        return .I64(if fortran { a.t() } else { a })
+    }
+    if kind == 98 && size == 1 {
+        let out = Vec.with_capacity<bool>(n)
+        for i in 0..n { out.push(b[start + i] != 0) }
+        let a = of(shape, out)
+        return .Bool(if fortran { a.t() } else { a })
+    }
+    if kind == 99 && (size == 8 || size == 16) {
+        let out = Vec.with_capacity<fourier.Complex>(n)
+        let half = size / 2
+        for i in 0..n {
+            let x = little(b, start + i * size, half, swapped)
+            let y = little(b, start + i * size + half, half, swapped)
+            out.push(if size == 16 { fourier.Complex { re: std.f64.from_bits(x), im: std.f64.from_bits(y) } } else { fourier.Complex { re: std.f32.from_bits(x.to_u32()).to_f64(), im: std.f32.from_bits(y.to_u32()).to_f64() } })
+        }
+        let a = of(shape, out)
+        return .Complex(if fortran { a.t() } else { a })
+    }
+    fail .Kind { descr }
+}
+priv fn between(text: str, from: str, to: str) -> str fails { FileError } {
+    let parts = text.split(from)
+    if parts.len() < 2 { fail .NotNpy }
+    let rest = parts[1].split(to)
+    rest[0].clone()
+}
+pub struct Named { pub name: str, pub array: Any }
+/// The bytes of an .npz file; `packed` as `savez_compressed`.
+pub fn npz(arrays: [Named], packed: bool) -> Vec<u8> fails { FileError } {
+    let z = zip.Archive.new()
+    for a in arrays { try { z.put("${a.name}.npy", a.array.npy(), if packed { .Deflated } else { .Stored })? } catch { e => fail .Zip(e) } }
+    z.to_bytes()
+}
+pub fn read_npz(b: [u8]) -> Vec<Named> fails { FileError } {
+    let z = try { zip.Archive.from_bytes(b)? } catch { e => fail .Zip(e) }
+    let out = Vec.new<Named>()
+    for i in 0..z.entries().len() {
+        let bytes = try { z.bytes_at(i, zip.Options.default())? } catch { e => fail .Zip(e) }
+        out.push(Named { name: z.entries()[i].path.replace(".npy", ""), array: read_npy(bytes)? })
+    }
+    out
+}
+
+/// Rows of numbers from text. What stands behind `#` does not count; an empty `between` means blanks.
+pub fn read_text(text: str, delimiter: str) -> Array<f64> fails { FileError } {
+    let data = Vec.new<f64>()
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        let useful = line.split("#")[0].replace("\t", " ").replace("\r", " ")
+        if useful.trim() == "" { continue }
+        let have: u64 = 0
+        for part in useful.split(if delimiter == "" { " " } else { delimiter }) {
+            if part.trim() == "" && delimiter == "" { continue }
+            data.push(std.num.parse_f64(part.trim()) ?? fail .Number { line: number })
+            have += 1
+        }
+        if rows > 0 && have != cols { fail .Number { line: number } }
+        cols = have
+        rows += 1
+    }
+    if rows == 1 || cols == 1 { return list(data) }
+    of([rows, cols], data)
+}
+/// One line for each row, every number as numpy's `%.18e`.
+pub fn text_of(a: Array<f64>, delimiter: str) -> str {
+    let x = if a.shape.len() < 2 { a.reshape([-1, 1]) } else { a.slice([]) }
+    let lines = Vec.new<str>()
+    for i in 0..x.shape[0] {
+        let row = Vec.new<str>()
+        for j in 0..x.shape[1] { row.push(std.text.fmt_f64_sci(x.data[i * x.shape[1] + j], 18)) }
+        lines.push(std.text.join(row, delimiter))
+    }
+    if lines.len() == 0 { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}

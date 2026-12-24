@@ -9,33 +9,340 @@ pub struct Complex { pub re: f64, pub im: f64 }
 @inline pub fn Complex.mul(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
 @inline pub fn Complex.scale(a: Complex, k: f64) -> Complex { Complex { re: a.re * k, im: a.im * k } }
 
-/// What is worked out once for a length: its prime factors (4 for two 2s) and the roots of 1.
-pub struct Plan { pub n: u64, priv factors: Vec<u64>, priv roots: Vec<Complex> }
+priv const SQRT1_2: f64 = 0.707106781186547524400844362104849039
+priv const TAU: f64 = 6.283185307179586476925286766559005768
+
+/// What is worked out once for a length: its prime factors (8, 4, 2, 3, 5, ...) and the roots of 1.
+/// For large composite lengths (n >= 65536), stores a 4-step Bailey decomposition n = n1 * n2 for L1-resident passes.
+pub struct Plan {
+    pub n: u64
+    priv factors: Vec<u64>
+    priv rr: Vec<f64>
+    priv ri: Vec<f64>
+    priv n1: u64
+    priv n2: u64
+    priv p1: Vec<Plan>
+    priv p2: Vec<Plan>
+    /// One item for a length with a large prime factor, else none.
+    priv chirp: Vec<Chirp>
+}
+
+/// Bluestein's method: a transform of any length n as a convolution of length m >= 2n - 1, with 2 jk = j^2 + k^2 - (k - j)^2.
+priv struct Chirp {
+    plan: Plan
+    /// exp(-pi i j^2 / n) for j below n.
+    wr: Vec<f64>
+    wi: Vec<f64>
+    /// The transform of their conjugates, for j from -n to n, divided by m.
+    br: Vec<f64>
+    bi: Vec<f64>
+}
+
+/// A prime factor above this costs more than the longer convolution. Measured on an Apple M-series chip.
+priv const DIRECT_PRIME: u64 = 40
+
+priv fn largest_prime(n: u64) -> u64 {
+    let rest = n
+    let most: u64 = 1
+    let p: u64 = 2
+    while p * p <= rest {
+        if rest % p == 0 { most = p; rest /= p } else { p += 1 }
+    }
+    std.num.max(most, rest)
+}
+
+@overflow(wrap)
+priv fn Chirp.new(n: u64) -> Chirp {
+    let m: u64 = 1
+    while m < 2 * n - 1 { m *= 2 }
+    for f in [5u64, 3] {
+        // f / 8 and f / 4 of the power of two.
+        let less = if f == 5 { m / 8 * 5 } else { m / 4 * 3 }
+        if m >= 16 && less >= 2 * n - 1 { m = less; break }
+    }
+    let wr = std.Vec.filled(n, 0.0f64)
+    let wi = std.Vec.filled(n, 0.0f64)
+    let br = std.Vec.filled(m, 0.0f64)
+    let bi = std.Vec.filled(m, 0.0f64)
+    let k = 1.0 / m.to_f64()
+    for j in 0..n {
+        let z = root(j * j % (2 * n), 2 * n)
+        wr[j] = z.re; wi[j] = z.im
+        br[j] = z.re * k; bi[j] = -z.im * k
+        if j > 0 { br[m - j] = z.re * k; bi[m - j] = -z.im * k }
+    }
+    let plan = Plan.new(m)
+    plan.run_split(mut br, mut bi)
+    Chirp { plan: move plan, wr: move wr, wi: move wi, br: move br, bi: move bi }
+}
+
+@overflow(wrap)
+priv fn Chirp.run(c: Chirp, mut xr: [f64], mut xi: [f64]) {
+    let m = c.plan.n
+    let n = c.wr.len()
+    let ar = std.Vec.filled(m, 0.0f64)
+    let ai = std.Vec.filled(m, 0.0f64)
+    for j in 0..n {
+        ar[j] = xr[j] * c.wr[j] - xi[j] * c.wi[j]
+        ai[j] = xr[j] * c.wi[j] + xi[j] * c.wr[j]
+    }
+    c.plan.run_split(mut ar, mut ai)
+    for j in 0..m {
+        let re = ar[j] * c.br[j] - ai[j] * c.bi[j]
+        ai[j] = ar[j] * c.bi[j] + ai[j] * c.br[j]
+        ar[j] = re
+    }
+    // The two parts change places, which makes it the transform backwards.
+    c.plan.run_split(mut ai, mut ar)
+    for j in 0..n {
+        xr[j] = ar[j] * c.wr[j] - ai[j] * c.wi[j]
+        xi[j] = ar[j] * c.wi[j] + ai[j] * c.wr[j]
+    }
+}
+
+/// Whether the length has a method of its own and `factors` is empty.
+@inline priv fn Plan.is_whole(p: Plan) -> bool { p.n1 > 0 || p.chirp.len() > 0 }
+
+/// The transform of one row in place, whatever the method of its length.
+@overflow(wrap)
+priv fn Plan.run_split(p: Plan, mut xr: [f64], mut xi: [f64]) {
+    if p.chirp.len() > 0 { p.chirp[0].run(mut xr, mut xi); return }
+    if p.n1 > 0 { p.run_bailey_split(mut xr, mut xi); return }
+    p.run_batch_split_strided(mut xr, mut xi, 1, p.n)
+}
+
+priv fn find_split(n: u64) -> (u64, u64) {
+    if n < 65536 { return (0, 0) }
+    // Pick divisor n1 closest to sqrt(n) with n1 >= 64 and n2 >= 64.
+    let s = std.f64.sqrt(n.to_f64()).to_u64()
+    let d = s
+    while d >= 64 {
+        if n % d == 0 {
+            let n2 = n / d
+            if n2 >= 64 { return (d, n2) }
+        }
+        d -= 1
+    }
+    (0, 0)
+}
+
+/// Fast SIMD cos/sin of angles `a` (any magnitude <= 1e7) for Bailey twiddle initialization.
+@overflow(wrap)
+priv fn simd_cis_neg4(a: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let inv_pio2 = std.simd.f64x4.splat(0.636619772367581343075535053490057448)
+    let shift = std.simd.f64x4.splat(6755399441055744.0)
+    let pio2_1 = std.simd.f64x4.splat(1.57079632673412561417)
+    let pio2_2 = std.simd.f64x4.splat(6.07710050630396597660e-11)
+    let pio2_3 = std.simd.f64x4.splat(2.02226624879595063154e-21)
+    let qtr = std.simd.f64x4.splat(0.25)
+    let four = std.simd.f64x4.splat(4.0)
+    let v0 = std.simd.f64x4.splat(0.0)
+    let v1 = std.simd.f64x4.splat(1.0)
+    let vm1 = std.simd.f64x4.splat(-1.0)
+    let v2 = std.simd.f64x4.splat(2.0)
+    let vm2 = std.simd.f64x4.splat(-2.0)
+    let half = std.simd.f64x4.splat(-0.5)
+    let s1 = std.simd.f64x4.splat(-1.66666666666666657415e-1)
+    let s2 = std.simd.f64x4.splat(8.33333333333333321769e-3)
+    let s3 = std.simd.f64x4.splat(-1.98412698412698412529e-4)
+    let s4 = std.simd.f64x4.splat(2.75573192239858925126e-6)
+    let s5 = std.simd.f64x4.splat(-2.50521083854417202248e-8)
+    let s6 = std.simd.f64x4.splat(1.60590438368216133414e-10)
+    let s7 = std.simd.f64x4.splat(-7.64716373181981647590e-13)
+    let c2 = std.simd.f64x4.splat(4.16666666666666643537e-2)
+    let c3 = std.simd.f64x4.splat(-1.38888888888888894194e-3)
+    let c4 = std.simd.f64x4.splat(2.48015873015873015661e-5)
+    let c5 = std.simd.f64x4.splat(-2.75573192239858925126e-7)
+    let c6 = std.simd.f64x4.splat(2.08767569878680989792e-9)
+    let c7 = std.simd.f64x4.splat(-1.14707455977297247139e-11)
+    let c8 = std.simd.f64x4.splat(4.77947733238738529744e-14)
+    let kd = (a * inv_pio2 + shift) - shift
+    let r = std.simd.f64x4.fma(kd, -pio2_1, a)
+    r = std.simd.f64x4.fma(kd, -pio2_2, r)
+    r = std.simd.f64x4.fma(kd, -pio2_3, r)
+    let r2 = r * r
+    let r4 = r2 * r2
+    let r8 = r4 * r4
+    let sp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, s7, std.simd.f64x4.fma(r2, s6, s5)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, s4, s3), std.simd.f64x4.fma(r2, s2, s1)))
+    let sv = std.simd.f64x4.fma(r * r2, sp, r)
+    let cp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, c8, std.simd.f64x4.fma(r2, c7, c6)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, c5, c4), std.simd.f64x4.fma(r2, c3, c2)))
+    let cv = std.simd.f64x4.fma(r4, cp, std.simd.f64x4.fma(r2, half, v1))
+    let q4 = (kd * qtr + shift) - shift
+    let rem = kd - four * q4
+    let use_c_for_cos = (rem == v0) | (rem == v2) | (rem == vm2)
+    let neg_cos = (rem == v1) | (rem == v2) | (rem == vm2)
+    let vc = std.simd.f64x4.select(use_c_for_cos, cv, sv)
+    let cos_v = std.simd.f64x4.select(neg_cos, -vc, vc)
+    let use_c_for_sin = (rem == v1) | (rem == vm1)
+    let neg_sin = (rem < v0) | (rem == v2)
+    let vs = std.simd.f64x4.select(use_c_for_sin, cv, sv)
+    let sin_v = std.simd.f64x4.select(neg_sin, -vs, vs)
+    (cos_v, -sin_v)
+}
+
+@overflow(wrap)
+priv fn fill_roots_octant(n: u64) -> (Vec<f64>, Vec<f64>) {
+    let oct = n / 8
+    let rr = std.Vec.filled(n, 0.0f64)
+    let ri = std.Vec.filled(n, 0.0f64)
+    let step = TAU / n.to_f64()
+    let vstep = std.simd.f64x4.splat(step)
+    let v4 = std.simd.f64x4.splat(4.0)
+    let v1 = std.simd.f64x4.splat(1.0)
+    let half = std.simd.f64x4.splat(-0.5)
+    let s1 = std.simd.f64x4.splat(-1.66666666666666657415e-1)
+    let s2 = std.simd.f64x4.splat(8.33333333333333321769e-3)
+    let s3 = std.simd.f64x4.splat(-1.98412698412698412529e-4)
+    let s4 = std.simd.f64x4.splat(2.75573192239858925126e-6)
+    let s5 = std.simd.f64x4.splat(-2.50521083854417202248e-8)
+    let s6 = std.simd.f64x4.splat(1.60590438368216133414e-10)
+    let s7 = std.simd.f64x4.splat(-7.64716373181981647590e-13)
+    let c2 = std.simd.f64x4.splat(4.16666666666666643537e-2)
+    let c3 = std.simd.f64x4.splat(-1.38888888888888894194e-3)
+    let c4 = std.simd.f64x4.splat(2.48015873015873015661e-5)
+    let c5 = std.simd.f64x4.splat(-2.75573192239858925126e-7)
+    let c6 = std.simd.f64x4.splat(2.08767569878680989792e-9)
+    let c7 = std.simd.f64x4.splat(-1.14707455977297247139e-11)
+    let c8 = std.simd.f64x4.splat(4.77947733238738529744e-14)
+    let qtr = n / 4
+    let hlf = n / 2
+    let tq = 3 * qtr
+    let idx = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let k: u64 = 0
+    while k + 4 <= oct {
+        let r = idx * vstep
+        let r2 = r * r
+        let r4 = r2 * r2
+        let r8 = r4 * r4
+        let sp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, s7, std.simd.f64x4.fma(r2, s6, s5)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, s4, s3), std.simd.f64x4.fma(r2, s2, s1)))
+        let sv = std.simd.f64x4.to_array(std.simd.f64x4.fma(r * r2, sp, r))
+        let cp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, c8, std.simd.f64x4.fma(r2, c7, c6)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, c5, c4), std.simd.f64x4.fma(r2, c3, c2)))
+        let cv = std.simd.f64x4.to_array(std.simd.f64x4.fma(r4, cp, std.simd.f64x4.fma(r2, half, v1)))
+        for lane in 0u64..4 {
+            let j = k + lane
+            let c = cv[lane]
+            let s = sv[lane]
+            rr[j] = c; ri[j] = -s
+            rr[qtr + j] = -s; ri[qtr + j] = -c
+            rr[hlf + j] = -c; ri[hlf + j] = s
+            rr[tq + j] = s; ri[tq + j] = c
+            if j > 0 {
+                rr[qtr - j] = s; ri[qtr - j] = -c
+                rr[hlf - j] = -c; ri[hlf - j] = -s
+                rr[tq - j] = -s; ri[tq - j] = c
+                rr[n - j] = c; ri[n - j] = s
+            }
+        }
+        idx = idx + v4
+        k += 4
+    }
+    while k <= oct {
+        let a = step * k.to_f64()
+        let c = std.f64.cos(a)
+        let s = std.f64.sin(a)
+        rr[k] = c; ri[k] = -s
+        rr[qtr + k] = -s; ri[qtr + k] = -c
+        rr[hlf + k] = -c; ri[hlf + k] = s
+        rr[tq + k] = s; ri[tq + k] = c
+        if k > 0 && k < oct {
+            rr[qtr - k] = s; ri[qtr - k] = -c
+            rr[hlf - k] = -c; ri[hlf - k] = -s
+            rr[tq - k] = -s; ri[tq - k] = c
+            rr[n - k] = c; ri[n - k] = s
+        }
+        k += 1
+    }
+    rr[0] = 1.0; ri[0] = 0.0
+    rr[qtr] = 0.0; ri[qtr] = -1.0
+    rr[hlf] = -1.0; ri[hlf] = 0.0
+    rr[tq] = 0.0; ri[tq] = 1.0
+    rr[oct] = SQRT1_2; ri[oct] = -SQRT1_2
+    rr[qtr + oct] = -SQRT1_2; ri[qtr + oct] = -SQRT1_2
+    rr[hlf + oct] = -SQRT1_2; ri[hlf + oct] = SQRT1_2
+    rr[tq + oct] = SQRT1_2; ri[tq + oct] = SQRT1_2
+    (rr, ri)
+}
+
+@overflow(wrap)
 pub fn Plan.new(n: u64) -> Plan {
     assert n > 0
+    if largest_prime(n) > DIRECT_PRIME {
+        return Plan { n, factors: Vec.new<u64>(), rr: Vec.new<f64>(), ri: Vec.new<f64>(), n1: 0, n2: 0, p1: Vec.new<Plan>(), p2: Vec.new<Plan>(), chirp: [Chirp.new(n)] }
+    }
+    let (n1, n2) = find_split(n)
+    if n1 > 0 {
+        let p1: Vec<Plan> = [Plan.new(n1)]
+        let p2: Vec<Plan> = [Plan.new(n2)]
+        // Only store step twiddles W_n^{k} for k = 0..n1 (tiny ~16 KB instead of 16 MB!).
+        let rr = std.Vec.filled(n1, 0.0f64)
+        let ri = std.Vec.filled(n1, 0.0f64)
+        let step = TAU / n.to_f64()
+        let vstep = std.simd.f64x4.splat(step)
+        let v4 = std.simd.f64x4.splat(4.0)
+        let idx = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+        let k: u64 = 0
+        while k + 4 <= n1 {
+            let (cr, ci) = simd_cis_neg4(idx * vstep)
+            std.simd.f64x4.store_slice(cr, mut rr, k)
+            std.simd.f64x4.store_slice(ci, mut ri, k)
+            idx = idx + v4
+            k += 4
+        }
+        while k < n1 {
+            let z = root(k, n)
+            rr[k] = z.re; ri[k] = z.im
+            k += 1
+        }
+        return Plan { n, factors: Vec.new<u64>(), rr: move rr, ri: move ri, n1, n2, p1: move p1, p2: move p2, chirp: Vec.new<Chirp>() }
+    }
     let factors = Vec.new<u64>()
     let rest = n
+    while rest % 8 == 0 {
+        factors.push(8)
+        rest /= 8
+    }
     while rest % 4 == 0 {
         factors.push(4)
-        rest = rest / 4
+        rest /= 4
     }
     let p: u64 = 2
     while rest > 1 {
         if rest % p == 0 {
             factors.push(p)
-            rest = rest / p
+            rest /= p
         } else if p * p > rest { p = rest } else { p += 1 }
     }
-    let roots = Vec.with_capacity<Complex>(n)
-    for i in 0..n { roots.push(root(i, n)) }
-    Plan { n, factors: move factors, roots: move roots }
+    let (rr, ri) = if n >= 8 && n % 8 == 0 {
+        fill_roots_octant(n)
+    } else if n >= 4 && n % 4 == 0 {
+        let qtr = n / 4
+        let re = std.Vec.filled(n, 0.0f64)
+        let im = std.Vec.filled(n, 0.0f64)
+        for k in 0..qtr {
+            let z = root(k, n)
+            re[k] = z.re; im[k] = z.im
+            re[qtr + k] = z.im; im[qtr + k] = -z.re
+            re[2 * qtr + k] = -z.re; im[2 * qtr + k] = -z.im
+            re[3 * qtr + k] = -z.im; im[3 * qtr + k] = z.re
+        }
+        (re, im)
+    } else {
+        let re = std.Vec.filled(n, 0.0f64)
+        let im = std.Vec.filled(n, 0.0f64)
+        for i in 0..n {
+            let z = root(i, n)
+            re[i] = z.re
+            im[i] = z.im
+        }
+        (re, im)
+    }
+    Plan { n, factors: move factors, rr: move rr, ri: move ri, n1: 0, n2: 0, p1: Vec.new<Plan>(), p2: Vec.new<Plan>(), chirp: Vec.new<Chirp>() }
 }
 /// exp(-2 pi i k / n), from an angle of at most 45 degrees so that it is exact to the last digit or two.
 priv fn root(k: u64, n: u64) -> Complex {
     let eighth = 8 * k / n
-    let turn = 6.283185307179586
     let near = if eighth % 2 == 0 { 8 * k - eighth * n } else { (eighth + 1) * n - 8 * k }
-    let a = turn * near.to_f64() / (8 * n).to_f64()
+    let a = TAU * near.to_f64() / (8 * n).to_f64()
     let c = std.f64.cos(a)
     let s = std.f64.sin(a)
     match eighth {
@@ -50,70 +357,1311 @@ priv fn root(k: u64, n: u64) -> Complex {
     }
 }
 
-/// The transform of `x`, sum of x[j] exp(-2 pi i j k / n); backwards with + and divided by n.
-pub fn Plan.run(p: Plan, x: [Complex], backwards: bool) -> Vec<Complex> {
-    assert x.len() == p.n
-    let a = Vec.with_capacity<Complex>(p.n)
-    // backwards is forwards with re and im changed over
-    for z in x { a.push(if backwards { Complex { re: z.im, im: z.re } } else { z }) }
-    let b: Vec<Complex> = std.Vec.filled(p.n, complex(0.0, 0.0))
-    let n = p.n
-    let stride: u64 = 1
-    for f in p.factors {
-        p.pass(a, mut b, n, stride, f)
-        std.mem.swap(mut a, mut b)
-        n = n / f
-        stride = stride * f
-    }
-    if backwards {
-        let k = 1.0 / p.n.to_f64()
-        for z in mut a { z = Complex { re: z.im * k, im: z.re * k } }
-    }
-    a
-}
-/// One step of Stockham's method: n numbers, `s` times side by side, become n / f.
-priv fn Plan.pass(p: Plan, x: [Complex], mut y: [Complex], n: u64, s: u64, f: u64) {
-    let m = n / f
-    let part = Vec.with_capacity<Complex>(f)
+@overflow(wrap)
+priv fn pass_r8_split(rr: [f64], ri: [f64], xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], m: u64, s: u64, tw: u64) {
+    let sm = s * m
+    let sm2 = sm * 2
+    let sm3 = sm * 3
+    let sm4 = sm * 4
+    let sm5 = sm * 5
+    let sm6 = sm * 6
+    let sm7 = sm * 7
+    let s2 = s * 2
+    let s3 = s * 3
+    let s4 = s * 4
+    let s5 = s * 5
+    let s6 = s * 6
+    let s7 = s * 7
+    let s8 = s * 8
+    let vsq = std.simd.f64x4.splat(SQRT1_2)
     for q in 0..m {
-        let w1 = p.roots[q * s]
-        let w2 = p.roots[2 * q * s % p.n]
-        let w3 = p.roots[3 * q * s % p.n]
-        if f == 4 {
-            for k in 0..s {
-                let a = x[k + s * q]
-                let b = x[k + s * (q + m)]
-                let c = x[k + s * (q + 2 * m)]
-                let d = x[k + s * (q + 3 * m)]
-                let ac = a.add(c)
-                let bd = b.add(d)
-                let u = a.sub(c)
-                let v = b.sub(d)
-                let turned = Complex { re: v.im, im: -v.re }
-                y[k + s * 4 * q] = ac.add(bd)
-                y[k + s * (4 * q + 1)] = u.add(turned).mul(w1)
-                y[k + s * (4 * q + 2)] = ac.sub(bd).mul(w2)
-                y[k + s * (4 * q + 3)] = u.sub(turned).mul(w3)
+        let qt = q * tw
+        let w1r = rr[qt]; let w1i = ri[qt]
+        let w2r = rr[2 * qt]; let w2i = ri[2 * qt]
+        let w3r = rr[3 * qt]; let w3i = ri[3 * qt]
+        let w4r = rr[4 * qt]; let w4i = ri[4 * qt]
+        let w5r = rr[5 * qt]; let w5i = ri[5 * qt]
+        let w6r = rr[6 * qt]; let w6i = ri[6 * qt]
+        let w7r = rr[7 * qt]; let w7i = ri[7 * qt]
+        let xb = q * s
+        let yb = q * s8
+        let k: u64 = 0
+        if s >= 4 {
+            let vw1r = std.simd.f64x4.splat(w1r); let vw1i = std.simd.f64x4.splat(w1i)
+            let vw2r = std.simd.f64x4.splat(w2r); let vw2i = std.simd.f64x4.splat(w2i)
+            let vw3r = std.simd.f64x4.splat(w3r); let vw3i = std.simd.f64x4.splat(w3i)
+            let vw4r = std.simd.f64x4.splat(w4r); let vw4i = std.simd.f64x4.splat(w4i)
+            let vw5r = std.simd.f64x4.splat(w5r); let vw5i = std.simd.f64x4.splat(w5i)
+            let vw6r = std.simd.f64x4.splat(w6r); let vw6i = std.simd.f64x4.splat(w6i)
+            let vw7r = std.simd.f64x4.splat(w7r); let vw7i = std.simd.f64x4.splat(w7i)
+            while k + 4 <= s {
+                let p = xb + k
+                let x0r = std.simd.f64x4.load_slice(xr, p); let x0i = std.simd.f64x4.load_slice(xi, p)
+                let x1r = std.simd.f64x4.load_slice(xr, p + sm); let x1i = std.simd.f64x4.load_slice(xi, p + sm)
+                let x2r = std.simd.f64x4.load_slice(xr, p + sm2); let x2i = std.simd.f64x4.load_slice(xi, p + sm2)
+                let x3r = std.simd.f64x4.load_slice(xr, p + sm3); let x3i = std.simd.f64x4.load_slice(xi, p + sm3)
+                let x4r = std.simd.f64x4.load_slice(xr, p + sm4); let x4i = std.simd.f64x4.load_slice(xi, p + sm4)
+                let x5r = std.simd.f64x4.load_slice(xr, p + sm5); let x5i = std.simd.f64x4.load_slice(xi, p + sm5)
+                let x6r = std.simd.f64x4.load_slice(xr, p + sm6); let x6i = std.simd.f64x4.load_slice(xi, p + sm6)
+                let x7r = std.simd.f64x4.load_slice(xr, p + sm7); let x7i = std.simd.f64x4.load_slice(xi, p + sm7)
+                let e02r = x0r + x4r; let e02i = x0i + x4i
+                let e02dr = x0r - x4r; let e02di = x0i - x4i
+                let e13r = x2r + x6r; let e13i = x2i + x6i
+                let e13dr = x2r - x6r; let e13di = x2i - x6i
+                let e0r = e02r + e13r; let e0i = e02i + e13i
+                let e1r = e02dr + e13di; let e1i = e02di - e13dr
+                let e2r = e02r - e13r; let e2i = e02i - e13i
+                let e3r = e02dr - e13di; let e3i = e02di + e13dr
+                let o02r = x1r + x5r; let o02i = x1i + x5i
+                let o02dr = x1r - x5r; let o02di = x1i - x5i
+                let o13r = x3r + x7r; let o13i = x3i + x7i
+                let o13dr = x3r - x7r; let o13di = x3i - x7i
+                let t0r = o02r + o13r; let t0i = o02i + o13i
+                let o1r = o02dr + o13di; let o1i = o02di - o13dr
+                let o2r = o02r - o13r; let o2i = o02i - o13i
+                let o3r = o02dr - o13di; let o3i = o02di + o13dr
+                let t1r = (o1r + o1i) * vsq; let t1i = (o1i - o1r) * vsq
+                let t2r = o2i; let t2i = -o2r
+                let t3r = (o3i - o3r) * vsq; let t3i = -(o3r + o3i) * vsq
+                let d = yb + k
+                std.simd.f64x4.store_slice(e0r + t0r, mut yr, d)
+                std.simd.f64x4.store_slice(e0i + t0i, mut yi, d)
+                let u1r = e1r + t1r; let u1i = e1i + t1i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u1r, vw1r, -(u1i * vw1i)), mut yr, d + s)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u1r, vw1i, u1i * vw1r), mut yi, d + s)
+                let u2r = e2r + t2r; let u2i = e2i + t2i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u2r, vw2r, -(u2i * vw2i)), mut yr, d + s2)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u2r, vw2i, u2i * vw2r), mut yi, d + s2)
+                let u3r = e3r + t3r; let u3i = e3i + t3i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u3r, vw3r, -(u3i * vw3i)), mut yr, d + s3)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u3r, vw3i, u3i * vw3r), mut yi, d + s3)
+                let u4r = e0r - t0r; let u4i = e0i - t0i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u4r, vw4r, -(u4i * vw4i)), mut yr, d + s4)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u4r, vw4i, u4i * vw4r), mut yi, d + s4)
+                let u5r = e1r - t1r; let u5i = e1i - t1i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u5r, vw5r, -(u5i * vw5i)), mut yr, d + s5)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u5r, vw5i, u5i * vw5r), mut yi, d + s5)
+                let u6r = e2r - t2r; let u6i = e2i - t2i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u6r, vw6r, -(u6i * vw6i)), mut yr, d + s6)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u6r, vw6i, u6i * vw6r), mut yi, d + s6)
+                let u7r = e3r - t3r; let u7i = e3i - t3i
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u7r, vw7r, -(u7i * vw7i)), mut yr, d + s7)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(u7r, vw7i, u7i * vw7r), mut yi, d + s7)
+                k += 4
             }
-        } else if f == 2 {
-            for k in 0..s {
-                let a = x[k + s * q]
-                let b = x[k + s * (q + m)]
-                y[k + s * 2 * q] = a.add(b)
-                y[k + s * (2 * q + 1)] = a.sub(b).mul(w1)
+        }
+        while k < s {
+            let p = xb + k
+            let x0r = xr[p]; let x0i = xi[p]
+            let x1r = xr[p + sm]; let x1i = xi[p + sm]
+            let x2r = xr[p + sm2]; let x2i = xi[p + sm2]
+            let x3r = xr[p + sm3]; let x3i = xi[p + sm3]
+            let x4r = xr[p + sm4]; let x4i = xi[p + sm4]
+            let x5r = xr[p + sm5]; let x5i = xi[p + sm5]
+            let x6r = xr[p + sm6]; let x6i = xi[p + sm6]
+            let x7r = xr[p + sm7]; let x7i = xi[p + sm7]
+            let e02r = x0r + x4r; let e02i = x0i + x4i
+            let e02dr = x0r - x4r; let e02di = x0i - x4i
+            let e13r = x2r + x6r; let e13i = x2i + x6i
+            let e13dr = x2r - x6r; let e13di = x2i - x6i
+            let e0r = e02r + e13r; let e0i = e02i + e13i
+            let e1r = e02dr + e13di; let e1i = e02di - e13dr
+            let e2r = e02r - e13r; let e2i = e02i - e13i
+            let e3r = e02dr - e13di; let e3i = e02di + e13dr
+            let o02r = x1r + x5r; let o02i = x1i + x5i
+            let o02dr = x1r - x5r; let o02di = x1i - x5i
+            let o13r = x3r + x7r; let o13i = x3i + x7i
+            let o13dr = x3r - x7r; let o13di = x3i - x7i
+            let t0r = o02r + o13r; let t0i = o02i + o13i
+            let o1r = o02dr + o13di; let o1i = o02di - o13dr
+            let o2r = o02r - o13r; let o2i = o02i - o13i
+            let o3r = o02dr - o13di; let o3i = o02di + o13dr
+            let t1r = (o1r + o1i) * SQRT1_2; let t1i = (o1i - o1r) * SQRT1_2
+            let t2r = o2i; let t2i = -o2r
+            let t3r = (o3i - o3r) * SQRT1_2; let t3i = -(o3r + o3i) * SQRT1_2
+            let d = yb + k
+            yr[d] = e0r + t0r; yi[d] = e0i + t0i
+            let u1r = e1r + t1r; let u1i = e1i + t1i
+            yr[d + s] = u1r * w1r - u1i * w1i; yi[d + s] = u1r * w1i + u1i * w1r
+            let u2r = e2r + t2r; let u2i = e2i + t2i
+            yr[d + s2] = u2r * w2r - u2i * w2i; yi[d + s2] = u2r * w2i + u2i * w2r
+            let u3r = e3r + t3r; let u3i = e3i + t3i
+            yr[d + s3] = u3r * w3r - u3i * w3i; yi[d + s3] = u3r * w3i + u3i * w3r
+            let u4r = e0r - t0r; let u4i = e0i - t0i
+            yr[d + s4] = u4r * w4r - u4i * w4i; yi[d + s4] = u4r * w4i + u4i * w4r
+            let u5r = e1r - t1r; let u5i = e1i - t1i
+            yr[d + s5] = u5r * w5r - u5i * w5i; yi[d + s5] = u5r * w5i + u5i * w5r
+            let u6r = e2r - t2r; let u6i = e2i - t2i
+            yr[d + s6] = u6r * w6r - u6i * w6i; yi[d + s6] = u6r * w6i + u6i * w6r
+            let u7r = e3r - t3r; let u7i = e3i - t3i
+            yr[d + s7] = u7r * w7r - u7i * w7i; yi[d + s7] = u7r * w7i + u7i * w7r
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pass_r4_split(rr: [f64], ri: [f64], xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], m: u64, s: u64, tw: u64) {
+    let sm = s * m
+    let sm2 = sm * 2
+    let sm3 = sm * 3
+    let s2 = s * 2
+    let s3 = s * 3
+    let s4 = s * 4
+    for q in 0..m {
+        let qt = q * tw
+        let w1r = rr[qt]; let w1i = ri[qt]
+        let w2r = rr[2 * qt]; let w2i = ri[2 * qt]
+        let w3r = rr[3 * qt]; let w3i = ri[3 * qt]
+        let xb = q * s
+        let yb = q * s4
+        let k: u64 = 0
+        if s >= 4 {
+            let vw1r = std.simd.f64x4.splat(w1r); let vw1i = std.simd.f64x4.splat(w1i)
+            let vw2r = std.simd.f64x4.splat(w2r); let vw2i = std.simd.f64x4.splat(w2i)
+            let vw3r = std.simd.f64x4.splat(w3r); let vw3i = std.simd.f64x4.splat(w3i)
+            while k + 4 <= s {
+                let p = xb + k
+                let ar = std.simd.f64x4.load_slice(xr, p); let ai = std.simd.f64x4.load_slice(xi, p)
+                let br = std.simd.f64x4.load_slice(xr, p + sm); let bi = std.simd.f64x4.load_slice(xi, p + sm)
+                let cr = std.simd.f64x4.load_slice(xr, p + sm2); let ci = std.simd.f64x4.load_slice(xi, p + sm2)
+                let dr = std.simd.f64x4.load_slice(xr, p + sm3); let di = std.simd.f64x4.load_slice(xi, p + sm3)
+                let acr = ar + cr; let aci = ai + ci
+                let bdr = br + dr; let bdi = bi + di
+                let ur = ar - cr; let ui = ai - ci
+                let vr = br - dr; let vi = bi - di
+                let d = yb + k
+                std.simd.f64x4.store_slice(acr + bdr, mut yr, d)
+                std.simd.f64x4.store_slice(aci + bdi, mut yi, d)
+                let t1r = ur + vi; let t1i = ui - vr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1r, -(t1i * vw1i)), mut yr, d + s)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1i, t1i * vw1r), mut yi, d + s)
+                let t2r = acr - bdr; let t2i = aci - bdi
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2r, -(t2i * vw2i)), mut yr, d + s2)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2i, t2i * vw2r), mut yi, d + s2)
+                let t3r = ur - vi; let t3i = ui + vr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t3r, vw3r, -(t3i * vw3i)), mut yr, d + s3)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t3r, vw3i, t3i * vw3r), mut yi, d + s3)
+                k += 4
             }
-        } else {
-            for k in 0..s {
-                part.clear()
-                for r in 0..f { part.push(x[k + s * (q + m * r)]) }
-                for t in 0..f {
-                    let sum = part[0]
-                    for r in 1..f { sum = sum.add(part[r].mul(p.roots[r * t % f * (p.n / f)])) }
-                    y[k + s * (f * q + t)] = sum.mul(p.roots[q * t % n * s % p.n])
+        }
+        while k < s {
+            let p = xb + k
+            let ar = xr[p]; let ai = xi[p]
+            let br = xr[p + sm]; let bi = xi[p + sm]
+            let cr = xr[p + sm2]; let ci = xi[p + sm2]
+            let dr = xr[p + sm3]; let di = xi[p + sm3]
+            let acr = ar + cr; let aci = ai + ci
+            let bdr = br + dr; let bdi = bi + di
+            let ur = ar - cr; let ui = ai - ci
+            let vr = br - dr; let vi = bi - di
+            let d = yb + k
+            yr[d] = acr + bdr; yi[d] = aci + bdi
+            let t1r = ur + vi; let t1i = ui - vr
+            yr[d + s] = t1r * w1r - t1i * w1i; yi[d + s] = t1r * w1i + t1i * w1r
+            let t2r = acr - bdr; let t2i = aci - bdi
+            yr[d + s2] = t2r * w2r - t2i * w2i; yi[d + s2] = t2r * w2i + t2i * w2r
+            let t3r = ur - vi; let t3i = ui + vr
+            yr[d + s3] = t3r * w3r - t3i * w3i; yi[d + s3] = t3r * w3i + t3i * w3r
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pass_r2_split(rr: [f64], ri: [f64], xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], m: u64, s: u64, tw: u64) {
+    let sm = s * m
+    let s2 = s * 2
+    for q in 0..m {
+        let qt = q * tw
+        let w1r = rr[qt]; let w1i = ri[qt]
+        let xb = q * s
+        let yb = q * s2
+        let k: u64 = 0
+        if s >= 4 {
+            let vw1r = std.simd.f64x4.splat(w1r); let vw1i = std.simd.f64x4.splat(w1i)
+            while k + 4 <= s {
+                let p = xb + k
+                let ar = std.simd.f64x4.load_slice(xr, p); let ai = std.simd.f64x4.load_slice(xi, p)
+                let br = std.simd.f64x4.load_slice(xr, p + sm); let bi = std.simd.f64x4.load_slice(xi, p + sm)
+                let d = yb + k
+                std.simd.f64x4.store_slice(ar + br, mut yr, d)
+                std.simd.f64x4.store_slice(ai + bi, mut yi, d)
+                let ur = ar - br; let ui = ai - bi
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(ur, vw1r, -(ui * vw1i)), mut yr, d + s)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(ur, vw1i, ui * vw1r), mut yi, d + s)
+                k += 4
+            }
+        }
+        while k < s {
+            let p = xb + k
+            let ar = xr[p]; let ai = xi[p]
+            let br = xr[p + sm]; let bi = xi[p + sm]
+            let d = yb + k
+            yr[d] = ar + br; yi[d] = ai + bi
+            let ur = ar - br; let ui = ai - bi
+            yr[d + s] = ur * w1r - ui * w1i; yi[d + s] = ur * w1i + ui * w1r
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pass_r3_split(rr: [f64], ri: [f64], xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], m: u64, s: u64, tw: u64) {
+    let sm = s * m
+    let sm2 = sm * 2
+    let s2 = s * 2
+    let s3 = s * 3
+    let c3 = 0.8660254037844386
+    let vc3 = std.simd.f64x4.splat(c3)
+    let vhalf = std.simd.f64x4.splat(0.5)
+    for q in 0..m {
+        let qt = q * tw
+        let w1r = rr[qt]; let w1i = ri[qt]
+        let w2r = rr[2 * qt]; let w2i = ri[2 * qt]
+        let xb = q * s
+        let yb = q * s3
+        let k: u64 = 0
+        if s >= 4 {
+            let vw1r = std.simd.f64x4.splat(w1r); let vw1i = std.simd.f64x4.splat(w1i)
+            let vw2r = std.simd.f64x4.splat(w2r); let vw2i = std.simd.f64x4.splat(w2i)
+            while k + 4 <= s {
+                let p = xb + k
+                let ar = std.simd.f64x4.load_slice(xr, p); let ai = std.simd.f64x4.load_slice(xi, p)
+                let br = std.simd.f64x4.load_slice(xr, p + sm); let bi = std.simd.f64x4.load_slice(xi, p + sm)
+                let cr = std.simd.f64x4.load_slice(xr, p + sm2); let ci = std.simd.f64x4.load_slice(xi, p + sm2)
+                let sumr = br + cr; let sumi = bi + ci
+                let farr = (br - cr) * vc3; let fari = (bi - ci) * vc3
+                let ur = ar - sumr * vhalf; let ui = ai - sumi * vhalf
+                let d = yb + k
+                std.simd.f64x4.store_slice(ar + sumr, mut yr, d)
+                std.simd.f64x4.store_slice(ai + sumi, mut yi, d)
+                let t1r = ur + fari; let t1i = ui - farr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1r, -(t1i * vw1i)), mut yr, d + s)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1i, t1i * vw1r), mut yi, d + s)
+                let t2r = ur - fari; let t2i = ui + farr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2r, -(t2i * vw2i)), mut yr, d + s2)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2i, t2i * vw2r), mut yi, d + s2)
+                k += 4
+            }
+        }
+        while k < s {
+            let p = xb + k
+            let ar = xr[p]; let ai = xi[p]
+            let br = xr[p + sm]; let bi = xi[p + sm]
+            let cr = xr[p + sm2]; let ci = xi[p + sm2]
+            let sumr = br + cr; let sumi = bi + ci
+            let farr = (br - cr) * c3; let fari = (bi - ci) * c3
+            let ur = ar - sumr * 0.5; let ui = ai - sumi * 0.5
+            let d = yb + k
+            yr[d] = ar + sumr; yi[d] = ai + sumi
+            let t1r = ur + fari; let t1i = ui - farr
+            yr[d + s] = t1r * w1r - t1i * w1i; yi[d + s] = t1r * w1i + t1i * w1r
+            let t2r = ur - fari; let t2i = ui + farr
+            yr[d + s2] = t2r * w2r - t2i * w2i; yi[d + s2] = t2r * w2i + t2i * w2r
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pass_r5_split(rr: [f64], ri: [f64], xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], m: u64, s: u64, tw: u64) {
+    let sm = s * m
+    let sm2 = sm * 2
+    let sm3 = sm * 3
+    let sm4 = sm * 4
+    let s2 = s * 2
+    let s3 = s * 3
+    let s4 = s * 4
+    let s5 = s * 5
+    let c51 = 0.30901699437494745
+    let c52 = 0.8090169943749475
+    let s51 = 0.9510565162951535
+    let s52 = 0.5877852522924731
+    let vc51 = std.simd.f64x4.splat(c51)
+    let vc52 = std.simd.f64x4.splat(c52)
+    let vs51 = std.simd.f64x4.splat(s51)
+    let vs52 = std.simd.f64x4.splat(s52)
+    for q in 0..m {
+        let qt = q * tw
+        let w1r = rr[qt]; let w1i = ri[qt]
+        let w2r = rr[2 * qt]; let w2i = ri[2 * qt]
+        let w3r = rr[3 * qt]; let w3i = ri[3 * qt]
+        let w4r = rr[4 * qt]; let w4i = ri[4 * qt]
+        let xb = q * s
+        let yb = q * s5
+        let k: u64 = 0
+        if s >= 4 {
+            let vw1r = std.simd.f64x4.splat(w1r); let vw1i = std.simd.f64x4.splat(w1i)
+            let vw2r = std.simd.f64x4.splat(w2r); let vw2i = std.simd.f64x4.splat(w2i)
+            let vw3r = std.simd.f64x4.splat(w3r); let vw3i = std.simd.f64x4.splat(w3i)
+            let vw4r = std.simd.f64x4.splat(w4r); let vw4i = std.simd.f64x4.splat(w4i)
+            while k + 4 <= s {
+                let p = xb + k
+                let ar = std.simd.f64x4.load_slice(xr, p); let ai = std.simd.f64x4.load_slice(xi, p)
+                let br = std.simd.f64x4.load_slice(xr, p + sm); let bi = std.simd.f64x4.load_slice(xi, p + sm)
+                let cr = std.simd.f64x4.load_slice(xr, p + sm2); let ci = std.simd.f64x4.load_slice(xi, p + sm2)
+                let dr = std.simd.f64x4.load_slice(xr, p + sm3); let di = std.simd.f64x4.load_slice(xi, p + sm3)
+                let er = std.simd.f64x4.load_slice(xr, p + sm4); let ei = std.simd.f64x4.load_slice(xi, p + sm4)
+                let ber = br + er; let bei = bi + ei
+                let cdr = cr + dr; let cdi = ci + di
+                let nearr = br - er; let neari = bi - ei
+                let farr = cr - dr; let fari = ci - di
+                let ur = ar + ber * vc51 - cdr * vc52
+                let ui = ai + bei * vc51 - cdi * vc52
+                let vr = ar - ber * vc52 + cdr * vc51
+                let vi = ai - bei * vc52 + cdi * vc51
+                let gr = nearr * vs51 + farr * vs52
+                let gi = neari * vs51 + fari * vs52
+                let hr = nearr * vs52 - farr * vs51
+                let hi = neari * vs52 - fari * vs51
+                let d = yb + k
+                std.simd.f64x4.store_slice(ar + ber + cdr, mut yr, d)
+                std.simd.f64x4.store_slice(ai + bei + cdi, mut yi, d)
+                let t1r = ur + gi; let t1i = ui - gr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1r, -(t1i * vw1i)), mut yr, d + s)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t1r, vw1i, t1i * vw1r), mut yi, d + s)
+                let t2r = vr + hi; let t2i = vi - hr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2r, -(t2i * vw2i)), mut yr, d + s2)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t2r, vw2i, t2i * vw2r), mut yi, d + s2)
+                let t3r = vr - hi; let t3i = vi + hr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t3r, vw3r, -(t3i * vw3i)), mut yr, d + s3)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t3r, vw3i, t3i * vw3r), mut yi, d + s3)
+                let t4r = ur - gi; let t4i = ui + gr
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t4r, vw4r, -(t4i * vw4i)), mut yr, d + s4)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(t4r, vw4i, t4i * vw4r), mut yi, d + s4)
+                k += 4
+            }
+        }
+        while k < s {
+            let p = xb + k
+            let ar = xr[p]; let ai = xi[p]
+            let br = xr[p + sm]; let bi = xi[p + sm]
+            let cr = xr[p + sm2]; let ci = xi[p + sm2]
+            let dr = xr[p + sm3]; let di = xi[p + sm3]
+            let er = xr[p + sm4]; let ei = xi[p + sm4]
+            let ber = br + er; let bei = bi + ei
+            let cdr = cr + dr; let cdi = ci + di
+            let nearr = br - er; let neari = bi - ei
+            let farr = cr - dr; let fari = ci - di
+            let ur = ar + ber * c51 - cdr * c52
+            let ui = ai + bei * c51 - cdi * c52
+            let vr = ar - ber * c52 + cdr * c51
+            let vi = ai - bei * c52 + cdi * c51
+            let gr = nearr * s51 + farr * s52
+            let gi = neari * s51 + fari * s52
+            let hr = nearr * s52 - farr * s51
+            let hi = neari * s52 - fari * s51
+            let d = yb + k
+            yr[d] = ar + ber + cdr; yi[d] = ai + bei + cdi
+            let t1r = ur + gi; let t1i = ui - gr
+            yr[d + s] = t1r * w1r - t1i * w1i; yi[d + s] = t1r * w1i + t1i * w1r
+            let t2r = vr + hi; let t2i = vi - hr
+            yr[d + s2] = t2r * w2r - t2i * w2i; yi[d + s2] = t2r * w2i + t2i * w2r
+            let t3r = vr - hi; let t3i = vi + hr
+            yr[d + s3] = t3r * w3r - t3i * w3i; yi[d + s3] = t3r * w3i + t3i * w3r
+            let t4r = ur - gi; let t4i = ui + gr
+            yr[d + s4] = t4r * w4r - t4i * w4i; yi[d + s4] = t4r * w4i + t4i * w4r
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Plan.pass_split(p: Plan, xr: [f64], xi: [f64], mut yr: [f64], mut yi: [f64], n: u64, vec_s: u64, tw: u64, f: u64) {
+    let m = n / f
+    if f == 8 { pass_r8_split(p.rr, p.ri, xr, xi, mut yr, mut yi, m, vec_s, tw); return }
+    if f == 4 { pass_r4_split(p.rr, p.ri, xr, xi, mut yr, mut yi, m, vec_s, tw); return }
+    if f == 2 { pass_r2_split(p.rr, p.ri, xr, xi, mut yr, mut yi, m, vec_s, tw); return }
+    if f == 3 { pass_r3_split(p.rr, p.ri, xr, xi, mut yr, mut yi, m, vec_s, tw); return }
+    if f == 5 { pass_r5_split(p.rr, p.ri, xr, xi, mut yr, mut yi, m, vec_s, tw); return }
+    let pr = std.Vec.filled(f, 0.0f64)
+    let pi = std.Vec.filled(f, 0.0f64)
+    let step_f = p.n / f
+    for q in 0..m {
+        for k in 0..vec_s {
+            for r in 0..f {
+                let idx = k + vec_s * (q + m * r)
+                pr[r] = xr[idx]
+                pi[r] = xi[idx]
+            }
+            for t in 0..f {
+                let sr = pr[0]
+                let si = pi[0]
+                for r in 1..f {
+                    let ti_idx = (r * t % f) * step_f
+                    let wr = p.rr[ti_idx]; let wi = p.ri[ti_idx]
+                    sr += pr[r] * wr - pi[r] * wi
+                    si += pr[r] * wi + pi[r] * wr
                 }
+                let tw_idx = (q * t % n) * tw % p.n
+                let wr = p.rr[tw_idx]; let wi = p.ri[tw_idx]
+                let dst = k + vec_s * (f * q + t)
+                yr[dst] = sr * wr - si * wi
+                yi[dst] = sr * wi + si * wr
             }
         }
     }
+}
+
+/// Batched 4-row SIMD split-complex FFT in place on `rows` rows of length `p.n` with row stride `ld` (>= p.n).
+@overflow(wrap)
+priv fn Plan.run_batch_split_strided(p: Plan, mut xr: [f64], mut xi: [f64], rows: u64, ld: u64) {
+    let n = p.n
+    let r: u64 = 0
+    if rows >= 4 {
+        let ar = std.Vec.filled(4 * n, 0.0f64)
+        let ai = std.Vec.filled(4 * n, 0.0f64)
+        let br = std.Vec.filled(4 * n, 0.0f64)
+        let bi = std.Vec.filled(4 * n, 0.0f64)
+        while r + 4 <= rows {
+            let s0 = r * ld
+            let s1 = (r + 1) * ld
+            let s2 = (r + 2) * ld
+            let s3 = (r + 3) * ld
+            for j in 0..n {
+                let jj = 4 * j
+                ar[jj] = xr[s0 + j]; ai[jj] = xi[s0 + j]
+                ar[jj + 1] = xr[s1 + j]; ai[jj + 1] = xi[s1 + j]
+                ar[jj + 2] = xr[s2 + j]; ai[jj + 2] = xi[s2 + j]
+                ar[jj + 3] = xr[s3 + j]; ai[jj + 3] = xi[s3 + j]
+            }
+            let cur = n
+            let stride: u64 = 1
+            for f in p.factors {
+                p.pass_split(ar, ai, mut br, mut bi, cur, 4 * stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+            for j in 0..n {
+                let jj = 4 * j
+                xr[s0 + j] = ar[jj]; xi[s0 + j] = ai[jj]
+                xr[s1 + j] = ar[jj + 1]; xi[s1 + j] = ai[jj + 1]
+                xr[s2 + j] = ar[jj + 2]; xi[s2 + j] = ai[jj + 2]
+                xr[s3 + j] = ar[jj + 3]; xi[s3 + j] = ai[jj + 3]
+            }
+            r += 4
+        }
+    }
+    if r < rows {
+        let ar = std.Vec.filled(n, 0.0f64)
+        let ai = std.Vec.filled(n, 0.0f64)
+        let br = std.Vec.filled(n, 0.0f64)
+        let bi = std.Vec.filled(n, 0.0f64)
+        while r < rows {
+            let s0 = r * ld
+            for j in 0..n { ar[j] = xr[s0 + j]; ai[j] = xi[s0 + j] }
+            let cur = n
+            let stride: u64 = 1
+            for f in p.factors {
+                p.pass_split(ar, ai, mut br, mut bi, cur, stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+            for j in 0..n { xr[s0 + j] = ar[j]; xi[s0 + j] = ai[j] }
+            r += 1
+        }
+    }
+}
+
+/// 4-step cache-friendly Bailey FFT with padded strides (eliminating power-of-2 L1D set conflicts).
+/// Input is read directly from `tr, ti` (shape n2 x ld1, already transposed from n1 x n2),
+/// and final un-transposed result is written to `ur, ui` (shape n1 x ld2).
+@overflow(wrap)
+priv fn Plan.run_bailey_core(p: Plan, mut tr: [f64], mut ti: [f64], ld1: u64, mut ur: [f64], mut ui: [f64], ld2: u64) {
+    let n = p.n
+    let n1 = p.n1
+    let n2 = p.n2
+    // Step 2: n2 batched 4-row SIMD FFTs of length n1
+    p.p1[0].run_batch_split_strided(mut tr, mut ti, n2, ld1)
+    // Step 3: fused twiddle multiply W_n^{c * k1} + cache-blocked padded transpose (n2 x n1) -> ur, ui (n1 x ld2)
+    let step_ang = TAU / n.to_f64()
+    let wr_tile = std.Vec.filled(16, 0.0f64)
+    let wi_tile = std.Vec.filled(16, 0.0f64)
+    let bc: u64 = 0
+    while bc < n2 {
+        let ec = std.num.min(bc + 32, n2)
+        let bk: u64 = 0
+        while bk < n1 {
+            let ek = std.num.min(bk + 16, n1)
+            let wlen = ek - bk
+            let base_ang = bc.to_f64() * step_ang
+            let kk: u64 = 0
+            while kk + 4 <= wlen {
+                let kvec = std.simd.f64x4.from_array([(bk + kk).to_f64(), (bk + kk + 1).to_f64(), (bk + kk + 2).to_f64(), (bk + kk + 3).to_f64()])
+                let (cr, ci) = simd_cis_neg4(kvec * std.simd.f64x4.splat(base_ang))
+                std.simd.f64x4.store_slice(cr, mut wr_tile, kk)
+                std.simd.f64x4.store_slice(ci, mut wi_tile, kk)
+                kk += 4
+            }
+            while kk < wlen {
+                let z = root((bc * (bk + kk)) % n, n)
+                wr_tile[kk] = z.re; wi_tile[kk] = z.im
+                kk += 1
+            }
+            for c in bc..ec {
+                let sbase = c * ld1 + bk
+                let k2: u64 = 0
+                while k2 + 4 <= wlen {
+                    let ar = std.simd.f64x4.load_slice(tr, sbase + k2)
+                    let ai = std.simd.f64x4.load_slice(ti, sbase + k2)
+                    let wr = std.simd.f64x4.load_slice(wr_tile, k2)
+                    let wi = std.simd.f64x4.load_slice(wi_tile, k2)
+                    let yr = std.simd.f64x4.to_array(std.simd.f64x4.fma(ar, wr, -(ai * wi)))
+                    let yi = std.simd.f64x4.to_array(std.simd.f64x4.fma(ar, wi, ai * wr))
+                    ur[(bk + k2) * ld2 + c] = yr[0]; ui[(bk + k2) * ld2 + c] = yi[0]
+                    ur[(bk + k2 + 1) * ld2 + c] = yr[1]; ui[(bk + k2 + 1) * ld2 + c] = yi[1]
+                    ur[(bk + k2 + 2) * ld2 + c] = yr[2]; ui[(bk + k2 + 2) * ld2 + c] = yi[2]
+                    ur[(bk + k2 + 3) * ld2 + c] = yr[3]; ui[(bk + k2 + 3) * ld2 + c] = yi[3]
+                    let sr = std.simd.f64x4.load_slice(p.rr, bk + k2)
+                    let si = std.simd.f64x4.load_slice(p.ri, bk + k2)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.fma(wr, sr, -(wi * si)), mut wr_tile, k2)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.fma(wr, si, wi * sr), mut wi_tile, k2)
+                    k2 += 4
+                }
+                while k2 < wlen {
+                    let ar = tr[sbase + k2]; let ai = ti[sbase + k2]
+                    let wr = wr_tile[k2]; let wi = wi_tile[k2]
+                    ur[(bk + k2) * ld2 + c] = ar * wr - ai * wi
+                    ui[(bk + k2) * ld2 + c] = ar * wi + ai * wr
+                    let sr = p.rr[bk + k2]; let si = p.ri[bk + k2]
+                    wr_tile[k2] = wr * sr - wi * si
+                    wi_tile[k2] = wr * si + wi * sr
+                    k2 += 1
+                }
+            }
+            bk += 16
+        }
+        bc += 32
+    }
+    // Step 4: n1 batched 4-row SIMD FFTs of length n2
+    p.p2[0].run_batch_split_strided(mut ur, mut ui, n1, ld2)
+}
+
+@overflow(wrap)
+priv fn Plan.run_bailey_complex(p: Plan, x: [Complex], mut out: [Complex], backwards: bool) {
+    let n = p.n
+    let n1 = p.n1
+    let n2 = p.n2
+    let ld1 = n1 + 9
+    let ld2 = n2 + 9
+    let tr = std.Vec.filled(n2 * ld1, 0.0f64)
+    let ti = std.Vec.filled(n2 * ld1, 0.0f64)
+    // Step 1: direct tiled transpose from x[r * n2 + c] -> tr/ti[c * ld1 + r]
+    let b1: u64 = 0
+    while b1 < n1 {
+        let e1 = std.num.min(b1 + 16, n1)
+        let b2: u64 = 0
+        while b2 < n2 {
+            let e2 = std.num.min(b2 + 16, n2)
+            if backwards {
+                for r in b1..e1 {
+                    let sb = r * n2
+                    for c in b2..e2 {
+                        let z = x[sb + c]
+                        tr[c * ld1 + r] = z.im
+                        ti[c * ld1 + r] = z.re
+                    }
+                }
+            } else {
+                for r in b1..e1 {
+                    let sb = r * n2
+                    for c in b2..e2 {
+                        let z = x[sb + c]
+                        tr[c * ld1 + r] = z.re
+                        ti[c * ld1 + r] = z.im
+                    }
+                }
+            }
+            b2 += 16
+        }
+        b1 += 16
+    }
+    let ur = std.Vec.filled(n1 * ld2, 0.0f64)
+    let ui = std.Vec.filled(n1 * ld2, 0.0f64)
+    p.run_bailey_core(mut tr, mut ti, ld1, mut ur, mut ui, ld2)
+    // Step 5: direct tiled transpose from ur/ui[k1 * ld2 + k2] -> out[k2 * n1 + k1]
+    let inv_n = 1.0 / n.to_f64()
+    let b3: u64 = 0
+    while b3 < n2 {
+        let e3 = std.num.min(b3 + 16, n2)
+        let b4: u64 = 0
+        while b4 < n1 {
+            let e4 = std.num.min(b4 + 16, n1)
+            if backwards {
+                for k2 in b3..e3 {
+                    let db = k2 * n1
+                    for k1 in b4..e4 {
+                        out[db + k1] = Complex { re: ui[k1 * ld2 + k2] * inv_n, im: ur[k1 * ld2 + k2] * inv_n }
+                    }
+                }
+            } else {
+                for k2 in b3..e3 {
+                    let db = k2 * n1
+                    for k1 in b4..e4 {
+                        out[db + k1] = Complex { re: ur[k1 * ld2 + k2], im: ui[k1 * ld2 + k2] }
+                    }
+                }
+            }
+            b4 += 16
+        }
+        b3 += 16
+    }
+}
+
+@overflow(wrap)
+priv fn Plan.run_bailey_split(p: Plan, mut xr: [f64], mut xi: [f64]) {
+    let n1 = p.n1
+    let n2 = p.n2
+    let ld1 = n1 + 9
+    let ld2 = n2 + 9
+    let tr = std.Vec.filled(n2 * ld1, 0.0f64)
+    let ti = std.Vec.filled(n2 * ld1, 0.0f64)
+    let b1: u64 = 0
+    while b1 < n1 {
+        let e1 = std.num.min(b1 + 16, n1)
+        let b2: u64 = 0
+        while b2 < n2 {
+            let e2 = std.num.min(b2 + 16, n2)
+            for r in b1..e1 {
+                let sb = r * n2
+                for c in b2..e2 {
+                    tr[c * ld1 + r] = xr[sb + c]
+                    ti[c * ld1 + r] = xi[sb + c]
+                }
+            }
+            b2 += 16
+        }
+        b1 += 16
+    }
+    let ur = std.Vec.filled(n1 * ld2, 0.0f64)
+    let ui = std.Vec.filled(n1 * ld2, 0.0f64)
+    p.run_bailey_core(mut tr, mut ti, ld1, mut ur, mut ui, ld2)
+    let b3: u64 = 0
+    while b3 < n2 {
+        let e3 = std.num.min(b3 + 16, n2)
+        let b4: u64 = 0
+        while b4 < n1 {
+            let e4 = std.num.min(b4 + 16, n1)
+            for k2 in b3..e3 {
+                let db = k2 * n1
+                for k1 in b4..e4 {
+                    xr[db + k1] = ur[k1 * ld2 + k2]
+                    xi[db + k1] = ui[k1 * ld2 + k2]
+                }
+            }
+            b4 += 16
+        }
+        b3 += 16
+    }
+}
+
+/// The transform of `x`, sum of x[j] exp(-2 pi i j k / n); backwards with + and divided by n.
+@overflow(wrap)
+pub fn Plan.run(p: Plan, x: [Complex], backwards: bool) -> Vec<Complex> {
+    assert x.len() == p.n
+    let n = p.n
+    if p.n1 > 0 {
+        let out = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+        p.run_bailey_complex(x, mut out, backwards)
+        return out
+    }
+    let ar = std.Vec.filled(n, 0.0f64)
+    let ai = std.Vec.filled(n, 0.0f64)
+    if backwards {
+        for i in 0..n { ar[i] = x[i].im; ai[i] = x[i].re }
+    } else {
+        for i in 0..n { ar[i] = x[i].re; ai[i] = x[i].im }
+    }
+    if p.is_whole() {
+        p.run_split(mut ar, mut ai)
+    } else {
+        let br = std.Vec.filled(n, 0.0f64)
+        let bi = std.Vec.filled(n, 0.0f64)
+        let cur = n
+        let stride: u64 = 1
+        for f in p.factors {
+            p.pass_split(ar, ai, mut br, mut bi, cur, stride, stride, f)
+            std.mem.swap(mut ar, mut br)
+            std.mem.swap(mut ai, mut bi)
+            cur /= f
+            stride *= f
+        }
+    }
+    let out = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    if backwards {
+        let k = 1.0 / n.to_f64()
+        for i in 0..n { out[i] = Complex { re: ai[i] * k, im: ar[i] * k } }
+    } else {
+        for i in 0..n { out[i] = Complex { re: ar[i], im: ai[i] } }
+    }
+    out
+}
+
+/// Transforms `rows` contiguous rows of length `in_cols` (truncated or zero-padded to `p.n`) into `out`,
+/// using 4-row vertical+horizontal f64x4 SIMD!
+@overflow(wrap)
+pub fn Plan.run_batch(p: Plan, x: [Complex], in_cols: u64, mut out: [Complex], rows: u64, backwards: bool) {
+    let n = p.n
+    assert out.len() == rows * n
+    let copy_n = std.num.min(in_cols, n)
+    let inv_n = 1.0 / n.to_f64()
+    if p.is_whole() {
+        if p.n1 > 0 && in_cols == n {
+            for r in 0..rows {
+                p.run_bailey_complex(x[r * n..(r + 1) * n], mut out[r * n..(r + 1) * n], backwards)
+            }
+            return
+        }
+        let ar = std.Vec.filled(n, 0.0f64)
+        let ai = std.Vec.filled(n, 0.0f64)
+        for r in 0..rows {
+            let src_off = r * in_cols
+            if backwards {
+                for i in 0..copy_n { ar[i] = x[src_off + i].im; ai[i] = x[src_off + i].re }
+            } else {
+                for i in 0..copy_n { ar[i] = x[src_off + i].re; ai[i] = x[src_off + i].im }
+            }
+            for i in copy_n..n { ar[i] = 0.0; ai[i] = 0.0 }
+            p.run_split(mut ar, mut ai)
+            let dst_off = r * n
+            if backwards {
+                for i in 0..n { out[dst_off + i] = Complex { re: ai[i] * inv_n, im: ar[i] * inv_n } }
+            } else {
+                for i in 0..n { out[dst_off + i] = Complex { re: ar[i], im: ai[i] } }
+            }
+        }
+        return
+    }
+    let r: u64 = 0
+    if rows >= 4 {
+        let ar = std.Vec.filled(4 * n, 0.0f64)
+        let ai = std.Vec.filled(4 * n, 0.0f64)
+        let br = std.Vec.filled(4 * n, 0.0f64)
+        let bi = std.Vec.filled(4 * n, 0.0f64)
+        while r + 4 <= rows {
+            let s0 = r * in_cols
+            let s1 = (r + 1) * in_cols
+            let s2 = (r + 2) * in_cols
+            let s3 = (r + 3) * in_cols
+            if backwards {
+                for j in 0..copy_n {
+                    let jj = 4 * j
+                    ar[jj] = x[s0 + j].im; ai[jj] = x[s0 + j].re
+                    ar[jj + 1] = x[s1 + j].im; ai[jj + 1] = x[s1 + j].re
+                    ar[jj + 2] = x[s2 + j].im; ai[jj + 2] = x[s2 + j].re
+                    ar[jj + 3] = x[s3 + j].im; ai[jj + 3] = x[s3 + j].re
+                }
+            } else {
+                for j in 0..copy_n {
+                    let jj = 4 * j
+                    ar[jj] = x[s0 + j].re; ai[jj] = x[s0 + j].im
+                    ar[jj + 1] = x[s1 + j].re; ai[jj + 1] = x[s1 + j].im
+                    ar[jj + 2] = x[s2 + j].re; ai[jj + 2] = x[s2 + j].im
+                    ar[jj + 3] = x[s3 + j].re; ai[jj + 3] = x[s3 + j].im
+                }
+            }
+            for j in copy_n..n {
+                let jj = 4 * j
+                ar[jj] = 0.0; ai[jj] = 0.0
+                ar[jj + 1] = 0.0; ai[jj + 1] = 0.0
+                ar[jj + 2] = 0.0; ai[jj + 2] = 0.0
+                ar[jj + 3] = 0.0; ai[jj + 3] = 0.0
+            }
+            let cur = n
+            let stride: u64 = 1
+            for f in p.factors {
+                p.pass_split(ar, ai, mut br, mut bi, cur, 4 * stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+            let d0 = r * n
+            let d1 = (r + 1) * n
+            let d2 = (r + 2) * n
+            let d3 = (r + 3) * n
+            if backwards {
+                for j in 0..n {
+                    let jj = 4 * j
+                    out[d0 + j] = Complex { re: ai[jj] * inv_n, im: ar[jj] * inv_n }
+                    out[d1 + j] = Complex { re: ai[jj + 1] * inv_n, im: ar[jj + 1] * inv_n }
+                    out[d2 + j] = Complex { re: ai[jj + 2] * inv_n, im: ar[jj + 2] * inv_n }
+                    out[d3 + j] = Complex { re: ai[jj + 3] * inv_n, im: ar[jj + 3] * inv_n }
+                }
+            } else {
+                for j in 0..n {
+                    let jj = 4 * j
+                    out[d0 + j] = Complex { re: ar[jj], im: ai[jj] }
+                    out[d1 + j] = Complex { re: ar[jj + 1], im: ai[jj + 1] }
+                    out[d2 + j] = Complex { re: ar[jj + 2], im: ai[jj + 2] }
+                    out[d3 + j] = Complex { re: ar[jj + 3], im: ai[jj + 3] }
+                }
+            }
+            r += 4
+        }
+    }
+    if r < rows {
+        let ar = std.Vec.filled(n, 0.0f64)
+        let ai = std.Vec.filled(n, 0.0f64)
+        let br = std.Vec.filled(n, 0.0f64)
+        let bi = std.Vec.filled(n, 0.0f64)
+        while r < rows {
+            let src_off = r * in_cols
+            if backwards {
+                for i in 0..copy_n { ar[i] = x[src_off + i].im; ai[i] = x[src_off + i].re }
+            } else {
+                for i in 0..copy_n { ar[i] = x[src_off + i].re; ai[i] = x[src_off + i].im }
+            }
+            for i in copy_n..n { ar[i] = 0.0; ai[i] = 0.0 }
+            let cur = n
+            let stride: u64 = 1
+            for f in p.factors {
+                p.pass_split(ar, ai, mut br, mut bi, cur, stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+            let dst_off = r * n
+            if backwards {
+                for i in 0..n { out[dst_off + i] = Complex { re: ai[i] * inv_n, im: ar[i] * inv_n } }
+            } else {
+                for i in 0..n { out[dst_off + i] = Complex { re: ar[i], im: ai[i] } }
+            }
+            r += 1
+        }
+    }
+}
+
+/// Half-length real FFT plan for even length `n = 2 * m`.
+pub struct RealPlan { pub n: u64, priv half: Plan, priv tw_r: Vec<f64>, priv tw_i: Vec<f64> }
+
+@overflow(wrap)
+pub fn RealPlan.new(n: u64) -> RealPlan requires n >= 2 && n % 2 == 0 {
+    let m = n / 2
+    let half = Plan.new(m)
+    let lim = m / 2
+    let tw_r = std.Vec.filled(lim + 1, 0.0f64)
+    let tw_i = std.Vec.filled(lim + 1, 0.0f64)
+    let step = TAU / n.to_f64()
+    if m >= 4 {
+        let vstep = std.simd.f64x4.splat(step)
+        let v4 = std.simd.f64x4.splat(4.0)
+        let v1 = std.simd.f64x4.splat(1.0)
+        let half_c = std.simd.f64x4.splat(-0.5)
+        let s1 = std.simd.f64x4.splat(-1.66666666666666657415e-1)
+        let s2 = std.simd.f64x4.splat(8.33333333333333321769e-3)
+        let s3 = std.simd.f64x4.splat(-1.98412698412698412529e-4)
+        let s4 = std.simd.f64x4.splat(2.75573192239858925126e-6)
+        let s5 = std.simd.f64x4.splat(-2.50521083854417202248e-8)
+        let s6 = std.simd.f64x4.splat(1.60590438368216133414e-10)
+        let s7 = std.simd.f64x4.splat(-7.64716373181981647590e-13)
+        let c2 = std.simd.f64x4.splat(4.16666666666666643537e-2)
+        let c3 = std.simd.f64x4.splat(-1.38888888888888894194e-3)
+        let c4 = std.simd.f64x4.splat(2.48015873015873015661e-5)
+        let c5 = std.simd.f64x4.splat(-2.75573192239858925126e-7)
+        let c6 = std.simd.f64x4.splat(2.08767569878680989792e-9)
+        let c7 = std.simd.f64x4.splat(-1.14707455977297247139e-11)
+        let c8 = std.simd.f64x4.splat(4.77947733238738529744e-14)
+        let qtr = n / 8
+        let idx = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+        let k: u64 = 0
+        while k + 4 <= qtr {
+            let r = idx * vstep
+            let r2 = r * r
+            let r4 = r2 * r2
+            let r8 = r4 * r4
+            let sp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, s7, std.simd.f64x4.fma(r2, s6, s5)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, s4, s3), std.simd.f64x4.fma(r2, s2, s1)))
+            let sv = std.simd.f64x4.to_array(std.simd.f64x4.fma(r * r2, sp, r))
+            let cp = std.simd.f64x4.fma(r8, std.simd.f64x4.fma(r4, c8, std.simd.f64x4.fma(r2, c7, c6)), std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r2, c5, c4), std.simd.f64x4.fma(r2, c3, c2)))
+            let cv = std.simd.f64x4.to_array(std.simd.f64x4.fma(r4, cp, std.simd.f64x4.fma(r2, half_c, v1)))
+            for lane in 0u64..4 {
+                let j = k + lane
+                let c = cv[lane]
+                let s = sv[lane]
+                tw_r[j] = c; tw_i[j] = -s
+                if n % 4 == 0 && j > 0 && lim >= j {
+                    tw_r[lim - j] = s; tw_i[lim - j] = -c
+                }
+            }
+            idx = idx + v4
+            k += 4
+        }
+        while k <= qtr && k <= lim {
+            let z = root(k, n)
+            tw_r[k] = z.re; tw_i[k] = z.im
+            if n % 4 == 0 && k > 0 && lim >= k {
+                tw_r[lim - k] = -z.im; tw_i[lim - k] = -z.re
+            }
+            k += 1
+        }
+        if n % 4 != 0 {
+            for j in qtr + 1..lim + 1 {
+                let z = root(j, n)
+                tw_r[j] = z.re; tw_i[j] = z.im
+            }
+        }
+        tw_r[0] = 1.0; tw_i[0] = 0.0
+        if n % 4 == 0 { tw_r[lim] = 0.0; tw_i[lim] = -1.0 }
+    } else {
+        for j in 0..lim + 1 {
+            let z = root(j, n)
+            tw_r[j] = z.re; tw_i[j] = z.im
+        }
+    }
+    RealPlan { n, half: move half, tw_r: move tw_r, tw_i: move tw_i }
+}
+
+/// Real-to-complex FFT of `rows` real rows of length `in_cols`, using 4-row vertical+horizontal f64x4 SIMD.
+@overflow(wrap)
+pub fn RealPlan.rfft_batch(p: RealPlan, x: [f64], in_cols: u64, mut out: [Complex], rows: u64) {
+    let n = p.n
+    let m = n / 2
+    let out_cols = m + 1
+    assert out.len() == rows * out_cols
+    let copy_n = std.num.min(in_cols, n)
+    let full_pairs = copy_n / 2
+    let half_m = m / 2
+    let twr = p.tw_r[0..half_m + 1]
+    let twi = p.tw_i[0..half_m + 1]
+    let r: u64 = 0
+    if rows >= 4 && !p.half.is_whole() {
+        let ar = std.Vec.filled(4 * m, 0.0f64)
+        let ai = std.Vec.filled(4 * m, 0.0f64)
+        let br = std.Vec.filled(4 * m, 0.0f64)
+        let bi = std.Vec.filled(4 * m, 0.0f64)
+        let vhalf = std.simd.f64x4.splat(0.5)
+        while r + 4 <= rows {
+            let s0 = r * in_cols
+            let s1 = (r + 1) * in_cols
+            let s2 = (r + 2) * in_cols
+            let s3 = (r + 3) * in_cols
+            for j in 0..full_pairs {
+                let jj = 4 * j
+                let j2 = 2 * j
+                ar[jj] = x[s0 + j2]; ai[jj] = x[s0 + j2 + 1]
+                ar[jj + 1] = x[s1 + j2]; ai[jj + 1] = x[s1 + j2 + 1]
+                ar[jj + 2] = x[s2 + j2]; ai[jj + 2] = x[s2 + j2 + 1]
+                ar[jj + 3] = x[s3 + j2]; ai[jj + 3] = x[s3 + j2 + 1]
+            }
+            let zfrom = full_pairs
+            if copy_n % 2 == 1 {
+                let jj = 4 * full_pairs
+                let j2 = 2 * full_pairs
+                ar[jj] = x[s0 + j2]; ai[jj] = 0.0
+                ar[jj + 1] = x[s1 + j2]; ai[jj + 1] = 0.0
+                ar[jj + 2] = x[s2 + j2]; ai[jj + 2] = 0.0
+                ar[jj + 3] = x[s3 + j2]; ai[jj + 3] = 0.0
+                zfrom = full_pairs + 1
+            }
+            for j in zfrom..m {
+                let jj = 4 * j
+                ar[jj] = 0.0; ai[jj] = 0.0
+                ar[jj + 1] = 0.0; ai[jj + 1] = 0.0
+                ar[jj + 2] = 0.0; ai[jj + 2] = 0.0
+                ar[jj + 3] = 0.0; ai[jj + 3] = 0.0
+            }
+            let cur = m
+            let stride: u64 = 1
+            for f in p.half.factors {
+                p.half.pass_split(ar, ai, mut br, mut bi, cur, 4 * stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+            let d0 = r * out_cols
+            let d1 = (r + 1) * out_cols
+            let d2 = (r + 2) * out_cols
+            let d3 = (r + 3) * out_cols
+            out[d0] = Complex { re: ar[0] + ai[0], im: 0.0 }
+            out[d0 + m] = Complex { re: ar[0] - ai[0], im: 0.0 }
+            out[d1] = Complex { re: ar[1] + ai[1], im: 0.0 }
+            out[d1 + m] = Complex { re: ar[1] - ai[1], im: 0.0 }
+            out[d2] = Complex { re: ar[2] + ai[2], im: 0.0 }
+            out[d2 + m] = Complex { re: ar[2] - ai[2], im: 0.0 }
+            out[d3] = Complex { re: ar[3] + ai[3], im: 0.0 }
+            out[d3 + m] = Complex { re: ar[3] - ai[3], im: 0.0 }
+            for k in 1..half_m + 1 {
+                let kk = 4 * k
+                let mk = m - k
+                let mkk = 4 * mk
+                let akr = std.simd.f64x4.load_slice(ar, kk)
+                let aki = std.simd.f64x4.load_slice(ai, kk)
+                let amkr = std.simd.f64x4.load_slice(ar, mkk)
+                let amki = std.simd.f64x4.load_slice(ai, mkk)
+                let er = vhalf * (akr + amkr)
+                let ei = vhalf * (aki - amki)
+                let or_ = vhalf * (aki + amki)
+                let oi = vhalf * (amkr - akr)
+                let wr = std.simd.f64x4.splat(twr[k])
+                let wi = std.simd.f64x4.splat(twi[k])
+                let tr = std.simd.f64x4.fma(wr, or_, -(wi * oi))
+                let ti = std.simd.f64x4.fma(wr, oi, wi * or_)
+                let xr_k = std.simd.f64x4.to_array(er + tr)
+                let xi_k = std.simd.f64x4.to_array(ei + ti)
+                let xr_mk = std.simd.f64x4.to_array(er - tr)
+                let xi_mk = std.simd.f64x4.to_array(ti - ei)
+                out[d0 + k] = Complex { re: xr_k[0], im: xi_k[0] }
+                out[d1 + k] = Complex { re: xr_k[1], im: xi_k[1] }
+                out[d2 + k] = Complex { re: xr_k[2], im: xi_k[2] }
+                out[d3 + k] = Complex { re: xr_k[3], im: xi_k[3] }
+                out[d0 + mk] = Complex { re: xr_mk[0], im: xi_mk[0] }
+                out[d1 + mk] = Complex { re: xr_mk[1], im: xi_mk[1] }
+                out[d2 + mk] = Complex { re: xr_mk[2], im: xi_mk[2] }
+                out[d3 + mk] = Complex { re: xr_mk[3], im: xi_mk[3] }
+            }
+            r += 4
+        }
+    }
+    if r < rows {
+        if p.half.n1 > 0 && in_cols == n {
+            let n1 = p.half.n1
+            let n2 = p.half.n2
+            let ld1 = n1 + 9
+            let ld2 = n2 + 9
+            let tr = std.Vec.filled(n2 * ld1, 0.0f64)
+            let ti = std.Vec.filled(n2 * ld1, 0.0f64)
+            let ur = std.Vec.filled(n1 * ld2, 0.0f64)
+            let ui = std.Vec.filled(n1 * ld2, 0.0f64)
+            while r < rows {
+                let src = r * in_cols
+                // Direct tiled deinterleave+transpose from x[2*(row*n2 + col)] -> tr/ti[col*ld1 + row]
+                let b1: u64 = 0
+                while b1 < n1 {
+                    let e1 = std.num.min(b1 + 16, n1)
+                    let b2: u64 = 0
+                    while b2 < n2 {
+                        let e2 = std.num.min(b2 + 16, n2)
+                        for row in b1..e1 {
+                            let sb = src + 2 * row * n2
+                            for col in b2..e2 {
+                                tr[col * ld1 + row] = x[sb + 2 * col]
+                                ti[col * ld1 + row] = x[sb + 2 * col + 1]
+                            }
+                        }
+                        b2 += 16
+                    }
+                    b1 += 16
+                }
+                p.half.run_bailey_core(mut tr, mut ti, ld1, mut ur, mut ui, ld2)
+                // Direct unpack from ur/ui[k1 * ld2 + k2] (where freq index k = k2 * n1 + k1) -> out
+                // Note: since m = n1 * n2 and k = k2 * n1 + k1, m - k has:
+                //   if k1 == 0: k2' = n2 - k2, k1' = 0
+                //   else:       k2' = n2 - 1 - k2, k1' = n1 - k1
+                // For simplicity and cache locality, transpose ur/ui -> tr/ti (contiguous!) or index directly by k2:
+                // Even faster: since n2 is even (n2/2), pair k2 with n2-1-k2 and k1 with n1-k1 directly!
+                let dst = r * out_cols
+                let z0r = ur[0]; let z0i = ui[0]
+                out[dst] = Complex { re: z0r + z0i, im: 0.0 }
+                out[dst + m] = Complex { re: z0r - z0i, im: 0.0 }
+                let half_n2 = n2 / 2
+                // k2 = 0, k1 = 1..n1: k = k1, m - k = (n2 - 1)*n1 + (n1 - k1)
+                for k1 in 1..n1 {
+                    let akr = ur[k1 * ld2]; let aki = ui[k1 * ld2]
+                    let amkr = ur[(n1 - k1) * ld2 + (n2 - 1)]; let amki = ui[(n1 - k1) * ld2 + (n2 - 1)]
+                    let er = 0.5 * (akr + amkr); let ei = 0.5 * (aki - amki)
+                    let or_ = 0.5 * (aki + amki); let oi = 0.5 * (amkr - akr)
+                    let wr = twr[k1]; let wi = twi[k1]
+                    let vr = wr * or_ - wi * oi; let vi = wr * oi + wi * or_
+                    out[dst + k1] = Complex { re: er + vr, im: ei + vi }
+                    out[dst + m - k1] = Complex { re: er - vr, im: vi - ei }
+                }
+                // k2 = 1..half_n2: k = k2 * n1 + k1 (all <= half_m)
+                for k2 in 1..half_n2 {
+                    let base_k = k2 * n1
+                    // k1 = 0: mk = (n2 - k2) * n1
+                    let a0r = ur[k2]; let a0i = ui[k2]
+                    let b0r = ur[n2 - k2]; let b0i = ui[n2 - k2]
+                    let e0r = 0.5 * (a0r + b0r); let e0i = 0.5 * (a0i - b0i)
+                    let o0r = 0.5 * (a0i + b0i); let o0i = 0.5 * (b0r - a0r)
+                    let w0r = twr[base_k]; let w0i = twi[base_k]
+                    let v0r = w0r * o0r - w0i * o0i; let v0i = w0r * o0i + w0i * o0r
+                    out[dst + base_k] = Complex { re: e0r + v0r, im: e0i + v0i }
+                    out[dst + m - base_k] = Complex { re: e0r - v0r, im: v0i - e0i }
+                    let rk2 = n2 - 1 - k2
+                    for k1 in 1..n1 {
+                        let k = base_k + k1
+                        let akr = ur[k1 * ld2 + k2]; let aki = ui[k1 * ld2 + k2]
+                        let amkr = ur[(n1 - k1) * ld2 + rk2]; let amki = ui[(n1 - k1) * ld2 + rk2]
+                        let er = 0.5 * (akr + amkr); let ei = 0.5 * (aki - amki)
+                        let or_ = 0.5 * (aki + amki); let oi = 0.5 * (amkr - akr)
+                        let wr = twr[k]; let wi = twi[k]
+                        let vr = wr * or_ - wi * oi; let vi = wr * oi + wi * or_
+                        out[dst + k] = Complex { re: er + vr, im: ei + vi }
+                        out[dst + m - k] = Complex { re: er - vr, im: vi - ei }
+                    }
+                }
+                // Middle k = half_m (when n2 is even: k2 = half_n2, k1 = 0; when n2 odd: handle remainder)
+                if n2 % 2 == 0 {
+                    out[dst + half_m] = Complex { re: ur[half_n2], im: -ui[half_n2] }
+                } else {
+                    let base_k = half_n2 * n1
+                    let k_end = half_m + 1
+                    for k in base_k..k_end {
+                        let k1 = k - base_k
+                        let mk = m - k
+                        let mk2 = mk / n1
+                        let mk1 = mk - mk2 * n1
+                        let akr = ur[k1 * ld2 + half_n2]; let aki = ui[k1 * ld2 + half_n2]
+                        let amkr = ur[mk1 * ld2 + mk2]; let amki = ui[mk1 * ld2 + mk2]
+                        let er = 0.5 * (akr + amkr); let ei = 0.5 * (aki - amki)
+                        let or_ = 0.5 * (aki + amki); let oi = 0.5 * (amkr - akr)
+                        let wr = twr[k]; let wi = twi[k]
+                        let vr = wr * or_ - wi * oi; let vi = wr * oi + wi * or_
+                        out[dst + k] = Complex { re: er + vr, im: ei + vi }
+                        out[dst + mk] = Complex { re: er - vr, im: vi - ei }
+                    }
+                }
+                r += 1
+            }
+            return
+        }
+        let ar = std.Vec.filled(m, 0.0f64)
+        let ai = std.Vec.filled(m, 0.0f64)
+        let br = std.Vec.filled(m, 0.0f64)
+        let bi = std.Vec.filled(m, 0.0f64)
+        while r < rows {
+            let src = r * in_cols
+            for j in 0..full_pairs {
+                ar[j] = x[src + 2 * j]
+                ai[j] = x[src + 2 * j + 1]
+            }
+            if copy_n % 2 == 1 {
+                ar[full_pairs] = x[src + 2 * full_pairs]
+                ai[full_pairs] = 0.0
+                for j in full_pairs + 1..m { ar[j] = 0.0; ai[j] = 0.0 }
+            } else {
+                for j in full_pairs..m { ar[j] = 0.0; ai[j] = 0.0 }
+            }
+            if p.half.is_whole() {
+                p.half.run_split(mut ar, mut ai)
+            } else {
+                let cur = m
+                let stride: u64 = 1
+                for f in p.half.factors {
+                    p.half.pass_split(ar, ai, mut br, mut bi, cur, stride, stride, f)
+                    std.mem.swap(mut ar, mut br)
+                    std.mem.swap(mut ai, mut bi)
+                    cur /= f
+                    stride *= f
+                }
+            }
+            let dst = r * out_cols
+            out[dst] = Complex { re: ar[0] + ai[0], im: 0.0 }
+            out[dst + m] = Complex { re: ar[0] - ai[0], im: 0.0 }
+            for k in 1..half_m + 1 {
+                let akr = ar[k]; let aki = ai[k]
+                let mk = m - k
+                let amkr = ar[mk]; let amki = ai[mk]
+                let er = 0.5 * (akr + amkr)
+                let ei = 0.5 * (aki - amki)
+                let or_ = 0.5 * (aki + amki)
+                let oi = 0.5 * (amkr - akr)
+                let wr = twr[k]; let wi = twi[k]
+                let tr = wr * or_ - wi * oi
+                let ti = wr * oi + wi * or_
+                out[dst + k] = Complex { re: er + tr, im: ei + ti }
+                out[dst + mk] = Complex { re: er - tr, im: ti - ei }
+            }
+            r += 1
+        }
+    }
+}
+
+/// Complex-to-real inverse FFT of `rows` Hermitian rows of length `in_cols`, writing `rows * p.n` real outputs.
+@overflow(wrap)
+pub fn RealPlan.irfft_batch(p: RealPlan, x: [Complex], in_cols: u64, mut out: [f64], rows: u64) {
+    let n = p.n
+    let m = n / 2
+    assert out.len() == rows * n
+    let ar = std.Vec.filled(m, 0.0f64)
+    let ai = std.Vec.filled(m, 0.0f64)
+    let br = std.Vec.filled(m, 0.0f64)
+    let bi = std.Vec.filled(m, 0.0f64)
+    let half_m = m / 2
+    let twr = p.tw_r[0..half_m + 1]
+    let twi = p.tw_i[0..half_m + 1]
+    let inv_m = 1.0 / m.to_f64()
+    for r in 0..rows {
+        let src = r * in_cols
+        let x0 = if in_cols > 0 { x[src].re } else { 0.0 }
+        let xm = if m < in_cols { x[src + m].re } else { 0.0 }
+        ar[0] = 0.5 * (x0 - xm)
+        ai[0] = 0.5 * (x0 + xm)
+        for k in 1..half_m + 1 {
+            let ak = if k < in_cols { x[src + k] } else { Complex { re: 0.0, im: 0.0 } }
+            let mk = m - k
+            let bmk = if mk < in_cols { x[src + mk] } else { Complex { re: 0.0, im: 0.0 } }
+            let er = 0.5 * (ak.re + bmk.re)
+            let ei = 0.5 * (ak.im - bmk.im)
+            let dr = 0.5 * (ak.re - bmk.re)
+            let di = 0.5 * (ak.im + bmk.im)
+            let wr = twr[k]; let wi = twi[k]
+            let or_ = dr * wr + di * wi
+            let oi = di * wr - dr * wi
+            ar[k] = ei + or_; ai[k] = er - oi
+            ar[mk] = or_ - ei; ai[mk] = er + oi
+        }
+        if p.half.is_whole() {
+            p.half.run_split(mut ar, mut ai)
+        } else {
+            let cur = m
+            let stride: u64 = 1
+            for f in p.half.factors {
+                p.half.pass_split(ar, ai, mut br, mut bi, cur, stride, stride, f)
+                std.mem.swap(mut ar, mut br)
+                std.mem.swap(mut ai, mut bi)
+                cur /= f
+                stride *= f
+            }
+        }
+        let dst = r * n
+        for j in 0..m {
+            out[dst + 2 * j] = ai[j] * inv_m
+            out[dst + 2 * j + 1] = ar[j] * inv_m
+        }
+    }
+}
+
+pub fn rfft(x: [f64]) -> Vec<Complex> {
+    let n = x.len()
+    if n >= 2 && n % 2 == 0 {
+        let plan = RealPlan.new(n)
+        let out = std.Vec.filled(n / 2 + 1, Complex { re: 0.0, im: 0.0 })
+        plan.rfft_batch(x, n, mut out, 1)
+        return out
+    }
+    let c = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    for i in 0..n { c[i] = Complex { re: x[i], im: 0.0 } }
+    let full = fft(c)
+    full[0..n / 2 + 1].to_vec()
+}
+
+pub fn irfft(x: [Complex], n: u64) -> Vec<f64> {
+    assert n > 0
+    if n >= 2 && n % 2 == 0 {
+        let plan = RealPlan.new(n)
+        let out = std.Vec.filled(n, 0.0f64)
+        plan.irfft_batch(x, x.len(), mut out, 1)
+        return out
+    }
+    let full = std.Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    for i in 0..std.num.min(n / 2 + 1, x.len()) {
+        if i == 0 || 2 * i == n { full[i] = Complex { re: x[i].re, im: 0.0 } } else {
+            full[i] = x[i]
+            full[n - i] = Complex { re: x[i].re, im: -x[i].im }
+        }
+    }
+    let got = ifft(full)
+    let out = std.Vec.filled(n, 0.0f64)
+    for i in 0..n { out[i] = got[i].re }
+    out
 }
 
 pub fn fft(x: [Complex]) -> Vec<Complex> { Plan.new(x.len()).run(x, false) }
@@ -122,16 +1670,33 @@ pub fn ifft(x: [Complex]) -> Vec<Complex> { Plan.new(x.len()).run(x, true) }
 pub fn fft2(x: [Complex], cols: u64) -> Vec<Complex> needs { std.tasks.Tasks } { along_rows(along_rows(x, cols, false), x.len() / cols, false) }
 pub fn ifft2(x: [Complex], cols: u64) -> Vec<Complex> needs { std.tasks.Tasks } { along_rows(along_rows(x, cols, true), x.len() / cols, true) }
 /// Transforms every row and lays the results out by columns.
+@overflow(wrap)
 priv fn along_rows(x: [Complex], cols: u64, backwards: bool) -> Vec<Complex> needs { std.tasks.Tasks } {
     let rows = x.len() / cols
     assert rows * cols == x.len()
     let plan = Plan.new(cols)
-    let each = Vec.with_capacity<u64>(rows)
-    for i in 0..rows { each.push(i) }
-    let done = std.tasks.par_map_dynamic(each, 8) { i => plan.run(x[i * cols..(i + 1) * cols].to_vec(), backwards) }
-    let out = Vec.with_capacity<Complex>(x.len())
-    for j in 0..cols { for i in 0..rows { out.push(done[i][j]) } }
-    out
+    let tmp = std.Vec.filled(x.len(), Complex { re: 0.0, im: 0.0 })
+    let chunk: u64 = 32
+    let n_chunks = (rows + chunk - 1) / chunk
+    let slices = Vec.with_capacity<u64>(n_chunks)
+    for c in 0..n_chunks { slices.push(c) }
+    let done = std.tasks.par_map_dynamic(slices, 1) { c =>
+        let r0 = c * chunk
+        let rc = std.num.min(chunk, rows - r0)
+        let part = std.Vec.filled(rc * cols, Complex { re: 0.0, im: 0.0 })
+        plan.run_batch(x[r0 * cols..(r0 + rc) * cols], cols, mut part, rc, backwards)
+        part
+    }
+    for c in 0..n_chunks {
+        let r0 = c * chunk
+        let rc = std.num.min(chunk, rows - r0)
+        let part = done[c]
+        for i in 0..rc {
+            let row_idx = r0 + i
+            for j in 0..cols { tmp[j * rows + row_idx] = part[i * cols + j] }
+        }
+    }
+    tmp
 }
 /// The place on the axis of frequencies of number i of n: 0, 1, 2 .. -2, -1.
 pub fn frequency(i: u64, n: u64) -> i64 { if i < (n + 1) / 2 { i.to_i64() } else { i.to_i64() - n.to_i64() } }

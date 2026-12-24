@@ -1,0 +1,109 @@
+namespace ndimage
+
+/// The dimension along which only half of the transform is there, as `rfft` leaves it, and how long the image was along it.
+pub struct Half {
+    pub axis: i64 = -1
+    pub n: Option<u64> = .None
+}
+/// The frequencies along dimension d, times `by`.
+priv fn waves(shape: [u64], d: u64, by: f64, h: Half) -> Vec<f64> {
+    let n = shape[d]
+    let out = Vec.with_capacity<f64>(n)
+    if d == nd.axis_of(h.axis, shape.len()) && h.n is .Some(_) {
+        for i in 0..n { out.push(by * i.to_f64()) }
+        return out
+    }
+    for i in 0..n { out.push(by * (if i < (n + 1) / 2 { i.to_f64() } else { i.to_f64() - n.to_f64() })) }
+    out
+}
+priv fn length(shape: [u64], d: u64, h: Half) -> f64 { (if d == nd.axis_of(h.axis, shape.len()) { h.n ?? shape[d] } else { shape[d] }).to_f64() }
+/// Multiplies each number by the product of one factor for each dimension.
+priv fn times_all(a: nd.Array<fourier.Complex>, factors: [Vec<f64>]) -> nd.Array<fourier.Complex> {
+    let own = nd.strides(a.shape)
+    let out = Vec.with_capacity<fourier.Complex>(a.data.len())
+    for i in 0..a.data.len() {
+        let by: f64 = 1.0
+        for d in 0..own.len() { if a.shape[d] > 1 { by *= factors[d][i / own[d] % a.shape[d]] } }
+        out.push(fourier.complex(a.data[i].re * by, a.data[i].im * by))
+    }
+    nd.of(a.shape, out)
+}
+/// Multiplies a transform so that its image is blurred with a bell curve.
+pub fn fourier_gaussian(a: nd.Array<fourier.Complex>, sigma: [f64], h: Half = Half {}) -> nd.Array<fourier.Complex> requires sigma.len() == a.shape.len() {
+    let factors = Vec.new<Vec<f64>>()
+    for d in 0..sigma.len() {
+        let p = sigma[d] * std.f64.PI / length(a.shape, d, h)
+        let line = waves(a.shape, d, 1.0, h)
+        for x in mut line {
+            let t = -2.0 * p * p * x * x
+            x = if std.f64.abs(t) > 50.0 { 0.0 } else { std.f64.exp(t) }
+        }
+        factors.push(line)
+    }
+    times_all(a, factors)
+}
+/// Multiplies a transform so that each number of its image becomes the mean over a box.
+pub fn fourier_uniform(a: nd.Array<fourier.Complex>, size: [f64], h: Half = Half {}) -> nd.Array<fourier.Complex> requires size.len() == a.shape.len() {
+    let factors = Vec.new<Vec<f64>>()
+    for d in 0..size.len() {
+        let p = std.f64.PI * size[d] / length(a.shape, d, h)
+        let line = waves(a.shape, d, p, h)
+        for x in mut line { x = if x == 0.0 && p > 0.0 { 1.0 } else if p > 0.0 { std.f64.sin(x) / x } else { 0.0 } }
+        if line.len() > 0 { line[0] = 1.0 }
+        factors.push(line)
+    }
+    times_all(a, factors)
+}
+/// Multiplies a transform so that each number of its image becomes the mean over an ellipsoid, in up to 3 dimensions.
+pub fn fourier_ellipsoid(a: nd.Array<fourier.Complex>, size: [f64], h: Half = Half {}) -> nd.Array<fourier.Complex> requires size.len() == a.shape.len() && size.len() <= 3 {
+    let rank = size.len()
+    let lines = Vec.new<Vec<f64>>()
+    for d in 0..rank { lines.push(waves(a.shape, d, std.f64.PI * size[d] / length(a.shape, d, h), h)) }
+    let own = nd.strides(a.shape)
+    let out = Vec.with_capacity<fourier.Complex>(a.data.len())
+    for i in 0..a.data.len() {
+        let sum: f64 = 0.0
+        for d in 0..rank {
+            let x = lines[d][i / own[d] % a.shape[d]]
+            sum += x * x
+        }
+        let r = std.f64.sqrt(sum)
+        let by = if r == 0.0 { 1.0 } else if rank == 1 { std.f64.sin(r) / r } else if rank == 2 { 2.0 * bessel_j1(r) / r } else { 3.0 * (std.f64.sin(r) - r * std.f64.cos(r)) / (r * r * r) }
+        out.push(fourier.complex(a.data[i].re * by, a.data[i].im * by))
+    }
+    nd.of(a.shape, out)
+}
+/// Multiplies a transform so that its image moves.
+pub fn fourier_shift(a: nd.Array<fourier.Complex>, by: [f64], h: Half = Half {}) -> nd.Array<fourier.Complex> requires by.len() == a.shape.len() {
+    let lines = Vec.new<Vec<f64>>()
+    for d in 0..by.len() { lines.push(waves(a.shape, d, -2.0 * std.f64.PI * by[d] / length(a.shape, d, h), h)) }
+    let own = nd.strides(a.shape)
+    let out = Vec.with_capacity<fourier.Complex>(a.data.len())
+    for i in 0..a.data.len() {
+        let t: f64 = 0.0
+        for d in 0..own.len() { if a.shape[d] > 1 { t += lines[d][i / own[d] % a.shape[d]] } }
+        out.push(nd.Num.times(a.data[i], fourier.complex(std.f64.cos(t), std.f64.sin(t))))
+    }
+    nd.of(a.shape, out)
+}
+priv fn horner(x: f64, c: [f64]) -> f64 {
+    let y: f64 = 0.0
+    for k in c { y = y * x + k }
+    y
+}
+/// The Bessel function J1, as in Cephes.
+pub fn bessel_j1(x: f64) -> f64 {
+    let w = std.f64.abs(x)
+    if w <= 5.0 {
+        let z = x * x
+        let up = horner(z, [-8.99971225705559398224e8, 4.52228297998194034323e11, -7.27494245221818276015e13, 3.68295732863852883286e15])
+        let down = horner(z, [1.0, 6.20836478118054335476e2, 2.56987256757748830383e5, 8.35146791431949253037e7, 2.21511595479792499675e10, 4.74914122079991414898e12, 7.84369607876235854894e14, 8.95222336184627338078e16, 5.32278620332680085395e18])
+        return up / down * x * (z - 14.6819706421238932572) * (z - 49.2184563216946036703)
+    }
+    let w = 5.0 / x
+    let z = w * w
+    let p = horner(z, [7.62125616208173112003e-4, 7.31397056940917570436e-2, 1.12719608129684925192, 5.11207951146807644818, 8.42404590141772420927, 5.21451598682361504063, 1.0]) / horner(z, [5.71323128072548699714e-4, 6.88455908754495404082e-2, 1.10514232634061696926, 5.07386386128601488557, 8.39985554327604159757, 5.20982848682361821619, 1.0])
+    let q = horner(z, [5.10862594750176621635e-2, 4.98213872951233449420, 7.58238284132545283818e1, 3.66779609360150777800e2, 7.10856304998926107277e2, 5.97489612400613639965e2, 2.11688757100572135698e2, 2.52070205858023719784e1]) / horner(z, [1.0, 7.42373277035675149943e1, 1.05644886038262816351e3, 4.98641058337653607651e3, 9.56231892404756170795e3, 7.99704160447350683650e3, 2.82619278517639096600e3, 3.36093607810698293419e2])
+    let t = x - 2.35619449019234492885
+    (p * std.f64.cos(t) - w * q * std.f64.sin(t)) * 0.79788456080286535588 / std.f64.sqrt(x)
+}

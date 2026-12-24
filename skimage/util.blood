@@ -1,0 +1,228 @@
+namespace skimage
+
+/// The negative of an image. For signed floats and signed integers zero stays in the middle.
+pub fn invert(a: nd.Array<f64>, k: Kind, signed_float: bool) -> nd.Array<f64> {
+    let top: f64 = if k.is_signed() { -1.0 } else if k == .Float && signed_float { 0.0 } else { dtype_limits(k, false).1 }
+    a.map { x => top - x }
+}
+/// An image of zeros with 1, 2, 3 … at the points (one a row).
+pub fn label_points(points: nd.Array<f64>, shape: [u64]) -> nd.Array<i64> {
+    let out = nd.full(shape, 0i64)
+    let far = nd.strides(shape)
+    let rank = shape.len()
+    for i in 0..points.shape[0] {
+        let to: u64 = 0
+        for d in 0..rank {
+            let x = std.f64.round_ties_even(points.data[i * rank + d]).to_i64()
+            assert x >= 0 && x < shape[d].to_i64()
+            to += x.to_u64() * far[d]
+        }
+        out.data[to] = i.to_i64() + 1
+    }
+    out
+}
+/// Every number of `from` becomes the one at the same place of `to`; the others become `other`.
+pub fn map_array<T: Copy>(a: nd.Array<i64>, from: [i64], to: [T], other: T) -> nd.Array<T> requires from.len() == to.len() {
+    let known = std.Map.new<i64, u64>()
+    for i in 0..from.len() { known.insert(from[i], i) }
+    let out = Vec.with_capacity<T>(a.data.len())
+    for x in a.data { out.push(if (try known.get(x)) is .Ok(i) { to[i].clone() } else { other.clone() }) }
+    nd.of(a.shape, out)
+}
+pub struct Tiles {
+    /// Rows and columns of the grid; as square as can be when there is none.
+    pub grid: Option<(u64, u64)> = .None
+    /// The number around the images, one for each channel; the mean when empty.
+    pub fill: Vec<f64> = []
+    pub padding: u64 = 0
+    pub rescale: bool = false
+}
+/// Images (image, row, column, channel) side by side in one.
+pub fn montage(a: nd.Array<f64>, o: Tiles = Tiles {}) -> nd.Array<f64> requires a.shape.len() == 4 {
+    let n = a.shape[0]
+    let h = a.shape[1]
+    let w = a.shape[2]
+    let k = a.shape[3]
+    let side = std.f64.ceil(std.f64.sqrt(n.to_f64())).to_u64()
+    let (down, along) = o.grid ?? (side, side)
+    let from = a.slice([])
+    if o.rescale {
+        for i in 0..n {
+            let one = a.slice([.At(i.to_i64())])
+            from.put([.At(i.to_i64())], rescale_intensity(one, (one.min(), one.max()), (0.0, 1.0)))
+        }
+    }
+    let fill = if o.fill.len() == 0 { from.reshape([-1, k.to_i64()]).mean_axis(0).data } else { o.fill.clone() }
+    let pad = o.padding
+    let height = (h + pad) * down + pad
+    let width = (w + pad) * along + pad
+    let out = Vec.with_capacity<f64>(height * width * k)
+    for _ in 0..height * width { for c in 0..k { out.push(fill[if fill.len() == 1 { 0 } else { c }]) } }
+    for i in 0..n {
+        let top = pad + (h + pad) * (i / along)
+        let left = pad + (w + pad) * (i % along)
+        for r in 0..h {
+            for x in 0..w * k { out[((top + r) * width + left) * k + x] = from.data[(i * h + r) * w * k + x] }
+        }
+    }
+    nd.of([height, width, k], out)
+}
+/// The first place and the step along each dimension that spread about n points evenly; a step of 0 takes all.
+pub fn regular_grid(shape: [u64], n: f64) -> Vec<(u64, u64)> {
+    let rank = shape.len()
+    let long = Vec.new<i64>()
+    for n in shape { long.push(n.to_i64()) }
+    let order = nd.order_of(long)
+    let sorted = Vec.new<f64>()
+    for i in order { sorted.push(long[i].to_f64()) }
+    let size = nd.count(shape).to_f64()
+    if size <= n { return std.Vec.filled(rank, (0u64, 0u64)) }
+    let step = std.Vec.filled(rank, std.f64.pow(size / n, 1.0 / rank.to_f64()))
+    let fits = true
+    for d in 0..rank { if sorted[d] < step[d] { fits = false } }
+    if !fits {
+        for d in 0..rank {
+            step[d] = sorted[d]
+            let rest: f64 = 1.0
+            for e in d + 1..rank { rest *= sorted[e] }
+            for e in d + 1..rank { step[e] = std.f64.pow(rest / n, 1.0 / (rank - d - 1).to_f64()) }
+            let all = true
+            for e in 0..rank { if sorted[e] < step[e] { all = false } }
+            if all { break }
+        }
+    }
+    let out = std.Vec.filled(rank, (0u64, 0u64))
+    for i in 0..rank { out[order[i]] = (std.f64.floor(step[i] / 2.0).to_u64(), std.f64.round_ties_even(step[i]).to_u64()) }
+    out
+}
+/// Zeros with 1, 2, 3 … on a regular grid of about n points.
+pub fn regular_seeds(shape: [u64], n: f64) -> nd.Array<i64> {
+    let grid = regular_grid(shape, n)
+    let far = nd.strides(shape)
+    let out = nd.full(shape, 0i64)
+    let next: i64 = 1
+    for i in 0..out.data.len() {
+        let on = true
+        for d in 0..shape.len() {
+            let x = i / far[d] % shape[d]
+            let (from, step) = grid[d]
+            if step > 0 && (x < from || (x - from) % step != 0) { on = false }
+        }
+        if on {
+            out.data[i] = next
+            next += 1
+        }
+    }
+    out
+}
+/// Cuts numbers off both ends of each dimension.
+pub fn crop<T: Copy>(a: nd.Array<T>, by: [(u64, u64)]) -> nd.Array<T> requires by.len() == a.shape.len() {
+    let cuts = Vec.new<nd.Cut>()
+    for d in 0..by.len() {
+        let from = std.num.min(by[d].0, a.shape[d])
+        let to = std.num.max(a.shape[d].to_i64() - by[d].1.to_i64(), from.to_i64())
+        cuts.push(.Span(from.to_i64(), to))
+    }
+    a.slice(cuts)
+}
+/// Two images in one, to see where they differ.
+pub enum Compare { Diff, Blend, Checkerboard(u64, u64) }
+pub fn compare_images(a: nd.Array<f64>, b: nd.Array<f64>, how: Compare) -> nd.Array<f64> {
+    assert a.shape == b.shape
+    match how {
+        .Diff => a.zip(b) { x, y => std.f64.abs(y - x) },
+        .Blend => a.zip(b) { x, y => 0.5 * (x + y) },
+        .Checkerboard(down, along) => {
+            let h = a.shape[0] / down
+            let w = a.shape[1] / along
+            let out = b.slice([])
+            for i in 0..a.data.len() {
+                let r = i / a.shape[1]
+                let c = i % a.shape[1]
+                if r < h * down && c < w * along && (r / h + c / w) % 2 == 0 { out.data[i] = a.data[i] }
+            }
+            out
+        }
+    }
+}
+pub enum Noise {
+    /// Added numbers with this mean and variance
+    Gaussian(f64, f64)
+    /// Added numbers with the variance that the image given has at the same place
+    LocalVar(nd.Array<f64>)
+    /// Counts of as many photons as the image is bright
+    Poisson
+    /// This share of the numbers replaced, and how much of that by white; the rest becomes black
+    SaltPepper(f64, f64)
+    /// The image times numbers with this mean and variance, added
+    Speckle(f64, f64)
+}
+/// Noise over an image of floats, the same as scikit-image makes from the same seed.
+pub fn random_noise(a: nd.Array<f64>, how: Noise, mut g: nprand.Generator, clip: bool) -> nd.Array<f64> {
+    let low: f64 = if a.data.len() > 0 && a.min() < 0.0 { -1.0 } else { 0.0 }
+    let out = a.slice([])
+    let n = a.data.len()
+    match how {
+        .Gaussian(mean, variance) => { for i in 0..n { out.data[i] += g.normal(mean, std.f64.sqrt(variance)) } }
+        .LocalVar(v) => {
+            assert v.shape == a.shape
+            for i in 0..n { out.data[i] += g.normal(0.0, std.f64.sqrt(v.data[i])) }
+        }
+        .Poisson => {
+            let kinds = nd.unique(a).data.len().to_f64()
+            let steps = std.f64.pow(2.0, std.f64.ceil(std.f64.log2(kinds)))
+            let top = a.max()
+            for i in 0..n {
+                let x = if low < 0.0 { (a.data[i] + 1.0) / (top + 1.0) } else { a.data[i] }
+                let y = g.poisson(x * steps).to_f64() / steps
+                out.data[i] = if low < 0.0 { y * (top + 1.0) - 1.0 } else { y }
+            }
+        }
+        .SaltPepper(amount, salt) => {
+            let flipped = coins(amount, n, mut g)
+            let salted = coins(salt, n, mut g)
+            for i in 0..n { if flipped[i] { out.data[i] = if salted[i] { 1.0 } else { low } } }
+        }
+        .Speckle(mean, variance) => { for i in 0..n { out.data[i] += a.data[i] * g.normal(mean, std.f64.sqrt(variance)) } }
+    }
+    if clip { out.clip(low, 1.0) } else { out }
+}
+priv fn coins(p: f64, n: u64, mut g: nprand.Generator) -> Vec<bool> {
+    if p == 0.0 || p == 1.0 { return std.Vec.filled(n, p == 1.0) }
+    let out = Vec.with_capacity<bool>(n)
+    for _ in 0..n { out.push(g.random() <= p) }
+    out
+}
+/// The image cut into blocks: which block along each dimension, then the place in it.
+pub fn view_as_blocks<T: Copy>(a: nd.Array<T>, block: [u64]) -> nd.Array<T> requires block.len() == a.shape.len() {
+    for d in 0..block.len() { assert block[d] > 0 && a.shape[d] % block[d] == 0 }
+    view_as_windows(a, block, block)
+}
+/// All the windows of a size, every `step` numbers: which window along each dimension, then the place in it.
+pub fn view_as_windows<T: Copy>(a: nd.Array<T>, window: [u64], step: [u64]) -> nd.Array<T> requires window.len() == a.shape.len() && step.len() == a.shape.len() {
+    let rank = a.shape.len()
+    let far = nd.strides(a.shape)
+    let shape = Vec.new<u64>()
+    for d in 0..rank {
+        assert window[d] > 0 && window[d] <= a.shape[d] && step[d] > 0
+        shape.push((a.shape[d] - window[d]) / step[d] + 1)
+    }
+    for w in window { shape.push(w) }
+    let inner = Vec.new<u64>()
+    let own = nd.strides(window)
+    for i in 0..nd.count(window) {
+        let at: u64 = 0
+        for d in 0..rank { at += i / own[d] % window[d] * far[d] }
+        inner.push(at)
+    }
+    let outer = nd.strides(shape[0..rank])
+    let out = Vec.with_capacity<T>(nd.count(shape))
+    for i in 0..nd.count(shape[0..rank]) {
+        let at: u64 = 0
+        for d in 0..rank { at += i / outer[d] % shape[d] * step[d] * far[d] }
+        for k in inner { out.push(a.data[at + k].clone()) }
+    }
+    nd.of(shape, out)
+}
+/// The distinct rows. They come sorted by their numbers.
+pub fn unique_rows(a: nd.Array<f64>) -> nd.Array<f64> requires a.shape.len() == 2 { nd.unique_layers(a, 0).values }
