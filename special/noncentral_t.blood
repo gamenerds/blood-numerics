@@ -1,0 +1,278 @@
+namespace special
+
+// Noncentral t (Boost.Math, J. Maddock): two sums over Poisson weights, one with whole and one with half steps.
+
+/// The weight of the half step above k.
+priv fn half_poisson(k: f64, d2: f64, delta: f64) -> f64 { poisson(k, d2) * delta_ratio(k + 1.0, 0.5) * delta / ROOT_2 }
+/// `start` plus the half steps of what is below x.
+priv fn nct_lower(v: f64, delta: f64, x: f64, y: f64, start: f64) -> f64 {
+    let l = delta * delta / 2.0
+    let b = v / 2.0
+    let top = std.f64.min(l, summit(1.0 - l * x, l * x * (1.0 + b)))
+    let i = last_term(top, { i => l / i * std.f64.min(x * (b + i + 1.0) / (i + 1.0), 1.0) })
+    let p = half_poisson(i, l, delta)
+    let (g, step) = beta_xy(i + 1.0, b, x, y, false)
+    step *= y / (b + i)
+    let sum = start
+    while i >= 0.0 {
+        let t = p * g
+        sum += t
+        if i <= top && small_part(t, sum) { break }
+        p *= (i + 0.5) / l
+        g += step
+        step *= i / (x * (b + i - 1.0))
+        i -= 1.0
+    }
+    sum
+}
+/// `start` plus the half steps of what is above x.
+priv fn nct_upper(v: f64, delta: f64, x: f64, y: f64, start: f64) -> f64 {
+    let l = delta * delta / 2.0
+    let b = v / 2.0
+    let top = std.f64.max(l, summit(1.0 - l * x, l * x * (1.0 + b)))
+    let i = first_term(top)
+    let p = half_poisson(i, l, delta)
+    let (g, slope) = beta_xy(i + 1.0, b, x, y, true)
+    let step = slope * x * y / (i + 1.0)
+    let sum = start
+    for _ in 0..MOST_TERMS.to_u64() {
+        let t = p * g
+        sum += t
+        if i >= top && small_part(t, sum) { return sum }
+        g += step
+        i += 1.0
+        p *= l / (i + 0.5)
+        step *= x * (b + i) / (i + 1.0)
+    }
+    NAN
+}
+/// `ndtr` also among the numbers so small that they have fewer digits, by the series of its tail.
+priv fn far_ndtr(x: f64) -> f64 {
+    let r = 1.0 / (x * x)
+    if x > -37.0 { ndtr(x) } else { std.f64.exp(-x * x / 2.0) / (ROOT_2PI * -x) * (1.0 - r * (1.0 - r * (3.0 - r * (15.0 - r * 105.0)))) }
+}
+/// The mean of f(s) for s spread like the root of chi square, by the trapezium rule for s = sqrt(v) exp(c sinh u): all terms of these integrals
+/// are positive, where the sums cancel.
+priv fn chi_mean(v: f64, f: f64 -> f64 from { f }) -> f64 {
+    let c = std.f64.min(std.f64.HALF_PI, 5.0 / std.f64.sqrt(v))
+    let step: f64 = 0.5
+    let sum = chi_nodes(v, c, 0.0, step, { s => f(s) }) + chi_nodes(v, c, -step, -step, { s => f(s) })
+    for _ in 0..12u64 {
+        let more = chi_nodes(v, c, step / 2.0, step, { s => f(s) }) + chi_nodes(v, c, -step / 2.0, -step, { s => f(s) })
+        step /= 2.0
+        let near = !(std.f64.abs(more - sum) > 1e-9 * sum + 1e-300)
+        sum += more
+        // the rule doubles its digits with each halving
+        if near { return sum * step }
+    }
+    NAN
+}
+priv fn chi_nodes(v: f64, c: f64, from: f64, step: f64, f: f64 -> f64 from { f }) -> f64 {
+    let front = LN_2 + std.f64.ln(c * gamma_prefix(v / 2.0, v / 2.0))
+    let root = std.f64.sqrt(v)
+    let sum: f64 = 0.0
+    let u = from
+    loop {
+        let e = c * std.f64.sinh(u)
+        let w = front - v / 2.0 * (std.f64.expm1(2.0 * e) - 2.0 * e)
+        if w < -760.0 { return sum }
+        sum += std.f64.exp(w) * std.f64.cosh(u) * f(root * std.f64.exp(e))
+        u += step
+    }
+}
+/// The chance of more than t for a negative delta.
+priv fn nct_far(v: f64, delta: f64, t: f64) -> f64 { chi_mean(v, { s => far_ndtr(delta - t / std.f64.sqrt(v) * s) }) }
+priv fn nct_side(v: f64, delta0: f64, t0: f64, upper0: bool) -> f64 {
+    let t = t0
+    let delta = delta0
+    let upper = upper0
+    if std.f64.is_infinite(t) { return if upper == (t < 0.0) { 1.0 } else { 0.0 } }
+    if t == 0.0 { return if upper { ndtr(delta) } else { far_ndtr(-delta) } }
+    if std.f64.is_infinite(v) { return if upper { ndtr(delta - t) } else { ndtr(t - delta) } }
+    if delta == 0.0 { return stdtr(v, if upper { -t } else { t }) }
+    if t < 0.0 {
+        t = -t
+        delta = -delta
+        upper = !upper
+    }
+    if t > 1e100 {
+        // so far out the tail is a power of t, and t * t may be too large
+        let q = nct_side(v, delta, 1e100, true) * std.f64.pow(1e100 / t, v)
+        return if upper { q } else { 1.0 - q }
+    }
+    if std.f64.abs(delta / (4.0 * v)) < EPS { return if upper { 1.0 - stdtr(v, t - delta) } else { stdtr(v, t - delta) } }
+    if delta < 0.0 {
+        let q = nct_far(v, delta, t)
+        return if upper { q } else { 1.0 - q }
+    }
+    let x = 1.0 / (1.0 + v / t / t)
+    let y = 1.0 / (1.0 + t / v * t)
+    let d2 = delta * delta
+    if x < nc_beta_middle(0.5, v / 2.0, d2) {
+        let p = far_ndtr(-delta) + nct_lower(v, delta, x, y, nc_beta_lower(0.5, v / 2.0, d2, x, y, 0.0)) / 2.0
+        return if upper { 1.0 - p } else { p }
+    }
+    let q = std.f64.min(nct_upper(v, delta, x, y, nc_beta_upper(0.5, v / 2.0, d2, x, y, 0.0)) / 2.0, 1.0)
+    if upper { q } else { 1.0 - q }
+}
+priv fn nct_right(df: f64, nc: f64) -> bool { df > 0.0 && nc * nc <= 9.2e18 }
+/// The chance that noncentral t with df degrees of freedom and the noncentrality nc is at most t.
+pub fn nctdtr(df: f64, nc: f64, t: f64) -> f64 {
+    if !(df > 0.0) || std.f64.is_nan(t) || std.f64.is_nan(nc) { return NAN }
+    if std.f64.is_infinite(t) { return if t > 0.0 { 1.0 } else { 0.0 } }
+    if nct_right(df, nc) { or_nan(nct_side(df, nc, t, false)) } else { NAN }
+}
+/// 1 - nctdtr without the loss.
+pub fn nct_sf(t: f64, df: f64, nc: f64) -> f64 { if nct_right(df, nc) && std.f64.is_finite(t) { nct_side(df, nc, t, true) } else { NAN } }
+priv fn nct_quantile(p0: f64, q0: f64, v: f64, delta: f64, steps: i64) -> f64 {
+    let p = p0
+    let q = q0
+    if !nct_right(v, delta) || !(p >= 0.0 && p <= 1.0) { return NAN }
+    if v > 1.0 / EPS { return if p < q { delta + ndtri(p) } else { delta - ndtri(q) } }
+    if p == 0.0 { return -INF }
+    if q == 0.0 { return INF }
+    let guess: f64 = 0.0
+    if v > 3.0 {
+        let mean = nct_mean(v, delta)
+        let spread = nct_variance(v, delta)
+        guess = if p < q { mean + spread * ndtri(p) } else { mean - spread * ndtri(q) }
+    }
+    let zero = nct_side(v, delta, 0.0, !(p < q))
+    let s = if p < q { sgn(p - zero) } else { sgn(zero - q) }
+    if s != sgn(guess) { guess = s }
+    if s == 0.0 { return 0.0 }
+    middle(bracketed_root(guess, 2.0, true, .Bits, steps, { t => if p < q { nct_side(v, delta, t, false) - p } else { q - nct_side(v, delta, t, true) } }))
+}
+/// The t where `nctdtr(df, nc, t)` is p.
+pub fn nctdtrit(df: f64, nc: f64, p: f64) -> f64 { nct_quantile(p, 1.0 - p, df, nc, 400) }
+/// The t where `nct_sf(t, df, nc)` is p.
+pub fn nct_isf(p: f64, df: f64, nc: f64) -> f64 { nct_quantile(1.0 - p, p, df, nc, 200) }
+
+/// 1F1(a, b, z) for positive numbers, by its series.
+priv fn kummer_series(a: f64, b: f64, z: f64) -> f64 {
+    let sum: f64 = 0.0
+    let term: f64 = 1.0
+    let n: f64 = 0.0
+    loop {
+        sum += term
+        let last = term
+        term *= (a + n) / ((b + n) * (n + 1.0)) * z
+        n += 1.0
+        if (term <= EPS * sum && last >= term && n >= 10.0) || !(n < MOST_TERMS) { return sum }
+    }
+}
+priv fn nct_pdf_half(n: f64, delta: f64, x: f64, y: f64, start: f64) -> f64 {
+    let d2 = delta * delta / 2.0
+    let k = std.f64.max(summit(0.5 - d2 * x, d2 * x * (n + 1.0) / 2.0), 1.0)
+    let pb = half_poisson(k, d2, delta)
+    let xb = slope_xy(k + 1.0, n / 2.0, x, y)
+    if xb * pb == 0.0 { return start }
+    let pf = pb
+    let xf = xb
+    let sum = start
+    let old: f64 = 1.0
+    let i = k
+    while i >= 0.0 {
+        let t = xb * pb
+        sum += t
+        let ratio = std.f64.abs(t / sum)
+        if (ratio < EPS && i != k && ratio < old) || t == 0.0 { break }
+        old = ratio
+        pb *= (i + 0.5) / d2
+        xb *= i / (x * (n / 2.0 + i))
+        i -= 1.0
+    }
+    old = 0.0
+    i = k + 1.0
+    loop {
+        pf *= d2 / (i + 0.5)
+        xf *= x * (n / 2.0 + i) / i
+        let t = pf * xf
+        sum += t
+        let ratio = std.f64.abs(t / sum)
+        if (ratio < EPS && ratio < old) || t == 0.0 { return sum }
+        old = ratio
+        i += 1.0
+        if !(i - k < MOST_TERMS) { return NAN }
+    }
+}
+priv fn nct_pdf_integral(t: f64, v: f64, delta: f64) -> f64 {
+    let a = t / std.f64.sqrt(v)
+    chi_mean(v, { s => s * std.f64.exp(-sq(a * s - delta) / 2.0) }) / std.f64.sqrt(v) / ROOT_2PI
+}
+/// The density of noncentral t.
+pub fn nct_pdf(t: f64, df: f64, nc: f64) -> f64 {
+    if !nct_right(df, nc) || !std.f64.is_finite(t) { return NAN }
+    if std.f64.is_infinite(df) { return std.f64.exp(-sq(t - nc) / 2.0) / ROOT_2PI }
+    let t2 = t * t
+    if t2 < EPS { return delta_ratio(df / 2.0 + 0.5, 0.5) * std.f64.sqrt(df / std.f64.PI) * std.f64.exp(-nc * nc / 2.0) / 2.0 }
+    if std.f64.abs(nc / (4.0 * df)) < EPS { return t_pdf(t - nc, df) }
+    if t * nc < 0.0 { return nct_pdf_integral(t, df, nc) }
+    let r = t2 + df
+    let z = nc * nc * t2 / (2.0 * r)
+    if (std.f64.sqrt(z * (2.0 * (df + 1.0) + z)) + z) / 2.0 < 40.0 {
+        let a = kummer_series((df + 1.0) / 2.0, 0.5, z)
+        let b = kummer_series(df / 2.0 + 1.0, 1.5, z) * delta_ratio(df / 2.0 + 1.0, -0.5) * ROOT_2 * nc * t / std.f64.sqrt(r)
+        return (a + b) * std.f64.exp(-nc * nc / 2.0) * std.f64.pow(1.0 + t2 / df, -(df + 1.0) / 2.0) * delta_ratio(df / 2.0 + 0.5, -0.5) / (std.f64.sqrt(df) * ROOT_PI)
+    }
+    let u = std.f64.abs(t)
+    let x = t2 / r
+    let y = df / r
+    nct_pdf_half(df, std.f64.abs(nc), x, y, nc_beta_pdf(0.5, df / 2.0, nc * nc, x, y)) * (df * u / (df * df + 2.0 * df * t2 + t2 * t2))
+}
+/// The density of Student's t.
+priv fn t_pdf(t: f64, df: f64) -> f64 {
+    if df > 1.0 / EPS { return std.f64.exp(-t * t / 2.0) / ROOT_2PI }
+    let u = t * t / df
+    (if u < 0.125 { std.f64.exp(-std.f64.log1p(u) * (1.0 + df) / 2.0) } else { std.f64.pow(1.0 / (1.0 + u), (df + 1.0) / 2.0) }) / (std.f64.sqrt(df) * beta_lanczos(df / 2.0, 0.5))
+}
+// For many degrees of freedom the parts of the moments cancel. These are the series in 1 / df of the factors of the powers of nc, worked out with
+// fractions from the series of the mean.
+/// from the power 1 on
+priv const NCT_A: [f64; 17] = [0.5, 1.875, 5.1875, 12.5390625, 27.98046875, 59.3701171875, 122.47021484375, 249.72793579101562, 506.66600036621094, 1018.7200355529785, 2027.2993259429932, 4067.865024805069, 8364.42286002636, 16650.783575624228, 29282.922452494502, 60250.69339817623, 217678.050263101]
+/// from the power 2 on
+priv const NCT_S3: [f64; 17] = [1.25, 8.625, 39.921875, 155.0390625, 546.259765625, 1814.0595703125, 5805.544128417969, 18157.667999267578, 55987.55992889404, 171044.401348114, 519209.26995038986, 1569402.1542799473, 4733283.432848752, 14257573.155095011, 42860683.613203645, 128573734.8994738, 386371781.0180561]
+/// from the power 2 on
+priv const NCT_K2: [f64; 17] = [18.0, 184.5, 1212.75, 6547.21875, 31747.359375, 144357.92578125, 630311.115234375, 2680084.756713867, 11194429.08416748, 46189173.520980835, 188957156.6918106, 768338276.7134657, 3110652848.490785, 12553948823.576038, 50548432758.00491, 203188604416.8891, 815733466345.0193]
+/// from the power 3 on
+priv const NCT_K4: [f64; 17] = [6.0, 73.6875, 553.6875, 3302.9296875, 17250.75, 82862.37377929688, 376625.2668457031, 1648933.0183410645, 7035564.296081543, 29483585.751211166, 121993443.9658184, 500195508.5153711, 2037482188.4606066, 8260106411.634319, 33371200692.21751, 134474858950.39688, 540855088753.6336]
+/// From here on the series hold to the last digit.
+priv const MANY: f64 = 60.0
+/// Of noncentral t; nan where there is none, as for the ones below.
+pub fn nct_mean(v: f64, nc: f64) -> f64 {
+    if !nct_right(v, nc) || !(v > 1.0) { return NAN }
+    if v > 1.0 / EPS { nc } else { nc * std.f64.sqrt(v / 2.0) * delta_ratio((v - 1.0) * 0.5, 0.5) }
+}
+pub fn nct_variance(v: f64, nc: f64) -> f64 {
+    if !nct_right(v, nc) || !(v > 2.0) { return NAN }
+    if std.f64.is_infinite(v) { return 1.0 }
+    let a = v / (v - 2.0)
+    a + nc * nc * (if v >= MANY { poly_up(1.0 / v, NCT_A) / v } else { a - sq(nct_mean(v, 1.0)) })
+}
+pub fn nct_skewness(v: f64, nc: f64) -> f64 {
+    if !nct_right(v, nc) || !(v > 3.0) { return NAN }
+    if std.f64.is_infinite(v) || nc == 0.0 { return 0.0 }
+    let u = 1.0 / v
+    let m = nct_mean(v, 1.0)
+    let b = v / (v - 3.0)
+    let a = v / (v - 2.0)
+    let third = if v >= MANY { poly_up(u, NCT_S3) * u * u } else { b - 3.0 * a + 2.0 * m * m }
+    m * nc * (3.0 * v / ((v - 2.0) * (v - 3.0)) + nc * nc * third) / std.f64.pow(nct_variance(v, nc), 1.5)
+}
+pub fn nct_kurtosis_excess(v: f64, nc: f64) -> f64 {
+    if !nct_right(v, nc) || !(v > 4.0) { return NAN }
+    if std.f64.is_infinite(v) || nc == 0.0 { return 1.0 }
+    let u = 1.0 / v
+    let l = nc * nc
+    let two = poly_up(u, NCT_K2) * u * u
+    let four = poly_up(u, NCT_K4) * u * u * u
+    let a = v / (v - 2.0)
+    if v < MANY {
+        let m = sq(nct_mean(v, 1.0))
+        let b = v / (v - 3.0)
+        let c = a * v / (v - 4.0)
+        two = 6.0 * (c - 2.0 * m * b + m * a - a * (a - m))
+        four = c - 4.0 * m * b + 6.0 * m * a - 3.0 * m * m - 3.0 * sq(a - m)
+    }
+    (6.0 * a * a / (v - 4.0) + l * (two + l * four)) / sq(nct_variance(v, nc))
+}
