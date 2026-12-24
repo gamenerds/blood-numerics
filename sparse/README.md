@@ -3,12 +3,12 @@
 Matrices that are mostly zero, and graphs: `scipy.sparse` and `scipy.sparse.csgraph`.
 
 ```blood
-let a = csr<f64>(3, 3, [0, 2, 3, 4], [0, 2, 1, 0], [1.0, 2.0, 3.0, 4.0])
-let b = a.matmul(a.t()).add(eye_csr(3))                           // a @ a.T + eye_array(3)
-let c = coo<f64>([3, 3], [[0, 1, 1], [1, 2, 2]], [1.0, 2.0, 0.5]).to_csr()
+let a = sparse.csr<f64>(3, 3, [0, 2, 3, 4], [0, 2, 1, 0], [1.0, 2.0, 3.0, 4.0])
+let b = a.matmul(a.t()).add(sparse.eye_csr(3))                           // a @ a.T + eye_array(3)
+let c = sparse.coo<f64>([3, 3], [[0, 1, 1], [1, 2, 2]], [1.0, 2.0, 0.5]).to_csr()
 let part = a.slice(.All, .From(1))                                // a[:, 1:]
-let way = dijkstra(c, Search { indices: .Some([0]), return_predecessors: true })
-connected_components(c, true).n_components                        // 3
+let way = sparse.dijkstra(c, sparse.Search { indices: .Some([0]), return_predecessors: true })
+sparse.connected_components(c, true).n_components                        // 3
 ```
 
 What is here: seven formats of `f64`, `i64`, `bool` and `fourier.Complex` numbers with conversions among them (`Csr`, `Csc`, `Bsr`, `Dia`, `Lil`, `Dok`, and `Coo` of any number of dimensions), arithmetic, comparisons, products, sums and extremes, indexing and assignment, constructors and blocks, random arrays, `.npz` files, and all of `csgraph` but its masked arrays. Solvers are in `sparselinalg`.
