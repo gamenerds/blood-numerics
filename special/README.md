@@ -49,7 +49,7 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and all funct
 - The most common cases are the inverse Gauss quantiles, noncentral F with a noncentrality of 0, and the parameters of noncentral F and t.
 - The 13 calls not offered ask for `float32`, or for `out=`.
 
-1,666 of the calls are kept as tests in [`special_check`](../special_check).
+1,665 of the calls are kept as tests in [`special_check`](../special_check).
 
 ## Speed
 
