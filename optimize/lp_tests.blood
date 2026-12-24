@@ -1,0 +1,79 @@
+namespace optimize
+
+priv fn lp_close(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 1e-9 * (1.0 + std.f64.abs(b)) }
+/// A program with a point that satisfies it, and costs that the rows bound from below.
+priv fn lp_random(mut g: nprand.Generator, m: u64, n: u64) -> (Vec<f64>, Linprog) {
+    let a = nd.zeros([m, n])
+    for q in 0..m * n { if g.random() < 0.6 { a.data[q] = std.f64.round(g.normal(0.0, 3.0)) } }
+    let x = Vec.from_fn(n, { j => std.f64.round(4.0 * g.random()) })
+    let y = Vec.from_fn(m, { i => if g.random() < 0.5 { 0.0 } else { std.f64.round(3.0 * g.random()) } })
+    let b = Vec.from_fn(m, { i =>
+        let sum: f64 = 0.0
+        for j in 0..n { sum += a.data[i * n + j] * x[j] }
+        sum + (if g.random() < 0.5 { 0.0 } else { 1.0 })
+    })
+    let c = Vec.from_fn(n, { j =>
+        let sum: f64 = std.f64.round(2.0 * g.random())
+        for i in 0..m { sum -= a.data[i * n + j] * y[i] }
+        sum
+    })
+    (c, Linprog { a_ub: .Some(LpMatrix.dense(a)), b_ub: b })
+}
+test "linprog: the value is that of the multipliers, with and without presolve and by any method" {
+    let g = nprand.default_rng(11)
+    for t in 0..300 {
+        let (c, o) = lp_random(mut g, 3 + t % 9, 2 + t % 11)
+        let r = linprog(c, o.clone())
+        assert r.success
+        let dual: f64 = 0.0
+        for i in 0..o.b_ub.len() {
+            assert r.slack.data[i] >= -1e-7 && r.ineqlin.marginals.data[i] <= 1e-9
+            dual += o.b_ub[i] * r.ineqlin.marginals.data[i]
+        }
+        assert lp_close(dual, r.fun)
+        o.presolve = false
+        assert lp_close(linprog(c, o.clone()).fun, r.fun)
+        o.method = .HighsIpm
+        assert lp_close(linprog(c, o).fun, r.fun)
+    }
+}
+test "linprog: the ends that are no solution" {
+    let none = linprog([1.0f64, 1.0], Linprog { a_ub: .Some(LpMatrix.dense(nd.of([1u64, 2], [1.0f64, 1.0]))), b_ub: [-1.0] })
+    assert none.status == 2 && none.x.data.len() == 0 && std.f64.is_nan(none.fun)
+    let endless = linprog([-1.0f64, 0.0], Linprog { a_ub: .Some(LpMatrix.dense(nd.of([1u64, 2], [0.0f64, 1.0]))), b_ub: [1.0] })
+    assert endless.status == 3
+    let short = linprog([-1.0f64, -1.0, -1.0], Linprog {
+        a_ub: .Some(LpMatrix.dense(nd.of([2u64, 3], [1.0f64, 2.0, 3.0, 3.0, 1.0, 2.0]))), b_ub: [4.0, 5.0], maxiter: .Some(0), presolve: false,
+    })
+    assert short.status == 1
+}
+test "milp: the same value as trying all points" {
+    let g = nprand.default_rng(12)
+    for t in 0..150 {
+        let (m, n) = (2 + t % 3, 2 + t % 3)
+        let a = nd.zeros([m, n])
+        for q in 0..m * n { a.data[q] = std.f64.round(g.normal(0.0, 4.0)) }
+        let ub = Vec.from_fn(m, { i => std.f64.round(g.normal(3.0, 5.0)) })
+        let c = Vec.from_fn(n, { j => std.f64.round(g.normal(0.0, 5.0)) })
+        let best = std.f64.INFINITY
+        let all: u64 = 1
+        for _ in 0..n { all *= 5 }
+        for k in 0..all {
+            let x: Vec<f64> = []
+            let left = k
+            for _ in 0..n {
+                x.push((left % 5).to_f64())
+                left /= 5
+            }
+            let fits = true
+            for i in 0..m {
+                let sum: f64 = 0.0
+                for j in 0..n { sum += a.data[i * n + j] * x[j] }
+                if sum > ub[i] { fits = false }
+            }
+            if fits { best = std.f64.min(best, dot(c, x)) }
+        }
+        let r = milp(c, Milp { integrality: [.Integer], bounds: [(0.0f64, 4.0f64)], constraints: [LpConstraint { a: LpMatrix.dense(a), lb: std.Vec.filled(m, std.f64.NEG_INFINITY), ub }] })
+        if best == std.f64.INFINITY { assert r.status == 2 } else { assert r.success && lp_close(r.fun, best) }
+    }
+}
