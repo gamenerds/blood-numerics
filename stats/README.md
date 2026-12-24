@@ -34,7 +34,9 @@ All 110 continuous and 21 discrete distributions of scipy are there, under its n
 - `rvs` needs a generator. With the same seed the numbers are those of scipy.
 - `fit` belongs to the family. The first shapes are fixed with `f0` to `f3`, and the search is one of four, `optimizer: .Powell`, not a function of your own. Data that cannot be fitted fail with a `FitError`.
 - `levy_stable(alpha, beta, .S0)` chooses the parameterization, and there is one way to compute it, the integral of Nolan. With `alpha` 1 the scale moves all methods alike.
-- `irwinhall.fit`, `pearson3.fit` by moments, `truncnorm` with censored data and `poisson_binom.rvs` run, where scipy raises an error.
+- `expect` takes `Expect { lb, ub, conditional, epsrel, limit }`. The error it aims at is 1e-12 of the mean. The other options of `quad`, and `maxcount`, `tolerance` and `chunksize` of the discrete distributions, are not there.
+- A mean or moment without an end is `inf` or `-inf`, and one that does not exist is nan. For most of these scipy has a finite number or nan.
+- `irwinhall.fit` and the conditional `expect` of `poisson_binom` run, where scipy raises an error. So does `truncnorm.fit_censored` where scipy runs out of stack, but the end of that search can leave data outside of the support.
 
 ## Not here
 
@@ -44,40 +46,58 @@ All 110 continuous and 21 discrete distributions of scipy are there, under its n
 
 ## How it was checked
 
-scipy 1.18.1's own tests ran with a recorder around the methods. The own cases ask every method of every distribution, with at least 6 sets of parameters, in the body, far in both tails, at the ends and past them. Small chances are compared by their own size.
+scipy 1.18.1's own tests ran with a recorder around the methods. The own cases ask every method of every distribution, with at least 6 sets of parameters, in the body, far in both tails, at the ends and past them, and the mean and the moments up to the fifth also for extreme shapes. Small chances are compared by their own size.
 
 | | Calls | Same | scipy is wrong | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
-| scipy's tests | 20,722 | 20,572 | 150 | 0 | 0 |
-| Own cases | 27,461 | 26,749 | 712 | 0 | 0 |
+| scipy's tests | 20,722 | 20,483 | 239 | 0 | 0 |
+| Own cases | 33,493 | 30,843 | 2,650 | 0 | 0 |
 
-An answer counts as scipy's error only when a second way of computing it agrees with this package. Most of them are:
+An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 352 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
-- `levy_stable` (84): the far tail is lost, and places near the middle are moved into it.
-- `nchypergeom_wallenius` and `nchypergeom_fisher` (92): chances below 1e-10 are left out.
-- `geninvgauss`, `norminvgauss` and `studentized_range` (118): the tail is an integral with an absolute error.
-- `pareto`, `f`, `ncf`, `yulesimon`: moments that do not exist come out as numbers.
-- `bradford` and `poisson`: moments out of a formula that cancels, or out of a sum that stops after 1000 terms.
-- `hypergeom`, `logser`, `yulesimon`: nan, or a cdf without steps, between two whole numbers.
-- Quantiles far in a tail, which scipy finds only to an absolute error of 1e-14.
+Four kinds of answer are judged with the package's own functions:
+
+- A quantile by the cdf there and at the numbers next to it.
+- A fit by the likelihood of the data, or by the moments that it should have.
+- `hypergeom`, `logser` and `yulesimon` between two whole numbers by the answer at the lower one.
+- `logsf` of a discrete distribution where scipy has nan, by the logarithm of `sf`.
+
+What scipy has wrong:
+
+| | Calls | |
+| --- | --- | --- |
+| `moment`, `expect` | 1,690 | Numbers or nan for moments without an end; an infinite density or a heavy tail that `quad` misses; `rv_histogram`; sums that stop after 1000 terms |
+| `mean`, `var`, `skew`, `kurtosis` | 174 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
+| `entropy` | 43 | The same integrals and sums |
+| `ppf`, `isf` | 387 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
+| `pdf`, `cdf`, `sf` and their logarithms | 580 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
+| `fit`, `rvs` | 15 | They follow from the ones above |
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
 
-The tolerance is 1e-9. It is wider where scipy has fewer digits:
+The tolerance is 1e-9, or 1e-8 between this package and the second way of a mean, a moment or an entropy. It is wider here:
 
 | | |
 | --- | --- |
-| `cdf` or `sf` that scipy takes as 1 minus the other | 16 roundings of 1; 64 for `argus`, 5e-13 for `truncnorm`, 1e-12 for `betabinom`, `betanbinom`, `nhypergeom`, `skewnorm`, 1e-11 for `gausshyper` |
-| Skewness and kurtosis out of moments about 0 | rounding, times (mean / std)³ or ⁴ |
-| Moments, entropies and `expect` that are integrals | 1.5e-8; 1e-6 for `kappa4`, `ncf`, `crystalball`, `exponweib`, `gibrat`, `burr12`, `lognorm`; 1e-5 for `genhyperbolic`, `norminvgauss`; 1e-4 for `dweibull` with an infinite density; 1e-3 for `johnsonsu` |
-| `kstwo.pdf`, a quotient of differences | 1e-7 |
-| `studentized_range` | 1e-7, or 1e-11 absolute |
-| `skewnorm`, a tail below 1e-6 | 1e-3 |
+| `cdf` or `sf` that is 1 minus the other | 16 roundings of 1; 64 for `argus`, 5e-13 for `truncnorm`, 1e-12 for `betabinom`, `betanbinom`, `nhypergeom`, `skewnorm`, 1e-11 for `gausshyper` |
+| Means and moments whose parts cancel | 1e-11 of the mean of the absolute value |
+| Skewness and kurtosis out of moments about 0 | the same, times (mean / std)³ or ⁴ |
+| `kstwo.pdf`, in scipy a quotient of differences | 1e-7 |
+| `kstwo.sf` for more than 1000 numbers, where both sides count | 1e-9 + 0.05 / n², absolute |
+| `studentized_range` | 1e-11, absolute |
 | `beta.ppf` with parameters from 1e8 | 1e-8 |
-| Chances of `nchypergeom_fisher` and `nchypergeom_wallenius` | 1e-7 |
+| Gamma functions with a parameter from 1e5 on, where scipy is wrong | 1e-6 |
+| Chances of `nchypergeom_fisher` and `nchypergeom_wallenius`, where scipy is wrong | 1e-7 |
 | Fits by a search | the likelihood to 1e-3; `stats.fit` to 1e-6 |
 
-4,328 of the calls are kept as tests in [`stats_dist_check`](../stats_dist_check).
+4,349 of the calls are kept as tests in [`stats_dist_check`](../stats_dist_check).
+
+Known to be less exact:
+
+- Where a small `cdf` or `sf` is 1 minus the other, as in scipy, it has the rounding of 1 in it, and below 1e-16 it is 0: `alpha`, `argus`, `foldcauchy`, `foldnorm`, `loguniform`, `rel_breitwigner`, `truncnorm`, `truncpareto`, `vonmises`.
+- `boltzmann.var`, `skew` and `kurtosis` are scipy's formulas, which cancel for small `lambda`. `moment` is exact.
+- `tukeylambda.mean()` is 0 also for `lambda` of -1 and below, as in scipy, where the mean does not exist. `moment(1)` is nan.
+- `kstwo` for more than 1000 numbers is an approximation, as in scipy.
 
 ## Speed
 
@@ -110,4 +130,6 @@ Milliseconds for this many numbers, the best of several, one core, Apple Silicon
 | `studentized_range.cdf` | 0.17 | 2.9 | 17 | 276 |
 | `studentized_range.ppf` | 1.9 | 33 | 206 | 3405 |
 
-Of the 882 pairs measured two take more than three times as long as scipy's, both at 10,000 numbers: `weibull_min.cdf` (0.68 against 0.18) and `weibull_min.sf` (0.56 against 0.17).
+Of the 884 pairs measured 15 take more than three times as long as scipy's, all at 10,000 numbers and none more than 4.2 times: `weibull_min`, `johnsonsu`, `lognorm`, `genextreme`, `invgauss`, `poisson.pmf` and `f.isf`.
+
+`expect` and `moment` took a hundredth of scipy's time in the middle of 124 distributions, most of them 0.01 to 0.1 ms. `zipf`, `nbinom`, `yulesimon` and `betanbinom` take up to 5 times as long as scipy, which ends the sum early, and moments without an end up to 15 times: 0.2 ms for `cauchy`. `kstwo` takes 20 to 180 ms with 1000 numbers, and 0.6 s with 20,000.

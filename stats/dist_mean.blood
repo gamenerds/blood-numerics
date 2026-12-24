@@ -1,0 +1,456 @@
+namespace stats
+
+// The mean of a function of a continuous distribution, out of its density.
+//
+// Quadrature over x misses what is narrow beside the whole: an infinite density at an end, a tail over a hundred powers of ten, a function that is not
+// 0 on a small part of the range only. So the range is cut at quantiles, which show where the values lie, and at the places where something can happen
+// on any scale: the ends of the support, the place 0 of x, and the middle of a family that has a peak or a pole there. Around those the sum goes over
+// the logarithm of the distance, on which a pole, a power and a peak are all smooth.
+
+/// The function at a place, alone and times the density, and the density.
+@derive(Copy)
+struct Term { plain: f64, weighed: f64, density: f64 }
+@inline
+fn term(plain: f64, density: f64) -> Term { Term { plain, weighed: if density == 0.0 { 0.0 } else { plain * density }, density } }
+
+/// A part of the range: from `from` to `to`, or where `side` is 1 or -1 the places `base + side e^u` for u between the two. `value` is the integral of
+/// the function times the density, `share` that of the density alone.
+@derive(Copy)
+struct Stretch { base: f64, side: f64, from: f64, to: f64, value: f64 = 0.0, share: f64 = 0.0, error: f64 = 0.0, share_error: f64 = 0.0, size: f64 = 0.0 }
+@inline
+fn Stretch.at(s: Stretch, u: f64) -> f64 { if s.side == 0.0 { u } else { s.base + s.side * std.f64.exp(u) } }
+
+/// What was found so far; `rest` and `rest_share` are what was added at places that no part reaches. With `logs` the function is -ln of the density.
+struct Range { parts: Vec<Stretch>, rule: integrate.CubatureRule, size: f64 = 0.0, value: f64 = 0.0, share: f64 = 0.0, rest: f64 = 0.0, rest_share: f64 = 0.0, broken: bool = false, logs: bool = false }
+/// The error of Kronrod's rule out of its distance to Gauss's, as QUADPACK judges it.
+fn judged(error: f64, spread: f64) -> f64 { if spread > 0.0 { spread * std.f64.min(1.0, std.f64.pow(200.0 * error / spread, 1.5)) } else { error } }
+fn Range.measure(r: Range, s: Stretch, g: f64 -> Term from { g }) -> Stretch {
+    let middle = (s.from + s.to) / 2.0
+    let half = (s.to - s.from) / 2.0
+    let (high, low, size, high_share, low_share): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    let v: [f64; 21] = [0.0; 21]
+    let p: [f64; 21] = [0.0; 21]
+    for i in 0..21u64 {
+        let x = s.at(middle + half * r.rule.nodes[i])
+        let t = g(x)
+        let wide = if s.side == 0.0 { 1.0 } else { std.f64.abs(x - s.base) }
+        v[i] = t.weighed * wide
+        p[i] = t.density * wide
+        high += r.rule.weights[i] * v[i]
+        low += r.rule.lower[i] * v[i]
+        size += r.rule.weights[i] * std.f64.abs(v[i])
+        high_share += r.rule.weights[i] * p[i]
+        low_share += r.rule.lower[i] * p[i]
+    }
+    let (spread, spread_share): (f64, f64) = (0.0, 0.0)
+    for i in 0..21u64 {
+        spread += r.rule.weights[i] * std.f64.abs(v[i] - high / 2.0)
+        spread_share += r.rule.weights[i] * std.f64.abs(p[i] - high_share / 2.0)
+    }
+    let error = judged(std.f64.abs(high - low), spread) * half
+    let share_error = judged(std.f64.abs(high_share - low_share), spread_share) * half
+    Stretch { value: high * half, share: high_share * half, error, share_error, size: size * half, ..s }
+}
+/// Adds a stretch and gives it back measured.
+fn Range.add(mut r: Range, s: Stretch, g: f64 -> Term from { g }) -> Stretch {
+    let m = r.measure(s, { x => g(x) })
+    if !std.f64.is_finite(m.value) || !std.f64.is_finite(m.share) { r.broken = true }
+    r.size += m.size
+    r.parts.push(m)
+    m
+}
+/// Halves the worst part until both sums have the accuracy that is asked for.
+fn Range.settle(mut r: Range, epsrel: f64, limit: u64, g: f64 -> Term from { g }) {
+    loop {
+        let (value, share, error, share_error, size): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+        let (worst, worst_share): (u64, u64) = (0, 0)
+        for i in 0..r.parts.len() {
+            let p = r.parts[i]
+            value += p.value
+            share += p.share
+            error += p.error
+            share_error += p.share_error
+            size += p.size
+            if p.error > r.parts[worst].error { worst = i }
+            if p.share_error > r.parts[worst_share].share_error { worst_share = i }
+        }
+        r.value = value
+        r.share = share
+        r.size = size
+        if r.parts.len() == 0 || r.parts.len() >= limit { return }
+        if !(error > std.f64.max(epsrel * std.f64.abs(value), 1e-14 * size)) {
+            if !(share_error > epsrel * share) { return }
+            worst = worst_share
+        }
+        let s = r.parts[worst]
+        let middle = (s.from + s.to) / 2.0
+        let left = r.measure(Stretch { to: middle, ..s }, { x => g(x) })
+        let right = r.measure(Stretch { from: middle, ..s }, { x => g(x) })
+        // Where halving does not help the density has no more digits; one half that has all of the error holds something narrow instead.
+        let change = std.f64.abs(left.value + right.value - s.value)
+        let idle = left.error + right.error >= 0.9 * s.error && left.share_error + right.share_error >= 0.9 * s.share_error
+        let even = std.f64.min(left.error, right.error) > 0.05 * std.f64.max(left.error, right.error)
+        if !(s.from < middle && middle < s.to) || idle && change <= (if even { 1e-5 } else { 1e-9 }) * s.size {
+            left.error = 0.0
+            left.share_error = 0.0
+            right.error = 0.0
+            right.share_error = 0.0
+        }
+        r.parts[worst] = left
+        r.parts.push(right)
+    }
+}
+
+/// Places of the standard distribution where the density has a kink or a jump.
+fn Continuous.kinks(d: Continuous) -> Vec<f64> {
+    let s = d.shapes
+    match d.family {
+        .Triang => [s[0]],
+        .Trapezoid => [s[0], s[1]],
+        .Crystalball => [-s[0]],
+        .Loglaplace => [1.0],
+        .Laplace | .LaplaceAsymmetric | .Skewcauchy | .Dgamma | .Dweibull | .Gennorm => [0.0],
+        .Histogram => d.edges.clone(),
+        .Irwinhall => {
+            let out: Vec<f64> = []
+            if s[0] <= 8.0 { for i in 1..s[0].to_u64() { out.push(i.to_f64()) } }
+            out
+        }
+        _ => [],
+    }
+}
+/// Whether the density can have a pole or a sharp peak at 0, inside of the support.
+fn Continuous.peaked(d: Continuous) -> bool { d.family is .Dgamma | .Dweibull | .Gennorm }
+
+/// How probable a place between two others is, by the smaller of the two tails.
+fn Continuous.share_between(d: Continuous, a: f64, b: f64) -> f64 {
+    if a >= b { return 0.0 }
+    let above = d.held(.Sf, a)
+    if above < 0.5 { return above - d.held(.Sf, b) }
+    let below = d.held(.Cdf, b)
+    if below < 0.5 { below - d.held(.Cdf, a) } else { 1.0 - d.held(.Cdf, a) - d.held(.Sf, b) }
+}
+/// The density in the standard place; its first part, `d.own(.Front, 0.0)`, is one for all places.
+@inline
+fn Continuous.density(d: Continuous, front: Option<f64>, x: f64) -> f64 { if front is .Some(_) { std.f64.exp(d.logarithm(front, x)) } else { d.law(.Pdf, x) } }
+
+/// Where the sum is cut: at `x`, around which it goes down to the least distances when `deep`.
+@derive(Copy)
+struct MeanCut { x: f64, deep: bool }
+fn cuts_in_order(move cuts: Vec<MeanCut>) -> Vec<MeanCut> {
+    cuts.sort_by({ (a: MeanCut, b: MeanCut) -> Ordering => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } })
+    let out: Vec<MeanCut> = []
+    for c in cuts { if out.len() > 0 && out[out.len() - 1].x == c.x { out[out.len() - 1].deep = out[out.len() - 1].deep || c.deep } else { out.push(c) } }
+    out
+}
+/// The cuts of the range from a to b.
+fn Continuous.cuts(d: Continuous, a: f64, b: f64) -> Vec<MeanCut> {
+    let out: Vec<MeanCut> = []
+    let (low, high) = d.whole()
+    for x in [a, b] { if std.f64.is_finite(x) { out.push(MeanCut { x, deep: x == low || x == high || std.f64.is_infinite(d.law(.Pdf, x)) }) } }
+    let origin = -d.origin() / d.scale
+    if a < origin && origin < b { out.push(MeanCut { x: origin, deep: true }) }
+    if a < 0.0 && 0.0 < b && d.peaked() { out.push(MeanCut { x: 0.0, deep: true }) }
+    for x in d.kinks() { if a < x && x < b { out.push(MeanCut { x, deep: false }) } }
+    if d.family == .Vonmises {
+        // One peak in every turn.
+        let k = std.f64.ceil(a / (2.0 * std.f64.PI))
+        while k * 2.0 * std.f64.PI < b && out.len() < 1000 {
+            if k * 2.0 * std.f64.PI > a { out.push(MeanCut { x: k * 2.0 * std.f64.PI, deep: true }) }
+            k += 1.0
+        }
+    }
+    let before = if a <= low { 0.0 } else { d.held(.Cdf, a) }
+    let after = if b >= high { 0.0 } else { d.held(.Sf, b) }
+    let share = d.share_between(a, b)
+    for q in [0.001f64, 0.05, 0.25, 0.5, 0.75, 0.95, 0.999] {
+        let p = before + share * q
+        let x = if p <= 0.5 { d.held(.Ppf, p) } else { d.held(.Isf, after + share * (1.0 - q)) }
+        // So near to a deep place x has few digits of the distance.
+        let beside = false
+        for c in out { if c.deep && std.f64.abs(c.x - x) < 1e-10 * std.f64.abs(c.x) { beside = true } }
+        if a < x && x < b && !beside { out.push(MeanCut { x, deep: false }) }
+    }
+    if out.len() == 0 { out.push(MeanCut { x: 0.0, deep: false }) }
+    cuts_in_order(move out)
+}
+
+/// How finely the sum begins, in units of ln: two at first, more where less is left.
+const FIRST_STEP: f64 = 2.0
+const LAST_STEP: f64 = 8.0
+/// What is so small beside the sum that it does not count.
+const NOTHING: f64 = 1e-17
+
+/// The part between two places that are not deep. Seen from a place much nearer to one of them than to the other it is taken over the logarithm.
+fn Range.spread(mut r: Range, from: f64, to: f64, left: f64, right: f64, g: f64 -> Term from { g }) {
+    let near_left = (to - left) > 3.0 * (from - left)
+    let near_right = (right - from) > 3.0 * (right - to)
+    if near_left && near_right {
+        let middle = from + (to - from) / 2.0
+        if from < middle && middle < to {
+            r.spread(from, middle, left, right, { x => g(x) })
+            r.spread(middle, to, left, right, { x => g(x) })
+            return
+        }
+    }
+    if !near_left && !near_right {
+        r.add(Stretch { base: 0.0, side: 0.0, from, to }, { x => g(x) })
+        return
+    }
+    let base = if near_left { left } else { right }
+    let side = if near_left { 1.0 } else { -1.0 }
+    let u = std.f64.ln(if near_left { from - left } else { right - to })
+    let end = std.f64.ln(if near_left { to - left } else { right - from })
+    let n = std.f64.ceil((end - u) / FIRST_STEP)
+    if n > 60.0 { n = 60.0 }
+    let step = (end - u) / n
+    let i: f64 = 0.0
+    while i < n {
+        r.add(Stretch { base, side, from: u + step * i, to: if i + 1.0 == n { end } else { u + step * (i + 1.0) } }, { x => g(x) })
+        i += 1.0
+    }
+}
+/// From the distance e^top of a deep place down to the place itself. `mass` is the chance between the place and another one, and whether it is exact.
+/// Gives an infinity when there is no end.
+fn Range.down(mut r: Range, base: f64, side: f64, top: f64, g: f64 -> Term from { g }, mass: f64 -> (f64, bool) from { mass }) -> f64 {
+    let bottom = std.f64.ln(std.f64.max(1e-300, 1e-15 * std.f64.abs(base)))
+    let there = g(base).plain
+    let u = top
+    let step = FIRST_STEP
+    let before: f64 = 0.0
+    loop {
+        let x = base + side * std.f64.exp(u)
+        let here = g(x)
+        let (left, sure) = mass(x)
+        // So near f is a straight line, and the density a power, whose exponent is that of `left`.
+        let power = std.f64.abs(x - base) * here.density / left
+        let mean = if left > 0.0 && std.f64.is_finite(power) { there + (here.plain - there) * power / (1.0 + power) } else { there }
+        let flat = std.f64.abs(here.plain - there) <= 1e-6 * std.f64.abs(there)
+        let small = left * (std.f64.abs(here.plain) + std.f64.abs(there)) <= 1e-13 * r.size && (sure || left <= 1e-13)
+        if r.logs && (left <= 0.0 || u <= bottom || (u < top && (if sure { std.f64.abs(power - before) <= 1e-9 * power } else { left * std.f64.abs(here.plain) <= 1e-13 * r.size && left <= 1e-13 }))) {
+            r.close(left, here, power)
+            return 0.0
+        }
+        before = power
+        // At the far end itself the density may be that of the next bin.
+        if std.f64.is_finite(there) && (u < top && (sure && flat || small) || u <= bottom) {
+            if left > 0.0 {
+                r.rest += left * mean
+                r.rest_share += left
+            }
+            return 0.0
+        }
+        if u <= bottom { break }
+        let from = std.f64.max(u - step, bottom)
+        r.add(Stretch { base, side, from, to: u }, { x => g(x) })
+        u = from
+        step = std.f64.min(1.5 * step, LAST_STEP)
+    }
+    r.beyond(u, 1.0, { t => g(base + side * std.f64.exp(t)).weighed * std.f64.exp(t) })
+}
+/// Adds a chance beyond a place where the density is a power of the distance, s^(power - 1), when the function is -ln of the density: its mean there
+/// is that at the place and (power - 1) / power.
+fn Range.close(mut r: Range, chance: f64, here: Term, power: f64) {
+    if !(chance > 0.0) || here.density == 0.0 { return }
+    r.rest += chance * (here.plain + (power - 1.0) / power)
+    r.rest_share += chance
+}
+/// What lies beyond the last place that can be asked, u, where h is the integrand over the logarithm and `way` the way back: a falling power goes on as
+/// it is, and one that does not fall has no end.
+fn Range.beyond(mut r: Range, u: f64, way: f64, h: f64 -> f64 from { h }) -> f64 {
+    let last = h(u)
+    if last == 0.0 { return 0.0 }
+    let fall = std.f64.ln(h(u + 0.5 * way) / last) / 0.5
+    if !(fall > 1e-9) { return std.f64.copysign(std.f64.INFINITY, last) }
+    r.rest += last / fall
+    0.0
+}
+/// From the outermost place on to infinity, over the logarithm of the distance from `base`. `sound` tells whether the density can be asked at a place.
+fn Range.outwards(mut r: Range, base: f64, side: f64, from: f64, g: f64 -> Term from { g }, sound: f64 -> bool from { sound }, mass: f64 -> f64 from { mass }) -> f64 {
+    let u = from
+    let step: f64 = 1.0
+    let quiet: u64 = 0
+    while quiet < 2 {
+        while step > 1e-9 && (u + step > 690.0 || !(std.f64.abs(g(base + side * std.f64.exp(u + step)).weighed) < 1e300 * std.f64.exp(-u - step)) || !sound(base + side * std.f64.exp(u + step))) { step /= 2.0 }
+        if step <= 1e-9 {
+            let left = mass(base + side * std.f64.exp(u))
+            if r.logs {
+                let here = g(base + side * std.f64.exp(u))
+                r.close(left, here, -std.f64.exp(u) * here.density / left)
+                return 0.0
+            }
+            r.rest_share += left
+            return r.beyond(u, -1.0, { t => g(base + side * std.f64.exp(t)).weighed * std.f64.exp(t) })
+        }
+        let s = r.add(Stretch { base, side, from: u, to: u + step }, { x => g(x) })
+        u += step
+        quiet = if s.size <= NOTHING * step * r.size && r.size > 0.0 { quiet + 1 } else { 0 }
+        step = std.f64.min(1.3 * step, LAST_STEP)
+    }
+    r.rest_share += mass(base + side * std.f64.exp(u))
+    if r.logs { return 0.0 }
+    // A power of x may lie under what falls faster, however little of it there is: without an end it is infinite all the same.
+    for far in [600.0f64, 300.0, 150.0, 75.0] {
+        if far > u + 1.0 && sound(base + side * std.f64.exp(far)) {
+            let last = g(base + side * std.f64.exp(far)).weighed * std.f64.exp(far)
+            let before = g(base + side * std.f64.exp(far - 1.0)).weighed * std.f64.exp(far - 1.0)
+            if !std.f64.is_finite(last) || last == 0.0 { continue }
+            return if !(std.f64.abs(before) > std.f64.abs(last) * (1.0 + 1e-9)) { std.f64.copysign(std.f64.INFINITY, last) } else { 0.0 }
+        }
+    }
+    0.0
+}
+/// Adds what lies between a deep place and another one, which is to the left of it when `back`.
+fn Continuous.near(d: Continuous, mut r: Range, front: Option<f64>, place: f64, back: bool, far: f64, g: f64 -> Term from { g }) -> f64 {
+    let (low, high) = d.whole()
+    // Only beside a pole is there chance at distances that x cannot tell apart, and only there is the cdf asked for it.
+    let near = place + (far - place) * 1e-6
+    let nearer = place + (far - place) * 1e-7
+    let steep = std.f64.is_infinite(d.law(.Pdf, place)) || (nearer != place && d.density(front, nearer) > 1.02 * d.density(front, near))
+    r.down(place, if back { -1.0 } else { 1.0 }, std.f64.ln(std.f64.abs(far - place)), { x => g(x) }, { x =>
+        if !steep { return (std.f64.abs(x - place) * d.density(front, x), false) }
+        if place == low && !back { return (d.held(.Cdf, x), true) }
+        if place == high && back { return (d.held(.Sf, x), true) }
+        (if back { d.share_between(x, place) } else { d.share_between(place, x) }, true)
+    })
+}
+/// Adds what lies beyond the outermost place `last`, seen from `base`.
+fn Continuous.tail(d: Continuous, mut r: Range, front: Option<f64>, base: f64, side: f64, last: f64, logs: bool, g: f64 -> Term from { g }) -> f64 {
+    r.outwards(base, side, std.f64.ln(std.f64.abs(last - base)), { x => g(x) }, { x => if logs { d.logarithm(front, x) > -std.f64.INFINITY } else { d.density(front, x) > 1e-290 } }, { x => if side > 0.0 { d.held(.Sf, x) } else { d.held(.Cdf, x) } })
+}
+/// The integral of g from a to b, places of the standard distribution, where g gives the function times the density: infinite with its sign where it has
+/// no end, nan where both sides are infinite. With `logs` g is at hand also where the density is below the least number.
+fn Continuous.mean_between(d: Continuous, a: f64, b: f64, o: Expect, logs: bool, entropy: bool, g: f64 -> Term from { g }) -> f64 {
+    if !(a < b) { return 0.0 }
+    let cuts = d.cuts(a, b)
+    let n = cuts.len()
+    let r = Range { parts: [], rule: integrate.gauss_kronrod(21), logs: entropy }
+    let front = d.own(.Front, 0.0)
+    let ends: f64 = 0.0
+    let middle = cuts[n / 2].x
+    for i in 0..n - 1 {
+        let from = cuts[i].x
+        let to = cuts[i + 1].x
+        // The nearest places on both sides from which the logarithm can be taken.
+        let left = if from > middle { middle } else { -std.f64.INFINITY }
+        let right = if to < middle { middle } else { std.f64.INFINITY }
+        for k in 0..n {
+            if cuts[k].deep && k <= i { left = std.f64.max(left, cuts[k].x) }
+            if cuts[k].deep && k > i { right = std.f64.min(right, cuts[k].x) }
+        }
+        let half = from + (to - from) / 2.0
+        let apart = from < half && half < to
+        let first = cuts[i].deep
+        let second = cuts[i + 1].deep && (apart || !first)
+        // Each deep place has the part up to the middle for itself when something else is as near to the other end.
+        let shared = apart && (first && (second || right - from > 3.0 * (right - to)) || second && to - left > 3.0 * (from - left))
+        if first { ends += d.near(mut r, front, from, false, if shared { half } else { to }, { x => g(x) }) }
+        if second { ends += d.near(mut r, front, to, true, if shared { half } else { from }, { x => g(x) }) }
+        if !first && !second { r.spread(from, to, left, right, { x => g(x) }) } else if shared && !second { r.spread(half, to, left, right, { x => g(x) }) } else if shared && !first { r.spread(from, half, left, right, { x => g(x) }) }
+    }
+    let inner = r.size
+    for side in [1.0f64, -1.0] {
+        // An infinite end is no measure for the other one.
+        r.size = inner
+        let end = if side > 0.0 { b } else { a }
+        if std.f64.is_finite(end) { continue }
+        let last = if side > 0.0 { cuts[n - 1].x } else { cuts[0].x }
+        let base = if middle != last { middle } else { last - side }
+        ends += d.tail(mut r, front, base, side, last, logs, { x => g(x) })
+    }
+    if r.broken { for p in r.parts { if !std.f64.is_finite(p.value) { ends += p.value } } }
+    if ends != 0.0 || r.broken { return ends }
+    r.settle(o.epsrel, o.limit, { x => g(x) })
+    // The first part of a density may have fewer digits than its shape; the chance between the ends is known without it.
+    let all = d.share_between(a, b) / (r.share + r.rest_share)
+    (r.value + r.rest) * (if std.f64.abs(all - 1.0) < 1e-3 { all } else { 1.0 })
+}
+/// Where the values are: the support, a turn of an angle, whose density goes on for ever, or the half line of pearson3, whose support is said to be all.
+fn Continuous.whole(d: Continuous) -> (f64, f64) {
+    let skew = d.shapes[0]
+    if d.family == .Vonmises { return (-std.f64.PI, std.f64.PI) }
+    if d.family == .Pearson3 && std.f64.abs(skew) >= 1e-5 {
+        // The end as the density has it, to the last digit.
+        let beta = 2.0 / skew
+        let end = -(beta * beta) / beta
+        return if skew > 0.0 { (end, std.f64.INFINITY) } else { (-std.f64.INFINITY, end) }
+    }
+    (d.low(), d.high())
+}
+/// The integral over a chance from `start` to `stop`, with one deep place between them; 0 is another when it starts there.
+fn Range.chances(mut r: Range, start: f64, deep: f64, stop: f64, g: f64 -> Term from { g }) -> f64 {
+    if !(start < stop) { return 0.0 }
+    let split = start < deep && deep < stop
+    let next = if split { start + (deep - start) / 2.0 } else { stop }
+    let ends: f64 = 0.0
+    if start == 0.0 { ends += r.down(0.0, 1.0, std.f64.ln(next), { t => g(t) }, { t => (t, true) }) } else { r.spread(start, next, 0.0, std.f64.INFINITY, { t => g(t) }) }
+    if split {
+        ends += r.down(deep, -1.0, std.f64.ln(deep - next), { t => g(t) }, { t => (deep - t, true) })
+        ends += r.down(deep, 1.0, std.f64.ln(stop - deep), { t => g(t) }, { t => (t - deep, true) })
+    }
+    ends
+}
+/// The integral of f from a to b over the chance below up to the median, and over the chance above from there on: for a family that has a formula for
+/// its places, but none for its density. `origin` is the place 0 of f.
+fn Continuous.mean_by_places(d: Continuous, a: f64, b: f64, origin: f64, o: Expect, f: f64 -> f64 from { f }) -> f64 {
+    let middle = d.held(.Ppf, 0.5)
+    let r = Range { parts: [], rule: integrate.gauss_kronrod(21) }
+    let below = r.chances(d.held(.Cdf, a), d.held(.Cdf, origin), if b < middle { d.held(.Cdf, b) } else { 0.5 }, { p => term(f(d.held(.Ppf, p)), 1.0) })
+    r.settle(o.epsrel, o.limit, { p => term(f(d.held(.Ppf, p)), 1.0) })
+    let sum = r.value + r.rest
+    r = Range { parts: [], rule: integrate.gauss_kronrod(21) }
+    let above = r.chances(d.held(.Sf, b), d.held(.Sf, origin), if a > middle { d.held(.Sf, a) } else { 0.5 }, { p => term(f(d.held(.Isf, p)), 1.0) })
+    r.settle(o.epsrel, o.limit, { p => term(f(d.held(.Isf, p)), 1.0) })
+    sum + r.value + r.rest + below + above
+}
+/// The mean of f(X), by quadrature.
+pub fn Continuous.expect(d: Continuous, f: f64 -> f64 from { f }, o: Expect = Expect {}) -> f64 {
+    if !d.good() { return std.f64.NAN }
+    if o.lb is .Some(from) && o.ub is .Some(to) && from > to {
+        // Backwards the integral has the other sign, and so has the chance between the bounds.
+        let back = d.expect({ x => f(x) }, Expect { lb: o.ub, ub: o.lb, ..o })
+        return if o.conditional { back } else { -back }
+    }
+    let origin = d.origin()
+    let scale = d.scale
+    // The density of an angle goes on for ever; the mean is that over one turn.
+    let round = d.family == .Vonmises
+    let (low, high) = d.whole()
+    let a = if o.lb is .Some(x) { if round { (x - origin) / scale } else { std.f64.max(low, (x - origin) / scale) } } else { low }
+    let b = if o.ub is .Some(x) { if round { (x - origin) / scale } else { std.f64.min(high, (x - origin) / scale) } } else { high }
+    if std.f64.is_nan(o.lb ?? 0.0) || std.f64.is_nan(o.ub ?? 0.0) { return std.f64.NAN }
+    let front = d.own(.Front, 0.0)
+    let sum = if d.family is .Ksone | .Kstwo { d.mean_by_slopes(a, b, o, { x, _ => f(origin + scale * x) }) } else if d.family == .Tukeylambda { d.mean_by_places(a, b, (0.0 - origin) / scale, o, { x => f(origin + scale * x) }) } else { d.mean_between(a, b, o, false, false, { x => term(f(origin + scale * x), d.density(front, x)) }) }
+    if o.conditional { sum / d.share_between(a, b) } else { sum }
+}
+/// The moment of a whole order in the standard place, by quadrature. A power of x may be larger than any number where the density is less than any.
+fn Continuous.moment_by_quad(d: Continuous, order: f64) -> f64 {
+    // Asked only where the formula has no number: without an end on both sides, or on the only one.
+    if d.family == .Tukeylambda && order * d.shapes[0] <= -1.0 { return if order % 2.0 == 0.0 { std.f64.INFINITY } else { std.f64.NAN } }
+    if d.family == .Nct { return if order % 2.0 == 0.0 { std.f64.INFINITY } else { std.f64.NAN } }
+    if d.family == .Ncf { return std.f64.INFINITY }
+    if d.family is .Ksone | .Kstwo { return d.mean_by_slopes(d.low(), d.high(), Expect {}, { x, _ => std.f64.pow(x, order) }) }
+    if d.family == .Tukeylambda { return d.mean_by_places(d.low(), d.high(), 0.0, Expect {}, { x => std.f64.pow(x, order) }) }
+    let front = d.own(.Front, 0.0)
+    let logs = front is .Some(_) || d.own(.Logpdf, d.law(.Ppf, 0.5)) is .Some(_)
+    let odd = order % 2.0 != 0.0
+    let (low, high) = d.whole()
+    d.scaled(0.0, 1.0).mean_between(low, high, Expect {}, logs, false, { x =>
+        let y = std.f64.pow(x, order)
+        if !logs { return term(y, d.law(.Pdf, x)) }
+        let l = d.logarithm(front, x)
+        let size = std.f64.exp(order * std.f64.ln(std.f64.abs(x)) + l)
+        Term { plain: y, weighed: if odd && x < 0.0 { -size } else { size }, density: std.f64.exp(l) }
+    })
+}
+/// The mean of -ln of the density.
+fn Continuous.entropy_by_quad(d: Continuous) -> f64 {
+    let (low, high) = d.whole()
+    if d.family is .Ksone | .Kstwo { return d.mean_by_slopes(low, high, Expect {}, { _, p => -std.f64.ln(p) }) }
+    if d.family == .Tukeylambda { return d.mean_by_places(low, high, 0.0, Expect {}, { x => -std.f64.ln(d.law(.Pdf, x)) }) }
+    let front = d.own(.Front, 0.0)
+    d.scaled(0.0, 1.0).mean_between(low, high, Expect {}, false, true, { x =>
+        let l = d.logarithm(front, x)
+        term(-l, std.f64.exp(l))
+    })
+}

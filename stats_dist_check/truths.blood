@@ -4,11 +4,15 @@ namespace stats_dist_check
 
 /// How much of a distribution lies above x, or below it: the density summed over ln |t - x| by equal steps.
 fn beyond(d: stats.Continuous, x: f64, above: bool) -> f64 {
+    if std.f64.is_infinite(x) { return if (x > 0.0) == above { 0.0 } else { 1.0 } }
     let sum: f64 = 0.0
     let u: f64 = -45.0
-    while u < 60.0 {
+    let end = 60.0 + std.f64.ln(1.0 + std.f64.abs(x - d.loc) / d.scale)
+    let last: f64 = 0.0
+    while u < end || (u < 690.0 && last > 1e-13 * sum) {
         let s = std.f64.exp(u) * d.scale
-        sum += d.pdf(if above { x + s } else { x - s }) * s
+        last = std.f64.exp(d.logpdf(if above { x + s } else { x - s }) + u + std.f64.ln(d.scale))
+        sum += last
         u += 0.02
     }
     sum * 0.02
@@ -88,33 +92,6 @@ fn urn_numbers(d: stats.Discrete, name: str) -> stats.DistStats {
     for i in 0..p.len() { for k in 2..5u64 { m[k] += p[i] * std.f64.pow(low + i.to_f64() - mean, k.to_f64()) } }
     stats.DistStats { mean: mean + d.loc, var: m[2], skew: m[3] / std.f64.pow(m[2], 1.5), kurtosis: m[4] / (m[2] * m[2]) - 3.0 }
 }
-/// Mean, variance, skewness and kurtosis of the density between two places, by Gauss in 200 equal parts, about the middle.
-fn numbers_between(d: stats.Continuous, from: f64, to: f64) -> stats.DistStats {
-    let middle = (from + to) / 2.0
-    let m: [f64; 5] = [0.0; 5]
-    let step = (to - from) / 200.0
-    for i in 0..200u64 {
-        let left = from + step * i.to_f64()
-        for k in 0..5u64 { m[k] += integrate.fixed_quad({ x => d.pdf(x) * std.f64.pow((x - middle) / (to - from), k.to_f64()) }, left, left + step, 12) }
-    }
-    for k in 1..5u64 { m[k] /= m[0] }
-    let a = m[1]
-    let var = m[2] - a * a
-    let third = m[3] - 3.0 * a * m[2] + 2.0 * a * a * a
-    let fourth = m[4] - 4.0 * a * m[3] + 6.0 * a * a * m[2] - 3.0 * a * a * a * a
-    stats.DistStats { mean: middle + a * (to - from), var: var * (to - from) * (to - from), skew: third / std.f64.pow(var, 1.5), kurtosis: fourth / (var * var) - 3.0 }
-}
-fn numbers_agree(d: stats.Continuous, method: str, g: f64, from: f64, to: f64) -> bool {
-    let n = numbers_between(d, from, to)
-    match method {
-        "stats_m" => near(g, n.mean, 1e-9, 0.0),
-        "stats_v" => near(g, n.var, 1e-9, 0.0),
-        "std" => near(g * g, n.var, 1e-9, 0.0),
-        "stats_s" => near(g, n.skew, 1e-7, 1e-8),
-        "stats_k" => near(g, n.kurtosis, 1e-7, 1e-7),
-        _ => false,
-    }
-}
 /// The incomplete gamma function by its series, for x below a, else by its continued fraction; true to what the logarithms of numbers of the size of a leave.
 fn gamma_share(a: f64, x: f64, below: bool) -> f64 {
     let front = std.f64.exp(a * std.f64.ln(x / a) + (a - x) - 0.5 * std.f64.ln(2.0 * std.f64.PI * a) - 1.0 / (12.0 * a))
@@ -151,6 +128,52 @@ fn hyper_share(s: [f64; 4], x: f64) -> f64 {
         }, from, from + end / 100.0, 20)
     }
     sum / b / (special.beta(a, b) * special.hyp2f1(c, a, a + b, -z))
+}
+/// The cdf of kstwo by Durbin's matrix, written out whole and multiplied n times by itself.
+fn kolmogorov_chance(n: u64, x: f64) -> f64 {
+    let t = n.to_f64() * x
+    let k = std.f64.ceil(t).to_u64()
+    let h = k.to_f64() - t
+    let m = 2 * k - 1
+    let a = std.Vec.filled(m * m, 0.0f64)
+    for i in 0..m {
+        for j in 0..m {
+            if i + 1 < j { continue }
+            let v: f64 = 1.0
+            if j == 0 { v -= std.f64.pow(h, (i + 1).to_f64()) }
+            if i == m - 1 { v -= std.f64.pow(h, (m - j).to_f64()) }
+            if j == 0 && i == m - 1 && 2.0 * h > 1.0 { v += std.f64.pow(2.0 * h - 1.0, m.to_f64()) }
+            a[i * m + j] = v * std.f64.exp(-special.gammaln((i + 2 - j).to_f64()))
+        }
+    }
+    // Rows and the logarithm of what was taken out of them.
+    let power = std.Vec.filled(m * m, 0.0f64)
+    for i in 0..m { power[i * m + i] = 1.0 }
+    let (log, log_a): (f64, f64) = (0.0, 0.0)
+    let left = n
+    loop {
+        if left % 2 == 1 {
+            power = product(power, a, m)
+            log += log_a + shrink(mut power)
+        }
+        left /= 2
+        if left == 0 { break }
+        a = product(a, a, m)
+        log_a = 2.0 * log_a + shrink(mut a)
+    }
+    let size = n.to_f64()
+    power[(k - 1) * m + k - 1] * std.f64.exp(log + special.gammaln(size + 1.0) - size * std.f64.ln(size))
+}
+fn product(a: [f64], b: [f64], m: u64) -> Vec<f64> {
+    let out = std.Vec.filled(m * m, 0.0f64)
+    for i in 0..m { for k in 0..m { for j in 0..m { out[i * m + j] += a[i * m + k] * b[k * m + j] } } }
+    out
+}
+fn shrink(mut a: Vec<f64>) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..a.len() { most = std.f64.max(most, a[i]) }
+    for i in 0..a.len() { a[i] /= most }
+    std.f64.ln(most)
 }
 /// The chance of a difference of two Poisson counts, term by term.
 fn skellam_chance(s: [f64; 4], k: f64) -> f64 {

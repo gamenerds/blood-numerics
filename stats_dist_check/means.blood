@@ -1,0 +1,449 @@
+namespace stats_dist_check
+
+// A second way to a mean. The package sums a function times the density by Gauss and Kronrod over places cut at quantiles. Here the same mean is the sum
+// over the chances, by ppf and isf, which asks no density at all; where a quantile takes a search, or has no digits, it is the sum of the density by
+// equal steps of a double exponential. Both are held against mpmath in `recorded/means.txt`.
+
+/// A mean, and the mean of the function's absolute values, which its rounding is measured by.
+@derive(Copy)
+struct Mean { value: f64, size: f64 }
+fn Mean.plus(a: Mean, b: Mean) -> Mean { Mean { value: a.value + b.value, size: a.size + b.size } }
+/// A number by its sign and logarithm: x^5 may be larger than any number where its chance is less than any.
+@derive(Copy)
+struct Size { sign: f64, log: f64 }
+fn Size.times(a: Size, log: f64) -> f64 { if a.sign == 0.0 { 0.0 } else { a.sign * std.f64.exp(a.log + log) } }
+fn power_of(x: f64, n: f64) -> Size { Size { sign: if n == 0.0 { 1.0 } else if x == 0.0 { 0.0 } else if x < 0.0 && n % 2.0 != 0.0 { -1.0 } else { 1.0 }, log: if n == 0.0 { 0.0 } else { n * std.f64.ln(std.f64.abs(x)) } } }
+/// The functions of the recorded calls, as `shape_of` has them.
+fn size_of(name: str, x: f64) -> Size {
+    match name {
+        "gauss" => Size { sign: 1.0, log: -x * x },
+        "1" => power_of(x, 0.0),
+        "x2" => power_of(x, 2.0),
+        "x3" => power_of(x, 3.0),
+        "x4" => power_of(x, 4.0),
+        _ => power_of(x, 1.0),
+    }
+}
+
+/// Gauss with 16 points.
+fn by_gauss(rule: integrate.CubatureRule, a: f64, b: f64, g: f64 -> f64 from { g }) -> Mean {
+    let out = Mean { value: 0.0, size: 0.0 }
+    for i in 0..rule.nodes.len() {
+        let y = rule.weights[i] * (b - a) / 2.0 * g((a + b) / 2.0 + (b - a) / 2.0 * rule.nodes[i])
+        out = out.plus(Mean { value: y, size: std.f64.abs(y) })
+    }
+    out
+}
+/// The same with every part halved until its halves agree with it. `all` is the size of the whole sum so far.
+fn by_halves(rule: integrate.CubatureRule, a: f64, b: f64, whole: Mean, all: f64, depth: u64, g: f64 -> f64 from { g }) -> Mean {
+    let middle = (a + b) / 2.0
+    let left = by_gauss(rule, a, middle, { x => g(x) })
+    let right = by_gauss(rule, middle, b, { x => g(x) })
+    let both = left.plus(right)
+    let size = std.f64.max(all, both.size)
+    if depth == 0 || !(std.f64.abs(both.value - whole.value) > 1e-11 * size) { return both }
+    by_halves(rule, a, middle, left, size, depth - 1, { x => g(x) }).plus(by_halves(rule, middle, b, right, size, depth - 1, { x => g(x) }))
+}
+/// The sum of f(place(q)) over the chances q from `from` to `to`, over v, the logarithm of the distance to `from`, or to `to` when `back`, up to `end`.
+fn over_chances(rule: integrate.CubatureRule, from: f64, to: f64, back: bool, end: f64, all: f64, depth: u64, at: f64 -> Size from { at }) -> Mean {
+    let sum = Mean { value: 0.0, size: all }
+    let v: f64 = 0.0
+    while v < end {
+        let next = std.f64.min(if v < 8.0 { v + 2.0 } else { v * 1.5 }, end)
+        let whole = by_gauss(rule, v, next, { u => over_one(from, to, back, u, { q => at(q) }) })
+        sum = sum.plus(by_halves(rule, v, next, whole, sum.size, depth, { u => over_one(from, to, back, u, { q => at(q) }) }))
+        v = next
+    }
+    Mean { value: sum.value, size: sum.size - all }
+}
+fn over_one(from: f64, to: f64, back: bool, u: f64, at: f64 -> Size from { at }) -> f64 {
+    let d = (to - from) * std.f64.exp(-u)
+    at(if back { to - d } else { from + d }).times(std.f64.ln(d))
+}
+/// What h has beyond the last place `end`, where it is asked over a logarithm: nothing, the rest of a power, or an infinity when it does not fall.
+fn beyond_end(end: f64, h: f64 -> f64 from { h }) -> Mean {
+    let last = h(end)
+    if last == 0.0 { return Mean { value: 0.0, size: 0.0 } }
+    if end < 1.0 { return Mean { value: std.f64.NAN, size: 0.0 } }
+    let fall = std.f64.ln(h(0.9 * end) / last) / (0.1 * end)
+    let rest = if !(fall > 1e-6) { std.f64.copysign(std.f64.INFINITY, last) } else { last / fall }
+    Mean { value: rest, size: std.f64.abs(rest) }
+}
+/// One side of the median: the chances from `from` to `to`, counted from the end of that side, where the function is asked about 0 at `zero`. `held`
+/// tells whether the place of a chance has that chance.
+fn one_side(rule: integrate.CubatureRule, from: f64, to: f64, zero: f64, depth: u64, at: f64 -> Size from { at }, held: f64 -> bool from { held }) -> Mean {
+    let sum = Mean { value: 0.0, size: 0.0 }
+    if !(from < to) { return sum }
+    let cuts: Vec<f64> = if from < zero && zero < to && zero > 1e-30 { [from, zero, to] } else { [from, to] }
+    for i in 0..cuts.len() - 1 {
+        let middle = (cuts[i] + cuts[i + 1]) / 2.0
+        // Next to a chance other than 0 there is nothing nearer than its rounding.
+        let end: f64 = 37.0
+        if cuts[i] == 0.0 {
+            // As far out as the quantiles are right.
+            let (yes, no): (f64, f64) = (0.0, 690.0)
+            if held(middle * std.f64.exp(-no)) { yes = no }
+            while no - yes > 0.01 * no {
+                let v = (yes + no) / 2.0
+                if held(middle * std.f64.exp(-v)) { yes = v } else { no = v }
+            }
+            end = yes
+            sum = sum.plus(beyond_end(end, { v => over_one(0.0, middle, false, v, { q => at(q) }) }))
+            if std.f64.is_infinite(sum.value) { return sum }
+        }
+        sum = sum.plus(over_chances(rule, middle, cuts[i + 1], true, 37.0, sum.size, depth, { q => at(q) }))
+        sum = sum.plus(over_chances(rule, cuts[i], middle, false, end, sum.size, depth, { q => at(q) }))
+    }
+    sum
+}
+/// The mean of f over the chance below x up to the median, and over that above x beyond it. An infinite density and a long tail are both smooth there.
+fn mean_by_chance(d: stats.Continuous, o: stats.Expect, f: f64 -> Size from { f }) -> Mean {
+    let first = if o.lb is .Some(x) { d.cdf(x) } else { 0.0 }
+    let last = if o.ub is .Some(x) { d.sf(x) } else { 0.0 }
+    let rule = integrate.gauss_legendre(16)
+    // Beside a finite end a place has few digits of its chance, and f needs none; tukeylambda is defined by its places, and pearson3 has an end that it does not tell.
+    let (low, high) = d.support()
+    let sure = (std.f64.is_finite(low) || d.family is .Tukeylambda | .Pearson3, std.f64.is_finite(high) || d.family is .Tukeylambda | .Pearson3)
+    // A histogram has jumps, which only halving finds.
+    let depth: u64 = if d.family == .Histogram { 45 } else { 10 }
+    let below = one_side(rule, first, std.f64.min(0.5, 1.0 - last), d.cdf(0.0), depth, { q => f(d.ppf(q)) }, { q => sure.0 || near(d.cdf(d.ppf(q)), q, 1e-6, 0.0) })
+    let sum = below.plus(one_side(rule, last, std.f64.min(0.5, 1.0 - first), d.sf(0.0), depth, { q => f(d.isf(q)) }, { q => sure.1 || near(d.sf(d.isf(q)), q, 1e-6, 0.0) }))
+    shared(d, o, first, last, sum)
+}
+fn shared(d: stats.Continuous, o: stats.Expect, first: f64, last: f64, sum: Mean) -> Mean {
+    if !o.conditional { return sum }
+    let share = if first < 0.5 { 1.0 - first - last } else { d.sf(o.lb ?? 0.0) - last }
+    Mean { value: sum.value / share, size: sum.size / share }
+}
+/// The mean of f out of the density, between two ends, the median, the quartiles, 0 and the location, by equal steps of t, where the distance to
+/// the nearer end falls like exp(-e^t).
+fn mean_by_steps(d: stats.Continuous, o: stats.Expect, f: f64 -> Size from { f }) -> Mean {
+    let (low, high) = d.support()
+    // The density of an angle goes on for ever.
+    if d.family == .Vonmises {
+        low = d.loc - std.f64.PI * d.scale
+        high = d.loc + std.f64.PI * d.scale
+    }
+    let a = std.f64.max(low, o.lb ?? low)
+    let b = std.f64.min(high, o.ub ?? high)
+    let cuts: Vec<f64> = []
+    for x in [a, d.ppf(1e-3), d.ppf(0.25), d.median(), d.isf(0.25), d.isf(1e-3), 0.0, d.loc, b] { if std.f64.is_finite(x) && a <= x && x <= b { cuts.push(x) } }
+    cuts.sort_by({ (x: f64, y: f64) -> Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    let sum = Mean { value: 0.0, size: 0.0 }
+    let step = 1.0 / 96.0
+    for i in 0..cuts.len() - 1 {
+        let wide = cuts[i + 1] - cuts[i]
+        if !(wide > 0.0) { continue }
+        for k in 0..=768u64 {
+            let t = -4.0 + k.to_f64() * step
+            let e = std.f64.exp(-std.f64.PI * std.f64.sinh(std.f64.abs(t)))
+            let near_end = wide * e / (1.0 + e)
+            let x = if t < 0.0 { cuts[i] + near_end } else { cuts[i + 1] - near_end }
+            if x == cuts[i] || x == cuts[i + 1] { continue }
+            let y = step * by_density(d, x, near_end / (1.0 + e) * std.f64.PI * std.f64.cosh(t), { x => f(x) })
+            sum = sum.plus(Mean { value: y, size: std.f64.abs(y) })
+        }
+    }
+    for side in [1.0f64, -1.0] {
+        if std.f64.is_finite(if side > 0.0 { b } else { a }) { continue }
+        let base = if side > 0.0 { cuts[cuts.len() - 1] } else { cuts[0] }
+        let unit = std.f64.max(std.f64.abs(base - d.median()), 1e-3 * d.scale)
+        // As far out as there is a density.
+        let end: f64 = 690.0 - std.f64.max(std.f64.ln(unit), 0.0)
+        while end > 1.0 && !(d.logpdf(base + side * unit * std.f64.exp(end)) > -660.0) { end -= 1.0 }
+        let tail = beyond_end(end, { u => by_density(d, base + side * unit * std.f64.exp(u), unit * std.f64.exp(u), { x => f(x) }) })
+        if std.f64.is_infinite(tail.value) {
+            sum = sum.plus(tail)
+            continue
+        }
+        for k in 0..=1152u64 {
+            let t = -4.0 + k.to_f64() * step
+            let u = std.f64.PI / 2.0 * std.f64.sinh(t)
+            if u > end { break }
+            let y = step * by_density(d, base + side * unit * std.f64.exp(u), unit * std.f64.exp(u) * std.f64.PI / 2.0 * std.f64.cosh(t), { x => f(x) })
+            sum = sum.plus(Mean { value: y, size: std.f64.abs(y) })
+        }
+    }
+    let first = if o.lb is .Some(x) { d.cdf(x) } else { 0.0 }
+    let last = if o.ub is .Some(x) { d.sf(x) } else { 0.0 }
+    shared(d, o, first, last, sum)
+}
+fn by_density(d: stats.Continuous, x: f64, wide: f64, f: f64 -> Size from { f }) -> f64 { f(x).times(d.logpdf(x) + std.f64.ln(wide)) }
+
+/// Families whose quantiles take a search over integrals.
+const BY_SEARCH: str = "nct ncf rel_breitwigner genhyperbolic norminvgauss levy_stable studentized_range vonmises vonmises_line gausshyper geninvgauss"
+/// The verdict on a mean of a continuous distribution: mine has to be that of a second way, whatever SciPy says.
+fn weigh_mean(d: stats.Continuous, name: str, o: stats.Expect, g: f64, w: f64, f: f64 -> Size from { f }) -> Mark {
+    if o.lb is .Some(from) && o.ub is .Some(to) && from > to {
+        // An integral backwards; the chance between the bounds has the other sign too.
+        let sign = if o.conditional { 1.0 } else { -1.0 }
+        return weigh_mean(d, name, stats.Expect { lb: o.ub, ub: o.lb, ..o }, sign * g, sign * w, { x => f(x) })
+    }
+    let mark = beside(g, w, second_way(d, name, o, 0, { x => f(x) }))
+    if mark != .Off || !has_third(name) { return mark }
+    beside(g, w, second_way(d, name, o, 1, { x => f(x) }))
+}
+fn has_third(name: str) -> bool { !among("ksone kstwo", name) }
+/// The second way that suits the family best, or with `turn` 1 the other one.
+fn second_way(d: stats.Continuous, name: str, o: stats.Expect, turn: u64, f: f64 -> Size from { f }) -> Mean {
+    if !has_third(name) { return mean_by_parts(d, o, { x => f(x) }) }
+    if among(BY_SEARCH, name) == (turn == 0) { mean_by_steps(d, o, { x => f(x) }) } else { mean_by_chance(d, o, { x => f(x) }) }
+}
+/// The places between a and b where the cdf of ksone or kstwo gets another formula, and steps of half its width.
+fn pieces(d: stats.Continuous, a: f64, b: f64) -> Vec<f64> {
+    let n = d.shapes[0]
+    let root = std.f64.sqrt(n)
+    let cuts: Vec<f64> = [a]
+    let places: Vec<f64> = []
+    if n <= 40.0 { for j in 1..2 * n.to_u64() { places.push(j.to_f64() / (2.0 * n)) } } else {
+        for j in 1..13u64 { if n <= 200.0 || d.family == .Ksone { places.push(j.to_f64() / (2.0 * n)) } }
+        for j in 0..14u64 { places.push((0.15 + 0.5 * j.to_f64()) / root) }
+        for x in [0.5f64, std.f64.pow(1.4 / n, 2.0 / 3.0), std.f64.sqrt(3.0 / n)] { places.push(x) }
+    }
+    places.sort_by({ (x: f64, y: f64) -> Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    for z in places {
+        let x = d.loc + d.scale * z
+        if x > cuts[cuts.len() - 1] && x < b { cuts.push(x) }
+    }
+    cuts.push(b)
+    cuts
+}
+/// The mean for ksone and kstwo, which have a good cdf only: by parts, the derivative of f times the cdf, over the pieces of which the cdf is made.
+fn mean_by_parts(d: stats.Continuous, o: stats.Expect, f: f64 -> Size from { f }) -> Mean {
+    let (low, high) = d.support()
+    let cuts = pieces(d, std.f64.max(low, o.lb ?? low), std.f64.min(high, o.ub ?? high))
+    let rule = integrate.gauss_legendre(16)
+    let sum = Mean { value: 0.0, size: 0.0 }
+    for i in 0..cuts.len() - 1 {
+        let (from, to) = (cuts[i], cuts[i + 1])
+        if !(from < to) { continue }
+        let below = from < d.loc + 0.8 * d.scale / std.f64.sqrt(d.shapes[0])
+        let h = 1e-3 * (to - from)
+        let ends = f(to).times(0.0) * held_by(d, to, below) - f(from).times(0.0) * held_by(d, from, below)
+        let inner = by_gauss(rule, from, to, { x => slope_at(h, x, { y => f(y).times(0.0) }) * held_by(d, x, below) })
+        sum = sum.plus(Mean { value: ends - inner.value, size: std.f64.abs(ends) + inner.size })
+    }
+    shared(d, o, if o.lb is .Some(x) { d.cdf(x) } else { 0.0 }, if o.ub is .Some(x) { d.sf(x) } else { 0.0 }, sum)
+}
+/// The derivative by seven points.
+fn slope_at(h: f64, x: f64, f: f64 -> f64 from { f }) -> f64 { (45.0 * (f(x + h) - f(x - h)) - 9.0 * (f(x + 2.0 * h) - f(x - 2.0 * h)) + f(x + 3.0 * h) - f(x - 3.0 * h)) / (60.0 * h) }
+fn held_by(d: stats.Continuous, x: f64, below: bool) -> f64 { if below { d.cdf(x) } else { -d.sf(x) } }
+/// Mean, variance, skewness, kurtosis or standard deviation, held against the powers of the distance to the mean, all by a second way. The package has
+/// them out of moments about 0, so twelve digits of those are asked for.
+fn weigh_stats(d: stats.Continuous, name: str, method: str, g: f64, w: f64) -> Mark {
+    let mark = beside(g, w, number_by(d, name, method, 0))
+    if mark != .Off || !has_third(name) { return mark }
+    beside(g, w, number_by(d, name, method, 1))
+}
+fn number_by(d: stats.Continuous, name: str, method: str, turn: u64) -> Mean {
+    let s = d.scaled(0.0, 1.0)
+    let mean = second_way(s, name, stats.Expect {}, turn, { x => power_of(x, 1.0) })
+    if method == "stats_m" { return Mean { value: mean.value * d.scale + d.loc, size: mean.size * d.scale + std.f64.abs(d.loc) } }
+    let m = mean.value
+    let var = second_way(s, name, stats.Expect {}, turn, { x => power_of(x - m, 2.0) }).value
+    let far = 1.0 + std.f64.abs(m) / std.f64.sqrt(var)
+    match method {
+        "stats_v" => Mean { value: var * d.scale * d.scale, size: var * d.scale * d.scale * far * far },
+        "std" => Mean { value: std.f64.sqrt(var) * d.scale, size: std.f64.sqrt(var) * d.scale * far * far },
+        "stats_s" => Mean { value: second_way(s, name, stats.Expect {}, turn, { x => power_of(x - m, 3.0) }).value / std.f64.pow(var, 1.5), size: std.f64.pow(far, 3.0) },
+        _ => {
+            let k = second_way(s, name, stats.Expect {}, turn, { x => power_of(x - m, 4.0) }).value / (var * var)
+            Mean { value: k - 3.0, size: k * std.f64.pow(far, 4.0) }
+        }
+    }
+}
+/// The mean of -ln of the density, or of the chance.
+fn weigh_entropy(e: Either, name: str, g: f64, w: f64) -> Mark {
+    match e {
+        .Smooth(d) => {
+            // Beside loc a place has few digits of its distance to it.
+            let s = d.scaled(0.0, 1.0)
+            let wide = std.f64.ln(d.scale)
+            if !has_third(name) {
+                let m = entropy_by_pieces(s)
+                return beside(g, w, Mean { value: m.value + wide, size: m.size })
+            }
+            if name == "rdist" {
+                // The lower half, twice, as a beta distribution that begins at 0.
+                let half = stats.beta(d.shapes[0] / 2.0, d.shapes[0] / 2.0)
+                let m = mean_by_chance(half, stats.Expect { ub: .Some(0.5) }, { x => surprise(half, x, wide + std.f64.ln(2.0)) })
+                return beside(g, w, Mean { value: 2.0 * m.value, size: 2.0 * m.size })
+            }
+            if entropy_formula(d, name) is .Some(h) { return beside(g, w, Mean { value: h + wide, size: std.f64.abs(h) }) }
+            if name == "pearson3" && std.f64.abs(d.shapes[0]) > 0.01 {
+                // A gamma distribution that begins at 0.
+                s = stats.gamma(4.0 / (d.shapes[0] * d.shapes[0]))
+                wide += std.f64.ln(std.f64.abs(d.shapes[0]) / 2.0)
+            }
+            weigh_mean(s, name, stats.Expect {}, g, w, { x => surprise(s, x, wide) })
+        }
+        .Whole(d) => beside(g, w, whole_entropy(d)),
+    }
+}
+/// For families whose places are beyond the largest or below the least number long before their chance is nothing.
+fn entropy_formula(d: stats.Continuous, name: str) -> Option<f64> {
+    let (a, b) = (d.shapes[0], d.shapes[1])
+    match name {
+        // By the means of ln x and ln (1 + x).
+        "betaprime" => .Some(special.betaln(a, b) - (a - 1.0) * (special.psi(a) - special.psi(b)) + (a + b) * (special.psi(a + b) - special.psi(b))),
+        "crystalball" => {
+            // The power part has a formula, the rest is by Gauss. The density is n where the normal part has its peak.
+            let n = d.pdf(d.loc) * d.scale
+            let edge = b / a
+            let log = std.f64.ln(n) + b * std.f64.ln(edge) - a * a / 2.0
+            let part = std.f64.exp(log + (1.0 - b) * std.f64.ln(edge)) / (b - 1.0)
+            let rest: f64 = 0.0
+            for i in 0..80u64 {
+                let from = -a + (a + 40.0) * i.to_f64() / 80.0
+                rest += integrate.fixed_quad({ x => n * std.f64.exp(-x * x / 2.0) * (x * x / 2.0 - std.f64.ln(n)) }, from, from + (a + 40.0) / 80.0, 16)
+            }
+            .Some(rest + part * (b * std.f64.ln(edge) + b / (b - 1.0) - log))
+        }
+        _ => .None,
+    }
+}
+/// Beside a pole a place may have no digits left, but there is no chance worth counting any more.
+fn surprise(d: stats.Continuous, x: f64, wide: f64) -> Size {
+    let l = wide - d.logpdf(x)
+    Size { sign: if l == 0.0 || !std.f64.is_finite(l) { 0.0 } else if l < 0.0 { -1.0 } else { 1.0 }, log: std.f64.ln(std.f64.abs(l)) }
+}
+fn entropy_by_pieces(d: stats.Continuous) -> Mean {
+    let cuts = pieces(d, d.support().0, d.support().1)
+    let rule = integrate.gauss_legendre(16)
+    let sum = Mean { value: 0.0, size: 1.0 }
+    for i in 0..cuts.len() - 1 {
+        // The density is the slope of the cdf over a small part of the piece.
+        let thirds: u64 = if d.shapes[0] > 1000.0 { 1 } else { 3 }
+        for k in 0..thirds {
+            let wide = (cuts[i + 1] - cuts[i]) / thirds.to_f64()
+            let from = cuts[i] + wide * k.to_f64()
+            let below = from < 0.8 / std.f64.sqrt(d.shapes[0])
+            sum = sum.plus(by_gauss(rule, from, from + wide, { x => special.entr(std.f64.max(slope_at(1e-3 * wide, x, { y => held_by(d, y, below) }), 0.0)) }))
+        }
+    }
+    sum
+}
+/// Term by term, a million at most, and what lies beyond as the integral of a power, c k^-a.
+fn whole_entropy(d: stats.Discrete) -> Mean {
+    let (low, high) = d.support()
+    let around = std.f64.is_finite(d.std())
+    let k = if around { std.f64.max(low, std.f64.floor(d.mean() - 40.0 * d.std() - 100.0)) } else { low }
+    let last = std.f64.min(high, k + 1e6)
+    let sum: f64 = 0.0
+    let p: f64 = 0.0
+    while k <= last {
+        p = d.pmf(k)
+        sum += special.entr(p)
+        if around && k > d.mean() && p < 1e-40 { return Mean { value: sum, size: 1.0 + sum } }
+        k += 1.0
+    }
+    if last < high && p > 0.0 {
+        let end = last + 0.5 - d.loc
+        let a = std.f64.ln(d.pmf(d.loc + std.f64.floor(end / 2.0)) / p) / std.f64.ln((last - d.loc) / std.f64.floor(end / 2.0))
+        let there = p * std.f64.pow((last - d.loc) / end, a)
+        sum += there * end / (a - 1.0) * (-std.f64.ln(there) + a / (a - 1.0))
+    }
+    Mean { value: sum, size: 1.0 + sum }
+}
+/// What is asked of a mean: 8 digits, or where the values cancel 11 digits of their size.
+fn beside(g: f64, w: f64, m: Mean) -> Mark {
+    let least = if std.f64.is_finite(m.size) { 1e-11 * m.size } else { 0.0 }
+    if !near(g, m.value, 1e-8, least) { return .Off }
+    if near(w, m.value, 1e-8, least) { .Same } else { .Better }
+}
+fn weigh_expect(e: Either, name: str, which: str, o: stats.Expect, g: f64, w: f64) -> Mark {
+    match e {
+        .Smooth(d) => weigh_mean(d, name, o, g, w, { x => size_of(which, x) }),
+        .Whole(d) => beside(g, w, whole_mean(d, name, which, o)),
+    }
+}
+fn weigh_moment(e: Either, name: str, order: f64, g: f64, w: f64) -> Mark {
+    match e {
+        .Smooth(d) => weigh_mean(d, name, stats.Expect {}, g, w, { x => power_of(x, order) }),
+        .Whole(d) => beside(g, w, whole_power(d, name, order.to_u64())),
+    }
+}
+/// Whether mine, and a second way without a look at mine, have the number of the line. That number is mpmath's, not SciPy's.
+fn judge_mean(c: replay.Case) -> replay.Verdict {
+    let e = drawn(c) ?? return .NotOffered
+    let name = c.text("dist", "") ?? ""
+    let g = (on_grid(c) ?? return .NotOffered).num() ?? return .NotOffered
+    let w = c.want.num() ?? return .NotOffered
+    if !near(g, w, 1e-8, 0.0) { return .Differs("$g", "$w") }
+    let mark = if c.name == "grid.moment" { weigh_moment(e, name, c.num("order", 0.0) ?? 0.0, w, w) } else { weigh_expect(e, name, c.text("f", "") ?? "", bounds(c) ?? return .NotOffered, w, w) }
+    if mark == .Same { .Agrees } else { .Differs("neither second way has it", "$w") }
+}
+/// A moment with its size, which the next even moment says where values of both signs cancel.
+fn whole_power(d: stats.Discrete, name: str, n: u64) -> Mean {
+    let value = whole_moment(d, name, n)
+    if n % 2 == 0 { return Mean { value, size: std.f64.abs(value) } }
+    let above = whole_moment(d, name, n + 1)
+    Mean { value, size: if std.f64.is_finite(above) { std.f64.pow(above, n.to_f64() / (n + 1).to_f64()) } else { std.f64.abs(value) } }
+}
+/// The mean of a function over whole numbers: by the moments, or where there are bounds, or the function is all but 0 beyond 40, term by term.
+fn whole_mean(d: stats.Discrete, name: str, which: str, o: stats.Expect) -> Mean {
+    let order: u64 = match which {
+        "x2" => 2,
+        "x3" => 3,
+        "x4" => 4,
+        "1" => 0,
+        _ => 1,
+    }
+    if which != "gauss" && o.lb is .None && o.ub is .None { return whole_power(d, name, order) }
+    let (low, high) = d.support()
+    let k = std.f64.max(low, o.lb ?? low)
+    let last = std.f64.min(high, o.ub ?? high)
+    if name != "rv_discrete" {
+        k = std.f64.ceil(k)
+        last = std.f64.floor(last)
+    }
+    if which == "gauss" {
+        k = std.f64.max(k, -40.0)
+        last = std.f64.min(last, 40.0)
+    }
+    if name == "geom" && order == 1 && o.conditional && last - k > 1e6 {
+        // What is above k has the mean k + 1 / p.
+        let p = d.shapes[0]
+        let above = std.f64.exp((k - d.loc - 1.0) * std.f64.log1p(-p))
+        let beyond = std.f64.exp((last - d.loc) * std.f64.log1p(-p))
+        let mean = (above * (k - 1.0 + 1.0 / p) - beyond * (last + 1.0 / p)) / (above - beyond)
+        return Mean { value: mean, size: mean }
+    }
+    // The places of rv_discrete may lie nearer than 1 to the bound.
+    let share = if !o.conditional { 1.0 } else if name == "rv_discrete" { sum_whole(d, name, k, last, { _ => 1.0 }).value } else { d.sf((o.lb ?? low) - 1.0) - d.sf(o.ub ?? high) }
+    let sum = if last - k <= 1e7 { sum_whole(d, name, k, last, { x => shape_of(which, x) }) } else if last == high && k - low <= 1e7 {
+        // All but what lies below.
+        let all = whole_power(d, name, order)
+        let below = sum_whole(d, name, low, k - 1.0, { x => shape_of(which, x) })
+        Mean { value: all.value - below.value, size: all.size }
+    } else { Mean { value: std.f64.NAN, size: 0.0 } }
+    Mean { value: sum.value / share, size: sum.size / share }
+}
+/// The place after x, by the least change of the chance that leads on from it.
+fn next_place(d: stats.Discrete, x: f64) -> f64 {
+    let low = d.cdf(x) < 0.5
+    let step: f64 = 1e-16
+    while step < 1e-3 {
+        let y = if low { d.ppf(d.cdf(x) * (1.0 + step) + 1e-300) } else { d.isf(d.sf(x) * (1.0 - step)) }
+        if y > x { return y }
+        step *= 4.0
+    }
+    x
+}
+/// Term by term from k to `last`. The places of `rv_discrete` are any numbers: the next one is where the chance below is more than here.
+fn sum_whole(d: stats.Discrete, name: str, k: f64, last: f64, f: f64 -> f64 from { f }) -> Mean {
+    let sum = Mean { value: 0.0, size: 0.0 }
+    let steps = name != "rv_discrete"
+    if !steps && d.loc != 0.0 { return sum_whole(d.moved(0.0), name, k - d.loc, last - d.loc, { x => f(x + d.loc) }) }
+    // The least place, once the shift is taken off again, may have lost its last digit.
+    let low = d.support().0
+    let x = if !steps && near(k, low, 1e-12, 1e-12) { low } else if steps || d.pmf(k) > 0.0 { k } else { next_place(d, k) }
+    while x <= last {
+        let y = f(x) * d.pmf(x)
+        sum = sum.plus(Mean { value: y, size: std.f64.abs(y) })
+        let next = if steps { x + 1.0 } else { next_place(d, x) }
+        if next == x || std.f64.is_nan(next) { break }
+        x = next
+    }
+    sum
+}
