@@ -16,7 +16,7 @@ pub fn ldl<T: Scalar + Copy>(a: nd.Array<T>, o: LdlOptions = LdlOptions {}) -> L
         fill_half(mut x, n, o.lower, o.hermitian)
         // an upper triangle is a lower one with rows and columns in opposite order
         if !o.lower { x.reverse() }
-        let (l, blocks, order) = bunch_kaufman(mut x, n, o.hermitian, !o.lower)
+        let (l, blocks, order) = bunch_kaufman(move x, n, o.hermitian, !o.lower)
         if !o.lower {
             l.reverse()
             blocks.reverse()
@@ -29,21 +29,65 @@ pub fn ldl<T: Scalar + Copy>(a: nd.Array<T>, o: LdlOptions = LdlOptions {}) -> L
 }
 @inline
 priv fn other<T: Scalar + Copy>(x: T, hermitian: bool) -> T { if hermitian { Scalar.conj(x) } else { Scalar.own(x) } }
+/// What is left of a matrix, of which the half above the diagonal is read, and the steps since it was last brought up to date:
+/// A - L U, where the rows of U = D L^H are those from `from` on.
+struct Symmetric_rest<T> { a: Vec<T>, l: Vec<T>, u: Vec<T>, n: u64, from: u64, hermitian: bool }
+/// Row i from column k on, brought up to date.
+fn Symmetric_rest.row<T: Scalar + Copy>(f: Symmetric_rest<T>, i: u64, k: u64) -> Vec<T> {
+    let n = f.n
+    let out = Vec.with_capacity<T>(n - k)
+    for j in k..i { out.push(other(f.a[j * n + i], f.hermitian)) }
+    for j in i..n { out.push(Scalar.own(f.a[i * n + j])) }
+    for q in f.from..k { Scalar.add_from(mut out, 0, neg(f.l[i * n + q]), f.u, (q - f.from) * n + k, n - k) }
+    if f.hermitian { out[i - k] = real(Scalar.re(out[i - k])) }
+    out
+}
+/// Rows and columns i and p > i change places, where the steps before k are done.
+fn Symmetric_rest.exchange<T: Scalar + Copy>(mut f: Symmetric_rest<T>, i: u64, p: u64, k: u64) {
+    let n = f.n
+    for j in i + 1..p {
+        let x = Scalar.own(f.a[i * n + j])
+        f.a[i * n + j] = other(f.a[j * n + p], f.hermitian)
+        f.a[j * n + p] = other(x, f.hermitian)
+    }
+    for j in p + 1..n { f.a.swap(i * n + j, p * n + j) }
+    for j in k..i { f.a.swap(j * n + i, j * n + p) }
+    f.a.swap(i * n + i, p * n + p)
+    f.a[i * n + p] = other(f.a[i * n + p], f.hermitian)
+    for j in 0..k { f.l.swap(i * n + j, p * n + j) }
+    for q in 0..k - f.from { f.u.swap(q * n + i, q * n + p) }
+}
+/// Brings the matrix up to date from row k on.
+fn Symmetric_rest.settle<T: Scalar + Copy>(mut f: Symmetric_rest<T>, k: u64) {
+    let n = f.n
+    let top = k
+    while top < n {
+        let high = std.num.min(64, n - top)
+        Scalar.add_product(mut f.a, top * n + top, n, real(-1.0), at(f.l, top * n + f.from, n), at(f.u, top, n), high, k - f.from, n - top)
+        top += high
+    }
+    f.from = k
+}
 /// L with its rows in their old places, D, and the row of A that each row of the triangle was. Of equal candidates for a pivot
-/// the first counts, or the last. LAPACK's sytf2 and hetf2.
-priv fn bunch_kaufman<T: Scalar + Copy>(mut a: [T], n: u64, hermitian: bool, last: bool) -> (Vec<T>, Vec<T>, Vec<u64>) {
+/// the first counts, or the last. LAPACK's sytrf and hetrf.
+priv fn bunch_kaufman<T: Scalar + Copy>(move a: Vec<T>, n: u64, hermitian: bool, last: bool) -> (Vec<T>, Vec<T>, Vec<u64>) {
     let share = (1.0 + std.f64.sqrt(17.0)) / 8.0
-    let l = eye<T>(n)
+    let block = if n <= 96 { n } else { 32 }
+    let f = Symmetric_rest { a, l: eye<T>(n), u: std.Vec.filled((block + 1) * n, zero<T>()), n, from: 0, hermitian }
     let d = std.Vec.filled(n * n, zero<T>())
     let order = Vec.with_capacity<u64>(n)
     for i in 0..n { order.push(i) }
     let k: u64 = 0
     while k < n {
-        let here = size1(a[k * n + k])
+        if k - f.from >= block { f.settle(k) }
+        // the rows from column k on
+        let first = f.row(k, k)
+        let second = Vec.new<T>()
+        let here = size1(first[0])
         let imax = k
         let colmax: f64 = 0.0
         for i in k + 1..n {
-            let s = size1(a[i * n + k])
+            let s = size1(first[i - k])
             if s > colmax || last && s == colmax {
                 colmax = s
                 imax = i
@@ -52,37 +96,38 @@ priv fn bunch_kaufman<T: Scalar + Copy>(mut a: [T], n: u64, hermitian: bool, las
         let p = k
         let two = false
         if std.f64.max(here, colmax) > 0.0 && here < share * colmax {
+            second = f.row(imax, k)
             let rowmax: f64 = 0.0
-            for j in k..n { if j != imax { rowmax = std.f64.max(rowmax, size1(a[imax * n + j])) } }
+            for j in k..n { if j != imax { rowmax = std.f64.max(rowmax, size1(second[j - k])) } }
             if here < share * colmax * (colmax / rowmax) {
                 p = imax
-                two = size1(a[imax * n + imax]) < share * rowmax
+                two = size1(second[imax - k]) < share * rowmax
             }
         }
         let at_ = if two { k + 1 } else { k }
         if p != at_ {
-            // both halves are kept, so whole rows and columns change places
-            for j in 0..n { a.swap(at_ * n + j, p * n + j) }
-            for i in 0..n { a.swap(i * n + at_, i * n + p) }
-            for j in 0..k { l.swap(at_ * n + j, p * n + j) }
+            f.exchange(at_, p, k)
             order.swap(at_, p)
+            first.swap(at_ - k, p - k)
+            second.swap(at_ - k, p - k)
         }
+        let step = (k - f.from) * n
         if !two {
-            let pivot = Scalar.own(a[k * n + k])
+            if p != k { first = second }
+            for j in k..n { f.u[step + j] = Scalar.own(first[j - k]) }
+            let pivot = Scalar.own(first[0])
             d[k * n + k] = Scalar.own(pivot)
-            if !is_zero(pivot) {
-                for i in k + 1..n {
-                    let x = Scalar.over(a[i * n + k], pivot)
-                    l[i * n + k] = x
-                    if !is_zero(x) { Scalar.add_run(mut a, neg(x), k * n + k + 1, i * n + k + 1, n - k - 1) }
-                }
-            }
+            if !is_zero(pivot) { for i in k + 1..n { f.l[i * n + k] = Scalar.over(other(first[i - k], hermitian), pivot) } }
             k += 1
             continue
         }
-        let x = Scalar.own(a[k * n + k])
-        let b = Scalar.own(a[(k + 1) * n + k])
-        let y = Scalar.own(a[(k + 1) * n + k + 1])
+        for j in k..n {
+            f.u[step + j] = Scalar.own(first[j - k])
+            f.u[step + n + j] = Scalar.own(second[j - k])
+        }
+        let x = Scalar.own(first[0])
+        let b = Scalar.own(second[0])
+        let y = Scalar.own(second[1])
         d[k * n + k] = x
         d[(k + 1) * n + k] = b
         d[k * n + k + 1] = other(b, hermitian)
@@ -92,21 +137,15 @@ priv fn bunch_kaufman<T: Scalar + Copy>(mut a: [T], n: u64, hermitian: bool, las
         let yb = Scalar.over(y, b)
         let det = Scalar.minus(Scalar.times(xb, yb), one<T>())
         for i in k + 2..n {
-            let p = Scalar.own(a[i * n + k])
-            let q = Scalar.own(a[i * n + k + 1])
+            let p = other(first[i - k], hermitian)
+            let q = other(second[i - k], hermitian)
             // (p, q) D^-1
-            let u = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(p, yb), q), det), other(b, hermitian))
-            let v = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(q, xb), p), det), b)
-            l[i * n + k] = u
-            l[i * n + k + 1] = v
-            Scalar.add_run(mut a, neg(u), k * n + k + 2, i * n + k + 2, n - k - 2)
-            Scalar.add_run(mut a, neg(v), (k + 1) * n + k + 2, i * n + k + 2, n - k - 2)
+            f.l[i * n + k] = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(p, yb), q), det), other(b, hermitian))
+            f.l[i * n + k + 1] = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(q, xb), p), det), b)
         }
         k += 2
     }
     let back = std.Vec.filled(n * n, zero<T>())
-    for i in 0..n { for j in 0..n { back[order[i] * n + j] = Scalar.own(l[i * n + j]) } }
-    let perm = std.Vec.filled(n, 0u64)
-    for i in 0..n { perm[i] = order[i] }
-    (back, d, perm)
+    for i in 0..n { for j in 0..n { back[order[i] * n + j] = Scalar.own(f.l[i * n + j]) } }
+    (back, d, order)
 }
