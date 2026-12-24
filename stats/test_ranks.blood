@@ -1,0 +1,247 @@
+namespace stats
+
+/// The answer of a rank test. `zstatistic` is there with the method `Asymptotic`.
+pub struct RankTestResult { pub statistic: nd.Array<f64>, pub pvalue: nd.Array<f64>, pub zstatistic: Option<nd.Array<f64>> }
+priv fn t_rank_test(samples: [nd.Array<f64>], along: Along, way: Way, z: bool, f: [Vec<f64>] -> Vec<f64> from {}) -> RankTestResult {
+    let r = t_each(samples, along, way, 3, 1) { b => f(b) }
+    RankTestResult { statistic: r[0].clone(), pvalue: r[1].clone(), zstatistic: if z { .Some(r[2].clone()) } else { .None } }
+}
+/// Half a step towards the middle, to make up for the steps of a rank statistic.
+priv fn t_step(z: f64, alternative: Alternative) -> f64 {
+    match alternative {
+        .Greater => 0.5,
+        .Less => -0.5,
+        .TwoSided => if z > 0.0 { 0.5 } else if z < 0.0 { -0.5 } else { 0.0 },
+    }
+}
+
+pub struct MannWhitneyU { pub use_continuity: bool = true, pub alternative: Alternative = .TwoSided, pub method: RankTestMethod = .Auto, pub along: Along = Along {} }
+/// Is one of two samples the greater one? The statistic is that of `x`. `Auto` is exact when one of the samples has at most eight numbers and there
+/// are no ties.
+pub fn mannwhitneyu(x: nd.Array<f64>, y: nd.Array<f64>, o: MannWhitneyU = MannWhitneyU {}) -> RankTestResult {
+    let samples = [x.clone(), y.clone()]
+    let ties = t_any_lane(samples, o.along, Way {}) { b => t_tied(t_joined(b)) }
+    let null = Counts {}
+    t_rank_test(samples, o.along, Way {}, o.method is .Asymptotic) { b =>
+        let (n1, n2) = (b[0].len().to_f64(), b[1].len().to_f64())
+        let u = t_mann_whitney(b)
+        if o.method is .Permutation(m) { return [u, t_permuted(b, .Independent, o.alternative, m) { x => t_mann_whitney(x) }, std.f64.NAN] }
+        let few = b[0].len() <= 8 || b[1].len() <= 8
+        if o.method is .Exact || (o.method is .Auto && few && !(ties ?? t_tied(t_joined(b)))) {
+            let least = std.num.min(b[0].len(), b[1].len())
+            let most = std.num.max(b[0].len(), b[1].len())
+            if null.n != least || null.m != most { null = t_mann_whitney_null(least, most) }
+            let at = match o.alternative {
+                .Greater => u,
+                .Less => n1 * n2 - u,
+                .TwoSided => std.f64.max(u, n1 * n2 - u),
+            }
+            let p = null.from_top(std.f64.trunc(at)) * (if o.alternative == .TwoSided { 2.0 } else { 1.0 })
+            return [u, std.f64.min(p, 1.0), std.f64.NAN]
+        }
+        let n = n1 + n2
+        let (_, t) = t_ranked(t_joined(b), .Average)
+        let spread = std.f64.sqrt(n1 * n2 / 12.0 * (n + 1.0 - t_cubes(t) / (n * (n - 1.0))))
+        let d = u - n1 * n2 / 2.0
+        let z = (if o.use_continuity { d - t_step(d, o.alternative) } else { d }) / spread
+        [u, t_most_one(t_p_normal(z, o.alternative)), z]
+    }
+}
+priv fn t_mann_whitney(b: [Vec<f64>]) -> f64 {
+    let n = b[0].len().to_f64()
+    t_total(t_rank(t_joined(b), .Average)[0..b[0].len()]) - n * (n + 1.0) / 2.0
+}
+/// The chance of `k` and more for counts that are the same from both ends, of which the lower half is kept.
+fn Counts.from_top(c: Counts, k: f64) -> f64 {
+    let other = (c.n * c.m).to_f64() - k
+    if k < other { 1.0 - c.upto(k - 1.0) } else { c.upto(other) }
+}
+/// The lower half of the counts of U: the coefficients of the Gaussian binomial, the product of (1 - q^(m + i)) / (1 - q^i) for i up to n.
+priv fn t_mann_whitney_null(n: u64, m: u64) -> Counts {
+    let most = n * m / 2
+    let ways = Vec.filled<f64>(most + 1, 0.0)
+    ways[0] = 1.0
+    for i in 1..n + 1 {
+        let s = most + 1
+        while s > m + i {
+            s -= 1
+            ways[s] -= ways[s - m - i]
+        }
+        for s in i..most + 1 { ways[s] += ways[s - i] }
+    }
+    Counts { n, m, ways, total: std.f64.round(special.binom((n + m).to_f64(), n.to_f64())) }
+}
+
+/// What a difference of zero does: it is left out (Wilcoxon), ranked and then left out (Pratt), or gives half its rank to each side.
+@derive(Copy, Eq)
+pub enum ZeroMethod { Wilcox, Pratt, Zsplit }
+pub struct Wilcoxon {
+    /// the second sample; without it `x` holds the differences
+    pub y: Option<nd.Array<f64>> = .None
+    pub zero_method: ZeroMethod = .Wilcox
+    pub correction: bool = false
+    pub alternative: Alternative = .TwoSided
+    pub method: RankTestMethod = .Auto
+    pub along: Along = Along {}
+}
+/// Are pairs of numbers, or differences, balanced around zero? `Auto` is exact up to 50 pairs; with ties or zeros it goes through all signs
+/// up to 13 pairs, and is asymptotic above.
+pub fn wilcoxon(x: nd.Array<f64>, o: Wilcoxon = Wilcoxon {}) -> RankTestResult {
+    let samples = if o.y is .Some(y) { [x.clone(), y.clone()].to_vec() } else { [x.clone()].to_vec() }
+    let way = Way { paired: true }
+    let odd = t_any_lane(samples, o.along, way) { b => t_ties_or_zeros(t_differences(b), o.zero_method) }
+    let null = Counts {}
+    t_rank_test(samples, o.along, way, o.method is .Asymptotic) { b =>
+        let d = t_differences(b)
+        let r = t_signed(d, o.zero_method)
+        let statistic = if o.alternative == .TwoSided { std.f64.min(r.plus, r.minus) } else { r.plus }
+        let few = d.len() <= 50
+        let mixed = odd ?? t_ties_or_zeros(d, o.zero_method)
+        let all: Option<PermutationMethod> = if o.method is .Permutation(m) { .Some(m.clone()) } else if o.method is .Auto && few && mixed && d.len() <= 13 { .Some(PermutationMethod {}) } else { .None }
+        if all is .Some(m) { return [statistic, t_permuted([d.clone()], .Samples, o.alternative, m) { x => t_signed(x[0], o.zero_method).plus }, std.f64.NAN] }
+        if o.method is .Exact || (o.method is .Auto && few && !mixed) {
+            if null.ways.len() == 0 || null.n != r.count { null = t_wilcoxon_null(r.count) }
+            // between two whole values the one that is kinder to the null hypothesis
+            let low = null.signs_upto(std.f64.ceil(r.plus))
+            let high = null.signs_from(std.f64.floor(r.plus))
+            return [statistic, match o.alternative {
+                .Less => low,
+                .Greater => high,
+                .TwoSided => std.f64.min(2.0 * std.f64.min(low, high), 1.0),
+            }, std.f64.NAN]
+        }
+        let z = (r.plus - r.mean) / r.spread
+        if o.correction { z -= t_step(z, o.alternative) / r.spread }
+        [statistic, t_p_normal(z, o.alternative), if o.alternative == .TwoSided { -std.f64.abs(z) } else { z }]
+    }
+}
+priv fn t_differences(b: [Vec<f64>]) -> Vec<f64> {
+    let d = b[0].clone()
+    if b.len() > 1 { for i in 0..d.len() { d[i] -= b[1][i] } }
+    d
+}
+/// The absolute values that are ranked.
+priv fn t_unsigned_of(d: [f64], zeros: ZeroMethod) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(d.len())
+    for v in d { if v != 0.0 || zeros != .Wilcox { out.push(std.f64.abs(v)) } }
+    out
+}
+priv fn t_ties_or_zeros(d: [f64], zeros: ZeroMethod) -> bool {
+    for v in d { if v == 0.0 { return true } }
+    t_tied(t_unsigned_of(d, zeros))
+}
+/// The sums of the ranks of positive and negative differences, with the mean and the spread of a normal approximation.
+priv struct Signed { plus: f64, minus: f64, mean: f64, spread: f64, count: u64 }
+priv fn t_signed(d: [f64], zeros: ZeroMethod) -> Signed {
+    let (ranks, ties) = t_ranked(t_unsigned_of(d, zeros), .Average)
+    let (plus, minus, none): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let zero: u64 = 0
+    let at: u64 = 0
+    for v in d {
+        if v == 0.0 {
+            zero += 1
+            if zeros == .Wilcox { continue }
+            none += ranks[at]
+        } else if v > 0.0 { plus += ranks[at] } else { minus += ranks[at] }
+        at += 1
+    }
+    if zeros == .Zsplit {
+        plus += none / 2.0
+        minus += none / 2.0
+    }
+    let n = ranks.len().to_f64()
+    let mean = n * (n + 1.0) * 0.25
+    let square = n * (n + 1.0) * (2.0 * n + 1.0)
+    if zeros == .Pratt {
+        let z = zero.to_f64()
+        mean -= z * (z + 1.0) * 0.25
+        square -= z * (z + 1.0) * (2.0 * z + 1.0)
+        // the group of zeros comes first
+        if zero > 0 { ties[0] = 0.0 }
+    }
+    Signed { plus, minus, mean, spread: std.f64.sqrt((square - t_cubes(ties) / 2.0) / 24.0), count: ranks.len() }
+}
+/// The chance of each sum of ranks from 0 up, each rank counted or not.
+priv fn t_wilcoxon_null(n: u64) -> Counts {
+    let ways = Vec.filled<f64>(n * (n + 1) / 2 + 1, 0.0)
+    ways[0] = 1.0
+    for k in 1..n + 1 {
+        let s = k * (k + 1) / 2 + 1
+        while s > 0 {
+            s -= 1
+            ways[s] = 0.5 * ways[s] + (if s >= k { 0.5 * ways[s - k] } else { 0.0 })
+        }
+    }
+    Counts { n, m: 1, ways }
+}
+fn Counts.signs_upto(c: Counts, k: f64) -> f64 { if k <= (c.ways.len() - 1).to_f64() / 2.0 { c.upto(k) } else { 1.0 - c.from(k + 1.0) } }
+fn Counts.signs_from(c: Counts, k: f64) -> f64 { if k <= (c.ways.len() - 1).to_f64() / 2.0 { c.from(k) } else { 1.0 - c.upto(k - 1.0) } }
+
+/// Is one of two samples the greater one? The normal approximation without a correction for ties; `mannwhitneyu` has one.
+pub fn ranksums(x: nd.Array<f64>, y: nd.Array<f64>, o: Ttest = Ttest {}) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], o.along, Way {}, 1) { b =>
+        let (n, m) = (b[0].len().to_f64(), b[1].len().to_f64())
+        let sum = t_total(t_rank(t_joined(b), .Average)[0..b[0].len()])
+        let z = (sum - n * (n + m + 1.0) / 2.0) / std.f64.sqrt(n * m * (n + m + 1.0) / 12.0)
+        (z, t_p_normal(z, o.alternative))
+    }
+}
+/// Do samples have the same median? The rank test of Kruskal and Wallis.
+pub fn kruskal(samples: [nd.Array<f64>], along: Along = Along {}) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 1) { b =>
+        let (ranks, ties) = t_ranked(t_joined(b), .Average)
+        let n = ranks.len().to_f64()
+        let sum: f64 = 0.0
+        let at: u64 = 0
+        for x in b {
+            let r = t_total(ranks[at..at + x.len()])
+            sum += r * r / x.len().to_f64()
+            at += x.len()
+        }
+        let h = (12.0 / (n * (n + 1.0)) * sum - 3.0 * (n + 1.0)) / (1.0 - t_cubes(ties) / (n * n * n - n))
+        (h, t_p_chi2(h, b.len().to_f64() - 1.0))
+    }
+}
+/// Do three and more treatments of the same subjects have the same effect? Friedman's test.
+pub fn friedmanchisquare(samples: [nd.Array<f64>], along: Along = Along {}) -> SignificanceResult requires samples.len() > 2 {
+    t_test(samples, along, Way { paired: true }, 1) { b =>
+        let (k, n) = (b.len().to_f64(), b[0].len().to_f64())
+        let sums = Vec.filled<f64>(b.len(), 0.0)
+        let ties: f64 = 0.0
+        for i in 0..b[0].len() {
+            let row = Vec.with_capacity<f64>(b.len())
+            for x in b { row.push(x[i]) }
+            let (r, t) = t_ranked(row, .Average)
+            for j in 0..r.len() { sums[j] += r[j] }
+            ties += t_cubes(t)
+        }
+        let s = (12.0 / (k * n * (k + 1.0)) * t_squares(sums, 0.0) - 3.0 * n * (k + 1.0)) / (1.0 - ties / (k * (k * k - 1.0) * n))
+        (s, t_p_chi2(s, k - 1.0))
+    }
+}
+
+/// Is a number of one sample as likely above as below one of the other, whatever their variances? The test of Brunner and Munzel, with Student's
+/// distribution or, with `normal`, the normal one.
+pub fn brunnermunzel(x: nd.Array<f64>, y: nd.Array<f64>, o: Ttest = Ttest {}, normal: bool = false) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], o.along, Way {}, 1) { b =>
+        let (n, m) = (b[0].len().to_f64(), b[1].len().to_f64())
+        let both = t_rank(t_joined(b), .Average)
+        let (mx, sx) = t_placements(both[0..b[0].len()], t_rank(b[0], .Average))
+        let (my, sy) = t_placements(both[b[0].len()..both.len()], t_rank(b[1], .Average))
+        let (vx, vy) = (n * sx, m * sy)
+        let w = n * m * (my - mx) / ((n + m) * std.f64.sqrt(vx + vy))
+        if normal { return (w, t_p_normal(-w, o.alternative)) }
+        let df = (vx + vy) * (vx + vy) / (vx * vx / (n - 1.0) + vy * vy / (m - 1.0))
+        (w, t_p_student(-w, df, o.alternative))
+    }
+}
+/// The mean of the ranks among all, and the variance of what these are above the ranks within the sample.
+priv fn t_placements(all: [f64], own: [f64]) -> (f64, f64) {
+    let mean = nd.mean_of(all)
+    let (inner, sum) = (nd.mean_of(own), 0.0f64)
+    for i in 0..all.len() {
+        let d = all[i] - own[i] - mean + inner
+        sum += d * d
+    }
+    (mean, sum / (all.len().to_f64() - 1.0))
+}
