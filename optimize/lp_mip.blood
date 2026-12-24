@@ -47,6 +47,9 @@ struct Mip {
     rows: LpMatrix
     s: LpSimplex
     rules: MipRules
+    /// Bounds that hold everywhere.
+    low: Vec<f64>
+    high: Vec<f64>
     x: Vec<f64> = []
     value: f64 = std.f64.INFINITY
     /// All values are whole multiples of this, or zero if that is not known.
@@ -125,7 +128,7 @@ priv fn mip_search(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
     s.tol = std.f64.min(rules.lp.tol, 1e-7)
     s.tol_dual = std.f64.min(rules.lp.tol_dual, 1e-7)
     let t = Mip {
-        p: p.clone(), whole: whole.to_vec(), rows: p.a.turned(), s, rules, unit: unit_of(p, whole),
+        p: p.clone(), whole: whole.to_vec(), rows: p.a.turned(), s, rules, low: [], high: [], unit: unit_of(p, whole),
         gain_down: std.Vec.filled(n, 0.0f64), gain_up: std.Vec.filled(n, 0.0f64), seen_down: std.Vec.filled(n, 0u64), seen_up: std.Vec.filled(n, 0u64),
     }
     if !t.propagate(mut t.s.low0, mut t.s.high0) { return MipAnswer { end: .Infeasible } }
@@ -430,9 +433,10 @@ priv fn Mip.finish(t: Mip, bound: f64) -> MipAnswer {
 }
 /// The search, from a solved root.
 priv fn Mip.run(mut t: Mip) -> MipAnswer {
-    let low = t.s.low0[0..t.p.a.cols].to_vec()
-    let high = t.s.high0[0..t.p.a.cols].to_vec()
-    let root = t.root(mut low, mut high)
+    t.low = t.s.low0[0..t.p.a.cols].to_vec()
+    t.high = t.s.high0[0..t.p.a.cols].to_vec()
+    let root = t.root()
+    let (low, high) = (t.low.clone(), t.high.clone())
     if root == std.f64.INFINITY || t.close_enough(root) {
         t.nodes = std.num.max(t.nodes, 1)
         return t.finish(root)
@@ -440,6 +444,7 @@ priv fn Mip.run(mut t: Mip) -> MipAnswer {
     let open: Vec<MipNode> = [MipNode { bound: root, low, high, base: t.s.base.clone(), way: t.s.way.clone(), from: LP_NONE, up: false, share: 0.0, depth: 0 }]
     let next = LP_NONE
     let near_at: u64 = 100
+    let cut_at: u64 = 30
     loop {
         // the bound of all that waits
         let bound = std.f64.INFINITY
@@ -451,7 +456,8 @@ priv fn Mip.run(mut t: Mip) -> MipAnswer {
             }
         }
         if open.len() == 0 || t.close_enough(bound) || t.over_limit() { return t.finish(bound) }
-        let pick = if next != LP_NONE { next } else { best }
+        let next_is_best = next == LP_NONE
+        let pick = if next_is_best { best } else { next }
         next = LP_NONE
         open.swap(pick, open.len() - 1)
         let .Some(node) = open.try_pop() else { return t.finish(bound) }
@@ -461,6 +467,10 @@ priv fn Mip.run(mut t: Mip) -> MipAnswer {
             near_at = t.nodes + 100 + t.nodes / 2
             t.near_best(node)
             if node.bound >= t.cutoff() { continue }
+        }
+        if t.nodes >= cut_at && next_is_best {
+            cut_at = t.nodes + 10 + t.nodes / 20
+            t.cut_near(node)
         }
         let children = t.explore(node)
         if children.len() > 0 {

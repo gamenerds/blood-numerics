@@ -18,6 +18,9 @@ struct CutRoom {
     /// For a continuous variable x <= u z with z whole: z and u.
     cover: Vec<(u64, f64)>
     x: Vec<f64>
+    /// Bounds that hold for every point that counts.
+    low: Vec<f64>
+    high: Vec<f64>
 }
 /// How a variable is measured in a rounded inequality: from its lower bound, down from its upper bound, or from u z.
 @derive(Copy, Eq)
@@ -28,26 +31,31 @@ priv struct Term { j: u64, a: f64, t: f64, range: f64, from: From }
 fn Mip.cut_room(t: Mip) -> CutRoom {
     let s = t.s
     let (m, n) = (s.m, s.n)
+    let (low, high) = (s.low0.clone(), s.high0.clone())
+    for j in 0..n {
+        low[j] = t.low[j]
+        high[j] = t.high[j]
+    }
     let rows = s.a.turned()
     let whole = t.whole.clone()
     let cover = std.Vec.filled(n, (LP_NONE, 0.0f64))
     for i in 0..m {
         let (from, to) = (rows.start[i], rows.start[i + 1])
-        let plain = lp_whole_or_open(s.low0[n + i]) && lp_whole_or_open(s.high0[n + i])
+        let plain = lp_whole_or_open(low[n + i]) && lp_whole_or_open(high[n + i])
         for q in from..to { if !t.whole[rows.index[q]] || rows.value[q] != std.f64.round(rows.value[q]) { plain = false } }
         whole.push(plain)
         if to - from != 2 { continue }
         for turn in 0u64..2 {
             let (j, k) = (rows.index[from + turn], rows.index[from + 1 - turn])
             let (a, b) = (rows.value[from + turn], rows.value[from + 1 - turn])
-            if t.whole[j] || !t.whole[k] || s.low0[j] != 0.0 || s.low0[k] != 0.0 || s.high0[k] != 1.0 { continue }
+            if t.whole[j] || !t.whole[k] || low[j] != 0.0 || low[k] != 0.0 || high[k] != 1.0 { continue }
             // a x + b z <= 0 or >= 0
             let by = -b / a
-            let bound = if a > 0.0 { -s.low0[n + i] } else { -s.high0[n + i] }
+            let bound = if a > 0.0 { -low[n + i] } else { -high[n + i] }
             if bound == 0.0 && by > 0.0 { cover[j] = (k, by) }
         }
     }
-    CutRoom { a: LpVec.new(n + m), rows, whole, cover, x: Vec.from_fn(n + m, { j => s.x_of(j) }) }
+    CutRoom { a: LpVec.new(n + m), rows, whole, cover, x: Vec.from_fn(n + m, { j => s.x_of(j) }), low, high }
 }
 priv fn lp_whole_or_open(x: f64) -> bool { std.f64.is_infinite(x) || x == std.f64.round(x) }
 
@@ -67,7 +75,7 @@ priv fn Mip.round_cut(t: Mip, mut r: CutRoom, sign: f64) -> Option<LpCut> {
         let j = r.a.index[w]
         let a = r.a.array[j] * sign
         if r.whole[j] || std.f64.abs(a) < 1e-12 { continue }
-        let (l, h, x) = (s.low0[j], s.high0[j], r.x[j])
+        let (l, h, x) = (r.low[j], r.high[j], r.x[j])
         if j < n && r.cover[j].0 != LP_NONE {
             let (z, u) = r.cover[j]
             let far = u * r.x[z] - x
@@ -93,7 +101,7 @@ priv fn Mip.round_cut(t: Mip, mut r: CutRoom, sign: f64) -> Option<LpCut> {
         let j = r.a.index[w]
         let a = r.a.array[j] * sign
         if !r.whole[j] || std.f64.abs(a) < 1e-12 { continue }
-        let (l, h, x) = (s.low0[j], s.high0[j], r.x[j])
+        let (l, h, x) = (r.low[j], r.high[j], r.x[j])
         if l == -std.f64.INFINITY && h == std.f64.INFINITY { return .None }
         if x - l <= h - x {
             side -= a * l
@@ -151,10 +159,10 @@ priv fn Mip.round_cut(t: Mip, mut r: CutRoom, sign: f64) -> Option<LpCut> {
         if g == 0.0 { continue }
         if c.from == .Low {
             r.a.add(c.j, g)
-            limit += g * s.low0[c.j]
+            limit += g * r.low[c.j]
         } else {
             r.a.add(c.j, -g)
-            limit -= g * s.high0[c.j]
+            limit -= g * r.high[c.j]
         }
     }
     for c in terms[0..count] {
@@ -162,10 +170,10 @@ priv fn Mip.round_cut(t: Mip, mut r: CutRoom, sign: f64) -> Option<LpCut> {
         let g = c.a / (scale * (1.0 - part))
         if c.from == .Low {
             r.a.add(c.j, g)
-            limit += g * s.low0[c.j]
+            limit += g * r.low[c.j]
         } else if c.from == .High {
             r.a.add(c.j, -g)
-            limit -= g * s.high0[c.j]
+            limit -= g * r.high[c.j]
         } else {
             let (z, u) = r.cover[c.j]
             r.a.add(z, g * u)
@@ -225,7 +233,7 @@ priv fn Mip.tidy_cut(t: Mip, r: CutRoom, side: f64) -> Option<LpCut> {
         let g = r.a.array[j]
         if std.f64.abs(g) < 1e-13 * most { continue }
         if std.f64.abs(g) < 1e-5 * most {
-            let b = if g > 0.0 { t.s.low0[j] } else { t.s.high0[j] }
+            let b = if g > 0.0 { r.low[j] } else { r.high[j] }
             if std.f64.is_infinite(b) { return .None }
             cut.side -= g * b
             continue
@@ -274,7 +282,7 @@ fn Mip.separate(mut t: Mip) -> Vec<LpCut> {
     for i in 0..m {
         if t.rules.lp.deadline != LP_NONE && i % 64 == 0 && std.perf.now_ns() > t.rules.lp.deadline { break }
         // rows with room to spare lead nowhere
-        let (l, h, x) = (t.s.low0[n + i], t.s.high0[n + i], r.x[n + i])
+        let (l, h, x) = (r.low[n + i], r.high[n + i], r.x[n + i])
         if std.f64.min(x - l, h - x) > 0.1 * std.f64.max(1.0, std.f64.abs(x)) { continue }
         for sign in [1.0f64, -1.0] {
             let used: Vec<u64> = [i]
@@ -295,8 +303,8 @@ fn Mip.separate(mut t: Mip) -> Vec<LpCut> {
                 let out = LP_NONE
                 for (j, a) in kept {
                     if j >= n || r.whole[j] || std.f64.abs(a) < 1e-9 { continue }
-                    let h = if r.cover[j].0 != LP_NONE { std.f64.min(t.s.high0[j], r.cover[j].1 * r.x[r.cover[j].0]) } else { t.s.high0[j] }
-                    let d = std.f64.min(r.x[j] - t.s.low0[j], h - r.x[j])
+                    let h = if r.cover[j].0 != LP_NONE { std.f64.min(r.high[j], r.cover[j].1 * r.x[r.cover[j].0]) } else { r.high[j] }
+                    let d = std.f64.min(r.x[j] - r.low[j], h - r.x[j])
                     if d > far {
                         far = d
                         out = j
@@ -309,7 +317,7 @@ fn Mip.separate(mut t: Mip) -> Vec<LpCut> {
                 for q in t.s.a.start[out]..t.s.a.start[out + 1] {
                     let k = t.s.a.index[q]
                     if has_row(used, k) || std.f64.abs(t.s.a.value[q]) < 1e-6 { continue }
-                    let gap = std.f64.min(r.x[n + k] - t.s.low0[n + k], t.s.high0[n + k] - r.x[n + k])
+                    let gap = std.f64.min(r.x[n + k] - r.low[n + k], r.high[n + k] - r.x[n + k])
                     let width = (r.rows.start[k + 1] - r.rows.start[k]).to_f64()
                     if gap * 1000.0 + width < least {
                         least = gap * 1000.0 + width
