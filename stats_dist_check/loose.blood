@@ -14,13 +14,13 @@ const NEAR: f64 = 1e-9
 const QUAD: f64 = 1.5e-8
 const EPS: f64 = 2.220446049250313e-16
 
-fn near(x: f64, y: f64, rel: f64, least: f64) -> bool { x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) || std.f64.abs(x - y) <= rel * std.f64.abs(y) + least }
+fn near(x: f64, y: f64, rel: f64, least: f64) -> bool { x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) || (std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.abs(x - y) <= rel * std.f64.abs(y) + least) }
 fn among(names: str, name: str) -> bool { " $names ".contains(" $name ") }
 
 /// Cdf or sf, one of which SciPy takes as 1 minus the other or as a difference of numbers near 1: a small one has the rounding of 1 in it.
-const FROM_ONE: str = "levy_stable kappa4 rice gausshyper invgauss wald recipinvgauss skewnorm boltzmann randint zipf dlaplace poisson_binom skellam logser yulesimon alpha argus foldcauchy foldnorm jf_skew_t loguniform mielke rel_breitwigner truncpareto truncweibull_min vonmises vonmises_line pearson3 truncnorm"
+const FROM_ONE: str = "rv_histogram rv_discrete levy_stable kappa4 rice gausshyper invgauss wald recipinvgauss skewnorm boltzmann randint zipf dlaplace poisson_binom skellam logser yulesimon alpha argus foldcauchy foldnorm jf_skew_t loguniform mielke rel_breitwigner truncpareto truncweibull_min vonmises vonmises_line pearson3 truncnorm"
 /// Skewness and kurtosis out of moments about 0: what is left of numbers that are (mean / std)^3 or ^4 times larger.
-const FROM_MOMENTS: str = "rice argus burr burr12 exponweib fisk gengamma genlogistic invweibull jf_skew_t johnsonsb nakagami powerlognorm powernorm truncnorm vonmises vonmises_line wrapcauchy"
+const FROM_MOMENTS: str = "rv_histogram rice argus burr burr12 exponweib fisk gengamma genlogistic invweibull jf_skew_t johnsonsb nakagami powerlognorm powernorm truncnorm vonmises vonmises_line wrapcauchy"
 /// Moments and entropies that are integrals, and those among them whose integrand has a pole, where quad stops short of its aim.
 const BY_QUAD: str = "kappa4 invgauss ncx2 recipinvgauss boltzmann betaprime crystalball exponweib johnsonsb johnsonsu powerlognorm invgamma beta f"
 const BY_HARD_QUAD: str = "kappa4 ncf crystalball exponweib gibrat burr12 lognorm"
@@ -66,7 +66,7 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         if method == "logsf" && std.f64.is_nan(w) && g < -28.0 { return .Better }
         // With millions of trials SciPy has 8 digits, against sums of the chances themselves with 40.
         if among("binom hypergeom", name) && d.shapes[0] >= 1e6 && among("cdf sf", method) && near(g, w, 1e-7, 0.0) { return .Better }
-        if method == "pmf" && name == "skellam" && w == 0.0 && g < 1e-280 { return .Better }
+        if name == "skellam" && ((method == "pmf" && w == 0.0 && g < 1e-280) || (method == "logpmf" && w == -std.f64.INFINITY && g < -644.0)) { return .Better }
         // Of a value that never varies there is no skewness and no kurtosis.
         if among("stats_s stats_k", method) && d.var() == 0.0 && !std.f64.is_finite(g) { return .Same }
     }
@@ -131,11 +131,18 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         "entropy" => same_if((among(BY_QUAD, name) && near(g, w, QUAD, 0.0)) || (among(BY_HARD_QUAD, name) && near(g, w, 1e-6, 0.0))),
         "expect" => {
             if std.f64.is_nan(w) && std.f64.is_finite(g) { return if among("kappa4 jf_skew_t", name) { .Better } else { .Off } }
+            // Its quad has met the place where the density is infinite.
+            if e is .Smooth(d) && std.f64.is_infinite(w) && std.f64.is_finite(g) && d.pdf(d.loc) == std.f64.INFINITY { return .Better }
+            if e is .Smooth(d) && d.pdf(d.loc) == std.f64.INFINITY {
+                // One density runs over 15 powers of ten, which quad sees to 1e-4; the package begins anew at the infinite one, SciPy steps over it.
+                if name == "dweibull" && near(g, w, 1e-4, 0.0) { return .Same }
+                if name == "dgamma" && near(g, w, 2e-5, 0.0) { return .Better }
+            }
             // SciPy leaves out the scale when it sets the ends of the turn.
             if among("vonmises vonmises_line", name) && e is .Smooth(d) && d.scale != 1.0 { return .Better }
             same_if(near(g, w, QUAD, QUAD) || (among(BY_HARD_QUAD, name) && near(g, w, 1e-6, 0.0)))
         }
-        "pdf" | "logpdf" => if name == "jf_skew_t" && std.f64.is_nan(w) && (g == 0.0 || g == -std.f64.INFINITY) { .Better } else { .Off },
+        "pdf" | "logpdf" => if name == "jf_skew_t" && ((std.f64.is_nan(w) && (g == 0.0 || g == -std.f64.INFINITY)) || (w == std.f64.INFINITY && e is .Smooth(d) && near(if method == "pdf" { std.f64.ln(g) } else { g }, jf_log(d, x), NEAR, 0.0))) { .Better } else { .Off },
         _ => .Off,
     }
 }
@@ -150,7 +157,10 @@ fn weigh_moment(e: Either, name: str, order: f64, g: f64, w: f64) -> Mark {
     // A value that never varies has the powers of itself for moments; SciPy has the infinite skewness in it.
     if e is .Whole(d) && d.var() == 0.0 && std.f64.is_nan(w) { return if near(g, std.f64.pow(d.mean(), order), NEAR, 0.0) { .Better } else { .Off } }
     // SciPy stops after 1000 terms.
-    if e is .Whole(d) && (d.std() > 50.0 || among("betanbinom yulesimon zipf logser", name)) && near(g, w, 1e-9, 0.0) == false { return if std.f64.abs(g) > std.f64.abs(w) || d.loc != 0.0 || (std.f64.is_infinite(g) && std.f64.is_nan(w)) { .Better } else { .Off } }
+    if e is .Whole(d) {
+        let exact = whole_moment(d, name, order.to_u64())
+        if near(g, exact, NEAR, 1e-12 * std.f64.pow(size(e), order)) && !near(w, exact, NEAR, 0.0) { return .Better }
+    }
     if name == "rice" && std.f64.is_nan(w) { return .Better }
     if e is .Smooth(d) { if order >= first_endless(name, d.shapes) && !std.f64.is_finite(g) { return .Better } }
     let whole = std.f64.pow(size(e), order)
@@ -274,6 +284,14 @@ fn bradford_like(e: Either, name: str) -> bool {
         .Smooth(d) => (name == "bradford" && d.shapes[0] < 0.05) || (name == "loguniform" && d.shapes[1] / d.shapes[0] < 1.05),
         _ => false,
     }
+}
+/// The logarithm of the density of jf_skew_t, whose powers run over.
+fn jf_log(d: stats.Continuous, x: f64) -> f64 {
+    let z = (x - d.loc) / d.scale
+    let a = d.shapes[0]
+    let b = d.shapes[1]
+    let share = z / std.f64.sqrt(a + b + z * z)
+    (a + 0.5) * std.f64.log1p(share) + (b + 0.5) * std.f64.log1p(-share) - (a + b - 1.0) * std.f64.ln(2.0) - special.betaln(a, b) - 0.5 * std.f64.ln(a + b) - std.f64.ln(d.scale)
 }
 fn same_if(b: bool) -> Mark { if b { .Same } else { .Off } }
 /// The place and the width of a distribution, whichever is larger: |loc| + |mean| + std.
