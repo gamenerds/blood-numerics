@@ -24,7 +24,9 @@ for n in (100, 10000, 1000000) if part == 1 else ():
     r = I.RegularGridInterpolator((side, side), z); timed('RegularGridInterpolator linear, 100 x 100', n, lambda: r(places)); q = I.RectBivariateSpline(side, side, z); timed('RectBivariateSpline.ev, 100 x 100', n, lambda: q.ev(a1, b1))
 for n in (100, 1000, 10000) if part == 2 else ():
     x = uneven(n); y = waves(x); s = n*.01
-    timed('make_smoothing_spline', n, lambda: I.make_smoothing_spline(x, y)); timed('make_splrep, s = n / 100', n, lambda: I.make_splrep(x, y, s=s)); timed('splrep, s = n / 100', n, lambda: I.splrep(x, y, s=s)); timed('splrep, s = 0', n, lambda: I.splrep(x, y))
+    timed('make_smoothing_spline', n, lambda: I.make_smoothing_spline(x, y))
+    if n < 10000: timed('make_splrep, s = n / 100', n, lambda: I.make_splrep(x, y, s=s))
+    timed('splrep, s = n / 100', n, lambda: I.splrep(x, y, s=s)); timed('splrep, s = 0', n, lambda: I.splrep(x, y))
     t = np.r_[(x[0],)*4, x[5:n-5:5]+.1, (x[-1],)*4]; timed('make_lsq_spline', n, lambda: I.make_lsq_spline(x, y, t))
     u = scatter(n, A)*2.; v = np.tanh(5.*(u-1.)); timed('AAA', n, lambda: I.AAA(u, v))
     a, b = scatter(n, A), scatter(n, B); h = np.sin(6*a)*np.cos(5*b); points = np.stack([a, b], 1); at = np.stack([scatter(n, .618033989), scatter(n, .414213562)], 1)
