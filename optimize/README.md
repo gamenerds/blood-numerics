@@ -47,6 +47,8 @@ SciPy 1.18.1's own tests ran with a recorder, and 29,125 cases of our own were g
 
 A search repeats every rounding error, so the tolerance comes from SciPy itself: each case ran there 3 to 40 more times with functions that differ in their last digits, and an answer may be as far off as 100 times what those runs moved. A count that they change is not compared. 102 calls needed more room, and count as the same:
 
+That room was needed often. Of the 32,495 recorded calls 24,402 agree without it and 7,793 with it: 4,666 of these with room below 10⁻⁶, 1,239 below 10⁻³ and 1,888 above. So the end values were compared on their own, for all 11,651 accepted calls with any difference at all, step counts included: 10,601 end at the same value to 10⁻⁶, 554 end lower than SciPy and 496 higher. Where the room of the value is known, 407 of 426 that end higher do so by no more than 3 times what SciPy itself moves.
+
 - TNC, COBYLA, COBYQA, SLSQP and trust-constr (75). They end at the same value and are as far from the limits, to 10⁻⁶, and at the same point to 10⁻³, after another number of steps.
 - `least_squares` and `leastsq` where columns of the Jacobian say the same (24). Many points are equally good and rounding picks one; the residuals agree to 10⁻⁶.
 - `root` with Krylov and one fit (3) fail here, and in SciPy for some of the changed functions.
