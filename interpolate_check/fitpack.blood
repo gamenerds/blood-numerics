@@ -1,0 +1,125 @@
+namespace interpolate_check
+
+/// Knots, coefficients and degree, or a spline that was written down as [name, value, ...].
+fn tck_in(v: replay.Val) -> interpolate.Tck fails { replay.Skip } {
+    if v is .List(l) {
+        if l.len() == 3 { return interpolate.Tck { t: l[0].f()?.data, c: rows_of(l[1])?, k: l[2].int()?.to_u64() } }
+        return spline_in<f64>(v)?.tck()
+    }
+    fail .Skip
+}
+fn is_spline(v: replay.Val) -> bool { if v is .List(l) { l.len() == 10 } else { false } }
+/// The numbers of each curve by themselves where there are several, lists in lists for several dimensions of them.
+fn by_curve(a: nd.Array<f64>, curves: [u64]) -> replay.Val {
+    if curves.len() == 0 { return replay.vf(a) }
+    let out = Vec.new<replay.Val>()
+    for i in 0..a.shape[0] { out.push(by_curve(a.slice([.At(i.to_i64())]), curves[1..curves.len()])) }
+    .List(out)
+}
+/// The answers for all curves as lists in lists.
+fn nested(each: [replay.Val], curves: [u64]) -> replay.Val {
+    if curves.len() == 0 { return each[0].clone() }
+    let out = Vec.new<replay.Val>()
+    let n = each.len() / curves[0]
+    for i in 0..curves[0] { out.push(nested(each[i * n..(i + 1) * n], curves[1..curves.len()])) }
+    .List(out)
+}
+fn tck_shape(curves: [u64], last: u64) -> Vec<u64> {
+    let shape = curves.to_vec()
+    shape.push(last)
+    shape
+}
+fn curves_of(s: interpolate.Tck) -> Vec<u64> { s.c.shape[0..s.c.shape.len() - 1].to_vec() }
+fn show_tck(s: interpolate.Tck) -> replay.Val { .List([replay.vl(s.t), by_curve(s.c, curves_of(s)), .Int(s.k.to_i64())]) }
+fn some_number(c: replay.Case, name: str) -> Option<f64> fails { replay.Skip } { if c.has(name) { .Some(c.num(name, 0.0)?) } else { .None } }
+fn some_count(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(c.int(name, 0)?.to_u64()) } else { .None } }
+fn numbers(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { if c.has(name) { c.f(name)?.data } else { Vec.new<f64>() } }
+/// What SciPy says about the end of the search.
+fn said(ier: i64) -> replay.Val {
+    .Text(match ier {
+        0 => "The spline has a residual sum of squares fp such that abs(fp-s)/s<=0.001",
+        -1 => "The spline is an interpolating spline (fp=0)",
+        -2 => "The spline is weighted least-squares polynomial of degree k.\nfp gives the upper bound fp0 for the smoothing factor s",
+        1 => "The required storage space exceeds the available storage space.\nProbable causes: data (x,y) size is too small or smoothing parameter\ns is too small (fp>s).",
+        2 => "A theoretically impossible result when finding a smoothing spline\nwith fp = s. Probable cause: s too small. (abs(fp-s)/s>0.001)",
+        _ => "The maximal number of iterations (20) allowed for finding smoothing\nspline with fp=s has been reached. Probable cause: s too small.\n(abs(fp-s)/s>0.001)",
+    })
+}
+fn curves_by_knots(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let full = c.int("full_output", 0)? != 0
+    match c.name {
+        "splrep" => {
+            let f = interpolate.splrep(c.f("x")?.data, c.f("y")?.data, w: numbers(c, "w")?, xb: some_number(c, "xb")?, xe: some_number(c, "xe")?, k: c.int("k", 3)?.to_u64(), s: some_number(c, "s")?, t: numbers(c, "t")?, per: c.flag("per", false)?) ?? return refused()
+            return if full { .List([show_tck(f.tck), .Num(f.fp), .Int(f.ier), said(f.ier)]) } else { show_tck(f.tck) }
+        }
+        "splprep" => {
+            let f = interpolate.splprep(rows_of(c.get("x")?)?, w: numbers(c, "w")?, u: numbers(c, "u")?, ub: some_number(c, "ub")?, ue: some_number(c, "ue")?, k: c.int("k", 3)?.to_u64(), s: some_number(c, "s")?, t: numbers(c, "t")?, nest: some_count(c, "nest")?, per: c.flag("per", false)?) ?? return refused()
+            let own: replay.Val = .List([show_tck(f.tck), replay.vl(f.u)])
+            return if full { .List([own, .Num(f.fp), .Int(f.ier), said(f.ier)]) } else { own }
+        }
+        _ => {}
+    }
+    let given = c.get("tck")?
+    let tck = tck_in(given)?
+    let curves = curves_of(tck)
+    match c.name {
+        "splev" => by_curve(interpolate.splev(c.f("x")?, tck, der: c.int("der", 0)?.to_u64(), ext: ext_of(c)? ?? interpolate.Ext.Extrapolate) ?? return refused(), curves),
+        "splint" => {
+            let v = by_curve(interpolate.splint(c.num("a", 0.0)?, c.num("b", 0.0)?, tck), curves)
+            if full { .List([v, .None]) } else { v }
+        }
+        "spalde" => {
+            let v = interpolate.spalde(c.f("x")?, tck) ?? return refused()
+            let places = v.shape[0..v.shape.len() - 1].to_vec()
+            // one place has its numbers in no list of places
+            if places.len() > curves.len() && places[curves.len()] == 1 { by_curve(nd.of(tck_shape(curves, tck.k + 1), v.data.clone()), curves) } else { by_curve(v, places) }
+        }
+        "sproot" => {
+            let each = Vec.new<replay.Val>()
+            let n = tck.c.shape[tck.c.shape.len() - 1]
+            for i in 0..nd.count(curves) {
+                let one = interpolate.Tck { t: tck.t.clone(), c: nd.list(tck.c.data[i * n..(i + 1) * n]), k: tck.k }
+                each.push(replay.vl(interpolate.sproot(one, mest: .Some(c.int("mest", 10)?.to_u64())) ?? return refused()))
+            }
+            if curves.len() == 0 { each[0].clone() } else { nested(each, curves) }
+        }
+        "insert" => {
+            let v = interpolate.insert(c.num("x", 0.0)?, tck, m: c.int("m", 1)?.to_u64(), per: c.flag("per", false)?) ?? return refused()
+            if is_spline(given) { spline_back(v) } else { show_tck(v) }
+        }
+        "splder" | "splantider" => {
+            // the coefficients of several curves lie along the first dimension here
+            let across = curves.len() > 0 && !is_spline(given)
+            let s = if across { interpolate.Tck { t: tck.t.clone(), c: tck.c.moveaxis(0, -1), k: tck.k } } else { tck }
+            let n = c.int("n", 1)?
+            let down = (c.name == "splder") == (n >= 0)
+            let count = (if n < 0 { -n } else { n }).to_u64()
+            let v = if down { interpolate.splder(s, count) ?? return refused() } else { interpolate.splantider(s, count) }
+            if is_spline(given) { spline_back(v) } else if across { .List([replay.vl(v.t), replay.vf(v.c.moveaxis(-1, 0)), .Int(v.k.to_i64())]) } else { show_tck(v) }
+        }
+        _ => fail .Skip,
+    }
+}
+/// A spline as SciPy makes it from what FITPACK answers: with all coefficients.
+fn spline_back(s: interpolate.Tck) -> replay.Val {
+    show_spline(interpolate.BSpline { t: s.t.clone(), c: s.c.moveaxis(-1, 0), k: s.k })
+}
+fn ext_of(c: replay.Case) -> Option<interpolate.Ext> fails { replay.Skip } {
+    if !c.has("ext") { return .None }
+    .Some(ext_in(c.get("ext")?)?)
+}
+fn ext_in(v: replay.Val) -> interpolate.Ext fails { replay.Skip } {
+    if v is .Text(t) { return match t {
+        "extrapolate" => .Extrapolate,
+        "zeros" => .Zeros,
+        "raise" => .Raise,
+        "const" => .Const,
+        _ => fail .Skip,
+    } }
+    match v.int()? {
+        0 => .Extrapolate,
+        1 => .Zeros,
+        2 => .Raise,
+        _ => .Const,
+    }
+}

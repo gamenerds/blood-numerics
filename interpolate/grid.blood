@@ -1,0 +1,181 @@
+namespace interpolate
+
+@derive(Copy, Eq)
+pub enum GridMethod {
+    Linear
+    Nearest
+    /// Splines of degree 1, 3 and 5 in each unknown.
+    Slinear
+    Cubic
+    Quintic
+    /// Cubics that rise and fall only where the values do, along one unknown after the other from the last one on.
+    Pchip
+    /// A smoothing spline in two unknowns, for `interpn` alone.
+    Splinef2d
+}
+pub enum GridFill<T> {
+    Nan
+    /// The function runs on.
+    Extrapolate
+    Value(T)
+}
+/// Points outside of the grid are refused unless `bounds_error` is false.
+pub struct Grid<T> { pub method: GridMethod = .Linear, pub bounds_error: bool = true, pub fill_value: GridFill<T> = .Nan }
+priv fn plain_grid<T>() -> Grid<T> { Grid {} }
+pub struct RegularGridInterpolator<T> {
+    /// The places along each unknown, from the lowest on.
+    pub grid: Vec<Vec<f64>>
+    pub values: nd.Array<T>
+    pub method: GridMethod
+    pub bounds_error: bool
+    pub fill_value: GridFill<T>
+    priv spline: Option<NdBSpline<T>>
+}
+/// `nu` has the number of the derivative for each unknown, for splines alone.
+pub struct GridEval { pub method: Option<GridMethod> = .None, pub nu: Vec<u64> = [] }
+
+/// Points from their coordinates, one array for each unknown; the arrays are spread to the same shape.
+pub fn coordinates(parts: [nd.Array<f64>]) -> nd.Array<f64> {
+    assert parts.len() > 0
+    let shape = parts[0].shape.clone()
+    for p in parts { shape = nd.broadcast_shapes(shape, p.shape) }
+    let all = Vec.new<nd.Array<f64>>()
+    for p in parts { all.push(p.broadcast_to(shape)) }
+    nd.stack(all, -1)
+}
+fn degree_of(m: GridMethod) -> Option<u64> {
+    match m {
+        .Slinear => .Some(1),
+        .Cubic => .Some(3),
+        .Quintic => .Some(5),
+        _ => .None,
+    }
+}
+/// `points` are the places along each unknown, rising or falling. `values` has a dimension for each, and any number of
+/// functions in the others.
+pub fn RegularGridInterpolator.new<T: nd.Num + nd.Field + Copy>(points: [Vec<f64>], values: nd.Array<T>, o: Grid<T> = plain_grid<T>()) -> RegularGridInterpolator<T> fails { Error } {
+    assert values.shape.len() >= points.len() && points.len() > 0 && o.method != .Splinef2d
+    let grid = Vec.new<Vec<f64>>()
+    let v = values.clone()
+    for d in 0..points.len() {
+        let p = points[d].clone()
+        assert p.len() == values.shape[d] && p.len() > 0
+        if p.len() > 1 && p[1] < p[0] {
+            p.reverse()
+            v = v.flip(d.to_i64())
+        }
+        for i in 1..p.len() { if !(p[i] > p[i - 1]) { fail .Order } }
+        grid.push(p)
+    }
+    if degree_of(o.method) is .Some(k) { for p in grid { assert p.len() > k } }
+    if o.method == .Pchip {
+        assert width<T>() == 1
+        for p in grid { assert p.len() > 3 }
+    }
+    let spline: Option<NdBSpline<T>> = if degree_of(o.method) is .Some(k) { .Some(through_grid(grid, v, k)?) } else { .None }
+    RegularGridInterpolator { grid, values: v, method: o.method, bounds_error: o.bounds_error, fill_value: o.fill_value.clone(), spline }
+}
+/// The values at `xi`, whose last dimension has the coordinates of a point.
+pub fn RegularGridInterpolator.at<T: nd.Num + nd.Field + Copy>(p: RegularGridInterpolator<T>, xi: nd.Array<f64>, o: GridEval = GridEval {}) -> nd.Array<T> fails { Error } {
+    let n = p.grid.len()
+    let how = o.method ?? p.method
+    let xi = if xi.shape.len() == 1 { xi.reshape([-1, n.to_i64()]) } else { xi.clone() }
+    assert xi.shape.len() > 0 && xi.shape[xi.shape.len() - 1] == n && (o.nu.len() == 0 || degree_of(how) is .Some(_))
+    let count = xi.data.len() / n
+    let outside = Vec.with_capacity<bool>(count)
+    for i in 0..count {
+        let out = false
+        for d in 0..n {
+            let v = xi.data[i * n + d]
+            let g = p.grid[d]
+            if v < g[0] || v > g[g.len() - 1] || v != v && p.bounds_error { out = true }
+        }
+        if out && p.bounds_error { fail .Outside }
+        outside.push(out)
+    }
+    let rest = p.values.shape[n..p.values.shape.len()].to_vec()
+    let r = nd.count(rest)
+    let out = if degree_of(how) is .Some(k) {
+        let flat = nd.of([count, n], xi.data.clone())
+        if how == p.method && p.spline is .Some(b) { b.at(flat, nu: o.nu.clone()).data } else { through_grid(p.grid, p.values, k)?.at(flat, nu: o.nu.clone()).data }
+    } else if how == .Pchip { p.folded(xi.data, count, r)? } else { p.near(xi.data, count, r, how == .Linear) }
+    for i in 0..count {
+        let lost = false
+        for d in 0..n { lost = lost || xi.data[i * n + d] != xi.data[i * n + d] }
+        if lost { for q in 0..r { out[i * r + q] = no_number() } } else if outside[i] {
+            match p.fill_value {
+                .Nan => for q in 0..r { out[i * r + q] = no_number() },
+                .Value(v) => for q in 0..r { out[i * r + q] = v.clone() },
+                .Extrapolate => {}
+            }
+        }
+    }
+    let shape = xi.shape[0..xi.shape.len() - 1].to_vec()
+    for s in rest { shape.push(s) }
+    nd.of(shape, out)
+}
+/// From the corners of the cell around each point.
+fn RegularGridInterpolator.near<T: nd.Num + nd.Field + Copy>(p: RegularGridInterpolator<T>, xi: [f64], count: u64, r: u64, linear: bool) -> Vec<T> {
+    let n = p.grid.len()
+    let steps = std.Vec.filled(n, r)
+    for back in 1..n { steps[n - 1 - back] = steps[n - back] * p.grid[n - back].len() }
+    let out = std.Vec.filled(count * r, nd.Num.zero<T>())
+    let cell = std.Vec.filled(n, 0u64)
+    let along = std.Vec.filled(n, 0.0f64)
+    for i in 0..count {
+        let base: u64 = 0
+        for d in 0..n {
+            let g = p.grid[d]
+            if g.len() == 1 { continue }
+            let j = find_interval(g, xi[i * n + d], cell[d], true, true) ?? 0
+            cell[d] = j
+            along[d] = (xi[i * n + d] - g[j]) / (g[j + 1] - g[j])
+            base += j * steps[d]
+        }
+        if !linear {
+            for d in 0..n { if !(along[d] <= 0.5) && p.grid[d].len() > 1 { base += steps[d] } }
+            for q in 0..r { out[i * r + q] = p.values.data[base + q].clone() }
+            continue
+        }
+        for corner in 0..(1u64 << n) {
+            let at = base
+            let by: f64 = 1.0
+            let there = true
+            for d in 0..n {
+                if (corner >> (n - 1 - d)) & 1 == 1 {
+                    there = there && p.grid[d].len() > 1
+                    at += steps[d]
+                    by *= along[d]
+                } else { by *= 1.0 - along[d] }
+            }
+            if there { for q in 0..r { out[i * r + q] = more(out[i * r + q], p.values.data[at + q], by) } }
+        }
+    }
+    out
+}
+/// Curves along the last unknown give the values for the one before it, and so on.
+fn RegularGridInterpolator.folded<T: nd.Num + nd.Field + Copy>(p: RegularGridInterpolator<T>, xi: [f64], count: u64, r: u64) -> Vec<T> fails { Error } {
+    let n = p.grid.len()
+    let whole = p.values.data.len() / std.num.max(p.grid[n - 1].len() * r, 1)
+    let values = flattened(p.values.data)
+    let shape: Vec<u64> = [whole, p.grid[n - 1].len(), r]
+    let last = Vec.with_capacity<f64>(count)
+    for i in 0..count { last.push(xi[i * n + n - 1]) }
+    let first = PchipInterpolator(p.grid[n - 1], nd.of(shape, values), axis: 1)?.at(nd.list(last)).moveaxis(1, 0)
+    let out = Vec.with_capacity<f64>(count * r)
+    for i in 0..count {
+        let v = first.data[i * whole * r..(i + 1) * whole * r].to_vec()
+        for back in 2..n + 1 {
+            let d = n - back
+            let m = p.grid[d].len()
+            let left = v.len() / std.num.max(m * r, 1)
+            v = PchipInterpolator(p.grid[d], nd.of([left, m, r], v), axis: 1)?.at(nd.scalar(xi[i * n + d])).data.clone()
+        }
+        for z in v { out.push(z) }
+    }
+    unflattened(out)
+}
+/// The values at `xi` of a function through values on a grid.
+pub fn interpn<T: nd.Num + nd.Field + Copy>(points: [Vec<f64>], values: nd.Array<T>, xi: nd.Array<f64>, o: Grid<T> = plain_grid<T>()) -> nd.Array<T> fails { Error } {
+    RegularGridInterpolator.new(points, values, method: o.method, bounds_error: o.bounds_error, fill_value: o.fill_value.clone())?.at(xi)?
+}

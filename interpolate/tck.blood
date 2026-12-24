@@ -1,0 +1,212 @@
+namespace interpolate
+
+/// A spline the way FITPACK keeps it: the knots, the coefficients and the degree. `c` holds the coefficients along its last
+/// dimension; the dimensions before it number the curves that share the knots. There may be up to k + 1 coefficients more than
+/// are used.
+pub struct Tck { pub t: Vec<f64>, pub c: nd.Array<f64>, pub k: u64 }
+
+/// What a spline is outside of its ends.
+@derive(Copy, Eq)
+pub enum Ext {
+    /// The first and the last piece run on.
+    Extrapolate
+    /// 0
+    Zeros
+    /// An error.
+    Raise
+    /// The value at the end.
+    Const
+}
+
+fn Tck.curves(s: Tck) -> u64 { nd.count(s.c.shape[0..s.c.shape.len() - 1]) }
+/// The coefficients of one of the curves.
+fn Tck.own(s: Tck, i: u64) -> Vec<f64> {
+    let n = s.c.shape[s.c.shape.len() - 1]
+    s.c.data[i * n..(i + 1) * n].to_vec()
+}
+/// The curves with new knots and coefficients, `c` one curve after the other.
+fn Tck.renewed(s: Tck, move t: Vec<f64>, move c: Vec<f64>, k: u64) -> Tck {
+    let shape = s.c.shape[0..s.c.shape.len() - 1].to_vec()
+    shape.push(c.len() / s.curves())
+    Tck { t, c: nd.of(shape, c), k }
+}
+fn Tck.checked(s: Tck) {
+    assert s.t.len() >= 2 * s.k + 2 && s.c.shape.len() > 0 && s.c.shape[s.c.shape.len() - 1] + s.k + 1 >= s.t.len()
+}
+/// The dimensions of the curves followed by others.
+fn Tck.spread(s: Tck, more: [u64]) -> Vec<u64> {
+    let shape = s.c.shape[0..s.c.shape.len() - 1].to_vec()
+    for v in more { shape.push(v) }
+    shape
+}
+/// The same spline as a BSpline, its coefficients along the first dimension.
+pub fn Tck.spline(s: Tck) -> BSpline<f64> {
+    s.checked()
+    let n = s.t.len() - s.k - 1
+    let used = Vec.with_capacity<f64>(n * s.curves())
+    for i in 0..s.curves() { for v in s.own(i)[0..n] { used.push(v) } }
+    let last = (s.c.shape.len() - 1).to_i64()
+    BSpline { t: s.t.clone(), c: nd.of(s.spread([n]), used).moveaxis(last, 0), k: s.k }
+}
+/// The knots, coefficients and degree of a spline, with zeros after the coefficients as FITPACK has them.
+pub fn BSpline.tck(b: BSpline<f64>) -> Tck {
+    let last = (b.c.shape.len() - 1).to_i64()
+    let c = b.c.moveaxis(0, last)
+    let have = b.c.shape[0]
+    let out = Vec.new<f64>()
+    for i in 0..b.curves() {
+        for v in c.data[i * have..(i + 1) * have] { out.push(v) }
+        for _ in have..b.t.len() { out.push(0.0) }
+    }
+    let shape = b.c.shape[1..b.c.shape.len()].to_vec()
+    shape.push(std.num.max(have, b.t.len()))
+    Tck { t: b.t.clone(), c: nd.of(shape, out), k: b.k }
+}
+
+pub struct Splev { pub der: u64 = 0, pub ext: Ext = .Extrapolate }
+/// The values of a spline, or of its derivative number `der`.
+pub fn splev(x: nd.Array<f64>, tck: Tck, o: Splev = Splev {}) -> nd.Array<f64> fails { Error } {
+    tck.checked()
+    assert o.der <= tck.k
+    let (low, high) = (tck.t[tck.k], tck.t[tck.t.len() - tck.k - 1])
+    let at = x.data.clone()
+    let out = Vec.with_capacity<f64>(at.len() * tck.curves())
+    if o.ext == .Raise { for v in at { if v < low || v > high { fail .Outside } } }
+    // a derivative is 0 where the curve keeps its last value
+    let zeros = o.ext == .Zeros || o.ext == .Const && o.der > 0
+    if o.ext == .Const { for i in 0..at.len() { if at[i] < low { at[i] = low } else if at[i] > high { at[i] = high } } }
+    for i in 0..tck.curves() {
+        let v = spline_values(tck.t, tck.own(i), 1, tck.k, at, o.der, true)
+        if zeros { for j in 0..v.len() { if x.data[j] < low || x.data[j] > high { v[j] = 0.0 } } }
+        for y in v { out.push(y) }
+    }
+    nd.of(tck.spread(x.shape), out)
+}
+/// All derivatives, from the curve itself to number k, at each place.
+pub fn spalde(x: nd.Array<f64>, tck: Tck) -> nd.Array<f64> fails { Error } {
+    tck.checked()
+    let (n, k) = (x.data.len(), tck.k)
+    let out = std.Vec.filled(tck.curves() * n * (k + 1), 0.0f64)
+    for der in 0..k + 1 {
+        let v = splev(x, tck, der: der, ext: .Raise)?
+        for i in 0..v.data.len() { out[i * (k + 1) + der] = v.data[i] }
+    }
+    let shape = x.shape.clone()
+    shape.push(k + 1)
+    nd.of(tck.spread(shape), out)
+}
+/// The integral from `a` to `b` of each curve; a spline is 0 outside of its ends.
+pub fn splint(a: f64, b: f64, tck: Tck) -> nd.Array<f64> { tck.spline().integrate(a, b, extrapolate: .Some(.No)) }
+/// The derivative number `n` of a spline, as a spline.
+pub fn splder(tck: Tck, n: u64) -> Tck fails { Error } {
+    let t = Vec.new<f64>()
+    let all = Vec.new<f64>()
+    for i in 0..tck.curves() {
+        let (t2, c) = lowered_spline(tck.t, tck.own(i), 1, tck.k, n)?
+        t = t2
+        for v in c { all.push(v) }
+    }
+    tck.renewed(t, all, tck.k - n)
+}
+/// The spline whose derivative number `n` is the one given, 0 at its start.
+pub fn splantider(tck: Tck, n: u64) -> Tck {
+    let t = Vec.new<f64>()
+    let all = Vec.new<f64>()
+    for i in 0..tck.curves() {
+        let (t2, c) = lifted_spline(tck.t, tck.own(i), 1, tck.k, n)
+        t = t2
+        for v in c { all.push(v) }
+    }
+    tck.renewed(t, all, tck.k + n)
+}
+
+pub struct Insert { pub m: u64 = 1, pub per: bool = false }
+/// The same spline with `m` knots more at x. `per` says that it goes on from its end to its start.
+pub fn insert(x: f64, tck: Tck, o: Insert = Insert {}) -> Tck fails { Error } {
+    tck.checked()
+    assert o.m > 0
+    let own = tck.t.len() - tck.k - 1
+    let t = Vec.new<f64>()
+    let all = Vec.new<f64>()
+    for i in 0..tck.curves() {
+        t = tck.t.clone()
+        let c = tck.own(i)[0..own].to_vec()
+        for _ in 0..o.m {
+            let (t2, c2) = with_knot(x, t, c, 1, tck.k, o.per)?
+            t = t2
+            c = c2
+        }
+        for v in filled_up(c, t.len()) { all.push(v) }
+    }
+    tck.renewed(t, all, tck.k)
+}
+
+pub struct Sproot { pub mest: Option<u64> = .None }
+/// The places where a cubic spline is 0, at most `mest` of them.
+pub fn sproot(tck: Tck, o: Sproot = Sproot {}) -> Vec<f64> fails { Error } {
+    let (t, n) = (tck.t.clone(), tck.t.len())
+    assert tck.k == 3 && n >= 8 && tck.curves() == 1
+    for i in 0..3 { if t[i] > t[i + 1] || t[n - 1 - i] < t[n - 2 - i] { fail .Order } }
+    for i in 3..n - 4 { if t[i] >= t[i + 1] { fail .Order } }
+    let most = o.mest ?? 3 * n
+    let y = spline_values(t, tck.c.data, 1, 3, t[3..n - 3], 0, true)
+    let slope = spline_values(t, tck.c.data, 1, 3, t[3..n - 3], 1, true)
+    let out = Vec.new<f64>()
+    for i in 0..n - 7 {
+        let h = t[i + 4] - t[i + 3]
+        let (a0, b0) = (y[i], y[i + 1])
+        let (a1, b1) = (slope[i] * h, slope[i + 1] * h)
+        let a2 = 3.0 * (b0 - a0) - b1 - 2.0 * a1
+        let a3 = 2.0 * (a0 - b0) + b1 + a1
+        if a0 * b0 > 0.0 && !may_touch(a0, a1, a2, b1, 3.0 * a3 + a2) { continue }
+        for v in cubic_zeros(a3, a2, a1, a0) { if v >= 0.0 && v <= 1.0 && out.len() < most { out.push(t[i + 3] + h * v) } }
+    }
+    let sorted = nd.sorted(out)
+    let once = Vec.new<f64>()
+    for v in sorted { if once.len() == 0 || v != once[once.len() - 1] { once.push(v) } }
+    once
+}
+/// Whether a cubic with ends of the same sign can reach 0 between them: `a`, `da` and `bend` are its value, slope and bend at
+/// the start, `db` and `end_bend` those at the end.
+fn may_touch(a: f64, da: f64, bend: f64, db: f64, end_bend: f64) -> bool {
+    let (up, rises, hollow, on, end_hollow) = (a >= 0.0, da >= 0.0, bend >= 0.0, db >= 0.0, end_bend >= 0.0)
+    if up { !rises && (on || hollow && !end_hollow) || !hollow && on && end_hollow } else {
+        rises && (!on || !hollow && end_hollow) || hollow && !on && !end_hollow
+    }
+}
+/// The real zeros of a x^3 + b x^2 + c x + d (fpcuro of FITPACK): a leading number 10^4 times smaller than the rest counts as 0.
+fn cubic_zeros(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
+    let (a1, b1, c1, d1) = (std.f64.abs(a), std.f64.abs(b), std.f64.abs(c), std.f64.abs(d))
+    let third = 1.0 / 3.0
+    let out = Vec.new<f64>()
+    if std.f64.max(std.f64.max(b1, c1), d1) < a1 * 1e4 {
+        let shift = b / a * third
+        let q = c / a * third - shift * shift
+        let r = shift * shift * shift + (d / a - shift * c / a) * 0.5
+        let disc = q * q * q + r * r
+        if disc > 0.0 {
+            let u = std.f64.sqrt(disc)
+            out.push(std.f64.cbrt(u - r) + std.f64.cbrt(-r - u) - shift)
+        } else {
+            let u = std.f64.sqrt(std.f64.abs(q)) * (if r < 0.0 { -2.0 } else { 2.0 })
+            let angle = std.f64.atan2(std.f64.sqrt(-disc), std.f64.abs(r)) * third
+            let sixth = std.f64.PI / 3.0
+            out.push(-u * std.f64.cos(angle) - shift)
+            out.push(u * std.f64.cos(sixth - angle) - shift)
+            out.push(u * std.f64.cos(sixth + angle) - shift)
+        }
+    } else if std.f64.max(c1, d1) < b1 * 1e4 {
+        let disc = c * c - 4.0 * b * d
+        if disc < 0.0 { return out }
+        out.push((std.f64.sqrt(disc) - c) / (2.0 * b))
+        out.push((-c - std.f64.sqrt(disc)) / (2.0 * b))
+    } else if d1 < c1 * 1e4 { out.push(-d / c) }
+    // one step of Newton's method
+    for i in 0..out.len() {
+        let v = out[i]
+        let f = ((a * v + b) * v + c) * v + d
+        let slope = (3.0 * a * v + 2.0 * b) * v + c
+        if std.f64.abs(f) < std.f64.abs(slope) * 0.1 { out[i] = v - f / slope }
+    }
+    out
+}

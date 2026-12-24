@@ -62,6 +62,17 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
         "CubicSpline" | "CubicHermiteSpline" | "PchipInterpolator" | "Akima1DInterpolator" | "pchip_interpolate" => cubics(c)?,
         "KroghInterpolator" | "BarycentricInterpolator" | "krogh_interpolate" | "barycentric_interpolate" | "pade" | "lagrange" | "approximate_taylor_polynomial" => polynomials(c)?,
         "make_splrep" | "make_splprep" | "make_smoothing_spline" | "generate_knots" => fits(c)?,
+        "RegularGridInterpolator" | "interpn" => {
+            let m = if name == "interpn" { c.clone() } else { makers(c) }
+            if number_within(m.get("values")?) { grids<fourier.Complex>(c, m)? } else { grids<f64>(c, m)? }
+        }
+        "NdBSpline" => {
+            let some = false
+            for a in c.args { some = some || (a.name == "c" || a.name == "state.c") && number_within(a.val) }
+            if some { tensors<fourier.Complex>(c)? } else { tensors<f64>(c)? }
+        }
+        "interp1d" => if number_within(c.get("self.y")?) { interp1ds<fourier.Complex>(c)? } else { interp1ds<f64>(c)? },
+        "splrep" | "splprep" | "splev" | "splint" | "spalde" | "sproot" | "insert" | "splder" | "splantider" => curves_by_knots(c)?,
         "BSpline" | "make_interp_spline" | "make_lsq_spline" => splines(c)?,
         _ => fail .Skip,
     }
@@ -95,8 +106,24 @@ fn loose(c: replay.Case) -> replay.Loose {
     // the search for lam ends where the validation, which is flat there, is least but for rounding: with the last digit of the points
     // changed SciPy's own coefficients move as much
     if c.name == "make_smoothing_spline" && !c.has("lam") { return replay.Loose { rel: 1e-5, scale: 1e-5 } }
+    // SciPy finds the coefficients of these splines by steps that stop when the equations hold to 1e-5 or 1e-6
+    if c.name == "interpn" || c.name == "RegularGridInterpolator.__call__" {
+        for name in ["method", "self.method"] { for how in ["slinear", "cubic", "quintic"] { if (c.text(name, "") ?? "") == how { return replay.Loose { rel: 1e-5, scale: 1e-5 } } } }
+        return replay.Loose { abs: 1e-14 * std.f64.max(largest(c.get("values") ?? replay.Val.None), largest(c.get("self.values") ?? replay.Val.None)) }
+    }
     // coefficients that would be 0 are what rounding the points leaves
-    if c.name == "make_splrep" || c.name == "make_splprep" { return replay.Loose { abs: 1e-14 * largest(c.get("y") ?? c.get("x") ?? replay.Val.None) } }
+    if c.name == "make_splrep" || c.name == "make_splprep" || c.name == "splrep" || c.name == "splprep" { return replay.Loose { abs: 1e-14 * largest(c.get("y") ?? c.get("x") ?? replay.Val.None) } }
+    if c.name == "splev" || c.name == "splint" || c.name == "spalde" {
+        let tck = tck_in(c.get("tck") ?? replay.Val.None) ?? return replay.Loose {}
+        let size = largest(replay.vf(tck.c))
+        if c.name == "splint" { return replay.Loose { abs: 1e-14 * size * std.f64.max(1.0, tck.t[tck.t.len() - 1] - tck.t[0]) } }
+        let der = if c.name == "spalde" { tck.k.to_f64() } else { (c.int("der", 0) ?? 0).to_f64() }
+        let out = false
+        for v in (c.f("x") ?? nd.list([0.0])).data { out = out || v < tck.t[0] || v > tck.t[tck.t.len() - 1] }
+        // the first piece runs on for a thousand times its length in some cases, and its terms cancel: SciPy misses
+        // the exact value by as much
+        return replay.Loose { abs: 1e-14 * size * std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(tck.t)), der), scale: if out { 1e-7 } else { 1e-12 } }
+    }
     if !c.name.ends_with(".__call__") { return replay.Loose {} }
     let size: f64 = 0.0
     for a in c.args { if a.name == "self.y" || a.name == "self.yi" || c.name == "BSpline.__call__" && a.name == "state.c" { size = std.f64.max(size, largest(a.val)) } }
@@ -107,5 +134,16 @@ fn loose(c: replay.Case) -> replay.Loose {
     }
     replay.Loose { abs: 1e-14 * size }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }, loose(c)) }
+/// Where rounding settles which of two equal spans is split, SciPy's answers for points that differ in the last digit are
+/// recorded as well; one of them has to be ours.
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    let l = loose(c)
+    let got = try { answer(c)? }
+    let also = c.get("also") ?? replay.Val.None
+    if got is .Ok(v) { if also is .List(others) {
+        if replay.matches(v, c.want, l) { return .Agrees }
+        for w in others { if replay.matches(v, w, l) { return .Theirs("the last digits of the points settle which knots it takes") } }
+    } }
+    replay.verdict(c, got, l)
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

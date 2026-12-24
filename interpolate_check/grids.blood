@@ -1,0 +1,72 @@
+namespace interpolate_check
+
+fn many_f(v: replay.Val) -> Vec<Vec<f64>> fails { replay.Skip } {
+    let out = Vec.new<Vec<f64>>()
+    if v is .List(l) { for x in l { out.push(x.f()?.data.clone()) } } else {
+        let a = v.f()?
+        for i in 0..a.shape[0] { out.push(a.slice([.At(i.to_i64())]).data.clone()) }
+    }
+    out
+}
+fn grid_method(name: str) -> interpolate.GridMethod fails { replay.Skip } {
+    match name {
+        "linear" => .Linear,
+        "nearest" => .Nearest,
+        "slinear" | "slinear_legacy" => .Slinear,
+        "cubic" | "cubic_legacy" => .Cubic,
+        "quintic" | "quintic_legacy" => .Quintic,
+        "pchip" => .Pchip,
+        "splinef2d" => .Splinef2d,
+        _ => fail .Skip,
+    }
+}
+fn grids<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case, m: replay.Case) -> replay.Val fails { replay.Skip } {
+    let fill: interpolate.GridFill<T> = if none_given(m, "fill_value") { .Extrapolate } else if m.has("fill_value") { .Value(Shown.seen<T>(m.get("fill_value")?)?.data[0].clone()) } else { .Nan }
+    let points = many_f(m.get("points")?)?
+    let values = Shown.seen<T>(m.get("values")?)?
+    let how = grid_method(m.text("method", "linear")?)?
+    let strict = m.flag("bounds_error", true)?
+    let v = c.get("xi")?
+    let xi = if v is .List(l) {
+        let parts = Vec.new<nd.Array<f64>>()
+        for x in l { parts.push(x.f()?) }
+        interpolate.coordinates(parts)
+    } else { v.f()? }
+    if c.name == "interpn" { return Shown.shown(interpolate.interpn(points, values, xi, method: how, bounds_error: strict, fill_value: fill) ?? return refused()) }
+    let p = interpolate.RegularGridInterpolator.new(points, values, method: how, bounds_error: strict, fill_value: fill) ?? return refused()
+    let other: Option<interpolate.GridMethod> = if c.has("method") { .Some(grid_method(c.text("method", "")?)?) } else { .None }
+    Shown.shown(p.at(xi, method: other, nu: orders_of(c)?) ?? return refused())
+}
+fn orders_of(c: replay.Case) -> Vec<u64> fails { replay.Skip } { if c.has("nu") { c.get("nu")?.shape()? } else { Vec.new<u64>() } }
+fn show_tensor<T: Shown + Copy>(b: interpolate.NdBSpline<T>) -> replay.Val {
+    let t = Vec.new<replay.Val>()
+    for v in b.t { t.push(replay.vl(v)) }
+    let k = Vec.new<replay.Val>()
+    for v in b.k { k.push(.Int(v.to_i64())) }
+    .List([.Text("t"), .List(t), .Text("c"), Shown.shown(b.c), .Text("k"), .List(k), .Text("extrapolate"), .Flag(b.extrapolate)])
+}
+/// One degree stands for all.
+fn degrees(v: replay.Val, n: u64) -> Vec<u64> fails { replay.Skip } {
+    let k = v.shape()?
+    if k.len() == n { k } else { std.Vec.filled(n, k[0]) }
+}
+fn tensors<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.name == "NdBSpline.design_matrix" {
+        let t = many_f(c.get("t")?)?
+        return show_csr(interpolate.NdBSpline.design_matrix(c.f("xvals")?, t, degrees(c.get("k")?, t.len())?) ?? return refused())
+    }
+    if c.name == "NdBSpline" {
+        let t = many_f(c.get("t")?)?
+        return show_tensor(interpolate.NdBSpline.new(t, Shown.seen<T>(c.get("c")?)?, degrees(c.get("k")?, t.len())?, extrapolate: c.flag("extrapolate", true)?) ?? return refused())
+    }
+    let t = many_f(c.get("state.t")?)?
+    let b = interpolate.NdBSpline { t, c: Shown.seen<T>(c.get("state.c")?)?, k: degrees(c.get("state.k")?, t.len())?, extrapolate: c.flag("state.extrapolate", true)? }
+    match method_of(c) {
+        "__call__" => {
+            let e: Option<bool> = if c.has("extrapolate") { .Some(c.flag("extrapolate", true)?) } else { .None }
+            Shown.shown(b.at(c.f("xi")?, nu: orders_of(c)?, extrapolate: e))
+        }
+        "derivative" => show_tensor(b.derivative(orders_of(c)?) ?? return refused()),
+        _ => fail .Skip,
+    }
+}
