@@ -1,0 +1,138 @@
+namespace optimize_check
+
+/// The function for complex numbers; where a step has no meaning there, the call is left out.
+fn Tape.all_complex(t: Tape, x: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let v = Vec.with_capacity<fourier.Complex>(t.steps.len())
+    let i = fourier.complex(0.0, 1.0)
+    for s in t.steps {
+        v.push(match s.op {
+            120 => x[s.a],
+            107 => fourier.complex(s.k, 0.0),
+            43 => v[s.a].add(v[s.b]),
+            45 => v[s.a].sub(v[s.b]),
+            42 => v[s.a].mul(v[s.b]),
+            47 => nd.c_div(v[s.a], v[s.b]),
+            94 => nd.c_pow(v[s.a], v[s.b]),
+            110 => v[s.a].scale(-1.0),
+            101 => nd.c_exp(v[s.a]),
+            108 => nd.c_ln(v[s.a]),
+            114 => nd.c_sqrt(v[s.a]),
+            115 => fourier.complex(std.f64.sin(v[s.a].re) * std.f64.cosh(v[s.a].im), std.f64.cos(v[s.a].re) * std.f64.sinh(v[s.a].im)),
+            99 => fourier.complex(std.f64.cos(v[s.a].re) * std.f64.cosh(v[s.a].im), -std.f64.sin(v[s.a].re) * std.f64.sinh(v[s.a].im)),
+            _ => i.scale(std.f64.NAN),
+        })
+    }
+    let out = Vec.with_capacity<fourier.Complex>(t.outs.len())
+    for k in t.outs { out.push(v[k]) }
+    out
+}
+fn single(v: replay.Val) -> replay.Val { .List([v.clone()]) }
+fn difference_of(c: replay.Case) -> optimize.Difference fails { replay.Skip } {
+    optimize.Difference { method: if c.text("method", "")? == "2-point" { .TwoPoint } else { .ThreePoint }, rel_step: numbers(c, "rel_step")?, abs_step: numbers(c, "abs_step")?, lb: numbers(c, "lb")?, ub: numbers(c, "ub")? }
+}
+fn approx_derivative(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let o = difference_of(c)?
+    if c.text("method", "")? == "cs" {
+        if c.has("sparsity") { fail .Skip }
+        return single(replay.vf(optimize.approx_derivative_cs(x0, { x => f.all_complex(x) }, o)))
+    }
+    if c.has("sparsity") {
+        let d = optimize.approx_derivative_sparse(x0, { x => f.all(x) }, optimize.sparse_rows(dense(c, "sparsity")?), o).dense()
+        return single(replay.vf(if d.shape[0] == 1 { nd.of([x0.len()], d.data.clone()) } else { d }))
+    }
+    single(replay.vf(optimize.approx_derivative(x0, { x => f.all(x) }, o)))
+}
+fn approx_product(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.has("abs_step") || c.text("method", "")? == "cs" { fail .Skip }
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let step = numbers(c, "rel_step")?
+    single(replay.vl(optimize.approx_product(x0, f.all(x0), numbers(c, "p")?, { x => f.all(x) }, difference_of(c)?.method, if step.len() == 1 { .Some(step[0]) } else { .None })))
+}
+fn check_derivative(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    single(.Num(optimize.check_derivative(numbers(c, "x0")?, { x => f.all(x) }, c.f("jac")?, difference_of(c)?)))
+}
+fn whole_numbers(c: replay.Case, name: str) -> Vec<u64> fails { replay.Skip } {
+    let v = numbers(c, name)?
+    std.Vec.from_fn(v.len(), { i => v[i].to_u64() })
+}
+fn group_columns(c: replay.Case) -> replay.Val fails { replay.Skip } { whole(optimize.group_columns(optimize.sparse_rows(dense(c, "a")?), whole_numbers(c, "order")?)) }
+fn approx_fprime(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let e = if c.has("epsilon") { numbers(c, "epsilon")? } else { std.Vec.filled(1, 1.4901161193847656e-8f64) }
+    if f.outs.len() > 1 { return single(replay.vf(optimize.approx_fprime_each(numbers(c, "x0")?, { x => f.all(x) }, e))) }
+    single(replay.vl(optimize.approx_fprime(numbers(c, "x0")?, { x => f.one(x) }, e)))
+}
+fn check_grad(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let g = tape(c, "jac")?
+    let x0 = numbers(c, "x0")?
+    let e = c.num("epsilon", 1.4901161193847656e-8)?
+    if c.has("v") { return single(.Num(optimize.check_grad_along(x0, numbers(c, "v")?, { x => f.one(x) }, { x => g.all(x) }, e))) }
+    single(.Num(optimize.check_grad(x0, { x => f.one(x) }, { x => g.all(x) }, e)))
+}
+fn line_search(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let g = tape(c, "jac")?
+    let o = optimize.LineSearch { gfk: if c.has("gfk") { .Some(numbers(c, "gfk")?) } else { .None }, old_fval: maybe(c, "old_fval")?, old_old_fval: maybe(c, "old_old_fval")?, c1: c.num("c1", 1e-4)?, c2: c.num("c2", 0.9)?, amax: maybe(c, "amax")?, maxiter: count(c, "maxiter", 10)? }
+    let below = c.num("accept_below", std.f64.INFINITY)?
+    let r = optimize.line_search_if(numbers(c, "xk")?, numbers(c, "pk")?, { x => f.one(x) }, { x => g.all(x) }, { (a: f64, x: [f64], v: f64, g: [f64]) -> bool => a < below }, o)
+    let want = parts(c)?
+    let slope: replay.Val = if r.new_slope is .Some(v) { replay.vl(v) } else { .None }
+    .List([if r.alpha is .Some(a) { .Num(a) } else { .None }, vn(r.fc), vn(r.gc), if want[3] is .None && std.f64.is_nan(r.new_fval) { .None } else { .Num(r.new_fval) }, .Num(r.old_fval), slope])
+}
+/// Some steps and changes of the gradient, one in each row, and then the matrix.
+fn hessian_updates(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let dx = dense(c, "dx")?
+    let dg = dense(c, "dg")?
+    let n = dx.shape[1]
+    let u = optimize.hessian_update(n, match c.text("strategy", "")? {
+        "SR1" => .Sr1,
+        "damped" => .BfgsDamped,
+        _ => .Bfgs,
+    }, c.flag("inverse", false)?)
+    u.min_curvature = maybe(c, "min_curvature")?
+    u.min_denominator = c.num("min_denominator", 1e-8)?
+    if c.has("init_scale") { u.init_scale = if c.f("init_scale")?.shape.len() == 2 { .Matrix(c.f("init_scale")?) } else { .Of(c.num("init_scale", 1.0)?) } }
+    for i in 0..dx.shape[0] { u.update(dx.data[i * n..(i + 1) * n], dg.data[i * n..(i + 1) * n]) }
+    .List([replay.vf(u.matrix()), replay.vl(u.dot(numbers(c, "p")?))])
+}
+fn lbfgs_inv_hess(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let h = optimize.lbfgs_inv_hess(c.f("sk")?, c.f("yk")?)
+    .List([replay.vf(h.dense()), replay.vl(h.dot(numbers(c, "x")?))])
+}
+fn scalar_alone(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    if c.name == "fminbound" {
+        let r = optimize.fminbound(c.num("x1", 0.0)?, c.num("x2", 0.0)?, { x => f.at(x) }, optimize.FminBound { xatol: c.num("xtol", 1e-5)?, maxiter: count(c, "maxiter", 500)? })
+        return .List([.Num(r.x), .Num(r.fun), vn(r.nfev)])
+    }
+    let b = numbers(c, "brack")?
+    let bracket: optimize.Enclosure = if b.len() == 0 { .Any } else if b.len() == 2 { .From(b[0], b[1]) } else { .Within(b[0], b[1], b[2]) }
+    let brent = optimize.Brent { bracket: bracket.clone(), xtol: c.num("tol", 1.48e-8)?, maxiter: count(c, "maxiter", 500)? }
+    let golden = optimize.Golden { bracket, xtol: c.num("tol", 1.4901161193847656e-8)?, maxiter: count(c, "maxiter", 5000)? }
+    told(try {
+        let r = if c.name == "brent" { optimize.brent({ x => f.at(x) }, brent)? } else { optimize.golden({ x => f.at(x) }, golden)? }
+        .List([.Num(r.x), .Num(r.fun), vn(r.nfev)])
+    })
+}
+fn once(f: Tape, x: fourier.Complex) -> fourier.Complex { f.all_complex([x])[0] }
+/// Newton's methods for complex numbers; a number is written as its two parts.
+fn newton_complex(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let start = numbers(c, "x0")?
+    let x0 = fourier.complex(start[0], start[1])
+    let o = optimize.Newton { tol: c.num("tol", 1.48e-8)?, rtol: c.num("rtol", 0.0)?, maxiter: count(c, "maxiter", 50)? }
+    let r = if c.has("fprime2") {
+        let g = tape(c, "fprime")?
+        let h = tape(c, "fprime2")?
+        optimize.newton_fprime2(x0, { x => once(f, x) }, { x => once(g, x) }, { x => once(h, x) }, o)
+    } else if c.has("fprime") {
+        let g = tape(c, "fprime")?
+        optimize.newton_fprime(x0, { x => once(f, x) }, { x => once(g, x) }, o)
+    } else { optimize.newton(x0, { x => once(f, x) }, o) }
+    .List([replay.vl([r.root.re, r.root.im]), vn(r.iterations), vn(r.function_calls), .Flag(r.converged), .Text(flag_name(r.flag))])
+}

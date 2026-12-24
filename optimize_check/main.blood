@@ -20,8 +20,20 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
         "rosen" | "rosen_der" | "rosen_hess" | "rosen_hess_prod" => rosenbrock(c)?,
         "check_gradient" => check_gradient(c)?,
         "curve_fit" => curve_fit(c)?,
+        "feasible_start" => feasible_start(c)?,
         "lsq_linear" => lsq_linear(c)?,
         "fixed_point" => fixed_point(c)?,
+        "approx_derivative" => approx_derivative(c)?,
+        "approx_product" => approx_product(c)?,
+        "check_derivative" => check_derivative(c)?,
+        "group_columns" => group_columns(c)?,
+        "approx_fprime" => approx_fprime(c)?,
+        "check_grad" => check_grad(c)?,
+        "line_search" => line_search(c)?,
+        "hessian_update" => hessian_updates(c)?,
+        "lbfgs_inv_hess" => lbfgs_inv_hess(c)?,
+        "brent" | "golden" | "fminbound" => scalar_alone(c)?,
+        "newton_complex" => newton_complex(c)?,
         _ => fail .Skip,
     }
 }
@@ -38,6 +50,8 @@ fn no_curvature(c: replay.Case) -> bool {
 }
 fn ends(r: replay.Val, status: i64) -> bool { r is .List(l) && l.len() > 7 && l[7] is .Int(s) && s == status }
 fn has_text(c: replay.Case, name: str, t: str) -> bool { (try { c.text(name, "")? }) is .Ok(u) && u == t }
+/// Whether an end of the bracket was the root: the answer came with no iteration and two calls.
+fn at_an_end(r: replay.Val) -> bool { r is .List(l) && l.len() > 4 && l[1] is .Int(i) && l[2] is .Int(k) && i == 0 && k == 2 }
 /// What the parts of an answer are called.
 fn names_of(call: str) -> Vec<str> {
     match call {
@@ -54,6 +68,49 @@ fn names_of(call: str) -> Vec<str> {
 /// Whether both went down without end: the function has no least value, and rounding decides how far a step into nowhere goes.
 fn fell(got: replay.Val, want: replay.Val) -> bool { fallen(got) && fallen(want) }
 fn fallen(r: replay.Val) -> bool { r is .List(l) && l.len() > 9 && l[1] is .Num(f) && f < -1e12 }
+/// Whether both searches end at the same value and are as far from the limits, to the tolerance the methods work with. For TNC,
+/// SLSQP, COBYLA, COBYQA and trust-constr alone: they branch on differences of nearly equal numbers, and the last bit of a sum,
+/// which a compiler that joins a product and a sum changes, decides how many steps are left near the end.
+fn same_end(c: replay.Case, got: replay.Val) -> bool {
+    let r = try { c.text("method", "")? }
+    let end = if r is .Ok(t) && t != "" { t.clone() } else if c.has("c0") { "SLSQP" } else { "" }
+    if end != "TNC" && end != "SLSQP" && end != "COBYLA" && end != "COBYQA" && end != "trust-constr" { return false }
+    if got is .List(g) {
+        if c.want is .List(w) {
+            if !replay.matches(g[1], w[1], replay.Loose { abs: 1e-6, rel: 1e-6 }) || !replay.matches(g[0], w[0], replay.Loose { abs: 1e-3, rel: 1e-3 }) { return false }
+            let broken = if end == "trust-constr" { 11 } else { 10 }
+            return end == "TNC" || end == "SLSQP" || replay.matches(g[broken], w[broken], replay.Loose { abs: 1e-6, rel: 1e-6 })
+        }
+    }
+    false
+}
+/// Whether the original gives an answer but fails for some small changes of its functions, and this fails.
+fn fails_there(got: replay.Val, want: replay.Val, moves: [f64]) -> bool { got is .Text(t) && t == "fails" && want is .List(_) && moves.len() > 0 && moves.all({ m => m == std.f64.INFINITY }) }
+/// Whether two fits are equally good where the best place is not a single one: a least-squares fit whose Jacobian has columns that
+/// say the same. The step along such columns is made of the rounding of a decomposition, so least_squares and leastsq
+/// may stop at another of the best places, after another number of steps.
+fn same_fit(c: replay.Case, got: replay.Val) -> bool {
+    if c.name != "least_squares" && c.name != "leastsq" { return false }
+    if got is .List(g) {
+        if c.want is .List(w) {
+            let j = numbers_of(w[3])
+            if j.shape.len() != 2 || j.shape[1] == 0 { return false }
+            let (m, n) = if c.name == "leastsq" { (j.shape[1], j.shape[0]) } else { (j.shape[0], j.shape[1]) }
+            return !independent(j, m, n, c.name == "leastsq") && replay.matches(g[2], w[2], replay.Loose { abs: 1e-6, rel: 1e-6 })
+        }
+    }
+    false
+}
+/// Whether the columns are independent. MINPACK leaves the triangle of its factorization instead of the matrix.
+fn independent(j: nd.Array<f64>, m: u64, n: u64, triangle: bool) -> bool {
+    if m < n { return false }
+    if triangle {
+        for i in 0..n { if std.f64.abs(j.data[i * m + i]) <= 1e-12 * std.f64.abs(j.data[0]) { return false } }
+        return true
+    }
+    if (try { linalg.svd(j.data, m, n)? }) is .Ok(s) { return s.values[n - 1] > 1e-12 * s.values[0] }
+    true
+}
 pub fn judge(c: replay.Case) -> replay.Verdict {
     let r = try { answer(c)? }
     let got = if r is .Ok(v) { v.clone() } else { return .NotOffered }
@@ -61,11 +118,16 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
     let r = try { c.f("moves")? }
     let moves = if r is .Ok(m) { m.data.clone() } else { Vec.new<f64>() }
     if within_moves(got, c.want, moves) { return .Agrees }
-    if c.name == "minimize" && fell(got, c.want) { return .Agrees }
+    // the original fails too when its functions move by their last digit
+    if fails_there(got, c.want, moves) { return .Agrees }
+    if c.name == "minimize" && (fell(got, c.want) || same_end(c, got)) { return .Agrees }
+    if same_fit(c, got) { return .Agrees }
     if c.name == "minimize" && has_text(c, "method", "Newton-CG") && c.has("opt.return_all") && within_moves(got, c.want, moves, 10) { return .Theirs("return_all holds the last place many times") }
     if c.name == "minimize" && gives_up_line(c.want) && within_moves(got, c.want, moves, 1) { return .Theirs("the value of another place after ABNORMAL") }
     if c.name == "minimize" && has_text(c, "method", "trust-krylov") && no_curvature(c) { return .Theirs("a step made of memory that was never written, where the Hessian is 0") }
     if c.name == "minimize" && has_text(c, "method", "trust-krylov") && ends(got, 0) && ends(c.want, 2) { return .Theirs("gives up with what is left of the gradient as the step, one step before the end") }
+    if c.name == "minimize" && has_text(c, "method", "COBYQA") && wrong_violation(c) { return .Theirs("the violation told is that of a place outside the bounds, not of the x it gives") }
+    if at_an_end(got) && moves.len() > 4 && within_moves(got, c.want, moves, 1) { return .Theirs("a number of iterations that was never written, where an end is the root") }
     let names = names_of(if c.name == "root" && !has_text(c, "method", "hybr") && !has_text(c, "method", "lm") { "systems" } else { c.name })
     if names.len() > 0 { return .Differs(differing(got, c.want, names), "") }
     if c.name == "minimize" { return .Differs(differing(got, c.want, ["x", "fun", "jac", "nit", "nfev", "njev", "nhev", "status", "success", "message"]), "") }
