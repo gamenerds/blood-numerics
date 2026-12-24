@@ -78,6 +78,8 @@ Each package wants a line in `grants` for each of these, with `via` from the pac
 
 For `cluster`, "`fourier` through `nd`" is `via: ["cluster", "nd", "fourier"]`. `sciio` reads and writes files and wants `caps: [.Scheduler, .Fs]`. If a line is missing, `blood pkg lock` prints it.
 
+If your own `package.blood` has a `caps:` line, it needs `.Scheduler` too, or `blood pkg lock` refuses.
+
 Tested with Blood 0.0.22 on macOS (Apple Silicon).
 
 ## Tests
