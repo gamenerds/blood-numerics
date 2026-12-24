@@ -1,0 +1,183 @@
+namespace stats_dist_check
+
+/// The calls that SciPy's own tests make: `dist.cdf` and the other methods. The parameters come as numbers or as arrays as large as the answer.
+fn member_at(c: replay.Case, i: u64) -> Either fails { replay.Skip } {
+    let name = c.text("dist", "")?
+    let s: Vec<f64> = []
+    if c.has("s") { s = c.f("s")?.data.clone() }
+    while c.has("s${s.len()}") { s.push(at_place(c, "s${s.len()}", i, 0.0)?) }
+    let loc = at_place(c, "loc", i, 0.0)?
+    let scale = at_place(c, "scale", i, 1.0)?
+    match name {
+        "rv_histogram" => {
+            let density: Option<bool> = if c.has("density") { .Some(c.flag("density", false)?) } else { .None }
+            .Smooth(stats.rv_histogram(c.f("hist")?.data, c.f("bins")?.data, density).scaled(loc, scale))
+        }
+        "rv_discrete" => .Whole(stats.rv_discrete(c.f("xk")?.data, c.f("pk")?.data).moved(loc)),
+        "poisson_binom" => .Whole(stats.poisson_binom(if c.has("p") { c.f("p")?.data } else { s }).moved(loc)),
+        "levy_stable" => .Smooth(stats.levy_stable(s[0], s[1], if c.has("par") { .S0 } else { .S1 }).scaled(loc, scale)),
+        _ => {
+            if stats.continuous(name, s) is .Some(d) { return .Smooth(d.scaled(loc, scale)) }
+            if stats.discrete(name, s) is .Some(d) { return .Whole(d.moved(loc)) }
+            fail .Skip
+        }
+    }
+}
+fn at_place(c: replay.Case, name: str, i: u64, other: f64) -> f64 fails { replay.Skip } {
+    if !c.has(name) { return other }
+    let v = c.f(name)?.data.clone()
+    if v.len() == 1 { v[0] } else { v[i] }
+}
+/// One number: the method at x, or a number of the whole distribution, for which x does not count.
+fn asked(e: Either, method: str, x: f64) -> f64 fails { replay.Skip } {
+    match e {
+        .Smooth(d) => match method {
+            "pdf" => d.pdf(x),
+            "logpdf" => d.logpdf(x),
+            "cdf" => d.cdf(x),
+            "logcdf" => d.logcdf(x),
+            "sf" => d.sf(x),
+            "logsf" => d.logsf(x),
+            "ppf" => d.ppf(x),
+            "isf" => d.isf(x),
+            "stats_m" => d.mean(),
+            "stats_v" => d.var(),
+            "stats_s" => d.skew(),
+            "stats_k" => d.kurtosis(),
+            "std" => d.std(),
+            "median" => d.median(),
+            "entropy" => d.entropy(),
+            "low" => d.support().0,
+            "high" => d.support().1,
+            "from" => d.interval(x).0,
+            "to" => d.interval(x).1,
+            "moment" => d.moment(x.to_u64()),
+            _ => fail .Skip,
+        },
+        .Whole(d) => match method {
+            "pmf" => d.pmf(x),
+            "logpmf" => d.logpmf(x),
+            "cdf" => d.cdf(x),
+            "logcdf" => d.logcdf(x),
+            "sf" => d.sf(x),
+            "logsf" => d.logsf(x),
+            "ppf" => d.ppf(x),
+            "isf" => d.isf(x),
+            "stats_m" => d.mean(),
+            "stats_v" => d.var(),
+            "stats_s" => d.skew(),
+            "stats_k" => d.kurtosis(),
+            "std" => d.std(),
+            "median" => d.median(),
+            "entropy" => d.entropy(),
+            "low" => d.support().0,
+            "high" => d.support().1,
+            "from" => d.interval(x).0,
+            "to" => d.interval(x).1,
+            "moment" => d.moment(x.to_u64()),
+            _ => fail .Skip,
+        },
+    }
+}
+/// The questions that a call puts: one for each array of its answer.
+fn questions(c: replay.Case) -> Vec<str> fails { replay.Skip } {
+    match c.name {
+        "dist.mean" => ["stats_m"],
+        "dist.var" => ["stats_v"],
+        "dist.support" => ["low", "high"],
+        "dist.interval" => ["from", "to"],
+        "dist.stats" => {
+            let out: Vec<str> = []
+            let which = c.text("moments", "mv")?
+            for m in ["m", "v", "s", "k"] { if which.contains(m) { out.push("stats_$m") } }
+            out
+        }
+        _ => [c.name.replace("dist.", "")],
+    }
+}
+fn wanted(c: replay.Case) -> Vec<nd.Array<f64>> fails { replay.Skip } {
+    if c.want is .List(l) {
+        let out: Vec<nd.Array<f64>> = []
+        for v in l { out.push(v.f()?) }
+        return out
+    }
+    [c.want.f()?]
+}
+fn judge_theirs(c: replay.Case) -> replay.Verdict fails { replay.Skip } {
+    match c.name {
+        "dist.fit" => {
+            let as_fit = c.without([], "")
+            as_fit.name = "fit.fit"
+            return judge_fit(as_fit, on_fit(as_fit)?)
+        }
+        "dist.rvs" => return judge_draw(c, on_draw(c)?),
+        "dist.expect" => {
+            let h = c.text("func", "x")?
+            let o = bounds(c)?
+            let e = member_at(c, 0)?
+            let mine = match e {
+                .Smooth(d) => d.expect({ x => shape_of(h, x) }, o),
+                .Whole(d) => d.expect({ x => shape_of(h, x) }, o),
+            }
+            return told(c, "expect", [weigh(e, c.text("dist", "")?, "expect", 0.0, 0, mine, c.want.f()?.data[0])], [mine], c.want.f()?.data)
+        }
+        "dist.nnlf" => {
+            let t = c.f("theta")?.data.clone()
+            let x = c.f("x")?.data.clone()
+            let name = c.text("dist", "")?
+            let f = stats.Family.named(name)
+            let e: Either = if f is .Some(q) { .Smooth(q.at(t)) } else { .Whole((stats.DiscreteFamily.named(name) ?? fail .Skip).at(t)) }
+            let mine = match e {
+                .Smooth(d) => d.nnlf(x),
+                .Whole(d) => d.nnlf(x),
+            }
+            return told(c, "nnlf", [weigh(e, name, "nnlf", 0.0, 0, mine, c.want.f()?.data[0])], [mine], c.want.f()?.data)
+        }
+        _ => {}
+    }
+    let name = c.text("dist", "")?
+    let want = wanted(c)?
+    let ask = questions(c)?
+    if ask.len() != want.len() { return .Differs("${ask.len()} arrays", "${want.len()}") }
+    let marks: Vec<Mark> = []
+    let mine: Vec<f64> = []
+    let theirs: Vec<f64> = []
+    for j in 0..ask.len() {
+        for i in 0..want[j].data.len() {
+            let e = member_at(c, i)?
+            let x = at_place(c, "x", i, 0.0)?
+            let w = want[j].data[i]
+            if ask[j] == "moment" && !(x >= 0.0 && x == std.f64.floor(x)) { fail .Skip }
+            let g = asked(e, ask[j], x)?
+            let mark = match ask[j] {
+                "moment" => weigh_moment(e, name, x, g, w),
+                "low" | "high" => same_if(near(g, w, NEAR, 0.0)),
+                "from" | "to" => weigh(e, name, "interval", x, j, g, w),
+                _ => weigh(e, name, ask[j], x, i, g, w),
+            }
+            marks.push(mark)
+            mine.push(g)
+            theirs.push(w)
+        }
+    }
+    told(c, ask[0], marks, mine, theirs)
+}
+/// The verdict on a whole call out of those on its numbers.
+fn told(c: replay.Case, method: str, marks: [Mark], mine: [f64], theirs: [f64]) -> replay.Verdict {
+    let better = false
+    let off: u64 = 0
+    let where_at: u64 = 0
+    for i in 0..marks.len() {
+        match marks[i] {
+            .Same => {}
+            .Better => { better = true }
+            .Off => {
+                off += 1
+                where_at = i
+            }
+        }
+    }
+    if off > 0 { return .Differs("$off of ${marks.len()} differ, most at $where_at by a share of ${std.f64.abs(mine[where_at] / theirs[where_at] - 1.0)}: ${mine[where_at]} 0.0i for ${theirs[where_at]} 0.0i ", "") }
+    if better { return .Theirs(if method is "ppf" | "isf" | "median" | "from" { "the place has another chance" } else { "see BUGS.md" }) }
+    .Agrees
+}

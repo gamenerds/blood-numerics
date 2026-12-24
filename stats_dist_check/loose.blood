@@ -58,13 +58,14 @@ fn judge_grid(c: replay.Case, got: replay.Val) -> replay.Verdict {
 }
 fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> Mark {
     if near(g, w, NEAR, 0.0) { return .Same }
-    // Boost's incomplete beta function has 8 digits left at a parameter of 1e9.
     if e is .Whole(d) {
         // SciPy hands a place between two whole numbers on as it is, which makes a cdf without steps, or a nan.
         if among("cdf sf logcdf logsf", method) && among("hypergeom logser yulesimon", name) && x != std.f64.floor(x) { return .Better }
         if among("logcdf logsf", method) && std.f64.is_infinite(x) && std.f64.is_nan(w) { return .Better }
         // The logarithm of a chance that 1 minus the cdf made negative.
         if method == "logsf" && std.f64.is_nan(w) && g < -28.0 { return .Better }
+        // With millions of trials SciPy has 8 digits, against sums of the chances themselves with 40.
+        if among("binom hypergeom", name) && d.shapes[0] >= 1e6 && among("cdf sf", method) && near(g, w, 1e-7, 0.0) { return .Better }
         if method == "pmf" && name == "skellam" && w == 0.0 && g < 1e-280 { return .Better }
         // Of a value that never varies there is no skewness and no kurtosis.
         if among("stats_s stats_k", method) && d.var() == 0.0 && !std.f64.is_finite(g) { return .Same }
@@ -88,13 +89,14 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         if among("cdf sf", method) && near(g, w, 0.0, least) { return .Better }
         if among("logcdf logsf", method) && near(std.f64.exp(g), std.f64.exp(w), 0.0, least) { return .Better }
     }
+    if name == "geninvgauss" && e is .Smooth(d) && among("cdf sf", method) && std.f64.is_finite(x) && near(g, gig_share((x - d.loc) / d.scale, d.shapes[0], d.shapes[1], method == "sf"), NEAR, 0.0) { return .Better }
     // Two nested integrals that SciPy ends at an absolute error of 1e-11; with k = 2 the tail is that of t, and mine has all digits of it.
     if name == "studentized_range" {
         if e is .Smooth(d) && among("pdf logpdf sf logsf", method) && range_better(d, x) { return .Better }
         if among("pdf cdf sf", method) && near(g, w, 1e-7, 1e-10) { return if near(g, w, NEAR, 1e-11) { .Same } else { .Better } }
         if among("logpdf logcdf logsf", method) && near(std.f64.exp(g), std.f64.exp(w), 1e-7, 1e-10) { return if near(std.f64.exp(g), std.f64.exp(w), NEAR, 1e-11) { .Same } else { .Better } }
     }
-    if name == "levy_stable" && e is .Smooth(d) && std.f64.is_finite(x) && stable_better(d, method, x, g) { return .Better }
+    if name == "levy_stable" && e is .Smooth(d) && std.f64.is_finite(x) && stable_better(d, method, x, g, w) { return .Better }
     if among("nct ncf", name) && std.f64.is_nan(w) && among("cdf logcdf", method) && std.f64.is_finite(x) { return if g < 1e-20 { .Better } else { .Off } }
     if name == "gausshyper" && e is .Smooth(d) && d.shapes[1] < 1.0 && x > d.loc + 0.99 * d.scale && among("cdf sf logcdf logsf", method) { return .Better }
     // The derivative is a quotient of differences.
@@ -186,14 +188,23 @@ fn large_gamma(e: Either, name: str, g: f64, w: f64) -> Mark {
 /// SciPy's integrals for levy_stable miss the far tail: its sf is 0 where the chance is 5e-5. There another way is the judge: the series in
 /// x^-alpha (Zolotarev), and with alpha 1 the integral of the characteristic function along the imaginary axis.
 /// With alpha 1 and a scale other than 1 SciPy moves the place for pdf and cdf only.
-fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64) -> bool {
+fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64, w: f64) -> bool {
     let a = d.shapes[0]
-    if a == 1.0 && d.scale != 1.0 && among("sf logsf logpdf logcdf ppf isf median interval nnlf", method) { return true }
+    let moved = a == 1.0 && d.shapes[2] == 0.0
+    if moved && d.scale != 1.0 && among("sf logsf logpdf logcdf ppf isf median interval nnlf", method) { return true }
     let z = (x - d.loc) / d.scale
-    if a == 1.0 { z -= 2.0 * d.shapes[1] * std.f64.ln(d.scale) / std.f64.PI }
+    if moved { z -= 2.0 * d.shapes[1] * std.f64.ln(d.scale) / std.f64.PI }
+    if d.shapes[2] == 1.0 && a != 1.0 { z += d.shapes[1] * std.f64.tan(std.f64.PI / 2.0 * a) }
     let b = if z > 0.0 { d.shapes[1] } else { -d.shapes[1] }
     let far = z > 0.0
     z = std.f64.abs(z)
+    // SciPy moves a place within 0.005 alpha^(1/alpha) of the middle into it, and its integrals have 5 to 8 digits near alpha 1.
+    if a != 2.0 && z < 10.0 && among("pdf cdf sf", method) {
+        // SciPy adds beta tan(pi alpha / 2) to a place and takes it off again, so a small place loses its last digits.
+        if a < 1.0 && z < 1e-6 { return near(g, w, 4.0 * EPS / z, 0.0) }
+        let wave = stable_waves(a, b, z, method == "pdf")
+        return near(if method == "pdf" { g * d.scale } else if (method == "cdf") == far { g } else { 1.0 - g }, wave, 1e-8, 1e-14)
+    }
     if std.f64.pow(z, -a) > 2e-2 || a == 2.0 { return false }
     let density = method == "pdf"
     let tail = if a == 1.0 { imaginary_tail(b, z, density) } else { series_tail(a, b, z, density) }
@@ -206,6 +217,32 @@ fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64) -> bool {
         _ => return false,
     }
     near(mine, tail, 1e-9, 4.0 * EPS)
+}
+/// Density or cdf by the characteristic function itself, over u = t^alpha.
+fn stable_waves(a: f64, b: f64, z: f64, density: bool) -> f64 {
+    let turn = if a == 1.0 { 0.0 } else { b * std.f64.tan(std.f64.PI / 2.0 * a) }
+    let sum = integrate.quad({ u =>
+        let t = std.f64.pow(u, 1.0 / a)
+        let angle = z * t - turn * u + (if a == 1.0 && u > 0.0 { 2.0 * b / std.f64.PI * u * std.f64.ln(u) } else { 0.0 })
+        std.f64.exp(-u) / (a * u) * (if density { std.f64.cos(angle) * t } else { std.f64.sin(angle) })
+    }, 0.0, 45.0, integrate.Quad { epsabs: 1e-15, epsrel: 1e-12, limit: 2000 }).value / std.f64.PI
+    if density { sum } else { 0.5 + sum }
+}
+/// The chance of geninvgauss below z, or above it, over ln x by 20 points of Gauss in every twentieth.
+fn gig_share(z: f64, p: f64, b: f64, above: bool) -> f64 {
+    let at = std.f64.ln(z)
+    let below = gig_sum(at - 40.0, at, p, b)
+    let rest = gig_sum(at, at + 40.0, p, b)
+    (if above { rest } else { below }) / (below + rest)
+}
+fn gig_sum(from: f64, to: f64, p: f64, b: f64) -> f64 {
+    let sum: f64 = 0.0
+    let n: u64 = 800
+    for i in 0..n {
+        let left = from + (to - from) * i.to_f64() / n.to_f64()
+        sum += integrate.fixed_quad({ u => std.f64.exp(p * u - b * std.f64.cosh(u) + b) }, left, left + (to - from) / n.to_f64(), 20)
+    }
+    sum
 }
 fn series_tail(a: f64, b: f64, z: f64, density: bool) -> f64 {
     let zeta = b * std.f64.tan(std.f64.PI / 2.0 * a)

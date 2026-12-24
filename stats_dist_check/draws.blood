@@ -1,19 +1,36 @@
 namespace stats_dist_check
 
-/// Random values, and the number that the generator gives after them.
+/// The generator of a call: numpy's old one from a seed, or its new one from a seed or from where it stood.
+enum Source { Old(nprand.RandomState), New(nprand.Generator) }
+fn source(c: replay.Case) -> Source fails { replay.Skip } {
+    if c.has("state") {
+        let s: Vec<u64> = []
+        for w in c.text("state", "")?.split(" ") { s.push(std.num.parse_u64(w) ?? fail .Skip) }
+        let spare: Option<u32> = if s[4] == 1 { .Some(s[5].to_u32()) } else { .None }
+        return .New(nprand.Generator.from_state(s[0], s[1], s[2], s[3], spare))
+    }
+    let seed = c.int("seed", 0)?.to_u64()
+    if c.text("kind", "RandomState")? == "Generator" { .New(nprand.default_rng(seed)) } else { .Old(nprand.RandomState.new(seed.to_u32())) }
+}
+/// Random values, and for `draw.rvs` the number that the generator gives after them.
 fn on_draw(c: replay.Case) -> replay.Val fails { replay.Skip } {
     let n = c.int("n", 1)?.to_u64()
-    let seed = c.int("seed", 0)?.to_u64()
-    let e = drawn(c)?
-    if c.text("kind", "RandomState")? == "Generator" {
-        let g = nprand.default_rng(seed)
-        let x = values(e, n, mut g)
-        .List([replay.vl(x), .Num(g.random())])
-    } else {
-        let g = nprand.RandomState.new(seed.to_u32())
-        let x = values(e, n, mut g)
-        .List([replay.vl(x), .Num(g.random())])
+    let e = member_at(c, 0)?
+    let x: Vec<f64> = []
+    let after: f64 = 0.0
+    match source(c)? {
+        .New(from) => {
+            let g = from
+            x = values(e, n, mut g)
+            after = g.random()
+        }
+        .Old(from) => {
+            let g = from
+            x = values(e, n, mut g)
+            after = g.random()
+        }
     }
+    if c.name == "dist.rvs" { replay.vl(x) } else { .List([replay.vl(x), .Num(after)]) }
 }
 fn values<R: nprand.Random>(e: Either, n: u64, mut g: R) -> Vec<f64> {
     match e {
@@ -27,14 +44,14 @@ fn judge_draw(c: replay.Case, got: replay.Val) -> replay.Verdict {
     let (x, after) = list_of(got) ?? return replay.verdict(c, .Ok(got.clone()))
     let (y, their_after) = list_of(c.want) ?? return replay.verdict(c, .Ok(got.clone()))
     if x.len() != y.len() || after != their_after { return .Differs("the generator stands at $after", "$their_after") }
-    let e = drawn(c) ?? return .NotOffered
+    let e = member_at(c, 0) ?? return .NotOffered
     let name = c.text("dist", "") ?? ""
     let q = evens(c, x.len()) ?? return .NotOffered
     let better = false
     let off: u64 = 0
     let where_at: u64 = 0
     for i in 0..x.len() {
-        if near(x[i], y[i], NEAR, 0.0) { continue }
+        if near(x[i], y[i], NEAR, lost_in_turning(e, name, y[i])) { continue }
         let chance = match e {
             .Smooth(d) => d.cdf(x[i]),
             .Whole(d) => d.cdf(x[i]),
@@ -53,6 +70,14 @@ fn judge_draw(c: replay.Case, got: replay.Val) -> replay.Verdict {
     if better { return .Theirs("the place has another chance") }
     .Agrees
 }
+/// An angle that is taken out of many turns, or out of a cosine near 1, has the rounding of what it came from.
+fn lost_in_turning(e: Either, name: str, y: f64) -> f64 {
+    if e is .Smooth(d) {
+        if name == "wrapcauchy" { return 4.0 * EPS * (std.f64.abs(d.loc) + 2.0 * std.f64.PI * d.scale) }
+        if name == "vonmises" { return 16.0 * EPS * d.scale / std.f64.max(std.f64.abs(y - d.loc) / d.scale, 1e-6) }
+    }
+    0.0
+}
 fn list_of(v: replay.Val) -> Option<(Vec<f64>, f64)> {
     if v is .List(l) {
         if l.len() != 2 { return .None }
@@ -60,17 +85,20 @@ fn list_of(v: replay.Val) -> Option<(Vec<f64>, f64)> {
         let after = l[1].c() ?? return .None
         return .Some((x.map({ z => z.re }).data.clone(), after.data[0].re))
     }
-    .None
+    let x = v.f() ?? return .None
+    .Some((x.data.clone(), 0.0))
 }
 fn evens(c: replay.Case, n: u64) -> Vec<f64> fails { replay.Skip } {
-    let seed = c.int("seed", 0)?.to_u64()
     let out: Vec<f64> = []
-    if c.text("kind", "")? == "Generator" {
-        let g = nprand.default_rng(seed)
-        for _ in 0..n { out.push(g.random()) }
-    } else {
-        let g = nprand.RandomState.new(seed.to_u32())
-        for _ in 0..n { out.push(g.random()) }
+    match source(c)? {
+        .New(from) => {
+            let g = from
+            for _ in 0..n { out.push(g.random()) }
+        }
+        .Old(from) => {
+            let g = from
+            for _ in 0..n { out.push(g.random()) }
+        }
     }
     out
 }
