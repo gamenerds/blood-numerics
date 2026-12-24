@@ -1,0 +1,134 @@
+namespace stats_test_check
+
+fn quantile_method(name: str) -> stats.QuantileMethod fails { replay.Skip } {
+    match name {
+        "inverted_cdf" => .InvertedCdf,
+        "averaged_inverted_cdf" => .AveragedInvertedCdf,
+        "closest_observation" => .ClosestObservation,
+        "interpolated_inverted_cdf" => .InterpolatedInvertedCdf,
+        "hazen" => .Hazen,
+        "weibull" => .Weibull,
+        "linear" => .Linear,
+        "median_unbiased" => .MedianUnbiased,
+        "normal_unbiased" => .NormalUnbiased,
+        "harrell-davis" => .HarrellDavis,
+        "round_outward" => .RoundOutward,
+        "round_inward" => .RoundInward,
+        "round_nearest" => .RoundNearest,
+        "lower" | "_lower" => .Lower,
+        "higher" | "_higher" => .Higher,
+        "midpoint" | "_midpoint" => .Midpoint,
+        "nearest" | "_nearest" => .Nearest,
+        _ => fail .Skip,
+    }
+}
+fn quantile(c: replay.Case) -> stats.Quantile fails { replay.Skip } {
+    stats.Quantile {
+        method: quantile_method(c.text("method", "linear")?)?,
+        axis: axis_of(c, .At(0))?,
+        nan: nans(c)?,
+        keepdims: if c.has("keepdims") { .Some(c.flag("keepdims", false)?) } else { .None },
+        weights: array(c, "weights")?,
+    }
+}
+fn scale(c: replay.Case) -> stats.Scale fails { replay.Skip } {
+    if !c.has("scale") { return .By(1.0) }
+    if c.get("scale")? is .Text(_) { .Normal } else { .By(c.num("scale", 1.0)?) }
+}
+fn rank_method(c: replay.Case) -> stats.RankMethod fails { replay.Skip } {
+    match c.text("method", "average")? {
+        "average" => .Average,
+        "min" => .Min,
+        "max" => .Max,
+        "dense" => .Dense,
+        "ordinal" => .Ordinal,
+        _ => fail .Skip,
+    }
+}
+fn circle(c: replay.Case) -> stats.Circle fails { replay.Skip } { stats.Circle { high: c.num("high", std.f64.TAU)?, low: c.num("low", 0.0)?, along: along(c, .All)? } }
+fn freq(c: replay.Case) -> stats.Freq fails { replay.Skip } {
+    stats.Freq { numbins: c.int("numbins", 10)?.to_u64(), limits: if entry(c, "defaultreallimits", 0)? is .Some(l) { .Some((l, entry(c, "defaultreallimits", 1)? ?? 0.0)) } else { .None }, weights: array(c, "weights")? }
+}
+fn spreads(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "quantile" => replay.vf(stats.quantile(c.f("x")?, c.f("p")?, quantile(c)?)),
+        "estimated_cdf" => replay.vf(stats.estimated_cdf(c.f("x")?, c.f("y")?, quantile(c)?)),
+        "iqr" => replay.vf(stats.iqr(c.f("x")?, stats.Iqr {
+            from: entry(c, "rng", 0)? ?? 25.0,
+            to: entry(c, "rng", 1)? ?? 75.0,
+            scale: scale(c)?,
+            method: quantile_method(c.text("interpolation", "linear")?)?,
+            along: along(c, .All)?,
+        })),
+        "median_abs_deviation" => {
+            let o = stats.Mad { scale: scale(c)?, along: along(c)? }
+            if !c.has("center") { return replay.vf(stats.median_abs_deviation(c.f("x")?, o)) }
+            if c.text("center", "")? != "fn:mean" { fail .Skip }
+            replay.vf(stats.median_abs_deviation_from(c.f("x")?, { x => nd.mean_of(x) }, o))
+        }
+        "scoreatpercentile" => replay.vf(stats.scoreatpercentile(c.f("a")?, c.f("per")?, stats.Score {
+            limits: if c.has("limit") && c.get("limit")?.f()?.data.len() == 2 { .Some((entry(c, "limit", 0)? ?? 0.0, entry(c, "limit", 1)? ?? 0.0)) } else { .None },
+            between: match c.text("interpolation_method", "fraction")? {
+                "fraction" => .Fraction,
+                "lower" => .Lower,
+                "higher" => .Higher,
+                _ => fail .Skip,
+            },
+            axis: axis_of(c, .All)?,
+        })),
+        "percentileofscore" => replay.vf(stats.percentileofscore(c.f("a")?.data, c.f("score")?, match c.text("kind", "rank")? {
+            "rank" => .Rank,
+            "strict" => .Strict,
+            "weak" => .Weak,
+            "mean" => .Mean,
+            _ => fail .Skip,
+        }, nans(c)?)),
+        "sigmaclip" => {
+            let r = stats.sigmaclip(c.f("a")?, c.num("low", 4.0)?, c.num("high", 4.0)?, nans(c)?)
+            .List([replay.vf(r.clipped), .Num(r.lower), .Num(r.upper)])
+        }
+        "trimboth" => replay.vf(stats.trimboth(c.f("a")?, c.num("proportiontocut", 0.0)?, axis_of(c, .At(0))?)),
+        "trim1" => replay.vf(stats.trim1(c.f("a")?, c.num("proportiontocut", 0.0)?, if c.text("tail", "right")? == "left" { .Left } else { .Right }, axis_of(c, .At(0))?)),
+        "trim_mean" => replay.vf(stats.trim_mean(c.f("a")?, c.num("proportiontocut", 0.0)?, along(c)?)),
+        "cumfreq" => {
+            let r = stats.cumfreq(c.f("a")?, freq(c)?)
+            .List([replay.vf(r.cumcount), .Num(r.lowerlimit), .Num(r.binsize), .Int(r.extrapoints.to_i64())])
+        }
+        "relfreq" => {
+            let r = stats.relfreq(c.f("a")?, freq(c)?)
+            .List([replay.vf(r.frequency), .Num(r.lowerlimit), .Num(r.binsize), .Int(r.extrapoints.to_i64())])
+        }
+        "obrientransform" => {
+            let out = Vec.new<replay.Val>()
+            for a in stats.obrientransform(samples(c)?, nans(c)?) { out.push(replay.vf(a)) }
+            .List(out)
+        }
+        "rankdata" => replay.vf(stats.rankdata(c.f("a")?, rank_method(c)?, axis_of(c, .All)?, nans(c)?)),
+        "tiecorrect" => .Num(stats.tiecorrect(c.f("rankvals")?.data)),
+        "circmean" => replay.vf(stats.circmean(c.f("samples")?, circle(c)?)),
+        "circvar" => replay.vf(stats.circvar(c.f("samples")?, circle(c)?)),
+        "circstd" => replay.vf(stats.circstd(c.f("samples")?, circle(c)?, c.flag("normalize", false)?)),
+        "directional_stats" => {
+            let r = stats.directional_stats(c.f("samples")?, c.int("axis", 0)?, c.flag("normalize", true)?)
+            .List([.Text("mean_direction"), replay.vf(r.mean_direction), .Text("mean_resultant_length"), replay.vf(r.mean_resultant_length)])
+        }
+        "entropy" => {
+            let o = stats.Entropy { base: number(c, "base")?, along: along(c)? }
+            replay.vf(if c.has("qk") { stats.relative_entropy(c.f("pk")?, c.f("qk")?, o) } else { stats.entropy(c.f("pk")?, o) })
+        }
+        "differential_entropy" => replay.vf(stats.differential_entropy(c.f("values")?, stats.DifferentialEntropy {
+            window_length: if c.has("window_length") { .Some(c.int("window_length", 0)?.to_u64()) } else { .None },
+            base: number(c, "base")?,
+            method: match c.text("method", "auto")? {
+                "auto" => .Auto,
+                "vasicek" => .Vasicek,
+                "van es" => .VanEs,
+                "ebrahimi" => .Ebrahimi,
+                "correa" => .Correa,
+                _ => fail .Skip,
+            },
+            along: along(c)?,
+        })),
+        _ => fail .Skip,
+    }
+}

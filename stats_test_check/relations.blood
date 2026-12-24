@@ -1,0 +1,97 @@
+namespace stats_test_check
+
+/// Correlations, lines through points and tables of frequencies.
+fn relations(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "pearsonr" => {
+            let r = stats.pearsonr(c.f("x")?, c.f("y")?, pearson(c)?)
+            .List([replay.vf(r.statistic), replay.vf(r.pvalue)])
+        }
+        "spearmanrho" => pair(stats.spearmanrho(c.f("x")?, c.f("y")?, pearson(c)?)),
+        "pointbiserialr" => pair(stats.pointbiserialr(c.f("x")?, c.f("y")?, along(c)?)),
+        "spearmanr" => pair(stats.spearmanr(c.f("a")?, stats.Spearman { b: array(c, "b")?, axis: axis_of(c, .At(0))?, nan: nans(c)?, alternative: alternative(c)? })),
+        "chatterjeexi" => pair(stats.chatterjeexi(c.f("x")?, c.f("y")?, stats.ChatterjeeXi {
+            y_continuous: c.flag("y_continuous", false)?,
+            method: if c.has("method") && c.get("method")? is .List(l) { .Some(permutation_method(.List(l))?) } else { .None },
+            along: along(c)?,
+        })),
+        "kendalltau" => {
+            let (x, y) = (c.f("x")?, c.f("y")?)
+            let o = stats.Kendall {
+                method: match c.text("method", "auto")? {
+                    "auto" => .Auto,
+                    "exact" => .Exact,
+                    _ => .Asymptotic,
+                },
+                variant: if c.text("variant", "b")? == "c" { .C } else { .B },
+                alternative: alternative(c)?,
+                along: along(c, .All)?,
+            }
+            unless_failed(try { stats.kendalltau(x, y, o)? })
+        }
+        "weightedtau" => {
+            let o = stats.WeightedTau { rank: tau_rank(c)?, additive: c.flag("additive", true)?, along: along(c, .All)? }
+            let (x, y) = (c.f("x")?, c.f("y")?)
+            let r = if !c.has("weigher") { stats.weightedtau(x, y, o) } else {
+                match c.text("weigher", "")? {
+                    "fn:weigher" => stats.weightedtau_by(x, y, { r => 1.0 / (r + 1.0) }, o),
+                    // every unnamed weigher in the recordings is constant
+                    "fn:<lambda>" => stats.weightedtau_by(x, y, { _ => 1.0 }, o),
+                    _ => fail .Skip,
+                }
+            }
+            .List([replay.vf(r), replay.vf(r.map { _ => std.f64.NAN })])
+        }
+        "somersd" => {
+            let x = c.f("x")?
+            let r = if x.shape.len() == 2 { stats.somersd_table(x, alternative(c)?) } else { stats.somersd(x.data, c.f("y")?.data, alternative(c)?) }
+            numbers([r.statistic, r.pvalue], [r.table])
+        }
+        "linregress" => {
+            let r = stats.linregress(c.f("x")?, c.f("y")?, ttest(c)?)
+            .List([replay.vf(r.slope), replay.vf(r.intercept), replay.vf(r.rvalue), replay.vf(r.pvalue), replay.vf(r.stderr)])
+        }
+        "theilslopes" => {
+            let o = stats.TheilSlopes { x: array(c, "x")?, alpha: c.num("alpha", 0.95)?, joint: c.text("method", "separate")? == "joint", along: along(c, .All)? }
+            let r = stats.theilslopes(c.f("y")?, o)
+            .List([replay.vf(r.slope), replay.vf(r.intercept), replay.vf(r.low_slope), replay.vf(r.high_slope)])
+        }
+        "siegelslopes" => {
+            let r = stats.siegelslopes(c.f("y")?, stats.SiegelSlopes { x: array(c, "x")?, separate: c.text("method", "hierarchical")? == "separate", along: along(c, .All)? })
+            .List([replay.vf(r.slope), replay.vf(r.intercept)])
+        }
+        "multiscale_graphcorr" => {
+            let o = stats.GraphCorr {
+                distances: is_none(c, "compute_distance"),
+                two_samples: c.flag("is_twosamp", false)?,
+                reps: c.int("reps", 1000)?.to_u64(),
+                rng: if c.has("random_state") { .Some(nprand.RandomState.new(c.int("random_state", 0)?.to_u32())) } else { .None },
+            }
+            let r = stats.multiscale_graphcorr(c.f("x")?, c.f("y")?, o)
+            numbers([r.statistic, r.pvalue], [r.mgc_map, if r.opt_scale.0 == 1 || r.opt_scale.1 == 1 { nd.scalar((r.opt_scale.0 * r.opt_scale.1).to_f64()) } else { nd.list([r.opt_scale.0.to_f64(), r.opt_scale.1.to_f64()]) }, nd.list(r.null_dist)])
+        }
+        _ => fail .Skip,
+    }
+}
+fn pearson(c: replay.Case) -> stats.Pearson fails { replay.Skip } { stats.Pearson { alternative: alternative(c)?, method: resampling(c)?, along: along(c)? } }
+fn tau_rank(c: replay.Case) -> stats.TauRank fails { replay.Skip } {
+    if is_none(c, "rank") { return .ByX }
+    if !c.has("rank") { return .Mean }
+    let v = c.get("rank")?
+    if v is .Flag(b) { return if b { .Mean } else { .Place } }
+    .Given(v.list()?)
+}
+/// Whether the call names this argument and gives None for it.
+fn is_none(c: replay.Case, name: str) -> bool {
+    for a in c.args { if a.name == name { return a.val is .None } }
+    false
+}
+/// Numbers, then arrays.
+fn numbers(l: [f64], arrays: [nd.Array<f64>]) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for x in l { out.push(replay.vf(nd.scalar(x))) }
+    for a in arrays { out.push(replay.vf(a)) }
+    .List(out)
+}
+/// The answer; a failure is a text, which differs from every recorded answer.
+fn unless_failed(r: Result<stats.SignificanceResult, stats.DataError>) -> replay.Val { if r is .Ok(v) { pair(v) } else { .Text("fails") } }

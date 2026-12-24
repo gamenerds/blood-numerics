@@ -1,0 +1,200 @@
+namespace stats
+
+/// How to find a p-value without the distribution that a formula assumes.
+pub enum ResamplingMethod { Permutation(PermutationMethod), MonteCarlo(MonteCarloMethod) }
+
+/// The answer of a t test. `estimate` is the mean, or the difference of means, and `standard_error` its error.
+pub struct TtestResult {
+    pub statistic: nd.Array<f64>
+    pub pvalue: nd.Array<f64>
+    pub df: nd.Array<f64>
+    pub standard_error: nd.Array<f64>
+    pub estimate: nd.Array<f64>
+    alternative: Alternative
+}
+/// Where the mean, or the difference of means, lies with this confidence. The side that the alternative does not look at is open.
+pub fn TtestResult.confidence_interval(r: TtestResult, confidence_level: f64 = 0.95) -> ConfidenceInterval requires confidence_level >= 0.0 && confidence_level <= 1.0 {
+    let (low, high) = match r.alternative {
+        .TwoSided => ((1.0 - confidence_level) / 2.0, 1.0 - (1.0 - confidence_level) / 2.0),
+        .Less => (0.0f64, confidence_level),
+        .Greater => (1.0 - confidence_level, 1.0f64),
+    }
+    ConfidenceInterval { low: r.end(low, r.alternative == .Less), high: r.end(high, r.alternative == .Greater) }
+}
+priv fn TtestResult.end(r: TtestResult, p: f64, open: bool) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(r.df.data.len())
+    for i in 0..r.df.data.len() {
+        let t = if !open { special.stdtrit(r.df.data[i], p) } else if r.alternative == .Less { -std.f64.INFINITY } else { std.f64.INFINITY }
+        out.push(t * r.standard_error.data[i] + r.estimate.data[i])
+    }
+    nd.of(r.df.shape, out)
+}
+/// Statistic, p-value, degrees of freedom, standard error and estimate of each lane.
+priv fn t_ttest(samples: [nd.Array<f64>], along: Along, way: Way, alternative: Alternative, f: [Vec<f64>] -> Vec<f64> from {}) -> TtestResult {
+    let r = t_each(samples, along, way, 5, 1) { b => f(b) }
+    TtestResult { statistic: r[0].clone(), pvalue: r[1].clone(), df: r[2].clone(), standard_error: r[3].clone(), estimate: r[4].clone(), alternative }
+}
+priv fn t_student(estimate: f64, null: f64, error: f64, df: f64, alternative: Alternative) -> Vec<f64> {
+    let t = (estimate - null) / error
+    [t, t_p_student(t, df, alternative), df, error, estimate]
+}
+
+pub struct Ttest { pub alternative: Alternative = .TwoSided, pub along: Along = Along {} }
+/// Is the mean of a sample `popmean`? One number, or an array with one element along the axis.
+pub fn ttest_1samp(a: nd.Array<f64>, popmean: nd.Array<f64>, o: Ttest = Ttest {}) -> TtestResult {
+    t_ttest([a.clone(), popmean.clone()], o.along, Way {}, o.alternative) { b =>
+        let n = b[0].len().to_f64()
+        t_student(nd.mean_of(b[0]), b[1][0], std.f64.sqrt(t_var(b[0], 1.0) / n), n - 1.0, o.alternative)
+    }
+}
+/// Do pairs of measurements differ in the mean?
+pub fn ttest_rel(a: nd.Array<f64>, b: nd.Array<f64>, o: Ttest = Ttest {}) -> TtestResult {
+    t_ttest([a.clone(), b.clone()], o.along, Way { paired: true }, o.alternative) { b =>
+        let d = b[0].clone()
+        for i in 0..d.len() { d[i] -= b[1][i] }
+        let n = d.len().to_f64()
+        t_student(nd.mean_of(d), 0.0, std.f64.sqrt(t_var(d, 1.0) / n), n - 1.0, o.alternative)
+    }
+}
+
+pub struct TtestInd {
+    /// false: Welch's test, for samples of unequal variances
+    pub equal_var: bool = true
+    pub alternative: Alternative = .TwoSided
+    /// the share of numbers left out at each end of each sample, for Yuen's test
+    pub trim: f64 = 0.0
+    pub method: Option<ResamplingMethod> = .None
+    pub along: Along = Along {}
+}
+/// Do two samples have the same mean?
+pub fn ttest_ind(a: nd.Array<f64>, b: nd.Array<f64>, o: TtestInd = TtestInd {}) -> TtestResult requires o.trim >= 0.0 && o.trim < 0.5 {
+    t_ttest([a.clone(), b.clone()], o.along, Way {}, o.alternative) { b =>
+        let r = t_two_means(b, o)
+        if o.method is .Some(m) {
+            r[1] = match m {
+                .Permutation(p) => t_permuted(b, .Independent, o.alternative, p) { x => t_two_means(x, o)[0] },
+                .MonteCarlo(p) => t_against_normal(b, o.alternative, p) { x => t_two_means(x, o)[0] },
+            }
+        }
+        r
+    }
+}
+priv fn t_two_means(b: [Vec<f64>], o: TtestInd) -> Vec<f64> {
+    let (m1, v1, n1) = t_trimmed_moments(b[0], o.trim)
+    let (m2, v2, n2) = t_trimmed_moments(b[1], o.trim)
+    let (df, error) = t_two_errors(v1, n1, v2, n2, o.equal_var)
+    t_student(m1 - m2, 0.0, error, df, o.alternative)
+}
+/// The mean without the ends, the variance with the ends replaced by the numbers next to them, and how many numbers are left.
+priv fn t_trimmed_moments(x: [f64], trim: f64) -> (f64, f64, f64) {
+    let n = x.len()
+    let cut = std.f64.trunc(n.to_f64() * trim).to_u64()
+    if cut == 0 { return (nd.mean_of(x), t_var(x, 1.0), n.to_f64()) }
+    let y = nd.sorted(x)
+    let mean = nd.mean_of(y[cut..n - cut])
+    for i in 0..cut {
+        y[i] = y[cut]
+        y[n - 1 - i] = y[n - 1 - cut]
+    }
+    (mean, t_var(y, (2 * cut + 1).to_f64()), (n - 2 * cut).to_f64())
+}
+/// Degrees of freedom and the standard error of a difference of means.
+priv fn t_two_errors(v1: f64, n1: f64, v2: f64, n2: f64, equal: bool) -> (f64, f64) {
+    if equal {
+        // one observation has no variance, and nothing to add to the pooled one
+        let s1 = if n1 == 1.0 { 0.0 } else { (n1 - 1.0) * v1 }
+        let s2 = if n2 == 1.0 { 0.0 } else { (n2 - 1.0) * v2 }
+        let df = n1 + n2 - 2.0
+        return (df, std.f64.sqrt((s1 + s2) / df * (1.0 / n1 + 1.0 / n2)))
+    }
+    let (e1, e2) = (v1 / n1, v2 / n2)
+    let df = (e1 + e2) * (e1 + e2) / (e1 * e1 / (n1 - 1.0) + e2 * e2 / (n2 - 1.0))
+    (if df != df { 1.0 } else { df }, std.f64.sqrt(e1 + e2))
+}
+/// The t test of two samples of which only means, standard deviations and sizes are known.
+pub fn ttest_ind_from_stats(mean1: f64, std1: f64, nobs1: f64, mean2: f64, std2: f64, nobs2: f64, equal_var: bool = true, alternative: Alternative = .TwoSided) -> SignificanceResult {
+    let (df, error) = t_two_errors(std1 * std1, nobs1, std2 * std2, nobs2, equal_var)
+    let t = (mean1 - mean2) / error
+    SignificanceResult { statistic: nd.scalar(t), pvalue: nd.scalar(t_p_student(t, df, alternative)) }
+}
+
+/// Do samples have the same mean? One-way analysis of variance; `equal_var` false: Welch's.
+pub fn f_oneway(samples: [nd.Array<f64>], along: Along = Along {}, equal_var: bool = true) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 1) { b =>
+        let (constant, single) = (true, true)
+        for x in b {
+            if !t_equal(x) { constant = false }
+            if x.len() > 1 { single = false }
+        }
+        if single { return (std.f64.NAN, std.f64.NAN) }
+        let (f, dfn, dfd) = if equal_var { t_variances_f(b) } else { t_welch_f(b) }
+        if constant { f = if t_equal(t_joined(b)) { std.f64.NAN } else { std.f64.INFINITY } }
+        (f, special.fdtrc(dfn, dfd, f))
+    }
+}
+priv fn t_variances_f(b: [Vec<f64>]) -> (f64, f64, f64) {
+    let all = t_joined(b)
+    let n = all.len().to_f64()
+    // around the common mean nothing is lost to a large offset
+    let offset = nd.mean_of(all)
+    for x in mut all { x -= offset }
+    let whole = t_sum(all)
+    let shift = whole * whole / n
+    let total = t_squares(all, 0.0) - shift
+    let between = -shift
+    for x in b {
+        let s: f64 = 0.0
+        for v in x { s += v - offset }
+        between += s * s / x.len().to_f64()
+    }
+    let (dfn, dfd) = (b.len().to_f64() - 1.0, n - b.len().to_f64())
+    (between / dfn / ((total - between) / dfd), dfn, dfd)
+}
+/// B. L. Welch, On the comparison of several mean values (1951), equations 28 to 30.
+priv fn t_welch_f(b: [Vec<f64>]) -> (f64, f64, f64) {
+    let k = b.len().to_f64()
+    let (weights, means) = (Vec.new<f64>(), Vec.new<f64>())
+    for x in b {
+        weights.push(x.len().to_f64() / t_var(x, 1.0))
+        means.push(nd.mean_of(x))
+    }
+    let all = t_total(weights)
+    let mean: f64 = 0.0
+    for i in 0..b.len() { mean += weights[i] * means[i] }
+    mean /= all
+    let (top, spread): (f64, f64) = (0.0, 0.0)
+    for i in 0..b.len() {
+        let rest = 1.0 - weights[i] / all
+        top += weights[i] * (means[i] - mean) * (means[i] - mean)
+        spread += rest * rest / (b[i].len().to_f64() - 1.0)
+    }
+    (top / (k - 1.0) / (1.0 + 2.0 * (k - 2.0) / (k * k - 1.0) * spread), k - 1.0, (k * k - 1.0) / (3.0 * spread))
+}
+/// Do samples of unequal variances have the same mean? Alexander and Govern, A New and Simpler Approximation for ANOVA under Variance
+/// Heterogeneity (1994).
+pub fn alexandergovern(samples: [nd.Array<f64>], along: Along = Along {}) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 2) { b =>
+        let (weights, means) = (Vec.new<f64>(), Vec.new<f64>())
+        for x in b {
+            means.push(nd.mean_of(x))
+            weights.push(1.0 / (t_var(x, 1.0) / x.len().to_f64()))
+        }
+        let all = t_total(weights)
+        let mean: f64 = 0.0
+        for i in 0..b.len() { mean += weights[i] / all * means[i] }
+        let sum: f64 = 0.0
+        for i in 0..b.len() {
+            let error = std.f64.sqrt(1.0 / weights[i])
+            if error <= std.f64.abs(std.f64.EPSILON * means[i]) { return (std.f64.NAN, std.f64.NAN) }
+            let t = (means[i] - mean) / error
+            let v = b[i].len().to_f64() - 1.0
+            let a = v - 0.5
+            let w = 48.0 * a * a
+            let c = std.f64.sqrt(a * std.f64.ln(1.0 + t * t / v))
+            let q = c * c
+            let z = c + (c * q + 3.0 * c) / w - c * (((4.0 * q + 33.0) * q + 240.0) * q + 855.0) / (w * w * 10.0 + 8.0 * w * q * q + 1000.0 * w)
+            sum += z * z
+        }
+        (sum, t_p_chi2(sum, b.len().to_f64() - 1.0))
+    }
+}

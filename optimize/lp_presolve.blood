@@ -1,0 +1,567 @@
+namespace optimize
+
+// Makes a program smaller before it is solved, and turns the answer of the small one into one of the whole, multipliers and all
+// (Andersen and Andersen, "Presolving in linear programming", 1995; the rules for multipliers as in HiGHS).
+
+/// One reduction, with what is needed to take it back. Entries are of the program as it was at that moment.
+priv enum Undo {
+    /// The variable had one value only, or is best at `x`.
+    Fixed { j: u64, x: f64, cost: f64, col: Vec<(u64, f64)> }
+    /// A row with one entry became a bound; `low` and `high` tell which bounds are the row's.
+    Single { i: u64, j: u64, a: f64, low: bool, high: bool }
+    /// All variables of the row can only be at the bounds that bring it to its limit. `up` when its sum was the least that it can be.
+    Forced { i: u64, up: bool, row: Vec<(u64, f64)> }
+    /// A variable of this row alone, whose own bounds never matter; `y` is the multiplier of the row, and `side` its sum.
+    Loose { i: u64, j: u64, a: f64, y: f64, low: f64, high: f64, x_low: f64, x_high: f64, row: Vec<(u64, f64)> }
+    /// x_j comes from the equation i. Bounds of x_k that came from x_j are told by `low` and `high`.
+    Solved { i: u64, j: u64, a: f64, side: f64, cost: f64, col: Vec<(u64, f64)>, row: Vec<(u64, f64)>, k: u64, low: bool, high: bool }
+}
+/// Values for the variables, multipliers for the rows, reduced costs.
+struct LpPoint { x: Vec<f64>, y: Vec<f64>, d: Vec<f64> }
+
+@derive(Copy, Eq)
+enum LpFound { Smaller, Infeasible, NoDual }
+
+struct LpPresolve {
+    rows: u64
+    cols: u64
+    cost: Vec<f64>
+    low: Vec<f64>
+    high: Vec<f64>
+    row_low: Vec<f64>
+    row_high: Vec<f64>
+    whole: Vec<bool>
+    row_gone: Vec<bool>
+    col_gone: Vec<bool>
+    row_count: Vec<u64>
+    col_count: Vec<u64>
+    /// Each entry is on the list of its row and on that of its column.
+    value: Vec<f64>
+    row: Vec<u64>
+    col: Vec<u64>
+    row_first: Vec<u64>
+    row_next: Vec<u64>
+    row_last: Vec<u64>
+    col_first: Vec<u64>
+    col_next: Vec<u64>
+    col_last: Vec<u64>
+    row_todo: Vec<u64>
+    col_todo: Vec<u64>
+    row_waits: Vec<bool>
+    col_waits: Vec<bool>
+    /// Bounds of the multipliers that every best answer keeps.
+    y_low: Vec<f64>
+    y_high: Vec<f64>
+    undo: Vec<Undo>
+    /// What the variables that are gone add to the value.
+    offset: f64 = 0.0
+    found: LpFound = .Smaller
+    /// Where the rows and columns of the small program were.
+    row_from: Vec<u64>
+    col_from: Vec<u64>
+}
+priv const TOL: f64 = 1e-9
+/// Sums of an entry's row without infinite terms, and the number of those.
+@derive(Copy)
+priv struct Range { low: f64, low_open: u64, high: f64, high_open: u64 }
+
+/// `whole` marks variables that have to be whole numbers; empty if there are none.
+fn LpPresolve.new(p: LpModel, whole: [bool]) -> LpPresolve {
+    let (m, n) = (p.a.rows, p.a.cols)
+    let s = LpPresolve {
+        rows: m, cols: n, cost: p.cost.clone(), low: p.low.clone(), high: p.high.clone(), row_low: p.row_low.clone(), row_high: p.row_high.clone(),
+        whole: if whole.len() == n { whole.to_vec() } else { std.Vec.filled(n, false) },
+        row_gone: std.Vec.filled(m, false), col_gone: std.Vec.filled(n, false), row_count: std.Vec.filled(m, 0u64), col_count: std.Vec.filled(n, 0u64),
+        value: [], row: [], col: [], row_first: std.Vec.filled(m, LP_NONE), row_next: [], row_last: [], col_first: std.Vec.filled(n, LP_NONE), col_next: [], col_last: [],
+        row_todo: Vec.from_fn(m, { i => i }), col_todo: Vec.from_fn(n, { j => j }), row_waits: std.Vec.filled(m, true), col_waits: std.Vec.filled(n, true),
+        y_low: std.Vec.filled(m, -std.f64.INFINITY), y_high: std.Vec.filled(m, std.f64.INFINITY), undo: [], row_from: [], col_from: [],
+    }
+    for j in 0..n { for q in p.a.start[j]..p.a.start[j + 1] { s.put(p.a.index[q], j, p.a.value[q]) } }
+    s
+}
+priv fn LpPresolve.put(mut s: LpPresolve, i: u64, j: u64, x: f64) {
+    let e = s.value.len()
+    s.value.push(x)
+    s.row.push(i)
+    s.col.push(j)
+    let (r, c) = (s.row_first[i], s.col_first[j])
+    s.row_next.push(r)
+    s.row_last.push(LP_NONE)
+    s.col_next.push(c)
+    s.col_last.push(LP_NONE)
+    if r != LP_NONE { s.row_last[r] = e }
+    if c != LP_NONE { s.col_last[c] = e }
+    s.row_first[i] = e
+    s.col_first[j] = e
+    s.row_count[i] += 1
+    s.col_count[j] += 1
+}
+priv fn LpPresolve.take(mut s: LpPresolve, e: u64) {
+    let (i, j) = (s.row[e], s.col[e])
+    let (before, after) = (s.row_last[e], s.row_next[e])
+    if before == LP_NONE { s.row_first[i] = after } else { s.row_next[before] = after }
+    if after != LP_NONE { s.row_last[after] = before }
+    let (above, below) = (s.col_last[e], s.col_next[e])
+    if above == LP_NONE { s.col_first[j] = below } else { s.col_next[above] = below }
+    if below != LP_NONE { s.col_last[below] = above }
+    s.row_count[i] -= 1
+    s.col_count[j] -= 1
+    s.look_row(i)
+    s.look_col(j)
+}
+priv fn LpPresolve.look_row(mut s: LpPresolve, i: u64) {
+    if !s.row_waits[i] && !s.row_gone[i] {
+        s.row_waits[i] = true
+        s.row_todo.push(i)
+    }
+}
+priv fn LpPresolve.look_col(mut s: LpPresolve, j: u64) {
+    if !s.col_waits[j] && !s.col_gone[j] {
+        s.col_waits[j] = true
+        s.col_todo.push(j)
+    }
+}
+priv fn LpPresolve.look_rows_of(mut s: LpPresolve, j: u64) {
+    let e = s.col_first[j]
+    while e != LP_NONE {
+        s.look_row(s.row[e])
+        e = s.col_next[e]
+    }
+}
+priv fn LpPresolve.row_of(s: LpPresolve, i: u64) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    let e = s.row_first[i]
+    while e != LP_NONE {
+        out.push((s.col[e], s.value[e]))
+        e = s.row_next[e]
+    }
+    out
+}
+priv fn LpPresolve.col_of(s: LpPresolve, j: u64) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    let e = s.col_first[j]
+    while e != LP_NONE {
+        out.push((s.row[e], s.value[e]))
+        e = s.col_next[e]
+    }
+    out
+}
+priv fn LpPresolve.drop_row(mut s: LpPresolve, i: u64) {
+    s.row_gone[i] = true
+    while s.row_first[i] != LP_NONE { s.take(s.row_first[i]) }
+}
+priv fn LpPresolve.drop_col(mut s: LpPresolve, j: u64) {
+    s.col_gone[j] = true
+    while s.col_first[j] != LP_NONE { s.take(s.col_first[j]) }
+}
+/// Gives the variable a value for good.
+priv fn LpPresolve.fix(mut s: LpPresolve, j: u64, x: f64) {
+    let col = s.col_of(j)
+    if x != 0.0 {
+        for (i, a) in col {
+            s.row_low[i] -= a * x
+            s.row_high[i] -= a * x
+        }
+    }
+    s.offset += s.cost[j] * x
+    s.undo.push(.Fixed { j, x, cost: s.cost[j], col })
+    s.drop_col(j)
+}
+/// Narrower bounds; tells for each whether it moved.
+priv fn LpPresolve.narrow(mut s: LpPresolve, j: u64, low: f64, high: f64) -> (bool, bool) {
+    let (l, h) = (low, high)
+    if s.whole[j] {
+        l = std.f64.ceil(l - 1e-6)
+        h = std.f64.floor(h + 1e-6)
+    }
+    let up = l > s.low[j]
+    let down = h < s.high[j]
+    if up { s.low[j] = l }
+    if down { s.high[j] = h }
+    if s.low[j] > s.high[j] {
+        if s.low[j] - s.high[j] > 1e-7 * std.f64.max(1.0, std.f64.abs(s.low[j])) { s.found = .Infeasible } else if up { s.low[j] = s.high[j] } else { s.high[j] = s.low[j] }
+    }
+    if up || down {
+        s.look_col(j)
+        s.look_rows_of(j)
+    }
+    (up, down)
+}
+priv fn LpPresolve.range(s: LpPresolve, i: u64) -> Range {
+    let r = Range { low: 0.0, low_open: 0, high: 0.0, high_open: 0 }
+    let e = s.row_first[i]
+    while e != LP_NONE {
+        let (a, j) = (s.value[e], s.col[e])
+        let (l, h) = if a > 0.0 { (a * s.low[j], a * s.high[j]) } else { (a * s.high[j], a * s.low[j]) }
+        if l == -std.f64.INFINITY { r.low_open += 1 } else { r.low += l }
+        if h == std.f64.INFINITY { r.high_open += 1 } else { r.high += h }
+        e = s.row_next[e]
+    }
+    r
+}
+
+/// Reduces until nothing changes.
+fn LpPresolve.run(mut s: LpPresolve) {
+    for _ in 0..60 {
+        let before = s.undo.len()
+        let rows = s.row_todo.clone()
+        s.row_todo.clear()
+        for i in rows {
+            s.row_waits[i] = false
+            if !s.row_gone[i] { s.try_row(i) }
+            if s.found != .Smaller { return }
+        }
+        let cols = s.col_todo.clone()
+        s.col_todo.clear()
+        for j in cols {
+            s.col_waits[j] = false
+            if !s.col_gone[j] { s.try_col(j) }
+            if s.found != .Smaller { return }
+        }
+        s.price_bounds()
+        for j in 0..s.cols {
+            if !s.col_gone[j] { s.try_dominated(j) }
+            if s.found != .Smaller { return }
+        }
+        if s.undo.len() == before && s.row_todo.len() == 0 && s.col_todo.len() == 0 { break }
+    }
+}
+priv fn LpPresolve.try_row(mut s: LpPresolve, i: u64) {
+    let tol = 1e-7
+    let (low, high) = (s.row_low[i], s.row_high[i])
+    if s.row_count[i] == 0 {
+        if low > tol || high < -tol { s.found = .Infeasible } else { s.drop_row(i) }
+        return
+    }
+    if low == -std.f64.INFINITY && high == std.f64.INFINITY {
+        s.drop_row(i)
+        return
+    }
+    if s.row_count[i] == 1 {
+        let e = s.row_first[i]
+        let (j, a) = (s.col[e], s.value[e])
+        if std.f64.abs(a) < 1e-7 { return }
+        let (l, h) = if a > 0.0 { (low / a, high / a) } else { (high / a, low / a) }
+        let (up, down) = s.narrow(j, l, h)
+        s.undo.push(.Single { i, j, a, low: up, high: down })
+        s.drop_row(i)
+        return
+    }
+    let r = s.range(i)
+    let size = std.f64.max(1.0, std.f64.max(if std.f64.is_finite(low) { std.f64.abs(low) } else { 0.0 }, if std.f64.is_finite(high) { std.f64.abs(high) } else { 0.0 }))
+    if (r.low_open == 0 && r.low > high + 1e-7 * size) || (r.high_open == 0 && r.high < low - 1e-7 * size) {
+        s.found = .Infeasible
+        return
+    }
+    let low_idle = low == -std.f64.INFINITY || (r.low_open == 0 && r.low >= low)
+    let high_idle = high == std.f64.INFINITY || (r.high_open == 0 && r.high <= high)
+    if low_idle && high_idle {
+        s.drop_row(i)
+        return
+    }
+    let up = r.low_open == 0 && r.low >= high - TOL * size
+    let down = r.high_open == 0 && r.high <= low + TOL * size
+    if up || down {
+        let row = s.row_of(i)
+        s.undo.push(.Forced { i, up, row: row.clone() })
+        s.row_gone[i] = true
+        while s.row_first[i] != LP_NONE { s.take(s.row_first[i]) }
+        for (j, a) in row { s.fix(j, if up == (a > 0.0) { s.low[j] } else { s.high[j] }) }
+        return
+    }
+    if s.row_count[i] == 2 && low == high { s.try_pair(i) }
+}
+/// Whether x_j = (side - the other terms) / a is a whole number whenever it has to be.
+priv fn LpPresolve.stays_whole(s: LpPresolve, j: u64, a: f64, row: [(u64, f64)], side: f64) -> bool {
+    if !s.whole[j] { return true }
+    if std.f64.abs(side / a - std.f64.round(side / a)) > 1e-10 { return false }
+    for (k, b) in row {
+        if k == j { continue }
+        if !s.whole[k] || std.f64.abs(b / a - std.f64.round(b / a)) > 1e-12 { return false }
+    }
+    true
+}
+/// An equation of two variables: the one with fewer entries goes, its bounds move to the other.
+priv fn LpPresolve.try_pair(mut s: LpPresolve, i: u64) {
+    let row = s.row_of(i)
+    let (j, a) = row[0]
+    let (k, b) = row[1]
+    let side = s.row_low[i]
+    let first = s.col_count[j] <= s.col_count[k]
+    for turn in 0u64..2 {
+        let swap = first == (turn == 1)
+        let (j, a, k, b) = if swap { (k, b, j, a) } else { (j, a, k, b) }
+        if s.col_count[j] > 20 || std.f64.abs(b) > 1e3 * std.f64.abs(a) || std.f64.abs(a) > 1e3 * std.f64.abs(b) || !s.stays_whole(j, a, row, side) { continue }
+        // a x_j = side - b x_k within a [low, high]
+        let (l, h) = if (a > 0.0) == (b > 0.0) { ((side - a * s.high[j]) / b, (side - a * s.low[j]) / b) } else { ((side - a * s.low[j]) / b, (side - a * s.high[j]) / b) }
+        let (up, down) = s.narrow(k, l, h)
+        if s.found != .Smaller { return }
+        s.solve_out(i, j, a, k, up, down)
+        return
+    }
+}
+/// Puts x_j from the equation i into its other rows and the costs.
+priv fn LpPresolve.solve_out(mut s: LpPresolve, i: u64, j: u64, a: f64, k: u64, low: bool, high: bool) {
+    let row: Vec<(u64, f64)> = []
+    for (c, b) in s.row_of(i) { if c != j { row.push((c, b)) } }
+    let col: Vec<(u64, f64)> = []
+    for (r, b) in s.col_of(j) { if r != i { col.push((r, b)) } }
+    let side = s.row_low[i]
+    let cost = s.cost[j]
+    s.row_gone[i] = true
+    s.col_gone[j] = true
+    while s.row_first[i] != LP_NONE { s.take(s.row_first[i]) }
+    while s.col_first[j] != LP_NONE { s.take(s.col_first[j]) }
+    s.offset += cost * side / a
+    for (c, b) in row { s.cost[c] -= cost * b / a }
+    for (r, v) in col {
+        let by = v / a
+        s.row_low[r] -= by * side
+        s.row_high[r] -= by * side
+        for (c, b) in row {
+            // look on the shorter list for the place
+            let e = if s.col_count[c] < s.row_count[r] { s.col_first[c] } else { s.row_first[r] }
+            let in_col = s.col_count[c] < s.row_count[r]
+            while e != LP_NONE && !(s.row[e] == r && s.col[e] == c) { e = if in_col { s.col_next[e] } else { s.row_next[e] } }
+            if e == LP_NONE { s.put(r, c, -by * b) } else {
+                let x = s.value[e] - by * b
+                if std.f64.abs(x) <= 1e-11 * std.f64.max(std.f64.abs(s.value[e]), 1.0) { s.take(e) } else { s.value[e] = x }
+            }
+            s.look_col(c)
+        }
+        s.look_row(r)
+    }
+    s.undo.push(.Solved { i, j, a, side, cost, col, row, k, low, high })
+}
+/// The bounds of x_j that its row and the bounds of the others give.
+priv fn LpPresolve.implied(s: LpPresolve, i: u64, j: u64, a: f64) -> (f64, f64) {
+    let r = s.range(i)
+    let (l, h) = if a > 0.0 { (a * s.low[j], a * s.high[j]) } else { (a * s.high[j], a * s.low[j]) }
+    let rest_low = if l == -std.f64.INFINITY { if r.low_open == 1 { r.low } else { -std.f64.INFINITY } } else if r.low_open == 0 { r.low - l } else { -std.f64.INFINITY }
+    let rest_high = if h == std.f64.INFINITY { if r.high_open == 1 { r.high } else { std.f64.INFINITY } } else if r.high_open == 0 { r.high - h } else { std.f64.INFINITY }
+    let least = s.row_low[i] - rest_high
+    let most = s.row_high[i] - rest_low
+    if a > 0.0 { (least / a, most / a) } else { (most / a, least / a) }
+}
+priv fn LpPresolve.try_col(mut s: LpPresolve, j: u64) {
+    let (low, high) = (s.low[j], s.high[j])
+    if low > -std.f64.INFINITY && high - low <= 1e-11 * std.f64.max(1.0, std.f64.abs(low)) {
+        s.fix(j, if std.f64.abs(high) < std.f64.abs(low) { high } else { low })
+        return
+    }
+    let c = s.cost[j]
+    if s.col_count[j] == 0 {
+        let x = if c > 0.0 { low } else if c < 0.0 { high } else if low > 0.0 { low } else if high < 0.0 { high } else { 0.0 }
+        if std.f64.is_infinite(x) { s.found = .NoDual } else { s.fix(j, x) }
+        return
+    }
+    if s.col_count[j] > 2 { return }
+    // free on its own, or because its rows keep it within its bounds
+    let e = s.col_first[j]
+    let free_low = low == -std.f64.INFINITY
+    let free_high = high == std.f64.INFINITY
+    let best = LP_NONE
+    let most: f64 = 0.0
+    while e != LP_NONE {
+        let (i, a) = (s.row[e], s.value[e])
+        most = std.f64.max(most, std.f64.abs(a))
+        if !free_low || !free_high {
+            let (l, h) = s.implied(i, j, a)
+            if l >= low - TOL { free_low = true }
+            if h <= high + TOL { free_high = true }
+        }
+        if s.row_low[i] == s.row_high[i] && (best == LP_NONE || s.row_count[i] < s.row_count[s.row[best]]) { best = e }
+        e = s.col_next[e]
+    }
+    if !(free_low && free_high) { return }
+    if s.col_count[j] == 1 {
+        let e = s.col_first[j]
+        if !s.whole[j] { s.drop_loose(s.row[e], j, s.value[e]) }
+        return
+    }
+    if best == LP_NONE { return }
+    let (i, a) = (s.row[best], s.value[best])
+    if std.f64.abs(a) < 0.01 * most || std.f64.abs(a) < 1e-3 || s.row_count[i] > 12 { return }
+    let row = s.row_of(i)
+    for (_, b) in row { if std.f64.abs(b) > 1e3 * std.f64.abs(a) { return } }
+    if !s.stays_whole(j, a, row, s.row_low[i]) { return }
+    s.solve_out(i, j, a, LP_NONE, false, false)
+}
+/// A free variable of one row gives the row its multiplier, and with it the side that the row is on.
+priv fn LpPresolve.drop_loose(mut s: LpPresolve, i: u64, j: u64, a: f64) {
+    let row: Vec<(u64, f64)> = []
+    for (k, b) in s.row_of(i) {
+        if k == j { continue }
+        if std.f64.abs(b) > 1e3 * std.f64.abs(a) { return }
+        row.push((k, b))
+    }
+    let y = s.cost[j] / a
+    let side = if y > 0.0 { s.row_low[i] } else if y < 0.0 { s.row_high[i] } else { 0.0 }
+    if std.f64.is_infinite(side) {
+        // no multiplier has the right sign; costs of the size of rounding are not worth the claim
+        if std.f64.abs(y) > 1e-9 { s.found = .NoDual }
+        return
+    }
+    let (low, high) = if y == 0.0 { (s.row_low[i], s.row_high[i]) } else { (side, side) }
+    s.offset += y * side
+    if y != 0.0 { for (k, b) in row { s.cost[k] -= y * b } }
+    s.undo.push(.Loose { i, j, a, y, low, high, x_low: s.low[j], x_high: s.high[j], row })
+    s.col_gone[j] = true
+    s.drop_row(i)
+}
+/// Bounds of the multipliers from the sides of the rows and from variables that are in one row only.
+priv fn LpPresolve.price_bounds(mut s: LpPresolve) {
+    for i in 0..s.rows {
+        s.y_low[i] = if s.row_high[i] == std.f64.INFINITY { 0.0 } else { -std.f64.INFINITY }
+        s.y_high[i] = if s.row_low[i] == -std.f64.INFINITY { 0.0 } else { std.f64.INFINITY }
+    }
+    for j in 0..s.cols {
+        if s.col_gone[j] || s.col_count[j] != 1 || s.whole[j] { continue }
+        let e = s.col_first[j]
+        let (i, a) = (s.row[e], s.value[e])
+        let by = s.cost[j] / a
+        // cost - a y is not negative without an upper bound, not positive without a lower one
+        if s.high[j] == std.f64.INFINITY { if a > 0.0 { s.y_high[i] = std.f64.min(s.y_high[i], by) } else { s.y_low[i] = std.f64.max(s.y_low[i], by) } }
+        if s.low[j] == -std.f64.INFINITY { if a > 0.0 { s.y_low[i] = std.f64.max(s.y_low[i], by) } else { s.y_high[i] = std.f64.min(s.y_high[i], by) } }
+    }
+}
+/// A variable whose reduced cost has one sign in every best answer is at a bound.
+priv fn LpPresolve.try_dominated(mut s: LpPresolve, j: u64) {
+    let least = s.cost[j]
+    let most = s.cost[j]
+    // from the signs of the entries alone, which also holds between whole numbers
+    let falls = s.cost[j] >= 0.0
+    let rises = s.cost[j] <= 0.0
+    let e = s.col_first[j]
+    while e != LP_NONE {
+        let (i, a) = (s.row[e], s.value[e])
+        let (l, h) = if a > 0.0 { (a * s.y_low[i], a * s.y_high[i]) } else { (a * s.y_high[i], a * s.y_low[i]) }
+        least -= if h == 0.0 { 0.0 } else { h }
+        most -= if l == 0.0 { 0.0 } else { l }
+        let only_most = s.row_low[i] == -std.f64.INFINITY
+        let only_least = s.row_high[i] == std.f64.INFINITY
+        if !(if a > 0.0 { only_most } else { only_least }) { falls = false }
+        if !(if a > 0.0 { only_least } else { only_most }) { rises = false }
+        e = s.col_next[e]
+    }
+    let tol = 1e-7
+    let down = if s.whole[j] { falls } else { least > tol || falls }
+    let up = if s.whole[j] { rises } else { most < -tol || rises }
+    if (falls && least <= tol) || (rises && most >= -tol) {
+        // not in every best answer: what this variable told about multipliers is void once it is gone
+        for (i, _) in s.col_of(j) {
+            s.y_low[i] = if s.row_high[i] == std.f64.INFINITY { 0.0 } else { -std.f64.INFINITY }
+            s.y_high[i] = if s.row_low[i] == -std.f64.INFINITY { 0.0 } else { std.f64.INFINITY }
+        }
+    }
+    if down && s.low[j] > -std.f64.INFINITY { s.fix(j, s.low[j]) } else if up && s.high[j] < std.f64.INFINITY { s.fix(j, s.high[j]) } else if (down && s.cost[j] > tol) || (up && s.cost[j] < -tol) || least > tol || most < -tol {
+        s.found = .NoDual
+    }
+}
+
+/// What is left.
+fn LpPresolve.small(mut s: LpPresolve) -> LpModel {
+    let row_to = std.Vec.filled(s.rows, LP_NONE)
+    s.row_from.clear()
+    s.col_from.clear()
+    let (row_low, row_high): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..s.rows {
+        if s.row_gone[i] { continue }
+        row_to[i] = s.row_from.len()
+        s.row_from.push(i)
+        row_low.push(s.row_low[i])
+        row_high.push(s.row_high[i])
+    }
+    let (low, high): (Vec<f64>, Vec<f64>) = ([], [])
+    let cost: Vec<f64> = []
+    let start: Vec<u64> = [0]
+    let index: Vec<u64> = []
+    let value: Vec<f64> = []
+    for j in 0..s.cols {
+        if s.col_gone[j] { continue }
+        s.col_from.push(j)
+        cost.push(s.cost[j])
+        low.push(s.low[j])
+        high.push(s.high[j])
+        let entries: Vec<(u64, f64)> = []
+        for (i, a) in s.col_of(j) { entries.push((row_to[i], a)) }
+        entries.sort_unstable_by({ a, b => a.0.cmp(b.0) })
+        for (i, a) in entries {
+            index.push(i)
+            value.push(a)
+        }
+        start.push(index.len())
+    }
+    LpModel { a: LpMatrix { rows: s.row_from.len(), cols: s.col_from.len(), start, index, value }, cost, low, high, row_low, row_high }
+}
+/// The answer for the whole program from that of the small one.
+fn LpPresolve.whole_point(s: LpPresolve, small: LpPoint) -> LpPoint {
+    let p = LpPoint { x: std.Vec.filled(s.cols, 0.0f64), y: std.Vec.filled(s.rows, 0.0f64), d: std.Vec.filled(s.cols, 0.0f64) }
+    for w in 0..s.col_from.len() {
+        p.x[s.col_from[w]] = small.x[w]
+        if small.d.len() > 0 { p.d[s.col_from[w]] = small.d[w] }
+    }
+    if small.y.len() > 0 { for w in 0..s.row_from.len() { p.y[s.row_from[w]] = small.y[w] } }
+    let u = s.undo.len()
+    while u > 0 {
+        u -= 1
+        p.take_back(s.undo[u])
+    }
+    p
+}
+priv fn LpPoint.take_back(mut p: LpPoint, u: Undo) {
+    match u {
+        .Fixed { j, x, cost, col } => {
+            p.x[j] = x
+            let d = cost
+            for (i, a) in col { d -= a * p.y[i] }
+            p.d[j] = d
+        }
+        .Single { i, j, a, low, high } => {
+            let d = p.d[j]
+            if (d > 0.0 && low) || (d < 0.0 && high) {
+                p.y[i] = d / a
+                p.d[j] = 0.0
+            }
+        }
+        .Forced { i, up, row } => {
+            // the multiplier nearest to zero that gives all of the row reduced costs of the right sign
+            let y: f64 = 0.0
+            for (j, a) in row {
+                let need = p.d[j] / a
+                y = if up { std.f64.min(y, need) } else { std.f64.max(y, need) }
+            }
+            p.y[i] = y
+            if y != 0.0 { for (j, a) in row { p.d[j] -= a * y } }
+        }
+        .Loose { i, j, a, y, low, high, x_low, x_high, row } => {
+            let sum: f64 = 0.0
+            for (k, b) in row { sum += b * p.x[k] }
+            let (l, h) = if a > 0.0 { ((low - sum) / a, (high - sum) / a) } else { ((high - sum) / a, (low - sum) / a) }
+            l = std.f64.max(l, x_low)
+            h = std.f64.max(l, std.f64.min(h, x_high))
+            p.x[j] = std.f64.clamp(0.0, l, h)
+            p.y[i] = y
+            p.d[j] = 0.0
+        }
+        .Solved { i, j, a, side, cost, col, row, k, low, high } => {
+            let sum = side
+            for (c, b) in row { sum -= b * p.x[c] }
+            p.x[j] = sum / a
+            let d = cost
+            for (r, b) in col { d -= b * p.y[r] }
+            p.y[i] = d / a
+            p.d[j] = 0.0
+            if k != LP_NONE {
+                let e = p.d[k]
+                if (e > 0.0 && low) || (e < 0.0 && high) {
+                    // the bound was that of x_j, so the price is its own
+                    let by = e / row[0].1
+                    p.y[i] += by
+                    p.d[k] = 0.0
+                    p.d[j] = -a * by
+                }
+            }
+        }
+    }
+}

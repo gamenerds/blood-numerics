@@ -1,0 +1,189 @@
+namespace stats
+
+pub struct GraphCorr {
+    /// `x` and `y` are square tables of distances, not points
+    pub distances: bool = false
+    /// the two samples stand one after the other, and are compared with the sample they are from
+    pub two_samples: bool = false
+    pub reps: u64 = 1000
+    pub rng: Option<nprand.RandomState> = .None
+}
+pub struct MGCResult {
+    pub statistic: f64
+    pub pvalue: f64
+    /// the correlation for every number of nearest neighbours in x and in y
+    pub mgc_map: nd.Array<f64>
+    /// the numbers of neighbours that the statistic is from
+    pub opt_scale: (u64, u64)
+    pub null_dist: Vec<f64>
+}
+/// Do two sets of points depend on each other, also not in a line? One row for each observation. Samples of different lengths are compared as
+/// two samples of the same variables. J. T. Vogelstein et al., Discovering and deciphering relationships across disparate data modalities (2019).
+pub fn multiscale_graphcorr(x: nd.Array<f64>, y: nd.Array<f64>, o: GraphCorr = GraphCorr {}) -> MGCResult {
+    let (a, b) = (t_table(x), t_table(y))
+    assert a.shape[0] >= 5 && b.shape[0] >= 5
+    if o.two_samples || a.shape[0] != b.shape[0] {
+        assert !o.distances && a.shape[1] == b.shape[1]
+        let which = Vec.filled<f64>(a.shape[0], 0.0)
+        t_put(mut which, Vec.filled<f64>(b.shape[0], 1.0))
+        a = nd.of([a.shape[0] + b.shape[0], a.shape[1]], t_joined([a.data.clone(), b.data.clone()]))
+        b = nd.of([which.len(), 1], which)
+    }
+    let n = a.shape[0]
+    let (dx, dy) = if o.distances { (a.data.clone(), b.data.clone()) } else { (t_point_distances(a), t_point_distances(b)) }
+    assert dx.len() == n * n && dy.len() == n * n
+    let left = t_centered(dx, n)
+    let (map, stat, scale) = t_graph_stat(left, t_centered(dy, n))
+    let rng = o.rng.clone() ?? nprand.RandomState.new(0)
+    let null = Vec.with_capacity<f64>(o.reps)
+    let above: u64 = 0
+    for _ in 0..o.reps {
+        let seed = Vec.new<u32>()
+        for _ in 0..4 { seed.push(rng.next_u32()) }
+        let own = nprand.RandomState.from_list(seed)
+        let order = own.permutation(n)
+        let mixed = Vec.with_capacity<f64>(n * n)
+        for i in order { for j in order { mixed.push(dy[i * n + j]) } }
+        let (_, s, _) = t_graph_stat(left, t_centered(mixed, n))
+        null.push(s)
+        if s >= stat { above += 1 }
+    }
+    MGCResult { statistic: stat, pvalue: (1 + above).to_f64() / (1 + o.reps).to_f64(), mgc_map: map, opt_scale: scale, null_dist: null }
+}
+priv fn t_table(x: nd.Array<f64>) -> nd.Array<f64> {
+    for v in x.data { assert std.f64.is_finite(v) }
+    if x.shape.len() == 1 { return x.expand_dims(1) }
+    assert x.shape.len() == 2
+    x.clone()
+}
+priv fn t_point_distances(a: nd.Array<f64>) -> Vec<f64> {
+    let (n, k) = (a.shape[0], a.shape[1])
+    let out = Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        for j in 0..n {
+            let sum: f64 = 0.0
+            for c in 0..k {
+                let d = a.data[i * k + c] - a.data[j * k + c]
+                sum += d * d
+            }
+            out.push(std.f64.sqrt(sum))
+        }
+    }
+    out
+}
+
+/// A table of distances less the mean of each column, the rank of each distance in its column from 0, and the variance for each rank.
+priv struct Centered { n: u64, ranks: u64, off: Vec<f64>, rank: Vec<u64>, spread: Vec<f64> }
+priv fn t_centered(d: [f64], n: u64) -> Centered {
+    let off = d.to_vec()
+    let rank = Vec.filled<u64>(n * n, 0)
+    let ranks: u64 = 0
+    for j in 0..n {
+        let column = Vec.with_capacity<f64>(n)
+        let sum: f64 = 0.0
+        for i in 0..n {
+            column.push(d[i * n + j])
+            sum += d[i * n + j]
+        }
+        let mean = sum / n.to_f64() * n.to_f64() / (n - 1).to_f64()
+        let r = t_rank(column, .Dense)
+        for i in 0..n {
+            off[i * n + j] = if i == j { 0.0 } else { d[i * n + j] - mean }
+            rank[i * n + j] = r[i].to_u64() - 1
+            ranks = std.num.max(ranks, r[i].to_u64())
+        }
+    }
+    let c = Centered { n, ranks, off, rank, spread: [] }
+    let own = t_local_covariance(c, c)
+    let spread = Vec.with_capacity<f64>(ranks)
+    for k in 0..ranks { spread.push(own[k * ranks + k]) }
+    Centered { spread, ..c }
+}
+/// The covariance of the distances up to each rank in x and in y.
+priv fn t_local_covariance(x: Centered, y: Centered) -> Vec<f64> {
+    let (n, h, w) = (x.n, x.ranks, y.ranks)
+    let out = Vec.filled<f64>(h * w, 0.0)
+    let (ex, ey) = (Vec.filled<f64>(h, 0.0), Vec.filled<f64>(w, 0.0))
+    for i in 0..n {
+        for j in 0..n {
+            let (a, b) = (x.off[i * n + j], y.off[j * n + i])
+            let (k, l) = (x.rank[i * n + j], y.rank[j * n + i])
+            out[k * w + l] += a * b
+            ex[k] += a
+            ey[l] += b
+        }
+    }
+    for k in 1..h {
+        out[k * w] += out[(k - 1) * w]
+        ex[k] += ex[k - 1]
+    }
+    for l in 1..w {
+        out[l] += out[l - 1]
+        ey[l] += ey[l - 1]
+    }
+    for k in 1..h { for l in 1..w { out[k * w + l] += out[k * w + l - 1] + out[(k - 1) * w + l] - out[(k - 1) * w + l - 1] } }
+    let pairs = (n * n).to_f64()
+    for k in 0..h { for l in 0..w { out[k * w + l] -= ex[k] * ey[l] / pairs } }
+    out
+}
+/// All local correlations, the greatest of the largest region of significant ones, and its place.
+priv fn t_graph_stat(x: Centered, y: Centered) -> (nd.Array<f64>, f64, (u64, u64)) {
+    let (h, w) = (x.ranks, y.ranks)
+    let map = t_local_covariance(x, y)
+    for k in 0..h {
+        for l in 0..w {
+            let at = k * w + l
+            map[at] = if x.spread[k] <= 0.0 || y.spread[l] <= 0.0 { 0.0 } else { map[at] / std.f64.sqrt(x.spread[k] * y.spread[l]) }
+            if map[at] > 1.0 { map[at] = 1.0 }
+        }
+    }
+    let stat = map[h * w - 1]
+    let scale = (h, w)
+    if h > 1 && w > 1 {
+        let m = (x.n - 1).to_f64()
+        // the correlations are about beta distributed; a share of 0.02 / m is taken for significant
+        let a = m * (m - 3.0) / 4.0 - 0.5
+        let least = std.f64.max(special.betaincinv(a, a, 1.0 - 0.02 / m) * 2.0 - 1.0, stat)
+        let group = t_largest_region(map, w, least)
+        if group.len() > 0 && group.len().to_f64() >= std.f64.ceil(0.02 * std.num.max(h, w).to_f64()) * std.num.min(h, w).to_f64() {
+            let most = map[group[0]]
+            for at in group { most = std.f64.max(most, map[at]) }
+            if most >= stat {
+                stat = most
+                let last: u64 = 0
+                for at in group { if map[at] >= most { last = std.num.max(last, at) } }
+                scale = (last / w + 1, last % w + 1)
+            }
+        }
+    }
+    (nd.of([h, w], map), stat, scale)
+}
+/// The places of the largest group of neighbouring numbers above `least`; the first of equal ones.
+priv fn t_largest_region(map: [f64], w: u64, least: f64) -> Vec<u64> {
+    let free = Vec.with_capacity<bool>(map.len())
+    for v in map { free.push(v > least) }
+    let best = Vec.new<u64>()
+    for start in 0..map.len() {
+        if !free[start] { continue }
+        free[start] = false
+        let group = [start].to_vec()
+        let next: u64 = 0
+        while next < group.len() {
+            let at = group[next]
+            next += 1
+            let around = Vec.new<u64>()
+            if at >= w { around.push(at - w) }
+            if at + w < map.len() { around.push(at + w) }
+            if at % w > 0 { around.push(at - 1) }
+            if at % w + 1 < w { around.push(at + 1) }
+            for to in around {
+                if free[to] {
+                    free[to] = false
+                    group.push(to)
+                }
+            }
+        }
+        if group.len() > best.len() { best = group }
+    }
+    best
+}

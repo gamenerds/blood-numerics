@@ -1,0 +1,322 @@
+namespace stats
+
+/// How far a sample is from a distribution: Anderson and Darling's statistic, Kolmogorov and Smirnov's, Cramer and von Mises', or the correlation of its
+/// probability plot, by J. J. Filliben (1975), where small numbers speak against the distribution.
+@derive(Copy, Eq)
+pub enum FitStatistic { Ad, Ks, Cvm, Filliben }
+pub struct GoodnessOfFit {
+    pub statistic: FitStatistic = .Ad
+    pub n_mc_samples: u64 = 9999
+    pub rng: Option<nprand.Generator> = .None
+    /// the distribution to draw from, where it is not the one fitted to the data
+    pub null: Option<Continuous> = .None
+}
+pub struct GoodnessOfFitResult {
+    /// the distribution that samples were drawn from
+    pub fit: Continuous
+    pub statistic: f64
+    pub pvalue: f64
+    pub null_distribution: Vec<f64>
+}
+/// Whether a sample comes from a family of distributions, by drawing samples from the member that fits it best. `fit` finds the member for the data, and again for each
+/// sample drawn: `{ x => stats.expon().scaled(0.0, nd.mean_of(x)) }`. What `fit` leaves as it is counts as known.
+pub fn goodness_of_fit(data: [f64], fit: [f64] -> Continuous from {}, o: GoodnessOfFit = GoodnessOfFit {}) -> GoodnessOfFitResult {
+    goodness_of_fit_by(data, { x => fit(x) }, { d, x => t_fit_statistic(d, x, o.statistic) }, if o.statistic == .Filliben { .Less } else { .Greater }, o)
+}
+/// The same with a statistic of your own and the side on which it speaks against the distribution.
+pub fn goodness_of_fit_by(data: [f64], fit: [f64] -> Continuous from {}, statistic: (Continuous, [f64]) -> f64 from {}, alternative: Alternative, o: GoodnessOfFit = GoodnessOfFit {}) -> GoodnessOfFitResult requires data.len() > 0 && o.n_mc_samples > 0 {
+    let null = if o.null is .Some(d) { d.clone() } else { fit(data) }
+    let drawn = t_simulated([data.len()], o.n_mc_samples, .None, t_rng(o.rng), { g, _ => t_draw(null, mut g) }, { b => statistic(fit(b[0]), b[0]) })
+    let s = statistic(fit(data), data)
+    GoodnessOfFitResult { fit: null.clone(), statistic: s, pvalue: t_null_share(drawn, s, alternative, 1.0), null_distribution: drawn }
+}
+/// One number from a distribution.
+priv fn t_draw(d: Continuous, mut g: nprand.Generator) -> f64 {
+    let x = match d.family {
+        .Norm => g.standard_normal(),
+        .Expon => g.standard_exponential(),
+        .Logistic => g.logistic(0.0, 1.0),
+        _ => return d.ppf(g.random()),
+    }
+    d.loc + d.scale * x
+}
+priv fn t_fit_statistic(d: Continuous, data: [f64], which: FitStatistic) -> f64 {
+    let x = nd.sorted(data)
+    let n = x.len().to_f64()
+    let i: f64 = 0.0
+    match which {
+        .Ad => t_darling(d, x),
+        .Ks => {
+            let far = -std.f64.INFINITY
+            for v in x {
+                let c = d.cdf(v)
+                if c != c { return c }
+                far = std.f64.max(far, std.f64.max((i + 1.0) / n - c, c - i / n))
+                i += 1.0
+            }
+            far
+        }
+        .Cvm => {
+            let sum = 1.0 / (12.0 * n)
+            for v in x {
+                let u = (2.0 * i + 1.0) / (2.0 * n) - d.cdf(v)
+                sum += u * u
+                i += 1.0
+            }
+            sum
+        }
+        .Filliben => {
+            let places = Vec.with_capacity<f64>(x.len())
+            for _ in x {
+                i += 1.0
+                places.push(d.ppf(special.betaincinv(i, n + 1.0 - i, 0.5)))
+            }
+            t_corr(x, places)
+        }
+    }
+}
+/// The statistic of Anderson and Darling for sorted numbers.
+priv fn t_darling(d: Continuous, x: [f64]) -> f64 {
+    let n = x.len()
+    let sum: f64 = 0.0
+    for i in 0..n { sum += (2 * i + 1).to_f64() / n.to_f64() * (d.logcdf(x[i]) + d.logsf(x[n - 1 - i])) }
+    -n.to_f64() - sum
+}
+
+/// The families that `anderson` knows critical values for.
+@derive(Copy, Eq)
+pub enum AndersonFamily { Norm, Expon, Logistic, GumbelL, GumbelR, WeibullMin }
+pub enum AndersonMethod { Interpolate, MonteCarlo(MonteCarloMethod) }
+pub struct AndersonResult {
+    pub statistic: f64
+    /// The statistics that are reached with the probabilities `significance_level` when the family is right.
+    pub critical_values: Vec<f64>
+    pub significance_level: Vec<f64>
+    /// between the critical values, and never beyond the first and the last level, unless it is simulated
+    pub pvalue: f64
+    /// the member of the family that fits the data
+    pub fit: Continuous
+}
+/// The Anderson-Darling test: does a sample come from a family of distributions? An exponential distribution begins at 0. The critical values
+/// are those of M. A. Stephens (1974, 1977, 1979), and for Weibull's family those of R. A. Lockhart and M. A. Stephens (1994), which hold for shapes
+/// above 1 and 10 numbers or more. A fit of that family may fail.
+pub fn anderson(x: [f64], family: AndersonFamily = .Norm, method: AndersonMethod = .Interpolate) -> AndersonResult fails { DataError } requires x.len() > 1 {
+    let y = nd.sorted(x)
+    let n = x.len().to_f64()
+    let m = nd.mean_of(x)
+    let levels: Vec<f64> = match family {
+        .Norm | .Expon => [0.15, 0.1, 0.05, 0.025, 0.01],
+        .Logistic => [0.25, 0.1, 0.05, 0.025, 0.01, 0.005],
+        .GumbelL | .GumbelR => [0.25, 0.1, 0.05, 0.025, 0.01],
+        .WeibullMin => [0.5, 0.25, 0.15, 0.1, 0.05, 0.025, 0.01, 0.005],
+    }
+    let fit = match family {
+        .Norm => norm().scaled(m, std.f64.sqrt(t_var(x, 1.0))),
+        .Expon => expon().scaled(0.0, m),
+        .Logistic => t_logistic_by_sums(x),
+        .GumbelL => t_fit_gumbel_l(x)?,
+        .GumbelR => t_fit_gumbel_r(x)?,
+        .WeibullMin => t_settle_weibull(y, t_fit_weibull(y)?)?,
+    }
+    let at_infinity: Vec<f64> = match family {
+        .Norm => [0.561, 0.631, 0.752, 0.873, 1.035],
+        .Expon => [0.916, 1.062, 1.321, 1.591, 1.959],
+        .Logistic => [0.426, 0.563, 0.660, 0.769, 0.906, 1.010],
+        .GumbelL | .GumbelR => [0.474, 0.637, 0.757, 0.877, 1.038],
+        .WeibullMin => t_weibull_values(1.0 / fit.shapes[0]),
+    }
+    let small = match family {
+        .Norm => 1.0 + 0.75 / n + 2.25 / n / n,
+        .Expon => 1.0 + 0.6 / n,
+        .Logistic => 1.0 + 0.25 / n,
+        .GumbelL | .GumbelR => 1.0 + 0.2 / std.f64.sqrt(n),
+        .WeibullMin => 1.0,
+    }
+    let critical = nd.list(at_infinity).map { v => v / small }.round(3).data.clone()
+    // numbers below 0 are infinitely far from an exponential distribution, whatever its scale
+    let statistic = if family == .Expon && m <= 0.0 { std.f64.INFINITY } else { t_darling(fit, y) }
+    let pvalue = match method {
+        .Interpolate => nd.interp(nd.scalar(statistic), critical, levels).data[0],
+        .MonteCarlo(k) => t_anderson_simulated(x, family, k)?,
+    }
+    AndersonResult { statistic, critical_values: critical, significance_level: levels, pvalue, fit }
+}
+priv fn t_anderson_simulated(x: [f64], family: AndersonFamily, k: MonteCarloMethod) -> f64 fails { DataError } {
+    let failed: Option<DataError> = .None
+    let r = goodness_of_fit(x, { s =>
+        let d = try { t_fit_member(s, family)? }
+        match d {
+            .Ok(member) => member.clone(),
+            .Err(e) => {
+                failed = .Some(e)
+                norm().scaled(std.f64.NAN, std.f64.NAN)
+            }
+        }
+    }, GoodnessOfFit { n_mc_samples: k.n_resamples, rng: k.rng.clone() })
+    if failed is .Some(e) { fail e }
+    r.pvalue
+}
+priv fn t_fit_member(x: [f64], family: AndersonFamily) -> Continuous fails { DataError } {
+    match family {
+        .Norm => norm().scaled(nd.mean_of(x), std.f64.sqrt(t_var(x, 1.0))),
+        .Expon => expon().scaled(0.0, nd.mean_of(x)),
+        .Logistic => t_fit_logistic(x)?,
+        .GumbelL => t_fit_gumbel_l(x)?,
+        .GumbelR => t_fit_gumbel_r(x)?,
+        .WeibullMin => t_fit_weibull(x)?,
+    }
+}
+/// Location and scale by the equations of Stephens (1979), as far as the test needs them.
+priv fn t_logistic_by_sums(x: [f64]) -> Continuous {
+    let half = 0.5 * x.len().to_f64()
+    let r = optimize.fsolve([nd.mean_of(x), std.f64.sqrt(t_var(x, 1.0))], { p =>
+        let (a, b): (f64, f64) = (-half, 2.0 * half)
+        for v in x {
+            let u = (v - p[0]) / p[1]
+            let e = std.f64.exp(u)
+            a += 1.0 / (1.0 + e)
+            b += u * (1.0 - e) / (1.0 + e)
+        }
+        [a, b]
+    }, optimize.Hybr { xtol: 1e-5 })
+    logistic().scaled(r.x[0], r.x[1])
+}
+/// The likeliest location and scale: Evans, Hastings and Peacock, Statistical Distributions (2000), page 130.
+priv fn t_fit_logistic(x: [f64]) -> Continuous fails { DataError } {
+    let n = x.len().to_f64()
+    let r = optimize.fsolve([nd.mean_of(x), std.f64.sqrt(3.0 * t_var(x, 0.0)) / std.f64.PI], { p =>
+        let (a, b): (f64, f64) = (-n / 2.0, -n)
+        for v in x {
+            let c = (v - p[0]) / p[1]
+            a += special.expit(c)
+            b += c * std.f64.tanh(c / 2.0)
+        }
+        [a, b]
+    })
+    if !r.success { fail .NoFit }
+    logistic().scaled(r.x[0], std.f64.abs(r.x[1]))
+}
+priv fn t_fit_gumbel_l(x: [f64]) -> Continuous fails { DataError } {
+    let mirrored = Vec.with_capacity<f64>(x.len())
+    for v in x { mirrored.push(-v) }
+    let d = t_fit_gumbel_r(mirrored)?
+    gumbel_l().scaled(-d.loc, d.scale)
+}
+/// The likeliest location and scale: the scale is a root, and the location follows from it (Evans, Hastings and Peacock, page 101).
+priv fn t_fit_gumbel_r(x: [f64]) -> Continuous fails { DataError } {
+    if t_equal(x) { fail .Constant }
+    for v in x { if !std.f64.is_finite(v) { fail .NotFinite } }
+    let m = nd.mean_of(x)
+    let least = nd.list(x).min()
+    let (low, high): (f64, f64) = (0.5, 2.0)
+    while (t_gumbel_slope(x, m, least, low) > 0.0) == (t_gumbel_slope(x, m, least, high) > 0.0) {
+        low /= 2.0
+        high *= 2.0
+        if high == std.f64.INFINITY { fail .NoFit }
+    }
+    let r = try { optimize.brentq(low, high, { s => t_gumbel_slope(x, m, least, s) }, optimize.RootOptions { xtol: 1e-14, rtol: 1e-14 })? }
+    let .Ok(found) = r else { fail .NoFit }
+    let scale = found.root
+    let sum: f64 = 0.0
+    for v in x { sum += std.f64.exp((least - v) / scale) }
+    gumbel_r().scaled(least - scale * std.f64.ln(sum / x.len().to_f64()), scale)
+}
+priv fn t_gumbel_slope(x: [f64], mean: f64, least: f64, scale: f64) -> f64 {
+    let (sum, weighted): (f64, f64) = (0.0, 0.0)
+    for v in x {
+        let w = std.f64.exp((least - v) / scale)
+        sum += w
+        weighted += w * v
+    }
+    mean - weighted / sum - scale
+}
+/// The likeliest shape, place and size, looked for by Nelder and Mead's method from where the first three moments put them.
+priv fn t_fit_weibull(x: [f64]) -> Continuous fails { DataError } {
+    let most: f64 = 1e4
+    let (m, v) = (nd.mean_of(x), t_var(x, 0.0))
+    let s: f64 = 0.0
+    for a in x { s += (a - m) * (a - m) * (a - m) }
+    s = s / x.len().to_f64() / std.f64.pow(v, 1.5)
+    if !(v > 0.0) { fail .Constant }
+    let c: f64 = 1.0
+    if s >= t_weibull_skew(most) {
+        let r = try { optimize.bisect(0.02, most, { k => t_weibull_skew(k) - s })? }
+        let .Ok(found) = r else { fail .NoFit }
+        c = found.root
+    }
+    let first = special.gamma(1.0 + 1.0 / c)
+    let scale = std.f64.sqrt(v / (special.gamma(1.0 + 2.0 / c) - first * first))
+    let r = optimize.nelder_mead([c, m - scale * first, scale], { p => t_weibull_cost(x, p[0], p[1], p[2]) })
+    if !r.success { fail .NoFit }
+    weibull_min(r.x[0]).scaled(r.x[1], r.x[2])
+}
+priv fn t_weibull_skew(c: f64) -> f64 {
+    let (a, b, d) = (special.gamma(1.0 + 1.0 / c), special.gamma(1.0 + 2.0 / c), special.gamma(1.0 + 3.0 / c))
+    (2.0 * a * a * a - 3.0 * a * b + d) / std.f64.pow(b - a * a, 1.5)
+}
+/// The negative log-likelihood, with a large sum for each number outside the support.
+priv fn t_weibull_cost(x: [f64], c: f64, loc: f64, scale: f64) -> f64 {
+    if !(c > 0.0) || !(scale > 0.0) { return std.f64.INFINITY }
+    let sum = x.len().to_f64() * std.f64.ln(scale)
+    let outside: f64 = 0.0
+    for v in x {
+        let u = (v - loc) / scale
+        let g = std.f64.ln(c) + (c - 1.0) * std.f64.ln(u) - std.f64.pow(u, c)
+        if u > 0.0 && std.f64.is_finite(g) { sum -= g } else { outside += 1.0 }
+    }
+    sum + outside * 100.0 * std.f64.ln(std.f64.MAX)
+}
+/// Goes on from a fit until the likelihood is level in the shape m and the place u, where the critical values hold (Lockhart and Stephens, equations 5 to 7).
+priv fn t_settle_weibull(x: [f64], start: Continuous) -> Continuous fails { DataError } {
+    let n = x.len().to_f64()
+    let least = nd.list(x).min()
+    if std.f64.abs(start.loc - least) <= 1e-8 + 1e-5 * std.f64.abs(least) || start.shapes[0] < 1.0 { fail .NoFit }
+    let r = optimize.fsolve([start.shapes[0], start.loc], { p => t_weibull_slopes(x, p[0], p[1]) })
+    if !r.success { fail .NoFit }
+    let (m, u) = (r.x[0], r.x[1])
+    let sum: f64 = 0.0
+    for v in x { sum += std.f64.pow(v - u, m) / n }
+    let scale = std.f64.pow(sum, 1.0 / m)
+    if !std.f64.is_finite(scale) { fail .NoFit }
+    weibull_min(m).scaled(u, scale)
+}
+priv fn t_weibull_slopes(x: [f64], m: f64, u: f64) -> Vec<f64> {
+    let n = x.len().to_f64()
+    let (powers, logged, logs, less, inverse): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for v in x {
+        let d = v - u
+        let (p, g) = (std.f64.pow(d, m), std.f64.ln(d))
+        powers += p
+        logged += p * g
+        logs += g
+        less += std.f64.pow(d, m - 1.0)
+        inverse += 1.0 / d
+    }
+    [1.0 / m - logged / powers + logs / n, (m - 1.0) / m * inverse - n * less / powers]
+}
+/// Table 1 of Lockhart and Stephens: the rows are 1 / shape from 0 to 0.5. Between them the values are raised by half a thousandth, to be on the safe side.
+priv fn t_weibull_values(c: f64) -> Vec<f64> {
+    let table: Vec<Vec<f64>> = [
+        [0.292, 0.395, 0.467, 0.522, 0.617, 0.711, 0.836, 0.931],
+        [0.295, 0.399, 0.471, 0.527, 0.623, 0.719, 0.845, 0.941],
+        [0.298, 0.403, 0.476, 0.534, 0.631, 0.728, 0.856, 0.954],
+        [0.301, 0.408, 0.483, 0.541, 0.640, 0.738, 0.869, 0.969],
+        [0.305, 0.414, 0.490, 0.549, 0.650, 0.751, 0.885, 0.986],
+        [0.309, 0.421, 0.498, 0.559, 0.662, 0.765, 0.902, 1.007],
+        [0.314, 0.429, 0.508, 0.570, 0.676, 0.782, 0.923, 1.030],
+        [0.320, 0.438, 0.519, 0.583, 0.692, 0.802, 0.947, 1.057],
+        [0.327, 0.448, 0.532, 0.598, 0.711, 0.824, 0.974, 1.089],
+        [0.334, 0.469, 0.547, 0.615, 0.732, 0.850, 1.006, 1.125],
+        [0.342, 0.472, 0.563, 0.636, 0.757, 0.879, 1.043, 1.167],
+    ]
+    let at = c / 0.05
+    let out = Vec.with_capacity<f64>(8)
+    for j in 0..8 {
+        let v = if c >= 0.0 && c < 0.5 {
+            let i = std.f64.floor(at).to_u64()
+            table[i][j] + (at - i.to_f64()) * (table[i + 1][j] - table[i][j])
+        } else { table[10][j] }
+        out.push(v + 0.0005)
+    }
+    out
+}

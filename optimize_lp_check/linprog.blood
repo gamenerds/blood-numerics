@@ -1,0 +1,169 @@
+namespace optimize_lp_check
+
+/// A matrix of the call, given full or as one of SciPy's sparse kinds.
+fn matrix(v: replay.Val) -> optimize.LpMatrix fails { replay.Skip } {
+    if v is .List(l) {
+        if l.len() == 2 { if l[0] is .Text(_) { return matrix(l[1])? } }
+        if l.len() == 4 {
+            if l[0] is .Text(_) {
+                let (size, at, value) = (l[1].shape()?, whole(l[2])?, l[3].f()?)
+                return optimize.LpMatrix.triplets(size[0], size[1], at[0..value.data.len()], at[value.data.len()..at.len()], value.data)
+            }
+        }
+    }
+    let a = v.f()?
+    if a.shape.len() < 2 { a = nd.of([1, a.data.len()], a.data.clone()) }
+    optimize.LpMatrix.dense(a)
+}
+priv fn whole(v: replay.Val) -> Vec<u64> fails { replay.Skip } { v.list()?.map { i => i.to_u64() } }
+/// None stands for no bound.
+priv fn bound(v: replay.Val, other: f64) -> f64 fails { replay.Skip } { if v is .None { other } else { v.num()? } }
+fn bounds(v: replay.Val) -> Vec<(f64, f64)> fails { replay.Skip } {
+    let inf = std.f64.INFINITY
+    match v {
+        .None => [],
+        .List(l) => {
+            if l.len() == 0 { return [] }
+            let flat = l.len() == 2
+            for x in l { if x is .List(_) | .Arr(_) { flat = false } }
+            if flat { return [(bound(l[0], -inf)?, bound(l[1], inf)?)] }
+            let out = Vec.new<(f64, f64)>()
+            for x in l { for b in bounds(x)? { out.push(b) } }
+            out
+        }
+        _ => {
+            let a = v.f()?
+            let out = Vec.new<(f64, f64)>()
+            for i in 0..a.data.len() / 2 { out.push((a.data[2 * i], a.data[2 * i + 1])) }
+            out
+        }
+    }
+}
+/// The value of a key in a dictionary, which is recorded as its keys and values in turn.
+fn entry(v: replay.Val, key: str) -> Option<replay.Val> {
+    let .List(l) = v else { return .None }
+    for i in 0..l.len() / 2 { if l[2 * i] is .Text(t) { if t == key { return .Some(l[2 * i + 1].clone()) } } }
+    .None
+}
+fn kinds(c: replay.Case) -> Vec<optimize.Integrality> fails { replay.Skip } {
+    if !c.has("integrality") { return [] }
+    let v = c.get("integrality")?
+    if v is .None { return [] }
+    let out = Vec.new<optimize.Integrality>()
+    for k in v.f()?.data {
+        out.push(match k.to_i64() {
+            0 => .Continuous,
+            1 => .Integer,
+            2 => .SemiContinuous,
+            _ => .SemiInteger,
+        })
+    }
+    out
+}
+fn program(c: replay.Case) -> optimize.Linprog fails { replay.Skip } {
+    let o = optimize.Linprog {}
+    o.method = match c.text("method", "highs")? {
+        "highs" => .Highs,
+        "highs-ds" => .HighsDs,
+        "highs-ipm" => .HighsIpm,
+        _ => fail .Skip,
+    }
+    if c.has("A_ub") { if c.get("A_ub")? is .None {} else { o.a_ub = .Some(matrix(c.get("A_ub")?)?) } }
+    if c.has("A_eq") { if c.get("A_eq")? is .None {} else { o.a_eq = .Some(matrix(c.get("A_eq")?)?) } }
+    if c.has("b_ub") { if c.get("b_ub")? is .None {} else { o.b_ub = c.f("b_ub")?.data.clone() } }
+    if c.has("b_eq") { if c.get("b_eq")? is .None {} else { o.b_eq = c.f("b_eq")?.data.clone() } }
+    // SciPy lets a matrix without rows have any width
+    if o.b_ub.len() == 0 { o.a_ub = .None }
+    if o.b_eq.len() == 0 { o.a_eq = .None }
+    if c.has("bounds") { o.bounds = bounds(c.get("bounds")?)? }
+    o.integrality = kinds(c)?
+    if c.has("options") {
+        let given = c.get("options")?
+        if entry(given, "maxiter") is .Some(v) { if v.num()? >= 0.0 { o.maxiter = .Some(v.num()?.to_u64()) } }
+        if entry(given, "time_limit") is .Some(v) { if v.num()? >= 0.0 { o.time_limit = .Some(v.num()?) } }
+        if entry(given, "presolve") is .Some(v) { o.presolve = v.num()? != 0.0 }
+        if entry(given, "mip_rel_gap") is .Some(v) { o.mip_rel_gap = v.num()? }
+    }
+    o
+}
+/// The sentence of a message that tells the end; what follows in brackets are the words of HiGHS.
+fn lead(message: str) -> str { message.split(" (")[0].clone() }
+
+/// How the answer breaks what every right answer has: the end and the value of SciPy's, a point that satisfies the constraints, and multipliers
+/// that prove that it is the best. The point itself is free where several are best.
+fn judge_linprog(c: replay.Case) -> replay.Verdict {
+    let o = program(c) ?? return .NotOffered
+    let costs = c.f("c") ?? return .NotOffered
+    let got = optimize.linprog(costs.data, o.clone())
+    for k in o.integrality { if o.method == .Highs && k != .Continuous { return judge_linprog_whole(c, o, costs.data, got) } }
+    let status = (entry(c.want, "status") ?? replay.Val.None).int() ?? -1
+    if got.status != status {
+        let flaw = if got.status == 0 { "${breach(got)} ${flaw_of(costs.data, o, got)}" } else { "" }
+        return .Differs("status ${got.status} $flaw", "status $status")
+    }
+    if entry(c.want, "message") is .Some(m) {
+        if m is .Text(t) { if !t.starts_with("(") && lead(t) != got.message { return .Differs(got.message, t) } }
+    }
+    if status != 0 { return if got.x.data.len() == 0 && std.f64.is_nan(got.fun) { .Agrees } else { .Differs("a point", "no point") } }
+    let want = (entry(c.want, "fun") ?? replay.Val.None).num() ?? std.f64.NAN
+    let size: f64 = 0.0
+    for j in 0..costs.data.len() { size += std.f64.abs(costs.data[j] * got.x.data[j]) }
+    let gap = std.f64.abs(got.fun - want)
+    if !(gap <= 1e-9 * std.f64.max(size, 1.0)) { return .Differs("fun ${got.fun} ${breach(got)} ${flaw_of(costs.data, o, got)}", "fun $want, size $size") }
+    let flaw = flaw_of(costs.data, o, got)
+    if flaw != "" { return .Differs(flaw, "a proven best") }
+    .Agrees
+}
+/// The largest amount by which the point breaks a bound or a row.
+fn breach(r: optimize.LinprogResult) -> f64 {
+    let most: f64 = 0.0
+    for x in r.slack.data { most = std.f64.max(most, -x) }
+    for x in r.lower.residual.data { most = std.f64.max(most, -x) }
+    for x in r.upper.residual.data { most = std.f64.max(most, -x) }
+    for x in r.con.data { most = std.f64.max(most, std.f64.abs(x)) }
+    most
+}
+/// The first fault in the proof that the point is the best; empty if there is none.
+fn flaw_of(costs: [f64], o: optimize.Linprog, r: optimize.LinprogResult) -> str {
+    let n = costs.len()
+    let ub = if o.a_ub is .Some(a) { a.clone() } else { optimize.LpMatrix.empty(0, n) }
+    let eq = if o.a_eq is .Some(a) { a.clone() } else { optimize.LpMatrix.empty(0, n) }
+    let tol = 1.0000001e-7
+    let sums = std.Vec.filled(ub.rows, 0.0f64)
+    let even = std.Vec.filled(eq.rows, 0.0f64)
+    for j in 0..n {
+        let d = costs[j]
+        let near = std.f64.abs(d)
+        for q in ub.start[j]..ub.start[j + 1] {
+            sums[ub.index[q]] += ub.value[q] * r.x.data[j]
+            let t = ub.value[q] * r.ineqlin.marginals.data[ub.index[q]]
+            d -= t
+            near = std.f64.max(near, std.f64.abs(t))
+        }
+        for q in eq.start[j]..eq.start[j + 1] {
+            even[eq.index[q]] += eq.value[q] * r.x.data[j]
+            let t = eq.value[q] * r.eqlin.marginals.data[eq.index[q]]
+            d -= t
+            near = std.f64.max(near, std.f64.abs(t))
+        }
+        let (l, u) = (r.lower.marginals.data[j], r.upper.marginals.data[j])
+        if l < 0.0 || u > 0.0 { return "signs of the marginals of bounds of $j: $l $u" }
+        if std.f64.abs(d - l - u) > tol + 1e-12 * near { return "column $j: ${d - l - u} left of the cost" }
+        let (low, high) = if o.bounds.len() == 0 { (0.0f64, std.f64.INFINITY) } else { o.bounds[if o.bounds.len() == 1 { 0 } else { j }] }
+        let (a, b) = (r.lower.residual.data[j], r.upper.residual.data[j])
+        if !(a >= -tol && b >= -tol) { return "x of $j is out of its bounds: $a $b" }
+        if std.f64.is_finite(low) && std.f64.abs(a - (r.x.data[j] - low)) > 1e-9 { return "residual of the lower bound of $j" }
+        if std.f64.is_finite(high) && std.f64.abs(b - (high - r.x.data[j])) > 1e-9 { return "residual of the upper bound of $j" }
+        let slip = 1e-6 * std.f64.max(1.0, std.f64.abs(r.x.data[j]))
+        if (l > tol && a > slip) || (u < -tol && b > slip) { return "x of $j is off the bound that has a price: $l $a, $u $b" }
+    }
+    for i in 0..ub.rows {
+        let left = r.slack.data[i]
+        let y = r.ineqlin.marginals.data[i]
+        if std.f64.abs(o.b_ub[i] - sums[i] - left) > 1e-9 * std.f64.max(1.0, std.f64.abs(sums[i])) { return "slack of row $i" }
+        if left < -tol { return "row $i is broken by $left" }
+        if y > tol || (y < -tol && left > 1e-6 * std.f64.max(1.0, std.f64.abs(sums[i]))) { return "row $i: marginal $y with $left left" }
+    }
+    for i in 0..eq.rows { if std.f64.abs(r.con.data[i]) > tol || std.f64.abs(o.b_eq[i] - even[i] - r.con.data[i]) > 1e-9 * std.f64.max(1.0, std.f64.abs(even[i])) { return "equation $i is off by ${r.con.data[i]}" } }
+    ""
+}

@@ -1,0 +1,266 @@
+namespace stats
+
+/// The ways to read a quantile off a sample, by scipy's names: the nine of Hyndman and Fan, the weighted sum of all order statistics by
+/// Harrell and Davis, the rounded ones of trimming and winsorizing, and four old ones of numpy.
+@derive(Copy, Eq)
+pub enum QuantileMethod {
+    InvertedCdf
+    AveragedInvertedCdf
+    ClosestObservation
+    InterpolatedInvertedCdf
+    Hazen
+    Weibull
+    Linear
+    MedianUnbiased
+    NormalUnbiased
+    HarrellDavis
+    RoundOutward
+    RoundInward
+    RoundNearest
+    Lower
+    Higher
+    Midpoint
+    Nearest
+}
+/// `keepdims: .None` keeps the dimension exactly when several quantiles are asked for. `axis` is one dimension or all.
+pub struct Quantile {
+    pub method: QuantileMethod = .Linear
+    pub axis: Axis = .At(0)
+    pub nan: NanPolicy = .Propagate
+    pub keepdims: Option<bool> = .None
+    /// with the first nine methods only
+    pub weights: Option<nd.Array<f64>> = .None
+}
+
+/// The element that an index names, from the end when it is below zero.
+priv fn t_pick(y: [f64], i: f64) -> f64 { y[(if i < 0.0 { i + y.len().to_f64() } else { i }).to_u64()] }
+/// The quantiles `p` of a lane, whose n numbers that count stand sorted at the front of `y`. `sums` are running sums of weights.
+priv fn t_quantiles(y: [f64], n: f64, p: f64, method: QuantileMethod, sums: [f64]) -> f64 {
+    let last = n - 1.0
+    match method {
+        .HarrellDavis => {
+            let a = p * (n + 1.0)
+            let b = (1.0 - p) * (n + 1.0)
+            let sum: f64 = 0.0
+            let before = special.betainc(a, b, 0.0)
+            for i in 0..n.to_u64() {
+                let upto = special.betainc(a, b, (i + 1).to_f64() / n)
+                sum += (upto - before) * y[i]
+                before = upto
+            }
+            return sum
+        }
+        .RoundOutward => return t_pick(y, if p < 0.5 { std.f64.floor(p * n) } else { std.f64.ceil(n * p - 1.0) }),
+        .RoundInward => return t_pick(y, if p < 0.5 { std.f64.ceil(p * n) } else { std.f64.floor(n * p - 1.0) }),
+        .RoundNearest => return t_pick(y, std.f64.round_ties_even(if p < 0.5 { p * n } else { n * p - 1.0 })),
+        .Midpoint => return (t_pick(y, std.f64.floor(p * last)) + t_pick(y, std.f64.ceil(p * last))) / 2.0,
+        .Lower => return t_pick(y, std.f64.floor(p * last)),
+        .Higher => return t_pick(y, std.f64.ceil(p * last)),
+        .Nearest => return t_pick(y, std.f64.round_ties_even(p * last)),
+        _ => {}
+    }
+    let m: f64 = match method {
+        .ClosestObservation => -0.5,
+        .Hazen => 0.5,
+        .Weibull => p,
+        .Linear => 1.0 - p,
+        .MedianUnbiased => p / 3.0 + 1.0 / 3.0,
+        .NormalUnbiased => p / 4.0 + 3.0 / 8.0,
+        _ => 0.0,
+    }
+    let at: f64 = 0.0
+    let above: f64 = 0.0
+    let below: f64 = 0.0
+    if sums.len() == 0 {
+        at = p * n + m
+        above = std.f64.floor(at)
+        below = above - 1.0
+    } else {
+        at = p * t_pick(sums, last) + m
+        above = nd.search(sums, at, true).to_f64()
+        below = nd.search(sums, at - 1.0, true).to_f64()
+    }
+    let part = nd.modulo(at, 1.0)
+    let g = match method {
+        .InvertedCdf => if part > 0.0 { 1.0 } else { 0.0 },
+        .AveragedInvertedCdf => if part > 0.0 { 1.0 } else { 0.5 },
+        .ClosestObservation => if part == 0.0 && nd.modulo(below, 2.0) == 1.0 { 0.0 } else { 1.0 },
+        _ => part,
+    }
+    if (at < 0.0 && method is .InvertedCdf | .AveragedInvertedCdf | .ClosestObservation) || below < 0.0 { g = 0.0 }
+    let i = std.f64.min(std.f64.max(below, 0.0), last)
+    let j = std.f64.min(std.f64.max(above, 0.0), last)
+    (1.0 - g) * t_pick(y, i) + g * t_pick(y, j)
+}
+/// Puts the answers of all lanes, `each` numbers a lane, where the reduced dimension was.
+priv fn t_laid(move out: Vec<f64>, each: u64, l: Lanes, axis: Axis, rank: u64, keepdims: Option<bool>) -> nd.Array<f64> {
+    let keep = keepdims ?? (each != 1)
+    assert keep || each == 1
+    if !keep { return nd.of(l.shape, out) }
+    if axis is .At(i) {
+        let shape = l.shape.clone()
+        shape.push(each)
+        return nd.of(shape, out).moveaxis(-1, nd.axis_of(i, rank).to_i64())
+    }
+    let shape = nd.full<u64>([rank], 1).data.clone()
+    shape[rank - 1] = each
+    nd.of(shape, out)
+}
+priv fn t_rank_of(a: nd.Array<f64>, b: nd.Array<f64>) -> u64 { std.num.max(std.num.max(a.shape.len(), b.shape.len()), 1) }
+
+/// The numbers below which the shares `p` of a sample lie. `p` is one share, or an array whose shares along the axis are all taken from the
+/// lane they stand over. A share outside 0 to 1 gives nan.
+pub fn quantile(x: nd.Array<f64>, p: nd.Array<f64>, o: Quantile = Quantile {}) -> nd.Array<f64> {
+    assert !(o.axis is .Each(_))
+    let rank = t_rank_of(x, p)
+    let parts: Vec<nd.Array<f64>> = [x.clone(), p.clone()]
+    if o.weights is .Some(w) {
+        assert !(o.method is .HarrellDavis | .RoundOutward | .RoundInward | .RoundNearest | .Lower | .Higher | .Midpoint | .Nearest)
+        let shape = nd.broadcast_shapes(x.shape, w.shape)
+        parts = [x.broadcast_to(shape), p.clone(), w.broadcast_to(shape)]
+    }
+    let l = t_lanes(parts, Along { axis: o.axis.clone() }, false)
+    let len = l.parts[0].shape[l.parts[0].shape.len() - 1]
+    let each = l.parts[1].shape[l.parts[1].shape.len() - 1]
+    let out = Vec.with_capacity<f64>(l.count * each)
+    for c in 0..l.count {
+        let lane = l.parts[0].data[c * len..(c + 1) * len]
+        let sums = Vec.new<f64>()
+        let zeros: u64 = 0
+        let y = if parts.len() == 3 {
+            let w = l.parts[2].data[c * len..(c + 1) * len]
+            let z = lane.to_vec()
+            for i in 0..len {
+                if w[i] == 0.0 {
+                    z[i] = std.f64.INFINITY
+                    zeros += 1
+                }
+            }
+            let order = nd.order_of(z)
+            let sorted = Vec.with_capacity<f64>(len)
+            let sum: f64 = 0.0
+            for i in order {
+                sorted.push(z[i])
+                sum += w[i]
+                sums.push(sum)
+            }
+            sorted
+        } else { nd.sorted(lane) }
+        let holes: u64 = 0
+        for v in y { if v != v { holes += 1 } }
+        let n = len - zeros - holes
+        let void = len == 0 || (holes > 0 && (o.nan == .Propagate || n == 0))
+        for i in 0..each {
+            let q = l.parts[1].data[c * each + i]
+            out.push(if void || !(q >= 0.0 && q <= 1.0) { std.f64.NAN } else { t_quantiles(y, n.to_f64(), q, o.method, sums) })
+        }
+    }
+    t_laid(out, each, l, o.axis, rank, o.keepdims)
+}
+
+/// The share of the distribution behind a sample that lies at `y` or below, by the inverse of the quantile of the same method; the first nine
+/// methods only.
+pub fn estimated_cdf(x: nd.Array<f64>, y: nd.Array<f64>, o: Quantile = Quantile {}) -> nd.Array<f64> {
+    assert !(o.axis is .Each(_)) && o.weights is .None
+    let rank = t_rank_of(x, y)
+    let l = t_lanes([x.clone(), y.clone()], Along { axis: o.axis.clone() }, false)
+    let len = l.parts[0].shape[l.parts[0].shape.len() - 1]
+    let each = l.parts[1].shape[l.parts[1].shape.len() - 1]
+    let out = Vec.with_capacity<f64>(l.count * each)
+    for c in 0..l.count {
+        let s = nd.sorted(l.parts[0].data[c * len..(c + 1) * len])
+        let holes: u64 = 0
+        for v in s { if v != v { holes += 1 } }
+        let void = len == holes || (holes > 0 && o.nan == .Propagate)
+        s.truncate(len - holes)
+        for i in 0..each {
+            let t = l.parts[1].data[c * each + i]
+            out.push(if void || t != t { std.f64.NAN } else { t_share_below(s, t, o.method) })
+        }
+    }
+    t_laid(out, each, l, o.axis, rank, o.keepdims)
+}
+priv fn t_share_below(x: [f64], y: f64, method: QuantileMethod) -> f64 {
+    let n = x.len()
+    if y < x[0] { return 0.0 }
+    if y > x[n - 1] { return 1.0 }
+    let above = nd.search(x, y, true)
+    let (a, b): (f64, f64) = match method {
+        .InvertedCdf | .AveragedInvertedCdf => return above.to_f64() / n.to_f64(),
+        .ClosestObservation => return std.f64.min((above.to_f64() + 0.5) / n.to_f64(), 1.0),
+        .InterpolatedInvertedCdf => (0.0, 1.0),
+        .Hazen => (0.5, 0.5),
+        .Weibull => (0.0, 0.0),
+        .Linear => (1.0, 1.0),
+        .MedianUnbiased => (1.0 / 3.0, 1.0 / 3.0),
+        .NormalUnbiased => (3.0 / 8.0, 3.0 / 8.0),
+        _ => {
+            assert false
+            (0.0, 0.0)
+        }
+    }
+    let j = std.num.min(std.num.max(above, 1), n - 1)
+    let low = if j > 0 { x[j - 1] } else { x[0] }
+    let part = if x[j] > low && std.f64.is_finite(low) { (y - low) / (x[j] - low) } else { 1.0 }
+    let p = (j.to_f64() + part - a) / (n.to_f64() + 1.0 - a - b)
+    if p != p { p } else { std.f64.clamp(p, 0.0, 1.0) }
+}
+
+/// Between two numbers of a sorted sample, take the place between them, the lower one or the higher one.
+@derive(Copy, Eq)
+pub enum Between { Fraction, Lower, Higher }
+/// Only the numbers from the first to the second of `limits` count, over the whole array.
+pub struct Score { pub limits: Option<(f64, f64)> = .None, pub between: Between = .Fraction, pub axis: Axis = .All }
+/// The number at the percentiles `per`, 0 to 100; several of them make a dimension at the front. An empty array gives nan.
+pub fn scoreatpercentile(a: nd.Array<f64>, per: nd.Array<f64>, o: Score = Score {}) -> nd.Array<f64> {
+    if a.data.len() == 0 { return nd.full(per.shape, std.f64.NAN) }
+    let x = a.clone()
+    if o.limits is .Some(t) {
+        let (low, high) = t
+        x = nd.of([0], Vec.new<f64>())
+        for v in a.data { if low <= v && v <= high { x.data.push(v) } }
+        x = nd.list(x.data)
+    }
+    let r = t_each([x], Along { axis: o.axis.clone() }, Way { through: true }, per.data.len(), 0) { b =>
+        let y = nd.sorted(b[0])
+        let out = Vec.new<f64>()
+        for q in per.data {
+            assert q >= 0.0 && q <= 100.0
+            let at = q / 100.0 * (y.len().to_f64() - 1.0)
+            let i = std.f64.floor(at)
+            let j = std.f64.ceil(at)
+            out.push(if i == j || o.between == .Lower { y[i.to_u64()] } else if o.between == .Higher { y[j.to_u64()] } else { y[i.to_u64()] * (j - at) + y[j.to_u64()] * (at - i) })
+        }
+        out
+    }
+    if per.shape.len() == 0 { return r[0].clone() }
+    let shape = per.shape.clone()
+    for d in r[0].shape { shape.push(d) }
+    nd.of(shape, nd.stack(r, 0).data.clone())
+}
+
+/// What the percentile of a score counts: the numbers below it, those that are equal to it as well, the mean of the two, or the mean rank of
+/// the equal ones.
+@derive(Copy, Eq)
+pub enum PercentileKind { Rank, Strict, Weak, Mean }
+/// The share of `a` below each score, 0 to 100.
+pub fn percentileofscore(a: [f64], score: nd.Array<f64>, kind: PercentileKind = .Rank, nan: NanPolicy = .Propagate) -> nd.Array<f64> {
+    let y = nd.sorted(a)
+    let n = y.len()
+    while n > 0 && y[n - 1] != y[n - 1] { n -= 1 }
+    if n == 0 || (n < y.len() && nan == .Propagate) { return nd.full(score.shape, std.f64.NAN) }
+    let all = n.to_f64()
+    score.map { s =>
+        if s != s { std.f64.NAN }
+        else {
+            let left = nd.search(y[0..n], s, false).to_f64()
+            let right = nd.search(y[0..n], s, true).to_f64()
+            match kind {
+                .Rank => (left + right + (if left < right { 1.0 } else { 0.0 })) * (50.0 / all),
+                .Strict => left * (100.0 / all),
+                .Weak => right * (100.0 / all),
+                .Mean => (left + right) * (50.0 / all),
+            }
+        }
+    }
+}

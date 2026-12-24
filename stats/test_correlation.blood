@@ -1,0 +1,207 @@
+namespace stats
+
+pub struct Pearson { pub alternative: Alternative = .TwoSided, pub method: Option<ResamplingMethod> = .None, pub along: Along = Along {} }
+pub struct PearsonResult {
+    pub statistic: nd.Array<f64>
+    pub pvalue: nd.Array<f64>
+    x: nd.Array<f64>
+    y: nd.Array<f64>
+    o: Pearson
+}
+/// Pearson's correlation. It is nan where one of the lanes is constant.
+pub fn pearsonr(x: nd.Array<f64>, y: nd.Array<f64>, o: Pearson = Pearson {}) -> PearsonResult {
+    let r = t_test([x.clone(), y.clone()], o.along, Way { paired: true }, 2) { b => t_pearson_test(b, o.alternative, o.method) }
+    PearsonResult { statistic: r.statistic.clone(), pvalue: r.pvalue.clone(), x: x.clone(), y: y.clone(), o: o.clone() }
+}
+priv fn t_pearson_test(b: [Vec<f64>], alternative: Alternative, method: Option<ResamplingMethod>) -> (f64, f64) {
+    let r = t_pearson(b[0], b[1])
+    if method is .Some(m) {
+        return (r, match m {
+            // the second sample is enough to shuffle
+            .Permutation(p) => t_permuted([b[1].clone()], .Pairings, alternative, p) { y => t_pearson(b[0], y[0]) },
+            .MonteCarlo(p) => t_against_normal(b, alternative, p) { s => t_pearson(s[0], s[1]) },
+        })
+    }
+    let n = b[0].len().to_f64()
+    if n == 2.0 { return (std.f64.round(r), if r != r { r } else { 1.0 }) }
+    let a = n / 2.0 - 1.0
+    (r, match alternative {
+        .TwoSided => 2.0 * special.betaincc(a, a, (std.f64.abs(r) + 1.0) / 2.0),
+        .Less => special.betainc(a, a, (r + 1.0) / 2.0),
+        .Greater => special.betaincc(a, a, (r + 1.0) / 2.0),
+    })
+}
+priv fn t_pearson(x: [f64], y: [f64]) -> f64 {
+    if t_equal(x) || t_equal(y) { return std.f64.NAN }
+    let (u, v) = (t_direction(x), t_direction(y))
+    let r = nd.dot(u, v)
+    if r > 1.0 { 1.0 } else if r < -1.0 { -1.0 } else { r }
+}
+/// The deviations from the mean, scaled to length 1. The largest is taken out first, so that squares do not overflow.
+priv fn t_direction(x: [f64]) -> Vec<f64> {
+    let m = nd.mean_of(x)
+    let d = x.to_vec()
+    let most: f64 = 0.0
+    for v in mut d {
+        v -= m
+        most = std.f64.max(most, std.f64.abs(v))
+    }
+    let sum: f64 = 0.0
+    for v in d { sum += v / most * (v / most) }
+    let length = most * std.f64.sqrt(sum)
+    for v in mut d { v = v / length }
+    d
+}
+/// Where the correlation lies with this confidence: by Fisher's transformation, or by resampling pairs.
+pub fn PearsonResult.confidence_interval(r: PearsonResult, confidence_level: f64 = 0.95, method: Option<BootstrapMethod> = .None) -> ConfidenceInterval requires confidence_level >= 0.0 && confidence_level <= 1.0 {
+    let side = r.o.alternative
+    if method is .Some(m) {
+        let o = Bootstrap { n_resamples: m.n_resamples, paired: true, confidence_level, alternative: side, method: m.method, rng: m.rng.clone(), along: r.o.along.clone() }
+        let ci = bootstrap([r.x.clone(), r.y.clone()], { b => t_pearson(b[0], b[1]) }, o).confidence_interval
+        return ConfidenceInterval { low: ci.low.map { v => t_within_one(v) }, high: ci.high.map { v => t_within_one(v) } }
+    }
+    let h = special.ndtri(if side == .TwoSided { 0.5 + confidence_level / 2.0 } else { confidence_level })
+    let ends = t_each([r.x.clone(), r.y.clone()], r.o.along, Way { paired: true }, 2, 2) { b =>
+        let n = b[0].len().to_f64()
+        if n <= 3.0 { return [-1.0, 1.0] }
+        let z = t_atanh(t_pearson(b[0], b[1]))
+        let step = h * std.f64.sqrt(1.0 / (n - 3.0))
+        [if side == .Less { -1.0 } else { std.f64.tanh(z - step) }, if side == .Greater { 1.0 } else { std.f64.tanh(z + step) }]
+    }
+    ConfidenceInterval { low: ends[0].clone(), high: ends[1].clone() }
+}
+priv fn t_within_one(x: f64) -> f64 { if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x } }
+/// The correlation of a yes or no with a number: Pearson's.
+pub fn pointbiserialr(x: nd.Array<f64>, y: nd.Array<f64>, along: Along = Along {}) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], along, Way { paired: true }, 2) { b => t_pearson_test(b, .TwoSided, .None) }
+}
+/// Spearman's correlation of ranks, for pairs of lanes. `spearmanr` compares all columns of a table.
+pub fn spearmanrho(x: nd.Array<f64>, y: nd.Array<f64>, o: Pearson = Pearson {}) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], o.along, Way { paired: true }, 2) { b => t_pearson_test([t_rank(b[0], .Average), t_rank(b[1], .Average)], o.alternative, o.method) }
+}
+
+pub struct Spearman {
+    /// further variables beside those of `a`
+    pub b: Option<nd.Array<f64>> = .None
+    /// where the observations lie; `All`: each array is one variable
+    pub axis: Axis = .At(0)
+    pub nan: NanPolicy = .Propagate
+    pub alternative: Alternative = .TwoSided
+}
+/// Spearman's correlation of ranks between all variables: one number for two of them, a square matrix for more. A pair of variables is
+/// compared without the observations where one of the two is nan if `nan` is `Omit`.
+pub fn spearmanr(a: nd.Array<f64>, o: Spearman = Spearman {}) -> SignificanceResult {
+    let columns = t_variables(a, o.axis)
+    if o.b is .Some(b) { for c in t_variables(b, o.axis) { columns.push(c.clone()) } }
+    let k = columns.len()
+    assert k > 1
+    for c in columns { assert c.len() == columns[0].len() }
+    if k == 2 {
+        let (r, p) = t_spearman(columns[0], columns[1], o)
+        return SignificanceResult { statistic: nd.scalar(r), pvalue: nd.scalar(p) }
+    }
+    if columns[0].len() < 2 { return SignificanceResult { statistic: nd.scalar(std.f64.NAN), pvalue: nd.scalar(std.f64.NAN) } }
+    let (rs, ps) = (Vec.filled<f64>(k * k, 0.0), Vec.filled<f64>(k * k, 0.0))
+    for i in 0..k {
+        for j in i..k {
+            let (r, p) = if i == j && o.nan == .Omit { (1.0f64, 0.0f64) } else { t_spearman(columns[i], columns[j], o) }
+            rs[i * k + j] = r
+            rs[j * k + i] = r
+            ps[i * k + j] = p
+            ps[j * k + i] = p
+        }
+    }
+    SignificanceResult { statistic: nd.of([k, k], rs), pvalue: nd.of([k, k], ps) }
+}
+priv fn t_variables(a: nd.Array<f64>, axis: Axis) -> Vec<Vec<f64>> {
+    if axis is .All || a.shape.len() < 2 { return [a.data.clone()] }
+    assert a.shape.len() == 2
+    let t = if axis is .At(i) && nd.axis_of(i, 2) == 1 { a.clone() } else { a.moveaxis(0, 1) }
+    let out = Vec.new<Vec<f64>>()
+    for i in 0..t.shape[0] { out.push(t.data[i * t.shape[1]..(i + 1) * t.shape[1]].to_vec()) }
+    out
+}
+priv fn t_spearman(x: [f64], y: [f64], o: Spearman) -> (f64, f64) {
+    let b = [x.to_vec(), y.to_vec()].to_vec()
+    if o.nan == .Omit { t_without_nans(mut b, true) } else { for v in b { for u in v { if u != u { return (std.f64.NAN, std.f64.NAN) } } } }
+    let n = b[0].len().to_f64()
+    if n < 2.0 { return (std.f64.NAN, std.f64.NAN) }
+    let r = t_rank_correlation(b[0], b[1], o.nan == .Omit)
+    let share = (n - 2.0) / ((r + 1.0) * (1.0 - r))
+    let t = r * std.f64.sqrt(if share < 0.0 { 0.0 } else { share })
+    (r, t_p_student(t, n - 2.0, o.alternative))
+}
+
+/// Pearson's correlation of the ranks from their covariance. A perfect one misses 1 by rounding and its p-value shows by how much, so the
+/// steps are numpy's: `at_once` divides by both spreads together, as its masked arrays do.
+priv fn t_rank_correlation(x: [f64], y: [f64], at_once: bool) -> f64 {
+    if t_equal(x) || t_equal(y) { return std.f64.NAN }
+    let (u, v) = (t_rank(x, .Average), t_rank(y, .Average))
+    let n = u.len().to_f64()
+    let middle = (n + 1.0) / 2.0
+    let (xx, yy, xy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..u.len() {
+        let (a, b) = (u[i] - middle, v[i] - middle)
+        xx += a * a
+        yy += b * b
+        xy += a * b
+    }
+    if at_once { return t_within_one(xy / (n - 1.0) / (std.f64.sqrt(xx / (n - 1.0)) * std.f64.sqrt(yy / (n - 1.0)))) }
+    let share = 1.0 / (n - 1.0)
+    t_within_one(xy * share / std.f64.sqrt(xx * share) / std.f64.sqrt(yy * share))
+}
+
+pub struct ChatterjeeXi {
+    /// the numbers of `y` have no ties by nature, which makes the formulas shorter
+    pub y_continuous: bool = false
+    pub method: Option<PermutationMethod> = .None
+    pub along: Along = Along {}
+}
+/// Does `y` depend on `x`, in whatever way? S. Chatterjee, A new coefficient of correlation (2021). Not the same with the samples exchanged.
+pub fn chatterjeexi(x: nd.Array<f64>, y: nd.Array<f64>, o: ChatterjeeXi = ChatterjeeXi {}) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], o.along, Way { paired: true }, 2) { b =>
+        let n = b[0].len()
+        let order = nd.order_of(b[0])
+        let xi = t_xi(b[1], order, o.y_continuous)
+        if o.method is .Some(m) { return (xi, t_permuted([b[1].clone()], .Pairings, .Greater, m) { y => t_xi(y[0], order, o.y_continuous) }) }
+        (xi, t_p_normal(xi / (t_xi_spread(b[1], o.y_continuous) / std.f64.sqrt(n.to_f64())), .Greater))
+    }
+}
+/// How many numbers are at least as large as each.
+priv fn t_from_above(y: [f64]) -> Vec<f64> {
+    let turned = y.to_vec()
+    for v in mut turned { v = -v }
+    t_rank(turned, .Max)
+}
+priv fn t_xi(y: [f64], order: [u64], continuous: bool) -> f64 {
+    let n = y.len().to_f64()
+    let r = t_rank(y, .Max)
+    let steps: f64 = 0.0
+    for i in 1..order.len() { steps += std.f64.abs(r[order[i]] - r[order[i - 1]]) }
+    if continuous { return 1.0 - 3.0 * steps / (n * n - 1.0) }
+    let below: f64 = 0.0
+    for l in t_from_above(y) { below += (n - l) * l }
+    1.0 - n * steps / (2.0 * below)
+}
+/// The spread of sqrt(n) xi without dependence: theorem 2.1 and equation 2.2 of the paper.
+priv fn t_xi_spread(y: [f64], continuous: bool) -> f64 {
+    if continuous { return std.f64.sqrt(0.4) }
+    let n = y.len().to_f64()
+    let u = nd.sorted(t_rank(y, .Max))
+    let (a, b, c, d, sum): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..u.len() {
+        let k = (i + 1).to_f64()
+        let share = 2.0 * n - 2.0 * k + 1.0
+        sum += u[i]
+        a += share * u[i] * u[i]
+        c += share * u[i]
+        let v = sum + (n - k) * u[i]
+        b += v * v
+    }
+    for l in t_from_above(y) { d += l * (n - l) }
+    let cube = n * n * n
+    c /= cube
+    d /= cube
+    std.f64.sqrt((a / (cube * n) - 2.0 * (b / (cube * n * n)) + c * c) / (d * d))
+}
+priv fn t_atanh(r: f64) -> f64 { 0.5 * std.f64.log1p(2.0 * r / (1.0 - r)) }
