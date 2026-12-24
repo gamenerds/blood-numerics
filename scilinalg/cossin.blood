@@ -1,0 +1,147 @@
+namespace scilinalg
+
+/// X = U CS V^H for a unitary X that is cut after p rows and q columns. U is made of u1 (p by p) and u2, V^H of v1h (q by q) and v2h.
+/// `theta` are the r = min(p, m - p, q, m - q) angles, from the smallest.
+pub struct Cossin<T> { pub u1: nd.Array<T>, pub u2: nd.Array<T>, pub theta: nd.Array<f64>, pub v1h: nd.Array<T>, pub v2h: nd.Array<T>, pub swap_sign: bool }
+/// With `swap_sign` the sines at the lower left are the ones below 0, else those at the upper right.
+/// Van Loan's way: the singular values of X11 give the angles above 45 degrees, those of X21 the ones below.
+pub fn cossin<T: Scalar + Copy>(x: nd.Array<T>, p: u64 = 1, q: u64 = 1, swap_sign: bool = false) -> Cossin<T> fails { Error } {
+    let m = square_of(x.shape)
+    assert p > 0 && p < m && q > 0 && q < m
+    let st = stack_of(x.shape, 2)
+    let (u1, u2) = (Vec.new<T>(), Vec.new<T>())
+    let (v1h, v2h) = (Vec.new<T>(), Vec.new<T>())
+    let theta = Vec.new<f64>()
+    for i in 0..st.many {
+        let y = st.part(x, 2, i)
+        finite(y)?
+        if swap_sign { for r in 0..m { for c in 0..m { if (r < p) != (c < q) { y[r * m + c] = neg(y[r * m + c]) } } } }
+        let f = cossin_one(y, m, p, q)?
+        u1.append_move(f.u1)
+        u2.append_move(f.u2)
+        v1h.append_move(f.v1h)
+        v2h.append_move(f.v2h)
+        theta.append_move(f.theta)
+    }
+    Cossin { u1: nd.of(st.shape([p, p]), u1), u2: nd.of(st.shape([m - p, m - p]), u2), theta: nd.of(st.shape([few_angles(m, p, q)]), theta), v1h: nd.of(st.shape([q, q]), v1h), v2h: nd.of(st.shape([m - q, m - q]), v2h), swap_sign }
+}
+priv fn few_angles(m: u64, p: u64, q: u64) -> u64 { std.num.min(std.num.min(p, m - p), std.num.min(q, m - q)) }
+struct Angles<T> { u1: Vec<T>, u2: Vec<T>, theta: Vec<f64>, v1h: Vec<T>, v2h: Vec<T> }
+/// Q of the QR form with all its columns, turned so that the diagonal of R is not below 0, and that diagonal.
+priv fn upright<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64) -> (Vec<T>, Vec<f64>) {
+    let taus = factor_qr(mut a, m, n)
+    let q = form_q(a, taus, m, n, m)
+    let d = Vec.with_capacity<f64>(n)
+    for j in 0..n {
+        let x = Scalar.re(a[j * n + j])
+        d.push(std.f64.abs(x))
+        if x < 0.0 { for i in 0..m { q[i * m + j] = neg(q[i * m + j]) } }
+    }
+    (q, d)
+}
+priv fn cossin_one<T: Scalar + Copy>(x: [T], m: u64, p: u64, q: u64) -> Angles<T> fails { Error } {
+    let r = few_angles(m, p, q)
+    let few = std.num.min(p, q)
+    let low = m - p
+    let f = svd_of(cut(x, m, 0, p, 0, q), p, q, true)?
+    let u1 = copied(f.u)
+    let v1 = turned_h(f.vh, q, q)
+    let cosines = f.s.clone()
+    let k: u64 = 0
+    while k < few && cosines[k] > 0.7071067811865476 { k += 1 }
+    let y = mul(cut(x, m, p, m, 0, q), v1, low, q, q)
+    // the columns with large sines are at right angles to all rounding, and X21 V1 has no others beside them
+    let (basis, large) = upright(cut(y, q, 0, low, k, q), low, q - k)
+    let rest = low - (q - k)
+    let across = cut(basis, low, 0, low, q - k, low)
+    let sines = std.Vec.filled(q, 0.0f64)
+    for j in k..q { sines[j] = large[j - k] }
+    // of those with small sines the singular values tell more than the cosines, which are all nearly 1
+    let z = mul_h(across, cut(y, q, 0, low, 0, k), rest, low, k)
+    let g = svd_of(z, rest, k, true)?
+    let w = std.Vec.filled(k * k, zero<T>())
+    for i in 0..k { for j in 0..k { w[i * k + j] = Scalar.conj(g.vh[(k - 1 - j) * k + i]) } }
+    for j in 0..std.num.min(rest, k) { sines[k - 1 - j] = g.s[j] }
+    let small = mul(cut(v1, q, 0, q, 0, k), w, q, k, k)
+    for i in 0..q { for j in 0..k { v1[i * q + j] = Scalar.own(small[i * k + j]) } }
+    for i in 0..k { for j in 0..k { w[i * k + j] = Scalar.scaled(w[i * k + j], cosines[i]) } }
+    let (turn, straight) = upright(w, k, k)
+    let first = mul(cut(u1, p, 0, p, 0, k), turn, p, k, k)
+    for i in 0..p { for j in 0..k { u1[i * p + j] = Scalar.own(first[i * k + j]) } }
+    for j in 0..k { cosines[j] = straight[j] }
+    // the columns of U2: those that meet only X22, one for each angle, and those with a sine of 1
+    let u2 = std.Vec.filled(low * low, zero<T>())
+    let skipped = few - r
+    let lone = low - (q - skipped)
+    let sides_ = mul(across, g.u, low, rest, rest)
+    for i in 0..low {
+        for j in 0..rest {
+            let to = if j < k { if k - 1 - j < skipped { continue } else { lone + k - 1 - j - skipped } } else { j - k }
+            u2[i * low + to] = Scalar.own(sides_[i * rest + j])
+        }
+        for j in k..q { u2[i * low + lone + j - skipped] = Scalar.own(basis[i * low + j - k]) }
+    }
+    let theta = Vec.with_capacity<f64>(r)
+    for j in skipped..few { theta.push(std.f64.atan2(sines[j], cosines[j])) }
+    // V2^H = -S^T U1^H X12 + C^T U2^H X22, which is unitary since C C + S S = 1
+    let wide = m - q
+    let top = mul_h(u1, cut(x, m, 0, p, q, m), p, p, wide)
+    let bottom = mul_h(u2, cut(x, m, p, m, q, m), low, low, wide)
+    let v2h = Vec.with_capacity<T>(wide * wide)
+    for i in 0..wide {
+        for j in 0..wide {
+            v2h.push(if i < lone { Scalar.own(bottom[i * wide + j]) } else if i < lone + r {
+                let a = i - lone
+                Scalar.minus(Scalar.scaled(bottom[i * wide + j], std.f64.cos(theta[a])), Scalar.scaled(top[(skipped + a) * wide + j], std.f64.sin(theta[a])))
+            } else { neg(top[(few + i - lone - r) * wide + j]) })
+        }
+    }
+    Angles { u1, u2, theta, v1h: turned_h(v1, q, q), v2h }
+}
+/// The unitary matrix with u1 and u2 on its diagonal.
+pub fn Cossin.u<T: Scalar + Copy>(f: Cossin<T>) -> nd.Array<T> { two_blocks(f.u1, f.u2) }
+/// The one with v1h and v2h.
+pub fn Cossin.vh<T: Scalar + Copy>(f: Cossin<T>) -> nd.Array<T> { two_blocks(f.v1h, f.v2h) }
+priv fn two_blocks<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let (n, k) = (square_of(a.shape), square_of(b.shape))
+    let st = stack_of(a.shape, 2)
+    let m = n + k
+    let out = Vec.new<T>()
+    for i in 0..st.many {
+        let part = std.Vec.filled(m * m, zero<T>())
+        put(mut part, m, 0, 0, st.part(a, 2, i), n, n, 1.0, false)
+        put(mut part, m, n, n, st.part(b, 2, i), k, k, 1.0, false)
+        out.append_move(move part)
+    }
+    nd.of(st.shape([m, m]), out)
+}
+/// The matrix of cosines, sines and ones between U and V^H.
+pub fn Cossin.cs<T: Scalar + Copy>(f: Cossin<T>) -> nd.Array<f64> {
+    let (p, q) = (square_of(f.u1.shape), square_of(f.v1h.shape))
+    let m = p + square_of(f.u2.shape)
+    let r = few_angles(m, p, q)
+    let st = stack_of(f.u1.shape, 2)
+    // rows and columns with a 1: at the upper left, upper right, lower left and lower right
+    let n11 = std.num.min(p, q) - r
+    let n12 = std.num.min(p, m - q) - r
+    let n21 = std.num.min(m - p, q) - r
+    let n22 = std.num.min(m - p, m - q) - r
+    let sign = if f.swap_sign { -1.0 } else { 1.0 }
+    let out = Vec.new<f64>()
+    for i in 0..st.many {
+        let x = std.Vec.filled(m * m, 0.0f64)
+        for j in 0..n11 { x[j * m + j] = 1.0 }
+        for j in 0..n12 { x[(n11 + r + j) * m + q + n22 + r + j] = -sign }
+        for j in 0..n21 { x[(p + n22 + r + j) * m + n11 + r + j] = sign }
+        for j in 0..n22 { x[(p + j) * m + q + j] = 1.0 }
+        for j in 0..r {
+            let t = f.theta.data[i * r + j]
+            x[(n11 + j) * m + n11 + j] = std.f64.cos(t)
+            x[(p + n22 + j) * m + q + n22 + j] = std.f64.cos(t)
+            x[(n11 + j) * m + q + n22 + j] = -sign * std.f64.sin(t)
+            x[(p + n22 + j) * m + n11 + j] = sign * std.f64.sin(t)
+        }
+        out.append_move(move x)
+    }
+    nd.of(st.shape([m, m]), out)
+}
