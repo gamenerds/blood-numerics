@@ -211,6 +211,13 @@ impl Distribution for RandomVariable {
         }
     }
     fn discrete(d: Self) -> bool { d.kind is .Binomial(_, _) | .Discrete(_) }
+    fn jump(d: Self) -> Option<f64> {
+        if !(d.kind is .Folded) { return .None }
+        let (a, b) = d.of[0].span()
+        // the nearer end of what is folded over
+        let end = std.f64.min(-a, b)
+        if end > 0.0 && std.f64.is_finite(end) && -a != b { .Some(end) } else { .None }
+    }
     fn accuracy(d: Self) -> Option<f64> { d.tol }
     fn valid(d: Self) -> bool {
         match d.kind {
@@ -257,6 +264,8 @@ impl Distribution for RandomVariable {
                 assert way is .None
                 d.mixed(q, x, w)
             }
+            // of the old ones what they answer themselves is the formula, whichever tail or logarithm it is made of
+            .Continuous(_) | .Discrete(_) if way == .Some(.Formula) && d.formula(q, x) is .None => m_ask(d, q, x, .None),
             _ => if d.is_monotonic() { d.monotonic(q, x, way) } else { m_ask(d, q, x, way) },
         }
     }
@@ -353,18 +362,25 @@ impl Distribution for RandomVariable {
             _ => {}
         }
         if d.is_monotonic() { return d.of[0].sample(n, mut g, way).map { x => d.along(x) } }
-        let own = d.kind is .Normal(_, _) | .Logistic | .Uniform(_, _)
-        assert way is .None || way == .Some(.InverseTransform) || (own && way == .Some(.Formula))
-        let out = Vec.with_capacity<f64>(n)
-        for _ in 0..n {
-            out.push(if own && way != .Some(.InverseTransform) { match d.kind {
-                .Normal(mu, sigma) => g.normal(mu, if d.valid() { sigma } else { std.f64.NAN }),
-                .Uniform(a, b) => g.uniform(a, if d.valid() { b } else { std.f64.NAN }),
-                _ => g.logistic(0.0, 1.0),
-            } } else { g.random() })
+        assert way is .None || way is .Some(.InverseTransform) | .Some(.Formula)
+        if way != .Some(.InverseTransform) {
+            match d.kind {
+                // a wrong parameter costs its draw too
+                .Normal(mu, sigma) => return m_draws(n, { => g.normal(mu, if d.valid() { sigma } else { std.f64.NAN }) }),
+                .Uniform(a, b) => return m_draws(n, { => g.uniform(a, if d.valid() { b } else { std.f64.NAN }) }),
+                .Logistic => return m_draws(n, { => g.logistic(0.0, 1.0) }),
+                .Continuous(c) if d.valid() => return c.rvs(n, mut g),
+                .Discrete(c) if d.valid() => return c.rvs(n, mut g),
+                _ => assert way is .None
+            }
         }
-        if own && way != .Some(.InverseTransform) { out } else { out.map { p => if d.valid() { d.ask(.Icdf, p, .None) } else { std.f64.NAN } } }
+        m_draws(n, { => g.random() }).map { p => if d.valid() { d.ask(.Icdf, p, .None) } else { std.f64.NAN } }
     }
+}
+fn m_draws(n: u64, one: () -> f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(one()) }
+    out
 }
 
 priv fn shifted_answer(x: RandomVariable, q: Quantity, at: f64, way: Option<DistMethod>, loc: f64, scale: f64) -> f64 {
@@ -404,7 +420,8 @@ priv fn folded_answer(d: RandomVariable, q: Quantity, at: f64, way: Option<DistM
     match q {
         .Pdf => (if -size < a { 0.0 } else { x.ask(.Pdf, -size, way) }) + (if size > b { 0.0 } else { x.ask(.Pdf, size, way) }),
         .Logpdf => m_log_add(if -size < a { -std.f64.INFINITY } else { x.ask(.Logpdf, -size, way) }, if size > b { -std.f64.INFINITY } else { x.ask(.Logpdf, size, way) }),
-        .Cdf | .Ccdf | .Logcdf | .Logccdf => x.ask2(q, left, right, way),
+        .Cdf => x.ask2(q, left, right, .None),
+        .Ccdf | .Logcdf | .Logccdf => x.ask2(q, left, right, way),
         _ => m_ask(d, q, at, way),
     }
 }
@@ -468,4 +485,11 @@ priv fn RandomVariable.mixed(d: RandomVariable, q: Quantity, x: f64, w: [f64]) -
             optimize.find_minimum(f.0, f.1, f.2, { t => -d.mixed(.Pdf, t, w) }).x
         }
     }
+}
+test "|x| of a uniform x, whose density jumps where the shorter side ends" {
+    let x = abs(Uniform(-3.0, 1.0))
+    assert std.f64.abs(x.mean(.None) - 1.25) < 1e-14
+    assert std.f64.abs(x.variance(.None) - (28.0 / 12.0 - 1.5625)) < 1e-14
+    assert std.f64.abs(x.moment(3, .Raw, .None) - 82.0 / 16.0) < 1e-13
+    assert std.f64.abs(x.cdf(1.0, .None) - 0.5) < 1e-15
 }

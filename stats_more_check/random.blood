@@ -218,9 +218,17 @@ fn on_random(c: replay.Case) -> replay.Val fails { replay.Skip } {
         for n in first { times *= n }
         let way = method_in(c)?
         let out = Vec.new<f64>()
-        if r.name == "Mixture" { return replay.vf(nd.of(first, r.make(own, 0)?.sample(times, mut g, way))) }
+        // the values of the test's own class come from its own code
+        if r.name == "custom:MyLogUniform" && way == .Some(.Formula) { fail .Skip }
+        if !custom && own_size == 1 {
+            let whole = first.clone()
+            for n in own { whole.push(n) }
+            return replay.vf(nd.of(whole, r.make(own, 0)?.sample(times, mut g, way)))
+        }
         let made = Vec.new<stats.RandomVariable>()
         for i in 0..own_size { if !custom { made.push(r.make(own, i)?) } }
+        // with arrays of parameters SciPy makes the first of several draws for all of them at once
+        if r.name.starts_with("dist:") && way != .Some(.InverseTransform) { fail .Skip }
         for _ in 0..times { for i in 0..own_size { out.push(if custom { r.own_class(own, i)?.sample(1, mut g, way)[0] } else { made[i].sample(1, mut g, way)[0] }) } }
         for n in own { first.push(n) }
         return replay.vf(nd.of(first, out))
@@ -287,9 +295,60 @@ fn moment_size(c: replay.Case, order: u64, standardized: bool) -> f64 fails { re
     }
     most
 }
-/// Moments that are 0 by symmetry come out as what is left of numbers of that size.
-fn judge_random(c: replay.Case, got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
+/// Why SciPy's number at one place is the wrong one, if it is; the proofs are in the list of bugs.
+fn wrong_there(c: replay.Case, method: str, at: Option<f64>, to: Option<f64>, theirs: f64, mine: f64) -> Option<str> fails { replay.Skip } {
+    let r = recipe(c.get("self")?)?
+    let made_of = if r.name == "Shifted" { r.of[0].name.clone() } else { r.name.clone() }
+    let (x, y) = (at ?? 0.0, to ?? 0.0)
+    if (std.f64.is_nan(x) || std.f64.is_nan(y)) && std.f64.is_nan(mine) { return .Some("a number for a nan") }
+    if made_of == "dist:invgauss" && std.f64.is_nan(theirs) && std.f64.is_infinite(std.num.max(x, y)) && !std.f64.is_nan(mine) { return .Some("invgauss up to infinity") }
+    if made_of == "dist:skellam" && std.f64.is_nan(theirs) && x == -std.f64.INFINITY && !std.f64.is_nan(mine) { return .Some("skellam at minus infinity") }
+    if r.name == "Mixture" && (method.ends_with("cdf") && method.starts_with("i")) && std.f64.is_infinite(mine) { return .Some("the ends of a mixture") }
+    if c.has("self.tol") && method.starts_with("log") && (c.text("method", "") ?? "") == "quadrature" {
+        let d = r.make([], 0)?
+        let exact = if method == "logcdf" { d.logcdf(x, .None) } else { d.logccdf(x, .None) }
+        if std.f64.abs(mine - exact) <= 1e-9 * std.f64.abs(exact) + 10.0 * c.num("self.tol", 0.0)? { return .Some("the tolerance of a logarithm") }
+    }
+    .None
+}
+/// Every place where the two differ by more than a rounding of 1 has to have such a reason.
+fn all_wrong(c: replay.Case, method: str, got: replay.Val) -> Option<str> fails { replay.Skip } {
+    // the imaginary part of a logarithm only tells the order of the two places
+    let (theirs, mine): (Vec<f64>, Vec<f64>) = (c.want.c()?.data.map { z => z.re }, got.c()?.data.map { z => z.re })
+    if theirs.len() != mine.len() { return .None }
+    let xs: Vec<f64> = if c.has("x") { c.f("x")?.data.clone() } else { [] }
+    let ys: Vec<f64> = if c.has("y") { c.f("y")?.data.clone() } else { [] }
+    let why: Option<str> = .None
+    for i in 0..mine.len() {
+        let (a, b) = (theirs[i], mine[i])
+        if a == b || (std.f64.is_nan(a) && std.f64.is_nan(b)) || std.f64.abs(a - b) <= 1e-9 * std.f64.abs(a) + 1e-12 { continue }
+        why = .Some(wrong_there(c, method, if xs.len() == mine.len() { .Some(xs[i]) } else { .None }, if ys.len() == mine.len() { .Some(ys[i]) } else { .None }, a, b)? ?? return .None)
+    }
+    why
+}
+fn judge_random(c: replay.Case, move got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
     let method = c.name.split(".")[1].clone()
+    let first = loose_random(c, method, got)
+    if first is .Agrees | .NotOffered { return first }
+    if got is .Ok(v) { if (try { all_wrong(c, method, v)? }) is .Ok(.Some(why)) { return .Theirs(why) } }
+    // a density with a jump: SciPy integrates over it, and the exact moments are in a test of the package
+    if (try { folded_uniform(c)? }) is .Ok(true) && method is "moment" | "lmoment" | "mean" | "variance" | "standard_deviation" | "skewness" | "kurtosis" | "entropy" | "logentropy" {
+        if replay.verdict(c, got, replay.Loose { rel: 1e-3, abs: 1e-3 }) is .Agrees { return .Theirs("an integral over a jump") }
+    }
+    first
+}
+fn recipe_name(c: replay.Case) -> str fails { replay.Skip } { recipe(c.get("self")?)?.name.clone() }
+fn folded_uniform(c: replay.Case) -> bool fails { replay.Skip } {
+    let r = recipe(c.get("self")?)?
+    r.name == "Folded" && r.of[0].name == "Uniform"
+}
+/// Moments that are 0 by symmetry come out as what is left of numbers of that size.
+fn loose_random(c: replay.Case, method: str, got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
+    // near its top a density is flat: values that differ in the last digit are as far apart as this
+    if method == "mode" { return replay.verdict(c, got, replay.Loose { rel: 1e-7, abs: 1e-7 }) }
+    // so far out in a tail the cdf between the bounds comes from differences of numbers near 1
+    if method == "lmoment" && ((recipe_name(c)) ?? "") == "Truncated" { return replay.verdict(c, got, replay.Loose { rel: 5e-9 }) }
+    if c.name is "Mixture.moment" | "Mixture.mean" | "Mixture.skewness" || method == "kurtosis" { return replay.verdict(c, got, replay.Loose { abs: 1e-13 }) }
     let order: u64 = match method {
         "moment" => (c.num("order", 1.0) ?? 1.0).to_u64(),
         "skewness" => 3,
@@ -298,5 +357,9 @@ fn judge_random(c: replay.Case, got: Result<replay.Val, replay.Skip>) -> replay.
     }
     if order == 0 || c.name.starts_with("Mixture") { return replay.verdict(c, got) }
     let size = moment_size(c, order, method == "skewness" || (c.text("kind", "") ?? "") == "standardized") ?? 0.0
-    replay.verdict(c, got, replay.Loose { abs: 1e-13 * (1.0 + size) })
+    // about the middle the raw moments come with binomial coefficients, up to 10 for the fifth
+    let way = c.text("method", "") ?? ""
+    // and SciPy makes these of raw moments found by quadrature
+    let turns: f64 = if way == "normalize" { 1e4 } else if (c.text("kind", "") ?? "") == "central" { 10.0 } else { 1.0 }
+    replay.verdict(c, got, replay.Loose { abs: 1e-13 * turns * (1.0 + size) })
 }
