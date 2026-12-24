@@ -36,17 +36,15 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more case
 | | Calls | Same | scipy is wrong | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 15,970 | 15,794 | 148 | 28 | 0 |
-| Other cases | 16,264 | 15,772 | 418 | 68 | 6 |
+| Other cases | 16,264 | 15,774 | 421 | 68 | 1 |
 
 Hulls are compared by what is fixed: the corners, the planes, the volume, that every point is inside, that neighbours fit. The order of the facets and the way tied points are split are free.
 
 Where scipy is wrong it is, among other things: the areas after `add_points`; `add_points` for points of a grid, which stops with an error; `vertex_to_simplex` for points in `coplanar`; `RigidTransform ** n`, which rounds `n` to single precision; `align_vectors` for nearly opposite vectors.
 
-The six different ones:
+The one that differs is a Voronoi diagram of points on a grid with the options "Q1 Q4 Qbb", where the last bit of an angle decides what is merged.
 
-- Four triangulations of tied points in four dimensions that grew through `add_points`. The simplices fill more than the hull. Qhull's way of splitting tied points has this limit; `restart` builds from all points at once and avoids it.
-- One triangulation in three dimensions, grown the same way, of clumps whose coordinates range from 10⁻⁷ to 10⁴. It fills 0.2 % too much.
-- One Voronoi diagram of points on a grid with the options "Q1 Q4 Qbb", where the last bit of an angle decides what is merged.
+After `add_points` a triangulation is looked over: where tied points were split so that simplices overlap, it is built anew from all points. 2,400 more triangulations and hulls that grew had no overlap.
 
 918 of the calls are kept as tests in [`spatial_check`](../spatial_check).
 
