@@ -1,0 +1,341 @@
+namespace special
+
+// Noncentral chi square and F as sums over a Poisson distribution, with the formulas of Boost.Math (J. Maddock), Benton and Krishnamoorthy (Comput. Stat.
+// Data Anal. 43, 2003) and Ding (Applied Statistics 41, 1992). Those begin at the largest weight and go both ways, so that a far tail is lost: one way
+// subtracts. Here what is below is summed downwards from above its largest term, and what is above upwards from below it, and both only add.
+
+priv const MOST_TERMS: f64 = 1e6
+
+/// The chance of k events where m are expected.
+priv fn poisson(k: f64, m: f64) -> f64 { gammainc_slope(k + 1.0, m) }
+priv fn small_part(term: f64, sum: f64) -> bool { !(std.f64.abs(term) > EPS * std.f64.abs(sum)) }
+
+/// The j with j (j + p) = q: there the terms of a sum are largest.
+priv fn summit(p: f64, q: f64) -> f64 {
+    let r = std.f64.sqrt(p * p / 4.0 + q)
+    std.f64.round(if p > 0.0 { q / (p / 2.0 + r) } else { r - p / 2.0 })
+}
+/// The first term that counts below the largest one, at s.
+priv fn first_term(s: f64) -> f64 { std.f64.max(std.f64.floor(s - 9.0 * std.f64.sqrt(s)), 0.0) }
+/// The last term that counts above s, when term i is at most `share(i)` of the one before.
+priv fn last_term(s: f64, share: f64 -> f64 from { share }) -> f64 {
+    let i = std.f64.ceil(s)
+    let size: f64 = 1.0
+    while size > 1e-19 {
+        i += 1.0
+        size *= std.f64.min(share(i), 1.0)
+    }
+    i
+}
+
+/// `start` plus what is above x.
+priv fn chi_upper(x: f64, f: f64, theta: f64, start: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let l = theta / 2.0
+    let d = f / 2.0
+    let y = x / 2.0
+    let top = std.f64.max(std.f64.round(l), summit(d, l * y))
+    let i = first_term(top)
+    let p = poisson(i, l)
+    let g = gammaincc(d + i, y)
+    let step = gammainc_slope(d + 1.0 + i, y)
+    let sum = start
+    for _ in 0..MOST_TERMS.to_u64() {
+        let t = p * g
+        sum += t
+        if i >= top && small_part(t, sum) { return sum }
+        i += 1.0
+        p *= l / i
+        g += step
+        step *= y / (d + i)
+    }
+    NAN
+}
+/// `start` plus what is below x, for a small theta (Ding).
+priv fn chi_lower_ding(x: f64, f: f64, theta: f64, start: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    let l = theta / 2.0
+    let t = gammainc_slope(f / 2.0 + 1.0, x / 2.0)
+    let u = std.f64.exp(-l)
+    let v = u
+    let sum = start + t * v
+    if sum == 0.0 { return sum }
+    let term: f64 = 0.0
+    let i: f64 = 1.0
+    while i < MOST_TERMS {
+        t *= x / (f + 2.0 * i)
+        u *= l / i
+        v += u
+        let last = term
+        term = v * t
+        sum += term
+        if small_part(term, sum) && term <= last { return sum }
+        i += 1.0
+    }
+    NAN
+}
+/// `start` plus what is below x.
+priv fn chi_lower(x: f64, f: f64, theta: f64, start: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    let l = theta / 2.0
+    let d = f / 2.0
+    let y = x / 2.0
+    let top = std.f64.min(std.f64.round(l), summit(d, l * y))
+    let i = last_term(top, { i => l / i * std.f64.min(y / (d + i), 1.0) })
+    let p = poisson(i, l)
+    let g = gammainc(d + i, y)
+    let step = gammainc_slope(d + i, y)
+    let sum = start
+    while i >= 0.0 {
+        let t = p * g
+        sum += t
+        if i <= top && small_part(t, sum) { break }
+        p *= i / l
+        g += step
+        i -= 1.0
+        step *= (d + i) / y
+    }
+    sum
+}
+priv fn chi_cdf(x: f64, k: f64, l: f64, upper: bool) -> f64 {
+    if l == 0.0 { return if upper { gammaincc(k / 2.0, x / 2.0) } else { gammainc(k / 2.0, x / 2.0) } }
+    // the smaller side is summed; the other one is that sum begun at -1
+    if x > k + l { return if upper { chi_upper(x, k, l, 0.0) } else { -chi_upper(x, k, l, -1.0) } }
+    let start: f64 = if upper { -1.0 } else { 0.0 }
+    let y = if l < 200.0 { chi_lower_ding(x, k, l, start) } else { chi_lower(x, k, l, start) }
+    if upper { -y } else { y }
+}
+priv fn right(df: f64, nc: f64) -> bool { df > 0.0 && std.f64.is_finite(df) && nc >= 0.0 && nc <= 9.2e18 }
+priv fn or_nan(y: f64) -> f64 { if y < 0.0 || y > 1.0 { NAN } else { y } }
+/// The chance that noncentral chi square with df degrees of freedom and the noncentrality nc is at most x.
+pub fn chndtr(x: f64, df: f64, nc: f64) -> f64 {
+    if !(x >= 0.0 && df >= 0.0 && nc >= 0.0) { return NAN }
+    let far = std.f64.is_infinite(x)
+    if nc == 0.0 {
+        if df == 0.0 || far { return 1.0 }
+        if std.f64.is_infinite(df) { return 0.0 }
+    }
+    if df == 0.0 || (std.f64.is_infinite(df) && !std.f64.is_infinite(nc)) { return NAN }
+    if std.f64.is_infinite(nc) { return if far { NAN } else { 0.0 } }
+    if far { return 1.0 }
+    if right(df, nc) { or_nan(chi_cdf(x, df, nc, false)) } else { NAN }
+}
+/// 1 - chndtr without the loss.
+pub fn ncx2_sf(x: f64, df: f64, nc: f64) -> f64 { if x >= 0.0 && std.f64.is_finite(x) && right(df, nc) { chi_cdf(x, df, nc, true) } else { NAN } }
+/// The density of noncentral chi square.
+pub fn ncx2_pdf(x: f64, df: f64, nc: f64) -> f64 {
+    if !(x >= 0.0) || std.f64.is_infinite(x) || !right(df, nc) { return NAN }
+    if nc == 0.0 { return if x == 0.0 { if df < 2.0 { INF } else if df == 2.0 { 0.5 } else { 0.0 } } else { gammainc_slope(df / 2.0, x / 2.0) / 2.0 } }
+    if x == 0.0 { return 0.0 }
+    let y = x / 2.0
+    let n = df / 2.0
+    let l = nc / 2.0
+    let k = summit(n, l * y)
+    let up = poisson(k, l) * gammainc_slope(n + k, y)
+    if up == 0.0 { return 0.0 }
+    let down = up
+    let sum: f64 = 0.0
+    let i = k
+    loop {
+        sum += up
+        if up / sum < EPS { break }
+        if i - k >= MOST_TERMS { return NAN }
+        up *= l * y / ((i + 1.0) * (n + i))
+        i += 1.0
+    }
+    i = k - 1.0
+    while i >= 0.0 {
+        down *= (i + 1.0) * (n + i) / (l * y)
+        sum += down
+        if down / sum < EPS { break }
+        i -= 1.0
+    }
+    sum / 2.0
+}
+/// The place where what is below is p, or what is above if `upper`; starts from Sankaran's approximation.
+priv fn chi_quantile(p: f64, k: f64, l: f64, upper: bool, steps: i64) -> f64 {
+    if !(p >= 0.0 && p <= 1.0) || !right(k, l) { return NAN }
+    if p == 0.0 { return if upper { INF } else { 0.0 } }
+    if p == 1.0 { return if upper { 0.0 } else { INF } }
+    let c = (k + 3.0 * l) / (k + 2.0 * l)
+    let f = (k + 2.0 * l) / (c * c)
+    let guess = -(l * l) / (k + 3.0 * l) + c * 2.0 * (if upper { gammainccinv(f / 2.0, p) } else { gammaincinv(f / 2.0, p) })
+    if !(guess >= 0.005) {
+        guess = std.f64.exp(((k / 2.0 - 1.0) * LN_2 + l / 2.0 + std.f64.ln((if upper { 1.0 - p } else { p }) * k) + gammaln(k / 2.0)) * 2.0 / k)
+        if guess == 0.0 { guess = TINY }
+    }
+    let below = if upper { 1.0 - p } else { p }
+    let above = if upper { p } else { 1.0 - p }
+    let low = if upper { p >= 0.5 } else { p < 0.5 }
+    let r = middle(bracketed_root(guess, 2.0, true, .Bits, steps, { x => if low { chi_cdf(x, k, l, false) - below } else { above - chi_cdf(x, k, l, true) } }))
+    if r < 0.0 { NAN } else { r }
+}
+/// The x where `chndtr(x, df, nc)` is p.
+pub fn chndtrix(p: f64, df: f64, nc: f64) -> f64 { chi_quantile(p, df, nc, false, 400) }
+/// The x where `ncx2_sf(x, df, nc)` is p.
+pub fn ncx2_isf(p: f64, df: f64, nc: f64) -> f64 { chi_quantile(p, df, nc, true, 200) }
+/// The df where `chndtr(x, df, nc)` is p.
+pub fn chndtridf(x: f64, p: f64, nc: f64) -> f64 {
+    if !(nc >= 0.0 && x >= 0.0 && p > 0.0 && p < 1.0) || !right(1.0, nc) || std.f64.is_infinite(x) { return NAN }
+    let q = 1.0 - p
+    middle(bracketed_root(std.f64.max(x - nc, 1.0), 2.0, false, .Bits, 400, { k => if p < q { chi_cdf(x, k, nc, false) - p } else { q - chi_cdf(x, k, nc, true) } }))
+}
+/// The nc where `chndtr(x, df, nc)` is p.
+pub fn chndtrinc(x: f64, df: f64, p: f64) -> f64 {
+    if !(x >= 0.0 && p > 0.0 && p < 1.0) || !right(df, 1.0) || std.f64.is_infinite(x) { return NAN }
+    let q = 1.0 - p
+    middle(bracketed_root(std.f64.max(x - df, 1.0), 2.0, false, .Bits, 400, { l => if p < q { chi_cdf(x, df, l, false) - p } else { q - chi_cdf(x, df, l, true) } }))
+}
+
+/// The incomplete beta function and its derivative at x, worked out from the smaller of x and y = 1 - x.
+priv fn beta_xy(a: f64, b: f64, x: f64, y: f64, upper: bool) -> (f64, f64) { if x < y { ibeta(a, b, x, upper, true) } else { ibeta(b, a, y, !upper, true) } }
+/// `start` plus the noncentral beta distribution below x.
+priv fn nc_beta_lower(a: f64, b: f64, lam: f64, x: f64, y: f64, start: f64) -> f64 {
+    let l = lam / 2.0
+    let top = std.f64.min(l, summit(a - l * x, l * x * (a + b)))
+    let i = last_term(top, { i => l / i * std.f64.min(x * (a + b + i) / (a + i), 1.0) })
+    let p = poisson(i, l)
+    let (g, step) = beta_xy(a + i, b, x, y, false)
+    step *= y / (a + b + i - 1.0)
+    let sum = start
+    while i >= 0.0 {
+        let t = p * g
+        sum += t
+        if i <= top && small_part(t, sum) { break }
+        p *= i / l
+        g += step
+        step *= (a + i - 1.0) / (x * (a + b + i - 2.0))
+        i -= 1.0
+    }
+    sum
+}
+/// `start` plus the noncentral beta distribution above x.
+priv fn nc_beta_upper(a: f64, b: f64, lam: f64, x: f64, y: f64, start: f64) -> f64 {
+    let l = lam / 2.0
+    let top = std.f64.max(l, summit(a - l * x, l * x * (a + b)))
+    let i = first_term(top)
+    let p = poisson(i, l)
+    let (g, slope) = beta_xy(a + i, b, x, y, true)
+    let step = slope * x * y / (a + i)
+    let sum = start
+    for _ in 0..MOST_TERMS.to_u64() {
+        let t = p * g
+        sum += t
+        if i >= top && small_part(t, sum) { return sum }
+        g += step
+        i += 1.0
+        p *= l / i
+        step *= x * (a + b + i - 1.0) / (a + i)
+    }
+    NAN
+}
+/// The place near which the weight is.
+priv fn nc_beta_middle(a: f64, b: f64, l: f64) -> f64 {
+    let c = a + b + l / 2.0
+    1.0 - b / c * (1.0 + l / (2.0 * c * c))
+}
+priv fn nc_beta_cdf(x: f64, y: f64, a: f64, b: f64, l: f64, upper: bool) -> f64 {
+    if x == 0.0 { return if upper { 1.0 } else { 0.0 } }
+    if y == 0.0 { return if upper { 0.0 } else { 1.0 } }
+    if l == 0.0 { return if x < y { ibeta(a, b, x, upper, false).0 } else { ibeta(b, a, y, !upper, false).0 } }
+    if x > nc_beta_middle(a, b, l) { return if upper { nc_beta_upper(a, b, l, x, y, 0.0) } else { -nc_beta_upper(a, b, l, x, y, -1.0) } }
+    if upper { -nc_beta_lower(a, b, l, x, y, -1.0) } else { nc_beta_lower(a, b, l, x, y, 0.0) }
+}
+priv fn slope_xy(a: f64, b: f64, x: f64, y: f64) -> f64 { if x < y { ibeta_slope(a, b, x) } else { ibeta_slope(b, a, y) } }
+priv fn nc_beta_pdf(a: f64, b: f64, lam: f64, x: f64, y: f64) -> f64 {
+    if x == 0.0 || y == 0.0 { return 0.0 }
+    let l = lam / 2.0
+    let k = summit(a - l * x, l * x * (a + b))
+    let pb = poisson(k, l)
+    let bb = slope_xy(a + k, b, x, y)
+    if bb * pb == 0.0 { return 0.0 }
+    let pf = pb
+    let bf = bb
+    let sum: f64 = 0.0
+    let i = k
+    while i >= 0.0 {
+        let t = bb * pb
+        sum += t
+        if t == 0.0 { break }
+        pb *= i / l
+        if a + b + i != 1.0 { bb *= (a + i - 1.0) / (x * (a + i + b - 1.0)) }
+        i -= 1.0
+    }
+    let old: f64 = 0.0
+    i = k + 1.0
+    loop {
+        pf *= l / i
+        bf *= x * (a + b + i - 1.0) / (a + i - 1.0)
+        let t = pf * bf
+        sum += t
+        let ratio = std.f64.abs(t / sum)
+        if (ratio < EPS && ratio < old) || t == 0.0 { return sum }
+        old = ratio
+        i += 1.0
+        if !(i - k < MOST_TERMS) { return NAN }
+    }
+}
+/// The chance that noncentral F with dfn and dfd degrees of freedom and the noncentrality nc is at most f.
+pub fn ncfdtr(dfn: f64, dfd: f64, nc: f64, f: f64) -> f64 {
+    if !(dfn > 0.0 && dfd > 0.0 && nc >= 0.0 && f >= 0.0) { return NAN }
+    if std.f64.is_infinite(f) { 1.0 } else { or_nan(ncf_side(dfn, dfd, nc, f, false)) }
+}
+priv fn ncf_side(dfn: f64, dfd: f64, nc: f64, f: f64, upper: bool) -> f64 {
+    if !right(dfn, nc) || !right(dfd, nc) || !(f >= 0.0) || std.f64.is_infinite(f) { return NAN }
+    let y = f * (dfn / 2.0) / (dfd / 2.0)
+    nc_beta_cdf(y / (1.0 + y), 1.0 / (1.0 + y), dfn / 2.0, dfd / 2.0, nc, upper)
+}
+/// 1 - ncfdtr without the loss.
+pub fn ncf_sf(f: f64, dfn: f64, dfd: f64, nc: f64) -> f64 { ncf_side(dfn, dfd, nc, f, true) }
+priv fn ncf_quantile(p: f64, dfn: f64, dfd: f64, nc: f64, upper: bool, steps: i64) -> f64 {
+    if !right(dfn, nc) || !right(dfd, nc) || !(p >= 0.0 && p <= 1.0) { return NAN }
+    if p == 0.0 || p == 1.0 { return if upper == (p == 0.0) { INF } else { 0.0 } }
+    let a = dfn / 2.0
+    let b = dfd / 2.0
+    let guess = nc_beta_middle(a, b, nc)
+    // the smaller of the two chances is the one compared
+    let low = if upper { p >= 0.5 } else { p < 0.5 }
+    let want = if low == upper { 1.0 - p } else { p }
+    let scale = dfd / dfn
+    let f = middle_or_infinity(bracketed_root(scale * (if guess > 0.0 && guess < 1.0 { guess / (1.0 - guess) } else { 1.0 }), 2.5, true, .Bits, steps, { f =>
+        let y = f / scale
+        let far = std.f64.is_infinite(y)
+        let q = nc_beta_cdf(if far { 1.0 } else { y / (1.0 + y) }, 1.0 / (1.0 + y), a, b, nc, !low)
+        if low { q - want } else { want - q }
+    }))
+    if f <= TINY { 0.0 } else { f }
+}
+/// The f where `ncfdtr(dfn, dfd, nc, f)` is p.
+pub fn ncfdtri(dfn: f64, dfd: f64, nc: f64, p: f64) -> f64 { ncf_quantile(p, dfn, dfd, nc, false, 400) }
+/// The f where `ncf_sf(f, dfn, dfd, nc)` is p.
+pub fn ncf_isf(p: f64, dfn: f64, dfd: f64, nc: f64) -> f64 { ncf_quantile(p, dfn, dfd, nc, true, 400) }
+/// The density of noncentral F.
+pub fn ncf_pdf(f: f64, dfn: f64, dfd: f64, nc: f64) -> f64 {
+    if !std.f64.is_finite(f) || !right(dfn, nc) || !right(dfd, nc) { return NAN }
+    let a = dfn / 2.0
+    let b = dfd / 2.0
+    let y = f * a / b
+    let x = y / (1.0 + y)
+    if !(x >= 0.0 && x <= 1.0) { return NAN }
+    (if nc == 0.0 { ibeta_slope(a, b, x) } else { nc_beta_pdf(a, b, nc, x, 1.0 - x) }) * (dfn / dfd) / ((1.0 + y) * (1.0 + y))
+}
+/// Of noncentral F with the degrees of freedom n and m; nan where there is none, as for the ones below.
+pub fn ncf_mean(n: f64, m: f64, nc: f64) -> f64 { if right(n, nc) && right(m, nc) && m > 2.0 { m * (n + nc) / (n * (m - 2.0)) } else { NAN } }
+pub fn ncf_variance(n: f64, m: f64, nc: f64) -> f64 {
+    if !right(n, nc) || !right(m, nc) || !(m > 4.0) { return NAN }
+    2.0 * m * m * ((n + nc) * (n + nc) + (m - 2.0) * (n + 2.0 * nc)) / ((m - 4.0) * (m - 2.0) * (m - 2.0) * n * n)
+}
+pub fn ncf_skewness(n: f64, m: f64, l: f64) -> f64 {
+    if !right(n, l) || !right(m, l) || !(m > 6.0) { return NAN }
+    let s = m + n - 2.0
+    let t = m + 2.0 * n - 2.0
+    2.0 * ROOT_2 * std.f64.sqrt(m - 4.0) * (n * s * t + 3.0 * s * t * l + 6.0 * s * l * l + 2.0 * l * l * l) / ((m - 6.0) * std.f64.pow(n * s + 2.0 * s * l + l * l, 1.5))
+}
+pub fn ncf_kurtosis_excess(n: f64, m: f64, l: f64) -> f64 {
+    if !right(n, l) || !right(m, l) || !(m > 8.0) { return NAN }
+    let s = m + n - 2.0
+    let g = 4.0 * (m - 2.0) * (m - 2.0) + (m - 2.0) * (m + 10.0) * n + (10.0 + m) * n * n
+    let l2 = l * l
+    3.0 * (m - 4.0) * (n * s * g + 4.0 * s * g * l + 2.0 * (10.0 + m) * s * (2.0 * m + 3.0 * n - 4.0) * l2 + 4.0 * (10.0 + m) * s * l2 * l + (10.0 + m) * l2 * l2)
+        / ((m - 8.0) * (m - 6.0) * sq(n * s + 2.0 * s * l + l2))
+}
