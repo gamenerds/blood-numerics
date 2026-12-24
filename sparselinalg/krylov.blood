@@ -7,7 +7,7 @@ namespace sparselinalg
 /// `x0` is where to start, `m` a matrix near the inverse of A. The solvers stop when the residual is below max(rtol |b|, atol), or after
 /// `maxiter` rounds (10 n).
 pub struct Iter<T> { pub x0: Option<Vec<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub atol: f64 = 0.0, pub maxiter: Option<u64> = .None }
-/// `info` is 0 when x is good enough, the number of rounds when it is not yet, and below 0 when the method broke down.
+/// `info` is 0 when x is good enough, the number of rounds, at least 1, when it is not, and below 0 when the method broke down.
 pub struct Solved<T> { pub x: Vec<T>, pub info: i64 }
 
 priv fn tolerance(size: f64, rtol: f64, atol: f64) -> f64 {
@@ -21,6 +21,11 @@ priv fn begin<T: Number + Copy>(x0: Option<Vec<T>>, n: u64) -> Vec<T> {
     }
     zeros_of<T>(n)
 }
+priv fn all_nan<T: Number + Copy>(n: u64) -> Vec<T> {
+    let x = zeros_of<T>(n)
+    scale_all(mut x, Number.of(std.f64.NAN))
+    x
+}
 /// b - a x
 priv fn left_over<T: Number + Copy>(b: [T], image: [T]) -> Vec<T> {
     let out = Vec.with_capacity<T>(b.len())
@@ -31,6 +36,18 @@ priv fn any_there<T: Number + Copy>(x: [T]) -> bool {
     for v in x { if !is_zero(v) { return true } }
     false
 }
+/// A method that carries the residual along can lose the true one, by all its size when A is singular. So when it believes that x is good
+/// enough, b - A x is measured, and where that says otherwise the method begins anew from there, as long as this halves it each time.
+priv struct Proof { last: f64 = std.f64.INFINITY }
+/// The `info` to end with after `rounds`, or none to go on.
+priv fn Proof.end(mut p: Proof, left: f64, atol: f64, rounds: u64) -> Option<i64> {
+    if left <= atol { return .Some(0) }
+    if !(left < 0.5 * p.last) { return .Some(rounds.to_i64()) }
+    p.last = left
+    .None
+}
+/// The `info` when all rounds are used up. Without any, the start may be good enough.
+priv fn spent(left: f64, atol: f64, maxiter: u64) -> i64 { if maxiter > 0 { maxiter.to_i64() } else if left <= atol { 0 } else { 1 } }
 /// p = z + by * p
 @overflow(wrap)
 priv fn turn_to<T: Number + Copy>(mut p: [T], z: [T], by: T) { for i in 0..p.len() { p[i] = z[i].plus(by.by(p[i])) } }
@@ -54,18 +71,26 @@ pub fn cg_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> f
     let r = if any_there(x) { left_over(b, a(x)) } else { owned(b) }
     let p = Vec.new<T>()
     let last = zero<T>()
+    let proof = Proof {}
+    // whether r is b - A x, and no direction is there yet
+    let fresh = true
     for k in 0..maxiter {
-        if length(r) < atol { return Solved { x, info: 0 } }
+        if length(r) < atol {
+            if !fresh { r = left_over(b, a(x)) }
+            fresh = true
+            if Proof.end(mut proof, length(r), atol, k) is Some(info) { return Solved { x, info } }
+        }
         let z = owned(m(r))
         let rho = Number.inner(r, z)
-        if k > 0 { turn_to(mut p, z, rho.over(last)) } else { p = z }
+        if fresh { p = z } else { turn_to(mut p, z, rho.over(last)) }
+        fresh = false
         let q = a(p)
         let alpha = rho.over(Number.inner(p, q))
         Number.add_scaled(mut x, alpha, p)
         Number.add_scaled(mut r, neg(alpha), q)
         last = rho
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(length(r), atol, maxiter) }
 }
 /// Biconjugate gradients, for any matrix.
 pub fn bicg<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Iter<T>) -> Solved<T> {
@@ -84,20 +109,29 @@ pub fn bicg_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<
     let p = Vec.new<T>()
     let p2 = Vec.new<T>()
     let last = zero<T>()
+    let proof = Proof {}
+    // whether r is b - A x, and no direction is there yet
+    let fresh = true
     for k in 0..maxiter {
-        if length(r) < atol { return Solved { x, info: 0 } }
+        if length(r) < atol {
+            if !fresh { r = left_over(b, a(x)) }
+            fresh = true
+            if Proof.end(mut proof, length(r), atol, k) is Some(info) { return Solved { x, info } }
+            r2 = owned(r)
+        }
         let z = owned(m(r))
         let z2 = owned(m_h(r2))
         let rho = Number.inner(r2, z)
         if rho.size() < TINY { return Solved { x, info: -10 } }
-        if k > 0 {
+        if fresh {
+            p = z
+            p2 = z2
+        } else {
             let beta = rho.over(last)
             turn_to(mut p, z, beta)
             turn_to(mut p2, z2, beta.conj())
-        } else {
-            p = z
-            p2 = z2
         }
+        fresh = false
         let q = a(p)
         let q2 = a_h(p2)
         let rv = Number.inner(p2, q)
@@ -108,7 +142,7 @@ pub fn bicg_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<
         Number.add_scaled(mut r2, neg(alpha.conj()), q2)
         last = rho
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(length(r), atol, maxiter) }
 }
 /// The square of the rounding of 1: products below it say that a method has broken down.
 priv const TINY: f64 = 4.930380657631324e-32
@@ -130,16 +164,25 @@ pub fn bicgstab_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Ve
     let p = Vec.new<T>()
     let v = Vec.new<T>()
     let (last, omega, alpha) = (zero<T>(), zero<T>(), zero<T>())
+    let proof = Proof {}
+    // whether r is b - A x, and no direction is there yet
+    let fresh = true
     for k in 0..maxiter {
-        if length(r) < atol { return Solved { x, info: 0 } }
+        if length(r) < atol {
+            if !fresh { r = left_over(b, a(x)) }
+            fresh = true
+            if Proof.end(mut proof, length(r), atol, k) is Some(info) { return Solved { x, info } }
+            r2 = owned(r)
+        }
         let rho = Number.inner(r2, r)
         if rho.size() < TINY { return Solved { x, info: -10 } }
-        if k > 0 {
+        if fresh { p = owned(r) } else {
             if omega.size() < TINY { return Solved { x, info: -11 } }
             let beta = rho.over(last).by(alpha.over(omega))
             Number.add_scaled(mut p, neg(omega), v)
             turn_to(mut p, r, beta)
-        } else { p = owned(r) }
+        }
+        fresh = false
         let p_near = m(p)
         v = owned(a(p_near))
         let rv = Number.inner(r2, v)
@@ -147,8 +190,13 @@ pub fn bicgstab_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Ve
         alpha = rho.over(rv)
         Number.add_scaled(mut r, neg(alpha), v)
         if length(r) < atol {
+            // half a round is enough
             Number.add_scaled(mut x, alpha, p_near)
-            return Solved { x, info: 0 }
+            r = left_over(b, a(x))
+            if Proof.end(mut proof, length(r), atol, k + 1) is Some(info) { return Solved { x, info } }
+            r2 = owned(r)
+            fresh = true
+            continue
         }
         let r_near = m(r)
         let t = a(r_near)
@@ -158,7 +206,7 @@ pub fn bicgstab_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Ve
         Number.add_scaled(mut r, neg(omega), t)
         last = rho
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(length(r), atol, maxiter) }
 }
 /// Conjugate gradients squared: P. Sonneveld, SIAM J. Sci. Stat. Comput. 10 (1989).
 pub fn cgs<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Iter<T>) -> Solved<T> {
@@ -200,7 +248,7 @@ pub fn cgs_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> 
         r = left_over(b, a(x))
         last = rho
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(length(r), atol, maxiter) }
 }
 /// `m1` and `m2` are matrices near the inverses of the two factors of a preconditioner, the rest is as in `Iter`.
 pub struct Qmr<T> { pub x0: Option<Vec<T>> = .None, pub m1: Option<sparse.Csr<T>> = .None, pub m2: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub atol: f64 = 0.0, pub maxiter: Option<u64> = .None }
@@ -218,18 +266,32 @@ pub fn qmr_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
     let least = std.f64.EPSILON
     let x = begin(o.x0, n)
     let r = if any_there(x) { left_over(b, a(x)) } else { owned(b) }
-    let v2 = owned(r)
-    let y = owned(m1(v2))
-    let rho = length(y)
-    let w2 = owned(r)
-    let z = owned(m2_h(w2))
-    let xi = length(z)
-    let (gamma, theta): (f64, f64) = (1.0, 0.0)
-    let eta = Number.of<T>(-1.0)
-    let epsilon = zero<T>()
+    let (v2, y, w2, z) = (Vec.new<T>(), Vec.new<T>(), Vec.new<T>(), Vec.new<T>())
+    let (rho, xi, gamma, theta): (f64, f64, f64, f64) = (0.0, 0.0, 1.0, 0.0)
+    let (eta, epsilon) = (zero<T>(), zero<T>())
     let (p, q, d, s) = (Vec.new<T>(), Vec.new<T>(), Vec.new<T>(), Vec.new<T>())
+    let proof = Proof {}
+    // whether r is b - A x, and no direction is there yet
+    let fresh = true
     for k in 0..maxiter {
-        if length(r) < atol { return Solved { x, info: 0 } }
+        if length(r) < atol {
+            if !fresh { r = left_over(b, a(x)) }
+            fresh = true
+            if Proof.end(mut proof, length(r), atol, k) is Some(info) { return Solved { x, info } }
+        }
+        let begun = fresh
+        if fresh {
+            v2 = owned(r)
+            y = owned(m1(v2))
+            rho = length(y)
+            w2 = owned(r)
+            z = owned(m2_h(w2))
+            xi = length(z)
+            gamma = 1.0
+            theta = 0.0
+            eta = Number.of(-1.0)
+            fresh = false
+        }
         if rho < least { return Solved { x, info: -10 } }
         if xi < least { return Solved { x, info: -15 } }
         let v = owned(v2)
@@ -242,13 +304,13 @@ pub fn qmr_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
         if delta.size() < least { return Solved { x, info: -13 } }
         let y2 = owned(m2(y))
         let z2 = owned(m1_h(z))
-        if k > 0 {
+        if begun {
+            p = y2
+            q = z2
+        } else {
             let part = delta.over(epsilon)
             turn_to(mut p, y2, neg(part.grow(xi)))
             turn_to(mut q, z2, neg(part.conj().grow(rho)))
-        } else {
-            p = y2
-            q = z2
         }
         let p2 = owned(a(p))
         epsilon = Number.inner(q, p2)
@@ -270,22 +332,22 @@ pub fn qmr_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
         if gamma < least { return Solved { x, info: -12 } }
         let turn = gamma / gamma_before
         eta = eta.by(neg(Number.of<T>(rho_before).over(beta))).grow(turn * turn)
-        if k > 0 {
+        if begun {
+            d = owned(p)
+            scale_all(mut d, eta)
+            s = p2
+            scale_all(mut s, eta)
+        } else {
             let keep = (theta_before * gamma) * (theta_before * gamma)
             grow_all(mut d, keep)
             Number.add_scaled(mut d, eta, p)
             grow_all(mut s, keep)
             Number.add_scaled(mut s, eta, p2)
-        } else {
-            d = owned(p)
-            scale_all(mut d, eta)
-            s = p2
-            scale_all(mut s, eta)
         }
         Number.add_scaled(mut x, Number.of(1.0), d)
         Number.add_scaled(mut r, Number.of(-1.0), s)
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(length(r), atol, maxiter) }
 }
 /// Quasi-minimal residuals without the transposed matrix: R. W. Freund, SIAM J. Sci. Comput. 14 (1993). The residual is measured
 /// against the first one; `maxiter` counts half steps.
@@ -299,78 +361,107 @@ pub fn tfqmr_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T
     let maxiter = o.maxiter ?? std.num.min(10000, 10 * n)
     let x = begin(o.x0, n)
     let r = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
-    let u = owned(r)
-    let w = owned(r)
-    let v = owned(m(a(r)))
-    let image = owned(v)
-    let d = zeros_of<T>(n)
-    let (theta, eta, alpha) = (0.0f64, zero<T>(), zero<T>())
-    let rho = Number.of<T>(Number.inner(r, r).re())
-    let last = rho
-    let first = std.f64.sqrt(rho.re())
-    let tau = first
+    let first = length(r)
     if first == 0.0 { return Solved { x, info: 0 } }
     let atol = tolerance(first, o.rtol, o.atol)
-    let ahead = Vec.new<T>()
-    for k in 0..maxiter {
-        let even = k % 2 == 0
-        if even {
-            let down = Number.inner(r, v)
-            if is_zero(down) { return Solved { x, info: -1 } }
-            alpha = rho.over(down)
-            ahead = owned(u)
-            Number.add_scaled(mut ahead, neg(alpha), v)
-        }
-        Number.add_scaled(mut w, neg(alpha), image)
-        turn_to(mut d, u, Number.of<T>(theta * theta).over(alpha).by(eta))
-        theta = length(w) / tau
-        let c = std.f64.sqrt(1.0 / (1.0 + theta * theta))
-        tau *= theta * c
-        eta = alpha.grow(c * c)
-        Number.add_scaled(mut x, eta, m(d))
-        if tau * std.f64.sqrt((k + 1).to_f64()) < atol { return Solved { x, info: 0 } }
-        if even {
-            u = owned(ahead)
-            image = owned(m(a(u)))
-            last = rho
-        } else {
-            rho = Number.inner(r, w)
-            let beta = rho.over(last)
-            turn_to(mut u, w, beta)
-            // v = image + beta (old image + beta v)
-            turn_to(mut v, image, beta)
-            image = owned(m(a(u)))
-            turn_to(mut v, image, beta)
+    let proof = Proof {}
+    let done: u64 = 0
+    while done < maxiter {
+        let u = owned(r)
+        let w = owned(r)
+        let v = owned(a(m(r)))
+        let image = owned(v)
+        let d = zeros_of<T>(n)
+        let (theta, eta, alpha) = (0.0f64, zero<T>(), zero<T>())
+        let rho = Number.of<T>(Number.inner(r, r).re())
+        let last = rho
+        let tau = std.f64.sqrt(rho.re())
+        let ahead = Vec.new<T>()
+        for k in 0..maxiter - done {
+            let even = k % 2 == 0
+            if even {
+                let down = Number.inner(r, v)
+                if is_zero(down) { return Solved { x, info: -1 } }
+                alpha = rho.over(down)
+                ahead = owned(u)
+                Number.add_scaled(mut ahead, neg(alpha), v)
+            }
+            Number.add_scaled(mut w, neg(alpha), image)
+            turn_to(mut d, u, Number.of<T>(theta * theta).over(alpha).by(eta))
+            theta = length(w) / tau
+            let c = std.f64.sqrt(1.0 / (1.0 + theta * theta))
+            tau *= theta * c
+            eta = alpha.grow(c * c)
+            Number.add_scaled(mut x, eta, m(d))
+            done += 1
+            if tau * std.f64.sqrt((k + 1).to_f64()) < atol {
+                r = left_over(b, a(x))
+                if Proof.end(mut proof, length(r), atol, done) is Some(info) { return Solved { x, info } }
+                break
+            }
+            if even {
+                u = owned(ahead)
+                image = owned(a(m(u)))
+                last = rho
+            } else {
+                rho = Number.inner(r, w)
+                let beta = rho.over(last)
+                turn_to(mut u, w, beta)
+                // v = image + beta (old image + beta v)
+                turn_to(mut v, image, beta)
+                image = owned(a(m(u)))
+                turn_to(mut v, image, beta)
+            }
         }
     }
-    Solved { x, info: maxiter.to_i64() }
+    Solved { x, info: spent(first, atol, maxiter) }
 }
 /// `shift` is taken from the diagonal of A; `maxiter` is 5 n; `check` tries on one list whether A and the preconditioner are their own
-/// transposed conjugates; the rest is as in `Iter`.
+/// transposed conjugates; the rest is as in `Iter`. x is good enough when |b - A x| is below rtol |A| |x|, or A maps what is left over to nearly 0:
+/// a singular A has no better x.
 pub struct Minres<T> { pub x0: Option<Vec<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub shift: f64 = 0.0, pub maxiter: Option<u64> = .None, pub check: bool = false }
 priv fn mirrored<T: Number + Copy>(s: T, t: T) -> bool { s.minus(t).size() <= (s.size() + std.f64.EPSILON) * std.f64.cbrt(std.f64.EPSILON) }
 /// Minimal residuals, for a matrix that is its own transposed conjugate, singular or with eigenvalues of both signs too: C. C. Paige and
-/// M. A. Saunders, SIAM J. Numer. Anal. 12 (1975). The preconditioner has only eigenvalues above 0.
+/// M. A. Saunders, SIAM J. Numer. Anal. 12 (1975). The preconditioner has only eigenvalues above 0; `info` is -1 when it has not, and with
+/// `check` -2 when A and -3 when the preconditioner is not its own transposed conjugate.
 pub fn minres<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Minres<T>) -> Solved<T> {
     assert a.rows == a.cols
     minres_with({ x => times(a, x) }, { r => eased(o.m, r) }, b, o)
 }
 pub fn minres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], o: Minres<T>) -> Solved<T> {
+    let maxiter = o.maxiter ?? 5 * b.len()
+    let x = begin(o.x0, b.len())
+    let r = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
+    let size = length(r)
+    let kb = far_by(size)
+    if kb == 0.0 {
+        if minres_near<T>({ v => a(v) }, { v => m(v) }, b, r.clone(), x.clone(), o.shift, o.rtol, maxiter, o.check) is Some(s) { return s }
+    }
+    // the squares need numbers near 1, so the equation is solved for A / 2^ka and b / 2^kb
+    let unit = owned(r)
+    shrink_all(mut unit, size)
+    let ka = far_by(length(a(unit)))
+    // squares of squares follow, so large numbers come all the way down
+    if ka > 0.0 { ka += 200.0 }
+    if kb > 0.0 { kb += 200.0 }
+    let s = minres_near<T>({ v => lifted_all(a(v), -ka) }, { v => m(v) }, lifted_all(b, -kb), lifted_all(r, -kb), lifted_all(x, ka - kb), lifted(o.shift, -ka), o.rtol, maxiter, o.check) ?? return Solved { x: all_nan(b.len()), info: spent(1.0, 0.0, maxiter) }
+    Solved { x: lifted_all(s.x, kb - ka), info: s.info }
+}
+/// The same from an x whose residual is `r1`, or nothing when A is too far from 1.
+priv fn minres_near<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], move r1: Vec<T>, move x: Vec<T>, shift: f64, rtol: f64, maxiter: u64, check: bool) -> Option<Solved<T>> {
     let n = b.len()
-    let maxiter = o.maxiter ?? 5 * n
     let eps = std.f64.EPSILON
-    let x = begin(o.x0, n)
-    let r1 = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
     let y = owned(m(r1))
     let first = Number.inner(r1, y).re()
-    assert first >= 0.0
-    if first == 0.0 { return Solved { x, info: 0 } }
-    if length(b) == 0.0 { return Solved { x: owned(b), info: 0 } }
+    if std.f64.is_nan(first) { return .Some(Solved { x: all_nan(n), info: spent(first, 0.0, maxiter) }) }
+    if first < 0.0 { return .Some(Solved { x, info: -1 }) }
+    if first == 0.0 { return .Some(Solved { x, info: 0 }) }
+    if length(b) == 0.0 { return .Some(Solved { x: owned(b), info: 0 }) }
     first = std.f64.sqrt(first)
-    if o.check {
+    if check {
         let w = owned(a(y))
-        assert mirrored(Number.inner(w, w), Number.inner(y, a(w)))
-        assert mirrored(Number.inner(y, y), Number.inner(r1, m(y)))
+        if !mirrored(Number.inner(w, w), Number.inner(y, a(w))) { return .Some(Solved { x, info: -2 }) }
+        if !mirrored(Number.inner(y, y), Number.inner(r1, m(y))) { return .Some(Solved { x, info: -3 }) }
     }
     let (oldb, beta, dbar, epsln): (f64, f64, f64, f64) = (0.0, first, 0.0, 0.0)
     let (phibar, rhs1, rhs2, total): (f64, f64, f64, f64) = (first, first, 0.0, 0.0)
@@ -383,7 +474,8 @@ pub fn minres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<
         let v = y
         grow_all(mut v, 1.0 / beta)
         y = owned(a(v))
-        Number.add_scaled(mut y, Number.of(-o.shift), v)
+        if k == 0 && far_by(length(y) / length(v)) != 0.0 { return .None }
+        Number.add_scaled(mut y, Number.of(-shift), v)
         if k > 0 { Number.add_scaled(mut y, Number.of(-beta / oldb), r1) }
         let alfa = Number.inner(v, y).re()
         Number.add_scaled(mut y, Number.of(-alfa / beta), r2)
@@ -392,9 +484,10 @@ pub fn minres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<
         y = owned(m(r2))
         oldb = beta
         let square = Number.inner(r2, y).re()
-        assert !(square < 0.0)
+        if square < 0.0 { return .Some(Solved { x, info: -1 }) }
         beta = std.f64.sqrt(square)
         total += alfa * alfa + oldb * oldb + beta * beta
+        let size = std.f64.sqrt(total)
         let stop = k == 0 && beta / first <= 10.0 * eps
         // the rotation before turns the last column of the tridiagonal matrix, the next one makes its lower end 0
         let oldeps = epsln
@@ -403,7 +496,7 @@ pub fn minres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<
         epsln = sn * beta
         dbar = -cs * beta
         let root = std.f64.hypot(gbar, dbar)
-        let gamma = std.f64.max(std.f64.hypot(gbar, beta), eps)
+        let gamma = std.f64.max(std.f64.hypot(gbar, beta), eps * size)
         cs = gbar / gamma
         sn = beta / gamma
         let phi = cs * phibar
@@ -414,23 +507,39 @@ pub fn minres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<
         Number.add_scaled(mut w, Number.of(-oldeps), w1)
         Number.add_scaled(mut w, Number.of(-delta), w2)
         grow_all(mut w, 1.0 / gamma)
+        // `root` is about the x before this step, and when A is singular this step can throw it far away
+        let before = if root <= rtol * size { owned(x) } else { Vec.new<T>() }
         Number.add_scaled(mut x, Number.of(phi), w)
         gmax = std.f64.max(gmax, gamma)
         gmin = std.f64.min(gmin, gamma)
         let z = rhs1 / gamma
         rhs1 = rhs2 - delta * z
         rhs2 = -epsln * z
-        let size = std.f64.sqrt(total)
         let long = length(x)
         let test1 = if long == 0.0 || size == 0.0 { std.f64.INFINITY } else { phibar / (size * long) }
         let test2 = if size == 0.0 { std.f64.INFINITY } else { root / size }
-        if stop { return Solved { x, info: 0 } }
-        // the limit of the rounds counts only when nothing else holds
-        if test1 <= o.rtol || test2 <= o.rtol || size * long * eps >= first || gmax / gmin >= 0.1 / eps { return Solved { x, info: 0 } }
-        if k + 1 >= maxiter { return Solved { x, info: maxiter.to_i64() } }
-        if 1.0 + test1 <= 1.0 || 1.0 + test2 <= 1.0 { return Solved { x, info: 0 } }
+        if stop { return .Some(Solved { x, info: 0 }) }
+        let worn = size * long * eps >= first || gmax / gmin >= 0.1 / eps || 1.0 + test1 <= 1.0 || 1.0 + test2 <= 1.0
+        if test1 <= rtol || test2 <= rtol || worn {
+            // these numbers were carried along
+            let limit = std.f64.max(rtol, eps) * size
+            let good = least_met<T>({ v => a(v) }, { v => m(v) }, b, x, shift, limit)
+            if (!good || long > 10.0 * length(before)) && before.len() > 0 && least_met<T>({ v => a(v) }, { v => m(v) }, b, before, shift, limit) { return .Some(Solved { x: before, info: 0 }) }
+            if good { return .Some(Solved { x, info: 0 }) }
+            // nothing to gain any more
+            if worn || k + 1 >= maxiter { return .Some(Solved { x, info: (k + 1).to_i64() }) }
+        }
     }
-    Solved { x, info: 0 }
+    .Some(Solved { x, info: std.num.max(maxiter, 1).to_i64() })
+}
+/// Whether |r| <= limit |x| or |A r| <= limit |r| for r = b - A x, in the lengths that go with the preconditioner.
+priv fn least_met<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], x: [T], shift: f64, limit: f64) -> bool {
+    let r = left_over(b, less(a(x), Number.of(shift), x))
+    let near = owned(m(r))
+    let left = std.f64.sqrt(Number.inner(r, near).re())
+    if left <= limit * length(x) { return true }
+    let image = less(a(near), Number.of(shift), near)
+    std.f64.sqrt(Number.inner(image, m(image)).re()) <= limit * left
 }
 test "krylov" {
     // -u'' on a line, with a wind

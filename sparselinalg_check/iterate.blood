@@ -61,7 +61,66 @@ fn iterative<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, 
     // a callback only looks on, except that gmres then counts single steps, not rounds, unless told what to call back with
     if c.name == "gmres" && c.has("callback") && plain(c.text("callback_type", "legacy")?) == "legacy" { fail .Skip }
     let ours = solved<T>(c, 0)?
+    if boast<T>(c, ours)? is Some(far) { return .Differs("ours says done, but $far of the tolerance is left", "") }
     if replay.matches(ours, c.want, l) { return .Agrees }
+    let v = by_moves<T>(c, ours, l)?
+    if v is .Agrees { return v }
+    if boast<T>(c, c.want)? is Some(_) { return .Theirs("says done where the tolerance is not met") }
+    // the last step on a singular matrix throws scipy's x far away, to where no less is left over
+    if c.name == "minres" { if ours is .List(p) { if c.want is .List(w) {
+        let (a, b, x, z) = (csr<T>(c.get("A")?)?, list<T>(c.get("b")?)?, list<T>(p[0])?, list<T>(w[0])?)
+        let (own, far) = (sparselinalg.length(apart_from(b, apply(a, x))), sparselinalg.length(apart_from(b, apply(a, z))))
+        if (p[1].int() ?? 1) == 0 && !c.has("shift") && own <= far * 1.000000001 && sparselinalg.length(z) > 1e3 * sparselinalg.length(x) { return .Theirs("x thrown far away") }
+    } } }
+    // with nothing left over both reasons to end hold, and scipy misses the first when b is 0
+    if c.name == "lsqr" { if ours is .List(p) { if c.want is .List(w) {
+        if (p[1].int() ?? 0) == 1 && (w[1].int() ?? 0) == 2 {
+            let same = p.clone()
+            same[1] = .Int(2)
+            if replay.matches(.List(same), c.want, l) { return .Theirs("A x = b is met") }
+        }
+    } } }
+    v
+}
+/// How many times the tolerance is left over when a solver ends with "good enough" and x is not.
+fn boast<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, said: replay.Val) -> Option<f64> fails { replay.Skip } {
+    let parts = if said is .List(p) { p.clone() } else { return .None }
+    let least = c.name == "lsqr" || c.name == "lsmr"
+    let end = parts[1].int() ?? return .None
+    // a damped equation has another residual, a preconditioned minres another measure
+    if if least { end != 1 && end != 2 || c.num("damp", 0.0)? != 0.0 } else { end != 0 || c.name == "minres" && c.has("M") } { return .None }
+    let (a, h) = both<T>(c.get("A")?)?
+    let b = list<T>(c.get("b")?)?
+    let x = list<T>(parts[0])?
+    let r = apart_from(b, apply(a, x))
+    let left = sparselinalg.length(r)
+    let far = if least {
+        let size = parts[5].num() ?? return .None
+        let atol = c.num("atol", 1e-6)?
+        // lsqr takes the length of x - x0
+        let long = if c.name == "lsqr" && c.has("x0") { sparselinalg.length(apart_from(x, list<T>(c.get("x0")?)?)) } else { sparselinalg.length(x) }
+        if end == 1 { left / (c.num("btol", 1e-6)? * sparselinalg.length(b) + atol * size * long) } else { sparselinalg.length(apply(h, r)) / (atol * size * left) }
+    } else if c.name == "minres" {
+        let shift = c.num("shift", 0.0)?
+        sparselinalg.Number.add_scaled(mut r, sparselinalg.Number.of(shift), x)
+        let image = apply(a, r)
+        sparselinalg.Number.add_scaled(mut image, sparselinalg.Number.of(-shift), r)
+        left = sparselinalg.length(r)
+        let limit = 2.0 * c.num("rtol", 1e-5)? * sparselinalg.length(a.data)
+        std.f64.min(left / (limit * sparselinalg.length(x)), sparselinalg.length(image) / (limit * left))
+    } else {
+        // tfqmr measures against the residual it began with
+        let first = if c.name == "tfqmr" && c.has("x0") { sparselinalg.length(apart_from(b, apply(a, list<T>(c.get("x0")?)?))) } else { sparselinalg.length(b) }
+        left / std.f64.max(c.num("atol", 0.0)?, c.num("rtol", 1e-5)? * first)
+    }
+    if left == 0.0 || c.name == "minres" && sparselinalg.length(a.data) == 0.0 || far <= 1.000001 { .None } else { .Some(far) }
+}
+fn apart_from<T: sparselinalg.Number + Copy>(b: [T], image: [T]) -> Vec<T> {
+    let r = kept_part(b)
+    sparselinalg.Number.add_scaled(mut r, sparselinalg.Number.of(-1.0), image)
+    r
+}
+fn by_moves<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, ours: replay.Val, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
     // scipy divides by the length of what A makes of a kept direction, also when that is 0
     if c.name == "gcrotmk" && c.want is .List(_) {
         let a = csr<T>(c.get("A")?)?
@@ -82,7 +141,7 @@ fn iterative<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, 
     for i in 0..w.len() {
         if loosest > 1e-3 { break }
         if x[i][0] is .Int(_) {
-            if !ended(x[i], w[i], least && i == 1) { return replay.verdict(c, .Ok(ours), l) }
+            if !ended(x[i], w[i], least && i == 1) { return replay.verdict(c, .Ok(ours.clone()), l) }
             continue
         }
         let (far, wide, size) = spread(x[i], w[i])

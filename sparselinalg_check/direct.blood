@@ -88,6 +88,25 @@ fn same_fill<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>, f: sparselinalg.Su
     }
     .Agrees
 }
+fn product<T: sparselinalg.Number + Copy>(l: nd.Array<T>, u: nd.Array<T>) -> Vec<T> {
+    let n = l.shape[0]
+    sparselinalg.full(sparselinalg.product_of(sparselinalg.from_full(l.data, n, n), sparselinalg.from_full(u.data, n, n)))
+}
+/// How far L U is from A with its rows and columns in this order.
+fn misfit<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>, l: nd.Array<T>, u: nd.Array<T>, perm_r: [u64], perm_c: [u64]) -> f64 {
+    let n = a.rows
+    let lu = product(l, u)
+    for i in 0..n { for k in a.indptr[i]..a.indptr[i + 1] {
+        let at = perm_r[i] * n + perm_c[a.indices[k]]
+        lu[at] = lu[at].minus(a.data[k])
+    } }
+    sparselinalg.length(lu)
+}
+fn places(v: replay.Val) -> Vec<u64> fails { replay.Skip } {
+    let out = Vec.new<u64>()
+    for x in v.c()?.data { out.push(x.re.to_u64()) }
+    out
+}
 fn sizes<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<f64> {
     let data = Vec.with_capacity<f64>(a.data.len())
     for x in a.data { data.push(x.size()) }
@@ -115,7 +134,32 @@ fn direct<T: sparselinalg.Number + Copy>(c: replay.Case, l: replay.Loose) -> rep
         }
         "spilu" => {
             let f = sparselinalg.spilu(a, ilu_options(c)?) ?? return .Differs("singular", "")
-            replay.verdict(replay.Case { want: factors_want(c.want)?, ..c.clone() }, .Ok(factors_val(f)), l)
+            let want = replay.Case { want: factors_want(c.want)?, ..c.clone() }
+            let first = replay.verdict(want, .Ok(factors_val(f)), l)
+            if first is .Agrees { return first }
+            // where numbers cancel what is left is rounding: the same places, the same order and the same product are the same answer
+            let (lower, upper) = f.factors()
+            let (l2, u2) = (array<T>(full_val(part(c.want, "L")?)?)?, array<T>(full_val(part(c.want, "U")?)?)?)
+            if f.nnz.to_i64() == part(c.want, "nnz")?.int()? && replay.matches(wholes(f.perm_r), part(c.want, "perm_r")?) && replay.matches(wholes(f.perm_c), part(c.want, "perm_c")?) {
+                let (x, y) = (product(dense(lower), dense(upper)), product(l2, u2))
+                sparselinalg.Number.add_scaled(mut x, sparselinalg.Number.of(-1.0), y)
+                if sparselinalg.length(x) <= 1e-12 * sparselinalg.length(y) { return .Agrees }
+            }
+            // equal numbers of which only some may stay: rounding decides which, so scipy's factors are those of an A with other last digits
+            // Or, where many such choices follow each other, L U is as far from A as it is for one of these.
+            let (low, high): (f64, f64) = (std.f64.INFINITY, 0.0)
+            for turn in 1u64..100 {
+                let near = sparse.Csr { data: shaken<T>(a.data, turn), ..a.clone() }
+                let g = sparselinalg.spilu(near, ilu_options(c)?) ?? continue
+                if replay.verdict(want, .Ok(factors_val(g)), l) is .Agrees { return .Agrees }
+                let (lower, upper) = g.factors()
+                let off = misfit(a, dense(lower), dense(upper), g.perm_r, g.perm_c)
+                low = std.f64.min(low, off)
+                high = std.f64.max(high, off)
+            }
+            let off = misfit(a, l2, u2, places(part(c.want, "perm_r")?)?, places(part(c.want, "perm_c")?)?)
+            if high > low * (1.0 + 1e-9) && off >= low * 0.9 && off <= high * 1.1 { return .Theirs("rounding decides what is dropped") }
+            .Differs("L U is $off from A, ours $low to $high", "")
         }
         "spilu.fails" => {
             let failed = try {
