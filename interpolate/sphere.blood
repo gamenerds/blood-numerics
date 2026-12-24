@@ -1,0 +1,289 @@
+namespace interpolate
+
+/// Points on a sphere (fpsphe of FITPACK): `a` runs from pole to pole, `b` around. The surface is smooth at the poles, where it
+/// is r + g cos(phi) + h sin(phi) along the first rows. `cosine` and `sine` hold the coefficients of these as closed curves.
+struct Ball { p: Cloud, cosine: Vec<f64>, sine: Vec<f64> }
+
+fn Ball.around(q: Ball) -> u64 { q.p.b.spans() }
+/// How many numbers settle the surface: 3 for each pole, and those of the rows between.
+fn Ball.unknowns(q: Ball) -> u64 { 6 + q.around() * (q.p.a.spans() - 1) }
+/// The closed curves through the cosine and the sine at the knots.
+fn Ball.set_waves(mut q: Ball) {
+    let t = q.p.b.t.clone()
+    let (one, two) = (Vec.new<f64>(), Vec.new<f64>())
+    for v in t[3..3 + q.around()] {
+        one.push(std.f64.cos(v))
+        two.push(std.f64.sin(v))
+    }
+    q.cosine = wave(t, one)
+    q.sine = wave(t, two)
+}
+/// The coefficients of the closed cubic curve with the values y at the knots.
+fn wave(t: [f64], y: [f64]) -> Vec<f64> {
+    let n = y.len()
+    let tri = Triangle { a: std.Vec.filled(n * n, 0.0f64), f: std.Vec.filled(n, 0.0f64), n, wide: n }
+    let h = std.Vec.filled(8, 0.0f64)
+    for i in 0..n {
+        basis(t, t[i + 3], 3, i + 3, 0, mut h)
+        let row = std.Vec.filled(n + 1, 0.0f64)
+        for j in 0..3 { row[(i + j) % n] += h[j] }
+        tri.turn_in(mut row, 0, y[i])
+    }
+    tri.solved(0.0).0
+}
+/// The coefficients of all B-splines from the numbers that settle the surface (fprpsp).
+fn Ball.spread(q: Ball, c: [f64]) -> Vec<f64> {
+    let (rows, n) = (q.p.a.own(), q.around())
+    let last = c.len() - 1
+    let out = Vec.with_capacity<f64>(rows * (n + 3))
+    for i in 0..rows { for j0 in 0..n + 3 {
+        let j = j0 % n
+        out.push(if i == 0 { c[0] } else if i == 1 { c[0] + c[1] * q.cosine[j] + c[2] * q.sine[j] } else if i == rows - 1 { c[last] } else if i == rows - 2 { c[last] + c[last - 2] * q.cosine[j] + c[last - 1] * q.sine[j] } else { c[3 + (i - 2) * n + j] })
+    } }
+    out
+}
+/// Puts a row for the coefficients of B-splines, `down` from the row `from` on and `across` around, into one for the numbers
+/// that settle the surface. The answer is the column in which `h` begins.
+fn Ball.gather(q: Ball, from: u64, down: [f64], across: [f64], mut h: [f64]) -> u64 {
+    let (rows, n) = (q.p.a.own(), q.around())
+    let last = q.unknowns() - 1
+    for i in 0..h.len() { h[i] = 0.0 }
+    let (g1, g2) = (0.0f64, 0.0f64)
+    let whole: f64 = 0.0
+    for j in 0..n {
+        g1 += across[j] * q.cosine[j]
+        g2 += across[j] * q.sine[j]
+        whole += across[j]
+    }
+    let begin = if from < 2 { 0 } else { 3 + (from - 2) * n }
+    for l in 0..down.len() {
+        let (i, v) = (from + l, down[l])
+        if i < 2 { h[0] += v * whole }
+        if i == 1 {
+            h[1] += v * g1
+            h[2] += v * g2
+        }
+        if i >= 2 && i + 2 < rows { for j in 0..n { h[3 + (i - 2) * n + j - begin] = v * across[j] } }
+        if i + 2 == rows {
+            h[last - 2 - begin] += v * g1
+            h[last - 1 - begin] += v * g2
+        }
+        if i + 2 >= rows { h[last - begin] += v * whole }
+    }
+    begin
+}
+/// The nearest surface that is the same all around: one number at each pole and a cubic between.
+fn Ball.plain(q: Ball) -> (Vec<f64>, f64) {
+    let tri = Triangle { a: std.Vec.filled(4, 0.0f64), f: std.Vec.filled(2, 0.0f64), n: 2, wide: 2 }
+    let sum: f64 = 0.0
+    let pi = std.f64.PI
+    for i in 0..q.p.z.len() {
+        let v = q.p.a.x[i]
+        let south = 2.0 / (pi * pi * pi) * v * v * (1.5 * pi - v)
+        let h: Vec<f64> = [south * q.p.w[i], (1.0 - south) * q.p.w[i], 0.0]
+        let left = tri.turn_in(mut h, 0, q.p.z[i] * q.p.w[i])
+        sum += left * left
+    }
+    let north = if tri.a[2] != 0.0 { tri.f[1] / tri.a[2] } else { 0.0 }
+    let south = if tri.a[0] != 0.0 { (tri.f[0] - tri.a[1] * north) / tri.a[0] } else { 0.0 }
+    let c = Vec.with_capacity<f64>(16)
+    for i in 0..16 { c.push(if i < 8 { north } else { south }) }
+    (c, sum)
+}
+/// A new knot from pole to pole, or a pair of them half a turn apart around. The number says why not, as for a surface.
+fn Ball.add_knot(mut q: Ball, sx: [u64], sy: [u64], left: [f64]) -> i64 {
+    let nx = q.p.a.spans()
+    let (over, place) = q.p.left_by_span(sx, sy, left)
+    let from = if q.p.a.t.len() + 1 > q.p.a.most { nx } else { 0 }
+    let to = if q.p.b.t.len() + 2 > q.p.b.most { nx } else { over.len() }
+    if from >= to { return 1 }
+    let pi = std.f64.PI
+    let half = q.around() / 2
+    loop {
+        let .Some(i) = fullest(over, from, to) else { return 5 }
+        let v = place[i] / over[i]
+        over[i] = 0.0
+        if i < nx {
+            if crowds(q.p.a.t, i + 4, v) { continue }
+            q.p.a.t = put_in(q.p.a.t, i + 4, v)
+            return 0
+        }
+        let at = i - nx + 4
+        if v >= pi {
+            v -= pi
+            at -= half
+        }
+        if crowds(q.p.b.t, at, v) { continue }
+        let t = put_in(q.p.b.t[0..half + 4], at, v)
+        for j in 4..half + 4 { t.push(t[j] + pi) }
+        for _ in 0..4 { t.push(0.0) }
+        q.p.b.t = t
+        return 0
+    }
+}
+/// The smoothest function on a sphere near points anywhere on it; `given` says that the knots stay.
+fn Ball.fitted(mut q: Ball, s: f64, eta: f64, given: bool) -> Sheet fails { Error } {
+    let pi = std.f64.PI
+    let close = 0.001 * s
+    let eps = std.f64.sqrt(eta)
+    let m = q.p.z.len()
+    let f0: f64 = 0.0
+    if !given {
+        let (c, sum) = q.plain()
+        f0 = sum
+        if sum - s < close { return Sheet { tx: plain_knots(0.0, pi, 3), ty: plain_knots(0.0, 2.0 * pi, 3), c, fp: sum, ier: -2 } }
+        if q.p.a.most < 9 || q.p.b.most < 11 { return Sheet { tx: plain_knots(0.0, pi, 3), ty: plain_knots(0.0, 2.0 * pi, 3), c, fp: sum, ier: 1 } }
+        q.p.a.t = [0.0, 0.0, 0.0, 0.0, pi / 2.0, pi, pi, pi, pi]
+        q.p.b.t = std.Vec.filled(11, 0.0f64)
+        for i in 0..3 { q.p.b.t[4 + i] = (i + 1).to_f64() * pi / 2.0 }
+    }
+    let over: f64 = 0.0
+    let tri = Triangle { a: [], f: [], n: 0, wide: 1 }
+    for _ in 0..m {
+        q.p.a.set_ends()
+        close_knots(mut q.p.b.t, 3, 0.0, 2.0 * pi)
+        q.set_waves()
+        let (sx, hx) = q.p.a.seen()?
+        let (sy, hy) = q.p.b.seen()?
+        let (n, spans) = (q.around(), q.p.a.spans())
+        let all = q.unknowns()
+        let band = if spans < 4 { all } else if spans == 4 { 3 * (n + 1) } else { std.num.max(4 * n, 3 * (n + 1)) }
+        tri = Triangle { a: std.Vec.filled(all * band, 0.0f64), f: std.Vec.filled(all, 0.0f64), n: all, wide: band }
+        let h = std.Vec.filled(std.num.max(band, 4 * n + 6) + 1, 0.0f64)
+        let across = std.Vec.filled(n, 0.0f64)
+        let fp: f64 = 0.0
+        for i in ordered(sx, sy, n) {
+            for j in 0..n { across[j] = 0.0 }
+            for j in 0..4 { across[(sy[i] + j) % n] += hy[i * 4 + j] * q.p.w[i] }
+            let from = q.gather(sx[i], hx[i * 4..i * 4 + 4], across, mut h)
+            let v = tri.turn_sparse(mut h, from, q.p.z[i] * q.p.w[i])
+            fp += v * v
+        }
+        let (few, more, rank) = tri.solved(eps)
+        let c = q.spread(few)
+        fp += more
+        let ier: i64 = if rank < all { -rank.to_i64() } else if fp <= 0.0 { -1 } else { 0 }
+        if given { return q.p.done(c, fp, ier) }
+        over = fp - s
+        if std.f64.abs(over) <= close { return q.p.done(c, fp, ier) }
+        if over < 0.0 { break }
+        if all > m { return q.p.done(c, fp, 4) }
+        let why = q.add_knot(sx, sy, q.p.squares(sx, hx, sy, hy, c))
+        if why > 0 { return q.p.done(c, fp, why) }
+    }
+    q.smoothest(tri, s, f0 - s, over, eps)?
+}
+/// The function on the knots whose squares add up to s, by the weight of the jumps of its third derivatives at the knots.
+fn Ball.smoothest(q: Ball, tri: Triangle, s: f64, f0: f64, f3: f64, eps: f64) -> Sheet fails { Error } {
+    let (all, n, rows) = (tri.n, q.around(), q.p.a.own())
+    let down = jumps(q.p.a.t, 3)
+    let round = jumps(q.p.b.t, 3)
+    let (sx, hx) = q.p.a.seen()?
+    let (sy, hy) = q.p.b.seen()?
+    let sum: f64 = 0.0
+    for i in 0..all { sum += tri.a[i * tri.wide] }
+    let wide = if q.p.a.spans() <= 4 { all } else { tri.wide + 3 }
+    let g = Search { p: all.to_f64() / sum, p1: 0.0, f1: f0, p3: std.f64.INFINITY, f3, low: false, high: false, close: 0.001 * s }
+    let h = std.Vec.filled(std.num.max(wide, 5 * n + 6) + 1, 0.0f64)
+    let across = std.Vec.filled(n, 0.0f64)
+    let c = Vec.new<f64>()
+    let fp: f64 = 0.0
+    for _ in 0..20 {
+        let next = Triangle { a: std.Vec.filled(all * wide, 0.0f64), f: tri.f.clone(), n: all, wide }
+        for i in 0..all { for l in 0..tri.wide { next.a[i * wide + l] = tri.a[i * tri.wide + l] } }
+        for i in 0..round.len() / 5 {
+            for j in 0..n { across[j] = 0.0 }
+            for l in 0..5 { across[(i + l) % n] += round[i * 5 + l] / g.p }
+            for row in 1..rows - 1 {
+                let from = q.gather(row, [1.0], across, mut h)
+                // the jump of the value at the pole is 0
+                if row == 1 { h[0] = 0.0 }
+                if row + 2 == rows { h[all - 1 - from] = 0.0 }
+                next.turn_sparse(mut h, from, 0.0)
+            }
+        }
+        for i in 0..down.len() / 5 { for j in 0..n {
+            for l in 0..n { across[l] = if l == j { 1.0 / g.p } else { 0.0 } }
+            let from = q.gather(i, down[i * 5..i * 5 + 5], across, mut h)
+            next.turn_sparse(mut h, from, 0.0)
+        } }
+        let (few, _, rank) = next.solved(eps)
+        c = q.spread(few)
+        fp = total(q.p.squares(sx, hx, sy, hy, c))
+        match g.step(fp - s) {
+            .Found => return q.p.done(c, fp, if rank < all { -rank.to_i64() } else { 0 }),
+            .Lost => return q.p.done(c, fp, 2),
+            .Again => {}
+        }
+    }
+    q.p.done(c, fp, 3)
+}
+
+/// Points on a sphere have a `theta` from 0 at one pole to pi at the other, and a `phi` around from 0 to 2 pi.
+pub struct SphereFit { pub w: Vec<f64> = [], pub s: f64 = 0.0, pub eps: f64 = 1e-16 }
+pub struct SphereLsq { pub w: Vec<f64> = [], pub eps: f64 = 1e-16 }
+/// A function on a sphere.
+pub struct SphereBivariateSpline {
+    pub spline: BivariateSpline
+    /// Where the turn around begins, for points on a grid.
+    pub v0: Option<f64>
+}
+
+fn ball(theta: [f64], phi: [f64], r: [f64], w: [f64], tt: [f64], tp: [f64], most_a: u64, most_b: u64) -> Ball fails { Error } {
+    let m = r.len()
+    let pi = std.f64.PI
+    assert theta.len() == m && phi.len() == m && m >= 2
+    let own = or_ones(w, m)
+    for v in own { assert v > 0.0 }
+    if !all_finite(theta) || !all_finite(phi) || !all_finite(r) || !all_finite(own) { fail .NotFinite }
+    for i in 0..m { if theta[i] < 0.0 || theta[i] > pi || phi[i] < 0.0 || phi[i] > 2.0 * pi { fail .Outside } }
+    let a = Side { x: theta.to_vec(), low: 0.0, high: pi, k: 3, t: tt.to_vec(), most: most_a }
+    let b = Side { x: phi.to_vec(), low: 0.0, high: 2.0 * pi, k: 3, t: tp.to_vec(), most: most_b }
+    Ball { p: Cloud { a, b, z: r.to_vec(), w: own, swapped: false }, cosine: [], sine: [] }
+}
+fn on_sphere(f: Sheet) -> SphereBivariateSpline fails { Error } {
+    if f.ier > 0 { fail .NotConverged }
+    SphereBivariateSpline { spline: BivariateSpline { tck: Tck2 { tx: f.tx.clone(), ty: f.ty.clone(), c: f.c.clone(), kx: 3, ky: 3 }, fp: .Some(f.fp), ier: f.ier }, v0: .None }
+}
+/// The smoothest function that lies near enough to points anywhere on a sphere. It fails when the points do not settle it.
+pub fn SmoothSphereBivariateSpline(theta: [f64], phi: [f64], r: [f64], o: SphereFit = SphereFit {}) -> SphereBivariateSpline fails { Error } {
+    assert o.s >= 0.0 && o.eps > 0.0 && o.eps < 1.0
+    let most = 8 + std.f64.sqrt(r.len().to_f64() / 2.0).to_u64()
+    let q = ball(theta, phi, r, o.w, [], [], most, most)?
+    let f = q.fitted(o.s, o.eps, false)?
+    if f.ier < -2 { fail .Singular }
+    on_sphere(f)?
+}
+/// The function with the knots `tt` from pole to pole and `tp` around that lies nearest to the points.
+pub fn LSQSphereBivariateSpline(theta: [f64], phi: [f64], r: [f64], tt: [f64], tp: [f64], o: SphereLsq = SphereLsq {}) -> SphereBivariateSpline fails { Error } {
+    assert o.eps > 0.0 && o.eps < 1.0 && tp.len() > 0
+    let pi = std.f64.PI
+    let (a, b) = (std.Vec.filled(4, 0.0f64), std.Vec.filled(4, 0.0f64))
+    for v in tt { a.push(v) }
+    for v in tp { b.push(v) }
+    for _ in 0..4 {
+        a.push(pi)
+        b.push(2.0 * pi)
+    }
+    check_inside(a, 0.0, pi, 3)?
+    check_inside(b, 0.0, 2.0 * pi, 3)?
+    let q = ball(theta, phi, r, o.w, a, b, a.len(), b.len())?
+    on_sphere(q.fitted(0.0, o.eps, true)?)?
+}
+/// The values where each theta meets each phi, or pair by pair without `grid`. It fails for a theta outside of 0 to pi, and
+/// for a phi outside of 0 to 2 pi unless the points lie on a grid.
+pub fn SphereBivariateSpline.at(q: SphereBivariateSpline, theta: nd.Array<f64>, phi: nd.Array<f64>, o: SurfaceEval = SurfaceEval {}) -> nd.Array<f64> fails { Error } {
+    let pi = std.f64.PI
+    for v in theta.data { if v < 0.0 || v > pi { fail .Outside } }
+    if q.v0 is .None { for v in phi.data { if v < 0.0 || v > 2.0 * pi { fail .Outside } } }
+    q.spline.at(theta, phi, dx: o.dx, dy: o.dy, grid: o.grid)?
+}
+/// The values where the first theta meets the first phi and so on.
+pub fn SphereBivariateSpline.ev(q: SphereBivariateSpline, theta: nd.Array<f64>, phi: nd.Array<f64>, o: Partial = Partial {}) -> nd.Array<f64> fails { Error } {
+    q.at(theta, phi, dx: o.dx, dy: o.dy, grid: false)?
+}
+pub fn SphereBivariateSpline.get_knots(q: SphereBivariateSpline) -> (Vec<f64>, Vec<f64>) { q.spline.get_knots() }
+pub fn SphereBivariateSpline.get_coeffs(q: SphereBivariateSpline) -> Vec<f64> { q.spline.get_coeffs() }
+pub fn SphereBivariateSpline.get_residual(q: SphereBivariateSpline) -> Option<f64> { q.spline.get_residual() }
+/// The derivative number `dx` along theta and `dy` along phi as a surface.
+pub fn SphereBivariateSpline.partial_derivative(q: SphereBivariateSpline, dx: u64, dy: u64) -> BivariateSpline fails { Error } { q.spline.partial_derivative(dx, dy)? }

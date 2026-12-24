@@ -1,0 +1,245 @@
+namespace interpolate
+
+/// A surface of B-splines the way FITPACK keeps it: the knots and the degrees in both directions, and the coefficients with
+/// those of the second direction running fastest.
+pub struct Tck2 { pub tx: Vec<f64>, pub ty: Vec<f64>, pub c: Vec<f64>, pub kx: u64, pub ky: u64 }
+fn Tck2.counts(s: Tck2) -> (u64, u64) { (s.tx.len() - s.kx - 1, s.ty.len() - s.ky - 1) }
+
+/// `dx` and `dy` are the numbers of the derivatives asked for.
+pub struct Partial { pub dx: u64 = 0, pub dy: u64 = 0 }
+
+/// The first B-spline that is not 0 at each place, and the B-splines or their derivatives there. A place outside of the
+/// ends counts as the end.
+fn reached(t: [f64], k: u64, x: [f64], nu: u64) -> (Vec<u64>, Vec<f64>) {
+    let (low, high) = (t[k], t[t.len() - k - 1])
+    let from = Vec.with_capacity<u64>(x.len())
+    let all = Vec.with_capacity<f64>(x.len() * (k + 1))
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let last = k
+    for v0 in x {
+        let v = std.f64.min(std.f64.max(v0, low), high)
+        last = find_span(t, k, v, last, true) ?? k
+        if v0 != v0 { v = v0 }
+        basis(t, v, k, last, nu, mut h)
+        from.push(last - k)
+        for j in 0..k + 1 { all.push(h[j]) }
+    }
+    (from, all)
+}
+/// The values of the surface where each x meets each y.
+fn Tck2.on_grid(s: Tck2, x: [f64], y: [f64], o: Partial) -> Vec<f64> {
+    assert o.dx <= s.kx && o.dy <= s.ky
+    let ny = s.counts().1
+    let (sx, hx) = reached(s.tx, s.kx, x, o.dx)
+    let (sy, hy) = reached(s.ty, s.ky, y, o.dy)
+    let out = Vec.with_capacity<f64>(x.len() * y.len())
+    let row = std.Vec.filled(ny, 0.0f64)
+    let (kx1, ky1) = (s.kx + 1, s.ky + 1)
+    for i in 0..x.len() {
+        for j in 0..ny { row[j] = 0.0 }
+        for l in 0..kx1 {
+            let (at, by) = ((sx[i] + l) * ny, hx[i * kx1 + l])
+            for j in 0..ny { row[j] += by * s.c[at + j] }
+        }
+        for q in 0..y.len() {
+            let v: f64 = 0.0
+            for j in 0..ky1 { v += row[sy[q] + j] * hy[q * ky1 + j] }
+            out.push(v)
+        }
+    }
+    out
+}
+/// The values of the surface at pairs of places.
+fn Tck2.at_pairs(s: Tck2, x: [f64], y: [f64], o: Partial) -> Vec<f64> {
+    assert o.dx <= s.kx && o.dy <= s.ky
+    let ny = s.counts().1
+    let (sx, hx) = reached(s.tx, s.kx, x, o.dx)
+    let (sy, hy) = reached(s.ty, s.ky, y, o.dy)
+    let (kx1, ky1) = (s.kx + 1, s.ky + 1)
+    let out = Vec.with_capacity<f64>(x.len())
+    for q in 0..x.len() {
+        let v: f64 = 0.0
+        for i in 0..kx1 {
+            let part: f64 = 0.0
+            for j in 0..ky1 { part += s.c[(sx[q] + i) * ny + sy[q] + j] * hy[q * ky1 + j] }
+            v += part * hx[q * kx1 + i]
+        }
+        out.push(v)
+    }
+    out
+}
+/// The values of a surface, or of a derivative of it, where each x meets each y. Both have to rise.
+pub fn bisplev(x: [f64], y: [f64], tck: Tck2, o: Partial = Partial {}) -> nd.Array<f64> fails { Error } {
+    if !in_order(x) || !in_order(y) { fail .Order }
+    nd.of([x.len(), y.len()], tck.on_grid(x, y, o))
+}
+
+/// `w` are the weights of the points; `xb`, `xe`, `yb` and `ye` are the ends of the surface; `s` is how far the squares of what
+/// is left may add up, m - sqrt(2 m) unless given; `tx` and `ty` are all knots, when they are known; `nxest` and `nyest` are the
+/// most there may be. Equations with a diagonal below sqrt(eps) of the largest count as none.
+pub struct Bisplrep {
+    pub w: Vec<f64> = []
+    pub xb: Option<f64> = .None
+    pub xe: Option<f64> = .None
+    pub yb: Option<f64> = .None
+    pub ye: Option<f64> = .None
+    pub kx: u64 = 3
+    pub ky: u64 = 3
+    pub s: Option<f64> = .None
+    pub eps: f64 = 1e-16
+    pub tx: Vec<f64> = []
+    pub ty: Vec<f64> = []
+    pub nxest: Option<u64> = .None
+    pub nyest: Option<u64> = .None
+}
+/// `ier` is as for a curve; 4 when there would be more coefficients than points, 5 when a new knot would fall on an old one, and
+/// below -2 the number of equations that count, negative, when the points do not settle all coefficients.
+pub struct SmoothedSurface { pub tck: Tck2, pub fp: f64, pub ier: i64 }
+
+fn least(a: [f64]) -> f64 {
+    let v = a[0]
+    for u in a { v = std.f64.min(v, u) }
+    v
+}
+fn most_of(a: [f64]) -> f64 {
+    let v = a[0]
+    for u in a { v = std.f64.max(v, u) }
+    v
+}
+fn cloud(x: [f64], y: [f64], z: [f64], w: [f64], a: Side, b: Side) -> Cloud fails { Error } {
+    let m = z.len()
+    assert x.len() == m && y.len() == m && a.k >= 1 && a.k <= 5 && b.k >= 1 && b.k <= 5 && m >= (a.k + 1) * (b.k + 1)
+    let own = or_ones(w, m)
+    for v in own { assert v > 0.0 }
+    if !all_finite(x) || !all_finite(y) || !all_finite(z) || !all_finite(own) { fail .NotFinite }
+    for q in [a.clone(), b.clone()] {
+        if q.low >= q.high { fail .Singular }
+        for v in q.x { if v < q.low || v > q.high { fail .Outside } }
+    }
+    Cloud { a: a.clone(), b: b.clone(), z: z.to_vec(), w: own, swapped: false }
+}
+/// Whether the knots inside rise and lie between the ends.
+fn check_inside(t: [f64], low: f64, high: f64, k: u64) fails { Error } {
+    let before = low
+    for i in k + 1..t.len() - k {
+        let v = if i == t.len() - k - 1 { high } else { t[i] }
+        if v <= before { fail .Order }
+        before = v
+    }
+}
+/// The smoothest surface that lies near enough to points anywhere in the plane.
+pub fn bisplrep(x: [f64], y: [f64], z: [f64], o: Bisplrep = Bisplrep {}) -> SmoothedSurface fails { Error } {
+    let m = x.len()
+    let (kx, ky) = (o.kx, o.ky)
+    let s = o.s ?? smoothing(m)
+    assert m > 0 && s >= 0.0 && o.eps > 0.0 && o.eps < 1.0 && (o.tx.len() == 0) == (o.ty.len() == 0)
+    let given = o.tx.len() > 0
+    let half = std.f64.sqrt(m.to_f64() / 2.0)
+    let third = std.f64.sqrt(3.0 * m.to_f64())
+    let nx = if s == 0.0 { (kx.to_f64() + third).to_u64() } else { std.num.max(o.nxest ?? (kx.to_f64() + half).to_u64(), 2 * kx + 3) }
+    let ny = if s == 0.0 { (ky.to_f64() + third).to_u64() } else { std.num.max(o.nyest ?? (ky.to_f64() + half).to_u64(), 2 * ky + 3) }
+    let (xb, xe, yb, ye) = (o.xb ?? least(x), o.xe ?? most_of(x), o.yb ?? least(y), o.ye ?? most_of(y))
+    let tx = if given { o.tx.clone() } else { plain_knots(xb, xe, kx) }
+    let ty = if given { o.ty.clone() } else { plain_knots(yb, ye, ky) }
+    if given {
+        assert tx.len() >= 2 * kx + 2 && ty.len() >= 2 * ky + 2
+        check_inside(tx, xb, xe, kx)?
+        check_inside(ty, yb, ye, ky)?
+    } else { assert nx >= 2 * kx + 2 && ny >= 2 * ky + 2 }
+    let p = cloud(x, y, z, o.w, Side { x: x.to_vec(), low: xb, high: xe, k: kx, t: tx, most: nx }, Side { x: y.to_vec(), low: yb, high: ye, k: ky, t: ty, most: ny })?
+    let f = p.fitted(s, o.eps, given)?
+    SmoothedSurface { tck: Tck2 { tx: f.tx, ty: f.ty, c: f.c, kx, ky }, fp: f.fp, ier: f.ier }
+}
+
+/// A surface of B-splines. `fp` is the sum of the squares of what it leaves of its points, and none for a derivative.
+pub struct BivariateSpline { pub tck: Tck2, pub fp: Option<f64>, pub ier: i64 }
+/// `grid` asks for the values where each x meets each y, and not where the first meets the first and so on.
+pub struct SurfaceEval { pub dx: u64 = 0, pub dy: u64 = 0, pub grid: bool = true }
+
+pub fn BivariateSpline.get_knots(s: BivariateSpline) -> (Vec<f64>, Vec<f64>) { (s.tck.tx.clone(), s.tck.ty.clone()) }
+pub fn BivariateSpline.get_coeffs(s: BivariateSpline) -> Vec<f64> { s.tck.c.clone() }
+pub fn BivariateSpline.get_residual(s: BivariateSpline) -> Option<f64> { s.fp }
+/// The values at the places; outside of the ends those at the end.
+pub fn BivariateSpline.at(s: BivariateSpline, x: nd.Array<f64>, y: nd.Array<f64>, o: SurfaceEval = SurfaceEval {}) -> nd.Array<f64> fails { Error } {
+    let d = Partial { dx: o.dx, dy: o.dy }
+    if o.grid { return bisplev(x.data, y.data, s.tck, dx: d.dx, dy: d.dy)? }
+    let shape = if x.shape == y.shape { x.shape.clone() } else { nd.broadcast_shapes(x.shape, y.shape) }
+    let (a, b) = (x.broadcast_to(shape), y.broadcast_to(shape))
+    nd.of(shape, s.tck.at_pairs(a.data, b.data, d))
+}
+/// The values where the first x meets the first y and so on.
+pub fn BivariateSpline.ev(s: BivariateSpline, x: nd.Array<f64>, y: nd.Array<f64>, o: Partial = Partial {}) -> nd.Array<f64> {
+    let shape = if x.shape == y.shape { x.shape.clone() } else { nd.broadcast_shapes(x.shape, y.shape) }
+    let (a, b) = (x.broadcast_to(shape), y.broadcast_to(shape))
+    nd.of(shape, s.tck.at_pairs(a.data, b.data, o))
+}
+/// The volume below the surface from xa to xb and from ya to yb; the surface is 0 outside of its ends.
+pub fn BivariateSpline.integral(s: BivariateSpline, xa: f64, xb: f64, ya: f64, yb: f64) -> f64 {
+    let t = s.tck.clone()
+    let (nx, ny) = t.counts()
+    let across = BSpline { t: t.tx, c: nd.of([nx, ny], t.c), k: t.kx }.integrate(xa, xb, extrapolate: .Some(.No))
+    BSpline { t: t.ty, c: across, k: t.ky }.integrate(ya, yb, extrapolate: .Some(.No)).data[0]
+}
+/// The derivative number `dx` along x and `dy` along y as a surface.
+pub fn BivariateSpline.partial_derivative(s: BivariateSpline, dx: u64, dy: u64) -> BivariateSpline fails { Error } {
+    let t = s.tck.clone()
+    if dx == 0 && dy == 0 { return s.clone() }
+    assert dx < t.kx && dy < t.ky
+    let (nx, ny) = t.counts()
+    let (tx, c) = lowered_spline(t.tx, t.c, ny, t.kx, dx)?
+    let turned = nd.of([nx - dx, ny], c[0..(nx - dx) * ny].to_vec()).transpose([1, 0])
+    let (ty, c2) = lowered_spline(t.ty, turned.data, nx - dx, t.ky, dy)?
+    let back = nd.of([ny - dy, nx - dx], c2[0..(ny - dy) * (nx - dx)].to_vec()).transpose([1, 0])
+    BivariateSpline { tck: Tck2 { tx, ty, c: back.data.clone(), kx: t.kx - dx, ky: t.ky - dy }, fp: .None, ier: 0 }
+}
+
+/// `bbox` are the ends of the surface, xb, xe, yb and ye; `s` is the number of points unless given.
+pub struct SmoothSurface { pub w: Vec<f64> = [], pub bbox: Vec<Option<f64>> = [], pub kx: u64 = 3, pub ky: u64 = 3, pub s: Option<f64> = .None, pub eps: f64 = 1e-16 }
+fn box_end(b: [Option<f64>], i: u64) -> Option<f64> {
+    assert b.len() == 0 || b.len() == 4
+    if b.len() == 0 { .None } else { b[i] }
+}
+/// The smoothest surface that lies near enough to points anywhere in the plane.
+pub fn SmoothBivariateSpline(x: [f64], y: [f64], z: [f64], o: SmoothSurface = SmoothSurface {}) -> BivariateSpline fails { Error } {
+    let m = x.len()
+    let (kx, ky) = (o.kx, o.ky)
+    let s = o.s ?? m.to_f64()
+    assert m > 0 && s >= 0.0 && o.eps > 0.0 && o.eps < 1.0
+    let more = std.f64.sqrt(m.to_f64() / 2.0).to_u64()
+    let (xb, xe) = (box_end(o.bbox, 0) ?? least(x), box_end(o.bbox, 1) ?? most_of(x))
+    let (yb, ye) = (box_end(o.bbox, 2) ?? least(y), box_end(o.bbox, 3) ?? most_of(y))
+    let a = Side { x: x.to_vec(), low: xb, high: xe, k: kx, t: plain_knots(xb, xe, kx), most: std.num.max(kx + 1 + more, 2 * kx + 2) }
+    let b = Side { x: y.to_vec(), low: yb, high: ye, k: ky, t: plain_knots(yb, ye, ky), most: std.num.max(ky + 1 + more, 2 * ky + 2) }
+    let p = cloud(x, y, z, o.w, a, b)?
+    let f = p.fitted(s, o.eps, false)?
+    BivariateSpline { tck: Tck2 { tx: f.tx, ty: f.ty, c: f.c, kx, ky }, fp: .Some(f.fp), ier: f.ier }
+}
+
+pub struct LsqSurface { pub w: Vec<f64> = [], pub bbox: Vec<Option<f64>> = [], pub kx: u64 = 3, pub ky: u64 = 3, pub eps: f64 = 1e-16 }
+/// The ends of a surface with given knots inside: those of the points when they lie outside of the knots, otherwise a little
+/// beyond the knots. As in SciPy, 0 counts as one of the knots.
+fn ends_around(x: [f64], inside: [f64], n: u64) -> (f64, f64) {
+    let (low, high) = (std.f64.min(least(inside), 0.0), std.f64.max(most_of(inside), 0.0))
+    let step = (high - low) / n.to_f64()
+    (if low > least(x) { least(x) } else { low - step }, if high < most_of(x) { most_of(x) } else { high + step })
+}
+/// The surface with the knots `tx` and `ty` inside that lies nearest to the points.
+pub fn LSQBivariateSpline(x: [f64], y: [f64], z: [f64], tx: [f64], ty: [f64], o: LsqSurface = LsqSurface {}) -> BivariateSpline fails { Error } {
+    let (kx, ky) = (o.kx, o.ky)
+    assert x.len() > 0 && y.len() > 0 && o.eps > 0.0 && o.eps < 1.0
+    let n = std.num.max(2 * kx + 2 + tx.len(), 2 * ky + 2 + ty.len())
+    let sides = Vec.new<Side>()
+    for (v, t, k, i) in [(x.to_vec(), tx.to_vec(), kx, 0u64), (y.to_vec(), ty.to_vec(), ky, 2u64)] {
+        let (low, high) = ends_around(v, if t.len() == 0 { std.Vec.filled(1, 0.0f64) } else { t.clone() }, n)
+        low = box_end(o.bbox, i) ?? low
+        high = box_end(o.bbox, i + 1) ?? high
+        let all = std.Vec.filled(k + 1, low)
+        for u in t { all.push(u) }
+        for _ in 0..k + 1 { all.push(high) }
+        check_inside(all, low, high, k)?
+        sides.push(Side { x: v.clone(), low, high, k, t: all, most: n })
+    }
+    let p = cloud(x, y, z, o.w, sides[0], sides[1])?
+    let f = p.fitted(0.0, o.eps, true)?
+    BivariateSpline { tck: Tck2 { tx: f.tx, ty: f.ty, c: f.c, kx, ky }, fp: .Some(f.fp), ier: f.ier }
+}
