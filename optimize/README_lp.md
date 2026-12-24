@@ -52,7 +52,7 @@ SciPy 1.18.1's own tests ran with a recorder around the functions, and more case
 
 A linear program can have many best points. So the value and the status are compared with SciPy's, and the point and the multipliers are checked by themselves: limits hold, signs are right, and both sides give the same value. The global searches are compared step for step: the point, the value and the number of rounds and calls, with a tolerance that comes from how far SciPy's own answer moves when the last digit of the function does.
 
-Where scipy is wrong it calls a program infeasible that has a point, leaves a program open that is settled here, drops small entries, or runs out of room in `direct`. Each case carries its proof in the check: a point that satisfies everything, or the bound.
+Where scipy is wrong it calls a program infeasible that has a point, leaves a program open that is settled here, drops small entries, or runs out of room in `direct`. The check asks for a proof: a point that satisfies everything, or the bound. Three of the linear programs that scipy leaves open were looked at again: they are infeasible here, and scipy's `highs-ipm` says the same.
 
 The two different ones, one through `dual_annealing` and one through `shgo`, use COBYQA as the local method and need a few calls more or less than SciPy. The points agree to 10⁻⁶.
 
