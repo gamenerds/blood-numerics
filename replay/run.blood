@@ -1,0 +1,121 @@
+namespace replay
+
+pub enum Verdict {
+    Agrees
+    NotOffered
+    /// My answer and numpy's.
+    Differs(str, str)
+    /// The original's answer is wrong, or another one each time; the text says why.
+    Theirs(str)
+}
+
+/// How far an answer may be from the recorded one.
+pub struct Loose {
+    /// by the size of each number
+    pub rel: f64 = 1e-9
+    /// by the size of the largest number in the array
+    pub scale: f64 = 1e-12
+    /// at all
+    pub abs: f64 = 0.0
+}
+priv fn within(x: f64, y: f64, size: f64, l: Loose) -> bool { x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) || (std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.abs(x - y) <= l.rel * std.f64.abs(y) + l.scale * size + l.abs) }
+/// Whether the answer is the recorded one. Whole numbers and marks have to be equal; the kind of number may differ, the shape may not.
+pub fn matches(got: Val, want: Val, l: Loose = Loose {}) -> bool {
+    if want is .None { return got is .None }
+    if want is .Text(t) { return if got is .Text(u) { t == u } else { false } }
+    if want is .List(w) {
+        if got is .List(g) {
+            if g.len() != w.len() { return false }
+            for i in 0..w.len() { if !matches(g[i], w[i], l) { return false } }
+            return true
+        }
+        return false
+    }
+    let whole = want is .Int(_) | .Flag(_) | .Arr(.I64(_)) | .Arr(.Bool(_))
+    if whole && (got is .Int(_) | .Flag(_) | .Arr(.I64(_)) | .Arr(.Bool(_))) { return same_ints(got, want) }
+    if got is .List(_) | .Text(_) | .None { return false }
+    let g = got.c() ?? return false
+    let w = want.c() ?? return false
+    if g.shape != w.shape { return false }
+    let size: f64 = 0.0
+    for z in w.data { for x in [z.re, z.im] { if std.f64.is_finite(x) { size = std.f64.max(size, std.f64.abs(x)) } } }
+    for i in 0..g.data.len() { if !within(g.data[i].re, w.data[i].re, size, l) || !within(g.data[i].im, w.data[i].im, size, l) { return false } }
+    true
+}
+priv fn same_ints(got: Val, want: Val) -> bool {
+    let g = got.ints() ?? return false
+    let w = want.ints() ?? return false
+    g.shape == w.shape && g.data == w.data
+}
+/// Where the answers part, for whoever looks into it.
+pub fn difference(got: Val, want: Val) -> str {
+    if want is .List(w) {
+        if got is .List(k) {
+            if k.len() != w.len() { return "${k.len()} parts for ${w.len()}" }
+            for i in 0..k.len() { if !matches(k[i], w[i]) { return "part $i: ${difference(k[i], w[i])}" } }
+        }
+        return got.brief()
+    }
+    let g = got.c() ?? return "${got.brief()} for ${want.brief()}"
+    let w = want.c() ?? return "${got.brief()} for ${want.brief()}"
+    if g.shape != w.shape { return "shape: ${got.brief()} for ${want.brief()}" }
+    let count: u64 = 0
+    let worst: u64 = 0
+    let most: f64 = 0.0
+    for i in 0..g.data.len() {
+        let x = g.data[i]
+        let y = w.data[i]
+        if (x.re == y.re && x.im == y.im) || (std.f64.is_nan(x.re) && std.f64.is_nan(y.re)) { continue }
+        let d = std.f64.hypot(x.re - y.re, x.im - y.im)
+        let off = if std.f64.is_nan(d) { std.f64.INFINITY } else { d / std.f64.max(std.f64.hypot(y.re, y.im), 1e-300) }
+        count += 1
+        if off >= most {
+            most = off
+            worst = i
+        }
+    }
+    if count == 0 { return "equal numbers of another kind" }
+    let x = g.data[worst]
+    let y = w.data[worst]
+    "$count of ${g.data.len()} differ, most at $worst by a share of $most: ${x.re} ${x.im}i for ${y.re} ${y.im}i"
+}
+
+/// The verdict of a call by its answer and `loose`.
+pub fn verdict(c: Case, got: Result<Val, Skip>, l: Loose = Loose {}) -> Verdict {
+    match got {
+        .Err(_) => .NotOffered,
+        .Ok(v) => if matches(v, c.want, l) { .Agrees } else { .Differs(difference(v, c.want), "") },
+    }
+}
+/// The body of a check's `main`: `FILE START` replays the calls from line START on, one verdict a line.
+/// A call that stops the program is found by its missing verdict, and tools/replay.py goes on after it.
+pub fn run(judge: Case -> Verdict from { judge }) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let lines = std.sys.Fs.read_text(args[0])?.split("\n")
+    let start = std.num.parse_u64(args[1]) ?? 0
+    for i in start..lines.len() {
+        if lines[i] == "" { continue }
+        match judge(parse(lines[i])) {
+            .Agrees => std.sys.Stdio.write_out("$i ok\n")?,
+            .Theirs(why) => std.sys.Stdio.write_out("$i theirs $why\n")?,
+            .NotOffered => std.sys.Stdio.write_out("$i skip\n")?,
+            .Differs(g, w) => std.sys.Stdio.write_out("$i bad ${cut(g)} | ${cut(w)}\n")?,
+        }
+    }
+}
+priv fn cut(s: str) -> str { s[0..s.floor_char_boundary(std.num.min(std.text.len(s), 300))].clone() }
+/// For tests: how many calls of a file agree, and each that does not. Those where the original is wrong count for neither.
+pub fn replay(path: str, judge: Case -> Verdict from { judge }) -> (u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let good: u64 = 0
+    let wrong = Vec.new<str>()
+    for line in std.sys.Fs.read_text(path)?.split("\n") {
+        if line == "" { continue }
+        match judge(parse(line)) {
+            .Agrees => { good += 1 }
+            .NotOffered => wrong.push("not offered: $line"),
+            .Differs(got, want) => wrong.push("$line\ngot  $got\nwant $want"),
+            .Theirs(_) => {}
+        }
+    }
+    (good, wrong)
+}
