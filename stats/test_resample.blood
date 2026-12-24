@@ -1,0 +1,437 @@
+namespace stats
+
+/// Random permutations in place of a formula for the null distribution. Every permutation there is, once each, when they are no more than
+/// `n_resamples`.
+pub struct PermutationMethod {
+    pub n_resamples: u64 = 9999
+    /// none: the generator of seed 0, so that equal calls have equal answers
+    pub rng: Option<nprand.Generator> = .None
+}
+/// Samples drawn from the null hypothesis in place of a formula for the null distribution.
+pub struct MonteCarloMethod { pub n_resamples: u64 = 9999, pub rng: Option<nprand.Generator> = .None }
+/// A confidence interval by drawing from the sample itself.
+pub struct BootstrapMethod { pub n_resamples: u64 = 9999, pub method: BootstrapInterval = .BCa, pub rng: Option<nprand.Generator> = .None }
+
+/// How an interval comes out of a bootstrap distribution: its quantiles, those mirrored at the statistic, or quantiles corrected for bias
+/// and acceleration.
+@derive(Copy, Eq)
+pub enum BootstrapInterval { Percentile, Basic, BCa }
+/// What is exchangeable under the null hypothesis: which sample an observation is in, which sample a member of each group of paired
+/// observations is in (its sign, for one sample), or which observations belong together.
+@derive(Copy, Eq)
+pub enum PermutationType { Independent, Samples, Pairings }
+
+priv fn t_rng(g: Option<nprand.Generator>) -> nprand.Generator { if g is .Some(x) { x.clone() } else { nprand.default_rng(0) } }
+
+/// The share of a null distribution at least as far out as the statistic. `more` is 1 when the statistic itself counts as one draw. Values
+/// that differ by rounding count as equal.
+priv fn t_null_share(null: [f64], observed: f64, alternative: Alternative, more: f64) -> f64 {
+    if observed != observed { return std.f64.NAN }
+    let slack = std.f64.abs(observed) * (100.0 * std.f64.EPSILON)
+    let (low, high): (f64, f64) = (more, more)
+    for x in null {
+        if x <= observed + slack { low += 1.0 }
+        if x >= observed - slack { high += 1.0 }
+    }
+    let n = null.len().to_f64() + more
+    std.f64.min(1.0, match alternative {
+        .Less => low / n,
+        .Greater => high / n,
+        .TwoSided => 2.0 * std.f64.min(low, high) / n,
+    })
+}
+
+/// Moves on to the next choice of `c.len()` numbers below `n`, in the order of itertools.combinations; false after the last.
+priv fn t_next_choice(mut c: Vec<u64>, n: u64) -> bool {
+    let k = c.len()
+    let i = k
+    while i > 0 {
+        i -= 1
+        if c[i] < n - k + i {
+            c[i] += 1
+            for j in i + 1..k { c[j] = c[j - 1] + 1 }
+            return true
+        }
+    }
+    false
+}
+/// Moves on to the next permutation in the order of a dictionary; false, and back at the first, after the last.
+priv fn t_next_order(mut p: Vec<u64>) -> bool {
+    let i = p.len()
+    while i > 1 && p[i - 2] >= p[i - 1] { i -= 1 }
+    if i <= 1 {
+        p.reverse()
+        return false
+    }
+    let j = p.len() - 1
+    while p[j] <= p[i - 2] { j -= 1 }
+    p.swap(i - 2, j)
+    let (a, b) = (i - 1, p.len() - 1)
+    while a < b {
+        p.swap(a, b)
+        a += 1
+        b -= 1
+    }
+    true
+}
+priv fn t_upto(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+/// Shuffles as the method `permuted` of a numpy generator.
+priv fn t_permute(mut p: Vec<u64>, mut g: nprand.Generator) {
+    let i = p.len()
+    while i > 1 {
+        i -= 1
+        p.swap(i, g.below(i + 1))
+    }
+}
+
+/// The statistic of every permutation or of `most` random ones, and whether these are all there are.
+priv fn t_null(b: [Vec<f64>], kind: PermutationType, most: u64, move g: nprand.Generator, f: [Vec<f64>] -> f64 from {}) -> (Vec<f64>, bool) {
+    if kind is .Independent { return t_null_independent(b, most, g, { x => f(x) }) }
+    if kind is .Pairings { return t_null_rows(b, most, g, { x => f(x) }) }
+    // the observations take the place of the samples
+    let n = b[0].len()
+    let alone = b.len() == 1
+    let rows = Vec.with_capacity<Vec<f64>>(n)
+    for i in 0..n {
+        let row = Vec.new<f64>()
+        for s in b { row.push(s[i]) }
+        if alone { row.push(-b[0][i]) }
+        rows.push(row)
+    }
+    let turned = b.to_vec()
+    t_null_rows(rows, most, g) { r =>
+        for i in 0..r.len() { for s in 0..turned.len() { turned[s][i] = r[i][s] } }
+        f(turned)
+    }
+}
+/// Partitions of all observations into samples of the sizes given.
+priv fn t_null_independent(b: [Vec<f64>], most: u64, move g: nprand.Generator, f: [Vec<f64>] -> f64 from {}) -> (Vec<f64>, bool) {
+    let all = Vec.new<f64>()
+    let count: f64 = 1.0
+    for s in b {
+        all.append_copy(s)
+        count *= special.binom(all.len().to_f64(), s.len().to_f64())
+    }
+    let n = all.len()
+    let bufs = b.to_vec()
+    let out = Vec.new<f64>()
+    if most.to_f64() < std.f64.round(count) {
+        for _ in 0..most {
+            let p = g.permutation(n)
+            let at: u64 = 0
+            for s in 0..bufs.len() {
+                for i in 0..bufs[s].len() { bufs[s][i] = all[p[at + i]] }
+                at += bufs[s].len()
+            }
+            out.push(f(bufs))
+        }
+        return (out, false)
+    }
+    let picks = Vec.new<Vec<u64>>()
+    for s in b { picks.push(t_upto(s.len())) }
+    loop {
+        let rest = t_upto(n)
+        for s in 0..picks.len() {
+            let left = Vec.with_capacity<u64>(rest.len())
+            let k: u64 = 0
+            for i in 0..rest.len() {
+                if k < picks[s].len() && picks[s][k] == i {
+                    bufs[s][k] = all[rest[i]]
+                    k += 1
+                } else { left.push(rest[i]) }
+            }
+            rest = left
+        }
+        out.push(f(bufs))
+        let s = picks.len()
+        let left: u64 = 0
+        let moved = false
+        while s > 0 && !moved {
+            s -= 1
+            left += picks[s].len()
+            moved = t_next_choice(mut picks[s], left)
+            if !moved { picks[s] = t_upto(picks[s].len()) }
+        }
+        if !moved { return (out, true) }
+    }
+}
+/// Each row in an order of its own.
+priv fn t_null_rows(b: [Vec<f64>], most: u64, move g: nprand.Generator, f: [Vec<f64>] -> f64 from {}) -> (Vec<f64>, bool) {
+    let k = b.len()
+    let n = b[0].len()
+    let count = std.f64.round(std.f64.pow(special.gamma(n.to_f64() + 1.0), k.to_f64()))
+    let bufs = b.to_vec()
+    let out = Vec.new<f64>()
+    if most.to_f64() < count {
+        for _ in 0..most {
+            for s in 0..k {
+                let p = t_upto(n)
+                t_permute(mut p, mut g)
+                for i in 0..n { bufs[s][i] = b[s][p[i]] }
+            }
+            out.push(f(bufs))
+        }
+        return (out, false)
+    }
+    let orders = Vec.new<Vec<u64>>()
+    for _ in 0..k { orders.push(t_upto(n)) }
+    loop {
+        out.push(f(bufs))
+        let s = k
+        let moved = false
+        while s > 0 && !moved {
+            s -= 1
+            moved = t_next_order(mut orders[s])
+            for i in 0..n { bufs[s][i] = b[s][orders[s][i]] }
+        }
+        if !moved { return (out, true) }
+    }
+}
+/// The p-value of a permutation test of one lane.
+priv fn t_permuted(b: [Vec<f64>], kind: PermutationType, alternative: Alternative, m: PermutationMethod, f: [Vec<f64>] -> f64 from {}) -> f64 {
+    let (null, exact) = t_null(b, kind, m.n_resamples, t_rng(m.rng), { x => f(x) })
+    t_null_share(null, f(b), alternative, if exact { 0.0 } else { 1.0 })
+}
+
+pub struct PermutationTest {
+    pub permutation_type: PermutationType = .Independent
+    pub n_resamples: u64 = 9999
+    pub alternative: Alternative = .TwoSided
+    pub rng: Option<nprand.Generator> = .None
+    pub along: Along = Along {}
+}
+pub struct ResamplingResult {
+    pub statistic: nd.Array<f64>
+    pub pvalue: nd.Array<f64>
+    /// the statistic of each resample, along the first dimension
+    pub null_distribution: nd.Array<f64>
+}
+/// The place of a statistic among those of the same data put in other orders. All orders are tried once when they are no more than
+/// `n_resamples`; otherwise every lane sees the same random ones.
+pub fn permutation_test(data: [nd.Array<f64>], statistic: [Vec<f64>] -> f64 from {}, o: PermutationTest = PermutationTest {}) -> ResamplingResult requires data.len() > 0 && o.n_resamples > 0 {
+    assert o.permutation_type != .Independent || data.len() > 1
+    let nulls = Vec.new<Vec<f64>>()
+    let r = t_test(data, o.along, Way { paired: o.permutation_type != .Independent, through: true }, 2) { b =>
+        let (null, exact) = t_null(b, o.permutation_type, o.n_resamples, t_rng(o.rng), { x => statistic(x) })
+        let s = statistic(b)
+        let p = t_null_share(null, s, o.alternative, if exact { 0.0 } else { 1.0 })
+        nulls.push(null)
+        (s, p)
+    }
+    ResamplingResult { null_distribution: t_stacked(nulls, r.statistic.shape), statistic: r.statistic.clone(), pvalue: r.pvalue.clone() }
+}
+/// One list for each lane, laid along a new first dimension.
+priv fn t_stacked(lists: [Vec<f64>], shape: [u64]) -> nd.Array<f64> {
+    let k = if lists.len() == 0 { 0 } else { lists[0].len() }
+    let to = [k].to_vec()
+    for d in shape { to.push(d) }
+    let out = Vec.with_capacity<f64>(k * lists.len())
+    for i in 0..k { for l in lists { out.push(l[i]) } }
+    nd.of(to, out)
+}
+
+pub struct MonteCarlo {
+    pub n_resamples: u64 = 9999
+    /// as many resamples are drawn at a time; the numbers a seed gives to several samples depend on it
+    pub batch: Option<u64> = .None
+    pub alternative: Alternative = .TwoSided
+    pub rng: Option<nprand.Generator> = .None
+    pub along: Along = Along {}
+}
+/// `n` resamples of samples with `sizes` observations, whose observations `draw` makes one at a time from a generator and the number of the sample.
+priv fn t_simulated(sizes: [u64], n: u64, batch: Option<u64>, move g: nprand.Generator, draw: (mut nprand.Generator, u64) -> f64, f: [Vec<f64>] -> f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let bufs = Vec.new<Vec<f64>>()
+    for k in sizes { bufs.push(Vec.filled<f64>(k, 0.0)) }
+    let most = batch ?? n
+    let done: u64 = 0
+    while done < n {
+        let now = std.num.min(most, n - done)
+        let drawn = Vec.new<Vec<f64>>()
+        for s in 0..sizes.len() {
+            let x = Vec.with_capacity<f64>(now * sizes[s])
+            for _ in 0..now * sizes[s] { x.push(draw(mut g, s)) }
+            drawn.push(x)
+        }
+        for r in 0..now {
+            for s in 0..sizes.len() { for i in 0..sizes[s] { bufs[s][i] = drawn[s][r * sizes[s] + i] } }
+            out.push(f(bufs))
+        }
+        done += now
+    }
+    out
+}
+/// The place of a statistic among those of samples drawn under the null hypothesis. `rvs` draws one observation of the sample with the number it is
+/// given: `{ g, _ => g.standard_normal() }`.
+pub fn monte_carlo_test(data: [nd.Array<f64>], rvs: (mut nprand.Generator, u64) -> f64, statistic: [Vec<f64>] -> f64, o: MonteCarlo = MonteCarlo {}) -> ResamplingResult requires data.len() > 0 && o.n_resamples > 0 {
+    let sizes = Vec.new<u64>()
+    for p in t_lanes(data, o.along, false).parts { sizes.push(p.shape[p.shape.len() - 1]) }
+    let null = t_simulated(sizes, o.n_resamples, o.batch, t_rng(o.rng), { g, s => rvs(mut g, s) }, { x => statistic(x) })
+    let r = t_test(data, o.along, Way { through: true }, 0) { b =>
+        let s = statistic(b)
+        (s, t_null_share(null, s, o.alternative, 1.0))
+    }
+    let shape = [null.len()].to_vec()
+    for _ in r.statistic.shape { shape.push(1) }
+    ResamplingResult { null_distribution: nd.of(shape, null), statistic: r.statistic.clone(), pvalue: r.pvalue.clone() }
+}
+/// The p-value of a Monte Carlo test of one lane against standard normal samples of the same sizes.
+priv fn t_against_normal(b: [Vec<f64>], alternative: Alternative, m: MonteCarloMethod, f: [Vec<f64>] -> f64 from {}) -> f64 {
+    let sizes = Vec.new<u64>()
+    for s in b { sizes.push(s.len()) }
+    let null = t_simulated(sizes, m.n_resamples, .None, t_rng(m.rng), { g, _ => g.standard_normal() }, { x => f(x) })
+    t_null_share(null, f(b), alternative, 1.0)
+}
+
+pub struct Power { pub n_resamples: u64 = 10000, pub batch: Option<u64> = .None, pub rng: Option<nprand.Generator> = .None }
+pub struct PowerResult { pub power: nd.Array<f64>, pub pvalues: Vec<f64> }
+/// How often a test turns the null hypothesis down when the samples come from `rvs`, one observation at a time: the share of p-values below each
+/// `significance`. `pvalue` tests samples with `n_observations`.
+pub fn power(pvalue: [Vec<f64>] -> f64, rvs: (mut nprand.Generator, u64) -> f64, n_observations: [u64], significance: nd.Array<f64>, o: Power = Power {}) -> PowerResult requires n_observations.len() > 0 && o.n_resamples > 0 {
+    let pvalues = t_simulated(n_observations, o.n_resamples, o.batch, t_rng(o.rng), { g, s => rvs(mut g, s) }, { x => pvalue(x) })
+    let power = significance.map { level =>
+        let below: f64 = 0.0
+        for p in pvalues { if p < level { below += 1.0 } }
+        below / pvalues.len().to_f64()
+    }
+    PowerResult { power, pvalues }
+}
+
+pub struct Bootstrap {
+    pub n_resamples: u64 = 9999
+    /// as many resamples are drawn at a time; the numbers a seed gives to several samples depend on it
+    pub batch: Option<u64> = .None
+    /// the samples belong together element by element and are resampled as one
+    pub paired: bool = false
+    pub confidence_level: f64 = 0.95
+    pub alternative: Alternative = .TwoSided
+    pub method: BootstrapInterval = .BCa
+    /// resamples of an earlier call, which the new ones join
+    pub bootstrap_result: Option<BootstrapResult> = .None
+    pub rng: Option<nprand.Generator> = .None
+    pub along: Along = Along {}
+}
+pub struct BootstrapResult {
+    pub confidence_interval: ConfidenceInterval
+    /// the statistic of each resample, along the last dimension
+    pub bootstrap_distribution: nd.Array<f64>
+    pub standard_error: nd.Array<f64>
+}
+/// A confidence interval of a statistic from samples drawn with replacement from the data. Every lane sees the same draws. An interval that a
+/// degenerate distribution leaves undefined is nan.
+pub fn bootstrap(data: [nd.Array<f64>], statistic: [Vec<f64>] -> f64 from {}, o: Bootstrap = Bootstrap {}) -> BootstrapResult requires data.len() > 0 && o.confidence_level > 0.0 && o.confidence_level < 1.0 {
+    let nulls = Vec.new<Vec<f64>>()
+    let old: Option<nd.Array<f64>> = if o.bootstrap_result is .Some(r) { .Some(r.bootstrap_distribution.clone()) } else { .None }
+    assert o.n_resamples > 0 || old is .Some(_)
+    let r = t_each(data, o.along, Way { paired: o.paired, through: true }, 3, 2) { b =>
+        let boot = Vec.new<f64>()
+        if old is .Some(d) {
+            let n = d.shape[d.shape.len() - 1]
+            t_put(mut boot, d.data[nulls.len() * n..(nulls.len() + 1) * n])
+        }
+        t_bootstrapped(b, o, mut boot) { x => statistic(x) }
+        let (low, high) = t_boot_interval(b, boot, o) { x => statistic(x) }
+        let error = std.f64.sqrt(t_var(boot, 1.0))
+        nulls.push(boot)
+        [low, high, error]
+    }
+    let shape = r[0].shape.clone()
+    shape.push(if nulls.len() == 0 { 0 } else { nulls[0].len() })
+    let all = Vec.new<f64>()
+    for l in nulls { all.append_copy(l) }
+    BootstrapResult {
+        confidence_interval: ConfidenceInterval { low: r[0].clone(), high: r[1].clone() },
+        bootstrap_distribution: nd.of(shape, all),
+        standard_error: r[2].clone(),
+    }
+}
+/// Adds the statistics of the resamples to `out`.
+priv fn t_bootstrapped(b: [Vec<f64>], o: Bootstrap, mut out: Vec<f64>, f: [Vec<f64>] -> f64 from {}) {
+    let g = t_rng(o.rng)
+    let bufs = b.to_vec()
+    let most = o.batch ?? o.n_resamples
+    let sources = if o.paired { 1 } else { b.len() }
+    let done: u64 = 0
+    while done < o.n_resamples {
+        let now = std.num.min(most, o.n_resamples - done)
+        let picks = Vec.new<Vec<u64>>()
+        for s in 0..sources {
+            let n = b[s].len()
+            let p = Vec.with_capacity<u64>(now * n)
+            for _ in 0..now * n { p.push(g.below(n)) }
+            picks.push(p)
+        }
+        for r in 0..now {
+            for s in 0..b.len() {
+                let n = b[s].len()
+                let p = picks[if o.paired { 0 } else { s }][r * n..(r + 1) * n]
+                for i in 0..n { bufs[s][i] = b[s][p[i]] }
+            }
+            out.push(f(bufs))
+        }
+        done += now
+    }
+}
+priv fn t_boot_interval(b: [Vec<f64>], boot: [f64], o: Bootstrap, f: [Vec<f64>] -> f64 from {}) -> (f64, f64) {
+    let alpha = if o.alternative == .TwoSided { (1.0 - o.confidence_level) / 2.0 } else { 1.0 - o.confidence_level }
+    let (from, to) = (alpha, 1.0 - alpha)
+    if o.method == .BCa {
+        let (a, c) = t_corrected(b, boot, alpha, o.paired) { x => f(x) }
+        from = a
+        to = c
+    }
+    let ends = quantile(nd.list(boot), nd.list([from, to]))
+    let (low, high) = (ends.data[0], ends.data[1])
+    if o.method == .Basic {
+        let s = f(b)
+        let turned = 2.0 * s - high
+        high = 2.0 * s - low
+        low = turned
+    }
+    if o.alternative == .Less { low = -std.f64.INFINITY }
+    if o.alternative == .Greater { high = std.f64.INFINITY }
+    (low, high)
+}
+/// The levels of the bias-corrected and accelerated interval, by Efron and Tibshirani, An Introduction to the Bootstrap (1993), 14.3 and 15.4.
+priv fn t_corrected(b: [Vec<f64>], boot: [f64], alpha: f64, paired: bool, f: [Vec<f64>] -> f64 from {}) -> (f64, f64) {
+    let s = f(b)
+    let at: f64 = 0.0
+    for x in boot {
+        if x < s { at += 1.0 }
+        if x <= s { at += 1.0 }
+    }
+    let z0 = special.ndtri(at / (2.0 * boot.len().to_f64()))
+    let (cubes, squares): (f64, f64) = (0.0, 0.0)
+    for j in 0..(if paired { 1 } else { b.len() }) {
+        let n = b[j].len()
+        let less = b.to_vec()
+        let without = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            for k in 0..b.len() {
+                if k != j && !paired { continue }
+                less[k].clear()
+                t_put(mut less[k], b[k][0..i])
+                t_put(mut less[k], b[k][i + 1..n])
+            }
+            without.push(f(less))
+        }
+        let m = nd.mean_of(without)
+        let count = n.to_f64()
+        let (c, q): (f64, f64) = (0.0, 0.0)
+        for t in without {
+            let u = (count - 1.0) * (m - t)
+            c += u * u * u
+            q += u * u
+        }
+        cubes += c / (count * count * count)
+        squares += q / (count * count)
+    }
+    let a = cubes / (6.0 * std.f64.pow(squares, 1.5))
+    let z = special.ndtri(alpha)
+    let (low, high) = (z0 + z, z0 - z)
+    (special.ndtr(z0 + low / (1.0 - a * low)), special.ndtr(z0 + high / (1.0 - a * high)))
+}
