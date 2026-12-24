@@ -1,0 +1,141 @@
+namespace optimize
+
+/// Works on the solved root: cuts, bounds from reduced costs, and a smaller program near the point. The best value that is left,
+/// infinite if nothing is.
+fn Mip.root(mut t: Mip) -> f64 {
+    let n = t.p.a.cols
+    let value = t.s.value()
+    let first = value
+    let base_rows = t.p.a.rows
+    let rounds: u64 = if t.rules.level == 0 { 60 } else { 10 }
+    let idle: u64 = 0
+    for _ in 0..rounds {
+        let open = t.fractional()
+        if open.len() == 0 {
+            let x = t.point()
+            if t.offer(x.clone()) || t.offer_fixed(x) { return value }
+        }
+        if t.round_safely() && t.close_enough(value) { return value }
+        if t.over_limit() { return value }
+        let cuts = t.separate()
+        if cuts.len() == 0 { break }
+        let old = t.s.clone()
+        t.add_cuts(cuts, base_rows)
+        let end = t.s.run()
+        t.iterations += t.s.iterations - old.iterations
+        if end == .Infeasible { return std.f64.INFINITY }
+        if end != .Optimal {
+            t.s = old
+            let _ = t.s.run()
+            break
+        }
+        let now = t.s.value()
+        if now >= t.cutoff() { return std.f64.INFINITY }
+        idle = if now - value > 0.01 * (now - first) + 1e-9 * std.f64.abs(now) { 0 } else { idle + 1 }
+        value = std.f64.max(value, now)
+        if idle >= 4 { break }
+    }
+    let keep = Vec.from_fn(t.s.m, { i => i < base_rows })
+    t.s.with_rows(keep, LpMatrix.empty(n, 0), [], [])
+    let _ = t.s.run()
+    if t.rules.level < 2 {
+        let (l, h) = (t.low.clone(), t.high.clone())
+        let fixed: u64 = 0
+        let all: u64 = 0
+        for j in 0..n {
+            if !t.whole[j] || l[j] == h[j] { continue }
+            all += 1
+            let x = t.s.x_of(j)
+            l[j] = std.f64.clamp(std.f64.floor(x + MIP_WHOLE), l[j], h[j])
+            h[j] = std.f64.clamp(std.f64.ceil(x - MIP_WHOLE), l[j], h[j])
+            if l[j] == h[j] { fixed += 1 }
+        }
+        if fixed * 10 >= all * 3 { t.inside(l, h, 500) }
+        if t.close_enough(value) { return value }
+    }
+    let (low, high) = (t.low.clone(), t.high.clone())
+    t.price_out(value, mut low, mut high)
+    if !t.propagate(mut low, mut high) { return std.f64.INFINITY }
+    t.low = low
+    t.high = high
+    value
+}
+/// Puts cuts below the rows; those of the rows from `from` on that are not tight go.
+priv fn Mip.add_cuts(mut t: Mip, cuts: [LpCut], from: u64) {
+    let (start, index, side): (Vec<u64>, Vec<u64>, Vec<f64>) = ([0], [], [])
+    let value: Vec<f64> = []
+    for c in cuts {
+        for q in 0..c.index.len() {
+            index.push(c.index[q])
+            value.push(c.value[q])
+        }
+        start.push(index.len())
+        side.push(c.side)
+    }
+    let keep = Vec.from_fn(t.s.m, { i => i < from })
+    t.s.with_rows(keep, LpMatrix { rows: t.p.a.cols, cols: cuts.len(), start, index, value }, std.Vec.filled(cuts.len(), -std.f64.INFINITY), side)
+}
+/// Adds cuts that the solution of a node breaks and that hold everywhere, if they close a share of the gap that is worth their rows.
+fn Mip.cut_near(mut t: Mip, node: MipNode) -> bool {
+    t.apply(node.low, node.high)
+    t.s.set_basis(node.base, node.way)
+    let first = std.f64.INFINITY
+    let old = t.s.clone()
+    for round in 0u64..3 {
+        let before = t.s.iterations
+        let end = t.s.run()
+        t.iterations += t.s.iterations - before
+        if end != .Optimal || t.fractional().len() == 0 { return true }
+        let value = t.s.value()
+        if round == 0 { first = value } else if value - first < 0.03 * (std.f64.min(t.value, 1.1 * std.f64.abs(first) + 1.0) - first) {
+            old.iterations = t.s.iterations
+            t.s = old
+            return false
+        }
+        let cuts = t.separate()
+        if cuts.len() == 0 { return round > 0 }
+        cuts.truncate(20)
+        t.add_cuts(cuts, t.s.m)
+    }
+    true
+}
+/// Looks for a better point within these bounds.
+fn Mip.inside(mut t: Mip, low: [f64], high: [f64], nodes: u64) {
+    let q = t.p.clone()
+    for j in 0..q.a.cols {
+        q.low[j] = low[j]
+        q.high[j] = high[j]
+    }
+    let rules = t.rules
+    rules.level += 1
+    rules.nodes = nodes
+    rules.below = t.cutoff()
+    rules.gap = std.f64.max(t.rules.gap, 1e-3)
+    rules.lp.presolve = true
+    let got = mip_solve(q, t.whole, rules)
+    t.iterations += got.iterations
+    if got.x.len() > 0 { if !t.offer(got.x.clone()) { let _ = t.offer_fixed(got.x) } }
+}
+/// Keeps what the best point and the solution of a node agree on, and searches the rest.
+fn Mip.near_best(mut t: Mip, node: MipNode) {
+    if t.x.len() == 0 { return }
+    let (l, h) = (node.low.clone(), node.high.clone())
+    t.apply(l, h)
+    t.s.set_basis(node.base, node.way)
+    let before = t.s.iterations
+    if t.s.run() != .Optimal { return }
+    t.iterations += t.s.iterations - before
+    let (fixed, all) = (0u64, 0u64)
+    for j in 0..t.p.a.cols {
+        if !t.whole[j] || t.p.low[j] == t.p.high[j] { continue }
+        all += 1
+        l[j] = t.p.low[j]
+        h[j] = t.p.high[j]
+        if std.f64.abs(t.s.x_of(j) - t.x[j]) < MIP_WHOLE {
+            l[j] = t.x[j]
+            h[j] = t.x[j]
+            fixed += 1
+        }
+    }
+    if fixed * 10 >= all * 3 && fixed < all { t.inside(l, h, 200) }
+}
