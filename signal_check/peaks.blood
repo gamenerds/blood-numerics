@@ -1,0 +1,91 @@
+namespace signal_check
+
+// Peaks. A range is a number, a pair, or a list with one number for each of the signal.
+
+fn bound_of(v: replay.Val) -> signal.Bound fails { replay.Skip } {
+    match v {
+        .None => .Open,
+        .Arr(a) if a.shape().len() > 0 => .Each(v.f()?.data.clone()),
+        _ => .All(v.num()?),
+    }
+}
+fn range_of(c: replay.Case, name: str) -> Option<signal.Range> fails { replay.Skip } {
+    for a in c.args {
+        if a.name != name { continue }
+        match a.val {
+            .None => return .None,
+            .List(l) => return .Some(signal.Range { least: bound_of(l[0])?, most: bound_of(l[1])? }),
+            .Arr(x) if x.shape() == [2] => {
+                let p = a.val.f()?.data.clone()
+                return .Some(signal.Range { least: .All(p[0]), most: .All(p[1]) })
+            }
+            _ => return .Some(signal.Range { least: bound_of(a.val)? }),
+        }
+    }
+    .None
+}
+fn some_num(c: replay.Case, name: str) -> Option<f64> fails { replay.Skip } { if c.has(name) { .Some(c.get(name)?.num()?) } else { .None } }
+fn whole_list(c: replay.Case, name: str) -> Vec<i64> fails { replay.Skip } {
+    let a = c.f(name)?
+    let out = Vec.new<i64>()
+    for x in a.data { out.push(x.to_i64()) }
+    out
+}
+/// The properties in the order that scipy finds them, as names and lists.
+fn found(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let o = signal.FindPeaks { height: range_of(c, "height")?, threshold: range_of(c, "threshold")?, distance: some_num(c, "distance")?, prominence: range_of(c, "prominence")?, width: range_of(c, "width")?, wlen: some_num(c, "wlen")?, rel_height: c.num("rel_height", 0.5)?, plateau_size: range_of(c, "plateau_size")? }
+    let r = signal.find_peaks(row_f(c, "x")?, o)
+    let parts = Vec.new<replay.Val>()
+    if o.plateau_size is .Some(_) { for v in [replay.Val.Text("plateau_sizes"), replay.vi(r.plateau_sizes), .Text("left_edges"), replay.vi(r.left_edges), .Text("right_edges"), replay.vi(r.right_edges)] { parts.push(v.clone()) } }
+    if o.height is .Some(_) { for v in [replay.Val.Text("peak_heights"), replay.vf(r.peak_heights)] { parts.push(v.clone()) } }
+    if o.threshold is .Some(_) { for v in [replay.Val.Text("left_thresholds"), replay.vf(r.left_thresholds), .Text("right_thresholds"), replay.vf(r.right_thresholds)] { parts.push(v.clone()) } }
+    if r.prominences is .Some(p) { for v in [replay.Val.Text("prominences"), replay.vf(p.prominences), .Text("left_bases"), replay.vi(p.left_bases), .Text("right_bases"), replay.vi(p.right_bases)] { parts.push(v.clone()) } }
+    if r.widths is .Some(w) { for v in [replay.Val.Text("widths"), replay.vf(w.widths), .Text("width_heights"), replay.vf(w.width_heights), .Text("left_ips"), replay.vf(w.left_ips), .Text("right_ips"), replay.vf(w.right_ips)] { parts.push(v.clone()) } }
+    .List([replay.vi(r.peaks), .List(parts)])
+}
+fn peaks(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "find_peaks" => found(c)?,
+        "peak_prominences" => {
+            let p = signal.peak_prominences(row_f(c, "x")?, whole_list(c, "peaks")?, some_num(c, "wlen")?)
+            .List([replay.vf(p.prominences), replay.vi(p.left_bases), replay.vi(p.right_bases)])
+        }
+        "peak_widths" => {
+            let o = signal.PeakWidths { rel_height: c.num("rel_height", 0.5)?, wlen: some_num(c, "wlen")? }
+            if c.has("prominence_data") {
+                let .List(l) = c.get("prominence_data")? else { fail .Skip }
+                o.prominence_data = .Some(signal.Prominences { prominences: l[0].f()?, left_bases: l[1].ints()?, right_bases: l[2].ints()? })
+            }
+            let w = signal.peak_widths(row_f(c, "x")?, whole_list(c, "peaks")?, o)
+            .List([replay.vf(w.widths), replay.vf(w.width_heights), replay.vf(w.left_ips), replay.vf(w.right_ips)])
+        }
+        "argrelmin" | "argrelmax" | "argrelextrema" => {
+            let o = signal.Extrema { axis: axis_or(c, 0)?, order: count_or(c, "order", 1)?, wrap: c.text("mode", "clip")? == "wrap" }
+            let x = c.f("data")?
+            let how = match c.name {
+                "argrelmin" => "fn:less",
+                "argrelmax" => "fn:greater",
+                _ => c.text("comparator", "")?,
+            }
+            let at = match how {
+                "fn:less" => signal.argrelmin(x, o),
+                "fn:greater" => signal.argrelmax(x, o),
+                "fn:less_equal" => signal.argrelextrema(x, o) { a, b => a <= b },
+                "fn:greater_equal" => signal.argrelextrema(x, o) { a, b => a >= b },
+                _ => fail .Skip,
+            }
+            let parts = Vec.new<replay.Val>()
+            for a in at { parts.push(replay.vi(a)) }
+            .List(parts)
+        }
+        "find_peaks_cwt" => {
+            let o = signal.PeaksCwt { max_distances: weights_of(c, "max_distances")?, gap_thresh: some_num(c, "gap_thresh")?, min_length: some_num(c, "min_length")?, min_snr: c.num("min_snr", 1.0)?, noise_perc: c.num("noise_perc", 10.0)?, window_size: maybe(c, "window_size")? }
+            let x = row_f(c, "vector")?
+            let w = row_f(c, "widths")?
+            if !c.has("wavelet") { return replay.vi(signal.find_peaks_cwt(x, w, o)) }
+            if c.text("wavelet", "")? != "fn:gaussian" { fail .Skip }
+            replay.vi(signal.find_peaks_by(x, w, o) { n, a => signal.gaussian(n.to_u64(), a).data.clone() })
+        }
+        _ => fail .Skip,
+    }
+}

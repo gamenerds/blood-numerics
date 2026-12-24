@@ -1,0 +1,360 @@
+namespace signal
+
+/// One end of a range that the peaks have to lie in: nothing, one number for all, or one for every number of the signal.
+pub enum Bound {
+    Open
+    All(f64)
+    Each(Vec<f64>)
+}
+priv fn Bound.at(b: Bound, i: u64, open: f64) -> f64 {
+    match b {
+        .Open => open,
+        .All(x) => x,
+        .Each(x) => x[i],
+    }
+}
+pub struct Range { pub least: Bound = .Open, pub most: Bound = .Open }
+priv fn Range.holds(r: Range, x: f64, i: u64) -> bool {
+    let low = if r.least is .Open { true } else { r.least.at(i, 0.0) <= x }
+    low && if r.most is .Open { true } else { x <= r.most.at(i, 0.0) }
+}
+
+/// What the peaks have to be. `distance` is the least one between two peaks, where the higher one stays; `threshold` how far a peak
+/// lies above its two neighbours; `wlen` the window in which its prominence is looked for, and `rel_height` the share of the prominence at which the width is measured.
+pub struct FindPeaks {
+    pub height: Option<Range> = .None
+    pub threshold: Option<Range> = .None
+    pub distance: Option<f64> = .None
+    pub prominence: Option<Range> = .None
+    pub width: Option<Range> = .None
+    pub wlen: Option<f64> = .None
+    pub rel_height: f64 = 0.5
+    pub plateau_size: Option<Range> = .None
+}
+/// The places of the peaks, and for each what was measured. A peak may be flat: it goes from `left_edges` to `right_edges`, and its place is the middle.
+/// `prominences` is there when a prominence or a width was asked for, `widths` when a width was.
+pub struct Peaks {
+    pub peaks: nd.Array<i64>
+    pub plateau_sizes: nd.Array<i64>
+    pub left_edges: nd.Array<i64>
+    pub right_edges: nd.Array<i64>
+    pub peak_heights: nd.Array<f64>
+    pub left_thresholds: nd.Array<f64>
+    pub right_thresholds: nd.Array<f64>
+    pub prominences: Option<Prominences>
+    pub widths: Option<Widths>
+}
+/// How far each peak stands out: down to the higher one of the lowest places on both sides that are reached before something higher comes.
+pub struct Prominences { pub prominences: nd.Array<f64>, pub left_bases: nd.Array<i64>, pub right_bases: nd.Array<i64> }
+/// The widths at `width_heights`, and where the line at that height meets the signal.
+pub struct Widths { pub widths: nd.Array<f64>, pub width_heights: nd.Array<f64>, pub left_ips: nd.Array<f64>, pub right_ips: nd.Array<f64> }
+
+priv struct Flat { at: u64, left: u64, right: u64 }
+/// What rises before and falls after, flat or not.
+priv fn local_maxima(x: [f64]) -> Vec<Flat> {
+    let out = Vec.new<Flat>()
+    let i: u64 = 1
+    while i + 1 < x.len() {
+        if x[i - 1] < x[i] {
+            let ahead = i + 1
+            while ahead + 1 < x.len() && x[ahead] == x[i] { ahead += 1 }
+            if x[ahead] < x[i] {
+                out.push(Flat { at: (i + ahead - 1) / 2, left: i, right: ahead - 1 })
+                i = ahead
+            }
+        }
+        i += 1
+    }
+    out
+}
+/// Which peaks stay when each, from the highest down, drives away those that are nearer than `distance`.
+priv fn far_apart(peaks: [Flat], x: [f64], distance: f64) -> Vec<bool> {
+    let heights = Vec.with_capacity<f64>(peaks.len())
+    for p in peaks { heights.push(x[p.at]) }
+    let order = nd.argsort_f64(nd.list(heights)).data
+    let keep = std.Vec.filled(peaks.len(), true)
+    let least = std.f64.ceil(distance).to_u64()
+    for back in 1..peaks.len() + 1 {
+        let j = order[peaks.len() - back].to_u64()
+        if !keep[j] { continue }
+        let k = j
+        while k > 0 && peaks[j].at - peaks[k - 1].at < least {
+            k -= 1
+            keep[k] = false
+        }
+        k = j + 1
+        while k < peaks.len() && peaks[k].at - peaks[j].at < least {
+            keep[k] = false
+            k += 1
+        }
+    }
+    keep
+}
+/// The peaks of a signal that are as they are asked to be. The first and the last number are none.
+pub fn find_peaks(x: [f64], o: FindPeaks = FindPeaks {}) -> Peaks {
+    let all = local_maxima(x)
+    let peaks = Vec.new<Flat>()
+    for p in all {
+        if o.plateau_size is .Some(r) { if !r.holds((p.right - p.left + 1).to_f64(), p.at) { continue } }
+        if o.height is .Some(r) { if !r.holds(x[p.at], p.at) { continue } }
+        if o.threshold is .Some(r) {
+            let left = x[p.at] - x[p.at - 1]
+            let right = x[p.at] - x[p.at + 1]
+            if !(Range { least: r.least.clone() }).holds(std.f64.min(left, right), p.at) || !(Range { most: r.most.clone() }).holds(std.f64.max(left, right), p.at) { continue }
+        }
+        peaks.push(p.clone())
+    }
+    if o.distance is .Some(d) {
+        assert d >= 1.0
+        let keep = far_apart(peaks, x, d)
+        let left = Vec.new<Flat>()
+        for i in 0..peaks.len() { if keep[i] { left.push(peaks[i].clone()) } }
+        peaks = left
+    }
+    let stand: Option<Prominences> = .None
+    let wide: Option<Widths> = .None
+    if o.prominence is .Some(_) || o.width is .Some(_) {
+        let found = peak_prominences(x, places(peaks), o.wlen)
+        if o.prominence is .Some(r) {
+            let keep = Vec.with_capacity<bool>(peaks.len())
+            for i in 0..peaks.len() { keep.push(r.holds(found.prominences.data[i], peaks[i].at)) }
+            peaks = kept_peaks(peaks, keep)
+            found = found.kept(keep)
+        }
+        if o.width is .Some(r) {
+            let w = widths_at(x, places(peaks), o.rel_height, found)
+            let keep = Vec.with_capacity<bool>(peaks.len())
+            for i in 0..peaks.len() { keep.push(r.holds(w.widths.data[i], peaks[i].at)) }
+            peaks = kept_peaks(peaks, keep)
+            found = found.kept(keep)
+            wide = .Some(Widths { widths: kept_of(w.widths.data, keep), width_heights: kept_of(w.width_heights.data, keep), left_ips: kept_of(w.left_ips.data, keep), right_ips: kept_of(w.right_ips.data, keep) })
+        }
+        stand = .Some(found)
+    }
+    let sizes = Vec.new<i64>()
+    let lefts = Vec.new<i64>()
+    let rights = Vec.new<i64>()
+    let heights = Vec.new<f64>()
+    let before = Vec.new<f64>()
+    let after = Vec.new<f64>()
+    for p in peaks {
+        sizes.push((p.right - p.left + 1).to_i64())
+        lefts.push(p.left.to_i64())
+        rights.push(p.right.to_i64())
+        heights.push(x[p.at])
+        before.push(x[p.at] - x[p.at - 1])
+        after.push(x[p.at] - x[p.at + 1])
+    }
+    Peaks {
+        peaks: nd.list(places(peaks))
+        plateau_sizes: nd.list(sizes)
+        left_edges: nd.list(lefts)
+        right_edges: nd.list(rights)
+        peak_heights: nd.list(heights)
+        left_thresholds: nd.list(before)
+        right_thresholds: nd.list(after)
+        prominences: stand
+        widths: wide
+    }
+}
+priv fn places(peaks: [Flat]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(peaks.len())
+    for p in peaks { out.push(p.at.to_i64()) }
+    out
+}
+priv fn kept_peaks(peaks: [Flat], keep: [bool]) -> Vec<Flat> {
+    let out = Vec.new<Flat>()
+    for i in 0..peaks.len() { if keep[i] { out.push(peaks[i].clone()) } }
+    out
+}
+priv fn kept_of<T: Copy>(x: [T], keep: [bool]) -> nd.Array<T> {
+    let out = Vec.new<T>()
+    for i in 0..x.len() { if keep[i] { out.append_move(x[i..i + 1].to_vec()) } }
+    nd.list(out)
+}
+priv fn Prominences.kept(p: Prominences, keep: [bool]) -> Prominences { Prominences { prominences: kept_of(p.prominences.data, keep), left_bases: kept_of(p.left_bases.data, keep), right_bases: kept_of(p.right_bases.data, keep) } }
+
+/// The prominence of each peak, within `wlen` numbers round it or in the whole signal.
+pub fn peak_prominences(x: [f64], peaks: [i64], wlen: Option<f64> = .None) -> Prominences {
+    let half = x.len()
+    if wlen is .Some(w) {
+        assert w > 1.0
+        half = std.f64.ceil(w).to_u64() / 2
+    }
+    let out = Vec.with_capacity<f64>(peaks.len())
+    let lefts = Vec.with_capacity<i64>(peaks.len())
+    let rights = Vec.with_capacity<i64>(peaks.len())
+    for p in peaks {
+        let peak = p.to_u64()
+        assert p >= 0 && peak < x.len()
+        let from = if peak > half { peak - half } else { 0 }
+        let to = std.num.min(peak + half, x.len() - 1)
+        let left = peak
+        let low_left = x[peak]
+        let i = peak + 1
+        while i > from && x[i - 1] <= x[peak] {
+            i -= 1
+            if x[i] < low_left {
+                low_left = x[i]
+                left = i
+            }
+        }
+        let right = peak
+        let low_right = x[peak]
+        i = peak
+        while i <= to && x[i] <= x[peak] {
+            if x[i] < low_right {
+                low_right = x[i]
+                right = i
+            }
+            i += 1
+        }
+        out.push(x[peak] - std.f64.max(low_left, low_right))
+        lefts.push(left.to_i64())
+        rights.push(right.to_i64())
+    }
+    Prominences { prominences: nd.list(out), left_bases: nd.list(lefts), right_bases: nd.list(rights) }
+}
+/// `prominence_data` is what `peak_prominences` gave, if it is at hand; else it is worked out within `wlen`.
+pub struct PeakWidths { pub rel_height: f64 = 0.5, pub prominence_data: Option<Prominences> = .None, pub wlen: Option<f64> = .None }
+/// The width of each peak at `rel_height` of its prominence below its top, between numbers by straight lines.
+pub fn peak_widths(x: [f64], peaks: [i64], o: PeakWidths = PeakWidths {}) -> Widths requires o.rel_height >= 0.0 {
+    if o.prominence_data is .Some(p) { widths_at(x, peaks, o.rel_height, p) } else { widths_at(x, peaks, o.rel_height, peak_prominences(x, peaks, o.wlen)) }
+}
+priv fn widths_at(x: [f64], peaks: [i64], rel_height: f64, prominence: Prominences) -> Widths {
+    assert prominence.prominences.data.len() == peaks.len()
+    let wide = Vec.with_capacity<f64>(peaks.len())
+    let heights = Vec.with_capacity<f64>(peaks.len())
+    let lefts = Vec.with_capacity<f64>(peaks.len())
+    let rights = Vec.with_capacity<f64>(peaks.len())
+    for n in 0..peaks.len() {
+        assert prominence.left_bases.data[n] >= 0 && prominence.left_bases.data[n] <= peaks[n] && peaks[n] <= prominence.right_bases.data[n] && prominence.right_bases.data[n] < x.len().to_i64()
+        let peak = peaks[n].to_u64()
+        let from = prominence.left_bases.data[n].to_u64()
+        let to = prominence.right_bases.data[n].to_u64()
+        let height = x[peak] - prominence.prominences.data[n] * rel_height
+        let i = peak
+        while from < i && height < x[i] { i -= 1 }
+        let left = i.to_f64()
+        if x[i] < height && x[i + 1] != x[i] { left += (height - x[i]) / (x[i + 1] - x[i]) }
+        i = peak
+        while i < to && height < x[i] { i += 1 }
+        let right = i.to_f64()
+        if x[i] < height && x[i - 1] != x[i] { right -= (height - x[i]) / (x[i - 1] - x[i]) }
+        wide.push(right - left)
+        heights.push(height)
+        lefts.push(left)
+        rights.push(right)
+    }
+    Widths { widths: nd.list(wide), width_heights: nd.list(heights), left_ips: nd.list(lefts), right_ips: nd.list(rights) }
+}
+
+/// `order` neighbours on both sides count. Beyond the ends the last number goes on, or with `wrap` the signal comes round.
+pub struct Extrema { pub axis: i64 = 0, pub order: u64 = 1, pub wrap: bool = false }
+/// The indices, one list for each dimension, of the numbers for which `better(number, neighbour)` holds with all neighbours.
+pub fn argrelextrema(data: nd.Array<f64>, o: Extrema = Extrema {}, better: (f64, f64) -> bool from {}) -> Vec<nd.Array<i64>> requires o.order > 0 {
+    let l = lanes_of(data, o.axis)
+    let n = l.cols
+    let marks = std.Vec.filled(l.rows.len(), 1.0f64)
+    for r in 0..lane_count(l) {
+        for i in 0..n {
+            for s in 1..o.order + 1 {
+                if marks[r * n + i] == 0.0 { break }
+                let plus = if i + s < n { i + s } else if o.wrap { (i + s) % n } else { n - 1 }
+                let minus = if i >= s { i - s } else if o.wrap { (i + n * s - s) % n } else { 0 }
+                if !better(l.rows[r * n + i], l.rows[r * n + plus]) || !better(l.rows[r * n + i], l.rows[r * n + minus]) { marks[r * n + i] = 0.0 }
+            }
+        }
+    }
+    let found = put_back(l, marks, n, o.axis)
+    let out = Vec.new<nd.Array<i64>>()
+    for d in 0..data.shape.len() {
+        let after = nd.count(data.shape[d + 1..data.shape.len()])
+        let at = Vec.new<i64>()
+        for i in 0..found.data.len() { if found.data[i] != 0.0 { at.push((i / after % data.shape[d]).to_i64()) } }
+        out.push(nd.list(at))
+    }
+    out
+}
+pub fn argrelmin(data: nd.Array<f64>, o: Extrema = Extrema {}) -> Vec<nd.Array<i64>> { argrelextrema(data, o) { x, y => x < y } }
+pub fn argrelmax(data: nd.Array<f64>, o: Extrema = Extrema {}) -> Vec<nd.Array<i64>> { argrelextrema(data, o) { x, y => x > y } }
+
+/// `max_distances` says for each width how far a line of maxima may move to the next one (a quarter of the width), `gap_thresh` how many widths it may
+/// miss (the first width), `min_length` how many it must have (a quarter of all). A line counts when it stands `min_snr` times above the noise,
+/// which is the lowest `noise_perc` percent within `window_size` numbers (a twentieth of the signal).
+pub struct PeaksCwt {
+    pub max_distances: Option<Vec<f64>> = .None
+    pub gap_thresh: Option<f64> = .None
+    pub min_length: Option<f64> = .None
+    pub min_snr: f64 = 1.0
+    pub noise_perc: f64 = 10.0
+    pub window_size: Option<u64> = .None
+}
+/// The Mexican hat of width a at `points` places.
+priv fn ricker(points: f64, a: f64) -> Vec<f64> {
+    let top = 2.0 / (std.f64.sqrt(3.0 * a) * std.f64.pow(std.f64.PI, 0.25))
+    let out = Vec.new<f64>()
+    for i in 0..std.f64.ceil(points).to_u64() {
+        let x = i.to_f64() - (points - 1.0) / 2.0
+        out.push(top * (1.0 - x * x / (a * a)) * std.f64.exp(-x * x / (2.0 * a * a)))
+    }
+    out
+}
+/// Peaks that show at many widths of a wavelet (P. Du, W. A. Kibbe and S. M. Lin 2006), which finds them in noise.
+pub fn find_peaks_cwt(vector: [f64], widths: [f64], o: PeaksCwt = PeaksCwt {}) -> nd.Array<i64> { find_peaks_by(vector, widths, o) { points, a => ricker(points, a) } }
+priv struct Ridge { rows: Vec<u64>, cols: Vec<u64>, gap: f64 }
+/// The same with a wavelet of one's own: `wavelet(points, width)` gives its values at that many places, rounded up.
+pub fn find_peaks_by(vector: [f64], widths: [f64], o: PeaksCwt = PeaksCwt {}, wavelet: (f64, f64) -> Vec<f64> from {}) -> nd.Array<i64> requires vector.len() > 0 && widths.len() > 0 {
+    let n = vector.len()
+    let signal = nd.list(vector)
+    let rows = Vec.with_capacity<Vec<f64>>(widths.len())
+    for w in widths {
+        let shape = reversed(wavelet(std.f64.min(10.0 * w, n.to_f64()), w))
+        rows.push(convolve(signal, nd.list(shape), mode: .Same).data.clone())
+    }
+    let far = Vec.with_capacity<f64>(widths.len())
+    for i in 0..widths.len() { far.push(if o.max_distances is .Some(d) { d[i] } else { widths[i] / 4.0 }) }
+    let ridges = ridge_lines(rows, far, o.gap_thresh ?? std.f64.ceil(widths[0]))
+    let least = o.min_length ?? std.f64.ceil(widths.len().to_f64() / 4.0)
+    let window = o.window_size ?? std.f64.ceil(n.to_f64() / 20.0).to_u64()
+    let out = Vec.new<i64>()
+    for r in ridges {
+        if r.rows.len().to_f64() < least { continue }
+        // the line at its smallest width
+        let first: u64 = 0
+        for i in 1..r.rows.len() { if r.rows[i] < r.rows[first] { first = i } }
+        let col = r.cols[first]
+        let from = if col > window / 2 { col - window / 2 } else { 0 }
+        let noise = nd.quantile_of(rows[0][from..std.num.min(col + window / 2 + window % 2, n)], o.noise_perc / 100.0, .Linear)
+        if std.f64.abs(rows[r.rows[first]][col] / noise) < o.min_snr { continue }
+        out.push(col.to_i64())
+    }
+    nd.list(out).sort(0)
+}
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+/// Lines of maxima through the widths, from the largest one down.
+priv fn ridge_lines(rows: [Vec<f64>], far: [f64], gap: f64) -> Vec<Ridge> {
+    let open = Vec.new<Ridge>()
+    let done = Vec.new<Ridge>()
+    for back in 1..rows.len() + 1 {
+        let row = rows.len() - back
+        let maxima = argrelmax(nd.list(rows[row]))[0].data.clone()
+        for r in mut open { r.gap += 1.0 }
+        let ends = Vec.with_capacity<u64>(open.len())
+        for r in open { ends.push(r.cols[r.cols.len() - 1]) }
+        for m in maxima {
+            let best: u64 = 0
+            for i in 1..ends.len() { if apart(m.to_u64(), ends[i]) < apart(m.to_u64(), ends[best]) { best = i } }
+            if ends.len() > 0 && apart(m.to_u64(), ends[best]).to_f64() <= far[row] {
+                open[best].cols.push(m.to_u64())
+                open[best].rows.push(row)
+                open[best].gap = 0.0
+            } else { open.push(Ridge { rows: [row], cols: [m.to_u64()], gap: 0.0 }) }
+        }
+        let going = Vec.new<Ridge>()
+        for r in open { if r.gap > gap { done.push(r.clone()) } else { going.push(r.clone()) } }
+        open = going
+    }
+    for r in open { done.push(r.clone()) }
+    done
+}
