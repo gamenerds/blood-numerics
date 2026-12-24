@@ -24,7 +24,10 @@ fn method(c: replay.Case) -> Option<optimize.Method> fails { replay.Skip } {
         "Newton-CG" => .NewtonCg(optimize.NewtonCg { xtol: c.num("opt.xtol", 1e-5)?, eps: eps[0], maxiter, c1, c2: c.num("opt.c2", 0.9)?, return_all: all }),
         "L-BFGS-B" => .LbfgsB(optimize.LbfgsB { maxcor: count(c, "opt.maxcor", 10)?, ftol: c.num("opt.ftol", 2.2204460492503131e-9)?, gtol, eps: if c.has("opt.eps") { eps } else { std.Vec.filled(1, 1e-8f64) }, maxfun: count(c, "opt.maxfun", 15000)?, maxiter: count(c, "opt.maxiter", 15000)?, maxls: count(c, "opt.maxls", 20)?, finite_diff_rel_step: rel }),
         "TNC" => .Tnc(optimize.Tnc { eps: if c.has("opt.eps") { eps } else { std.Vec.filled(1, 1e-8f64) }, scale: numbers(c, "opt.scale")?, offset: numbers(c, "opt.offset")?, maxcgit: limit(c, "opt.maxCGit")?, maxfun: limit(c, "opt.maxfun")?, eta: c.num("opt.eta", 0.25)?, stepmx: c.num("opt.stepmx", 10.0)?, accuracy: c.num("opt.accuracy", 1.4901161193847656e-8)?, minfev: c.num("opt.minfev", 0.0)?, ftol: maybe(c, "opt.ftol")?, xtol: c.num("opt.xtol", 1.4901161193847656e-8)?, gtol: maybe(c, "opt.gtol")?, rescale: c.num("opt.rescale", 1.3)?, finite_diff_rel_step: rel }),
+        "COBYQA" => .Cobyqa(optimize.Cobyqa { maxfev, maxiter, f_target: c.num("opt.f_target", std.f64.NEG_INFINITY)?, feasibility_tol: c.num("opt.feasibility_tol", 1e-8)?, initial_tr_radius: c.num("opt.initial_tr_radius", 1.0)?, final_tr_radius: c.num("opt.final_tr_radius", 1e-6)?, scale: c.flag("opt.scale", false)? }),
+        "COBYLA" => .Cobyla(optimize.Cobyla { rhobeg: c.num("opt.rhobeg", 1.0)?, tol: c.num("opt.tol", 1e-4)?, maxiter: count(c, "opt.maxiter", 1000)?, catol: maybe(c, "opt.catol")?, f_target: c.num("opt.f_target", std.f64.NEG_INFINITY)? }),
         "SLSQP" => .Slsqp(optimize.Slsqp { maxiter: count(c, "opt.maxiter", 100)?, ftol: c.num("opt.ftol", 1e-6)?, eps, finite_diff_rel_step: rel }),
+        "trust-constr" => .TrustConstr(optimize.TrustConstr { gtol: c.num("opt.gtol", 1e-8)?, xtol: c.num("opt.xtol", 1e-8)?, barrier_tol: c.num("opt.barrier_tol", 1e-8)?, maxiter: count(c, "opt.maxiter", 1000)?, finite_diff_rel_step: rel, initial_constr_penalty: c.num("opt.initial_constr_penalty", 1.0)?, initial_tr_radius: c.num("opt.initial_tr_radius", 1.0)?, initial_barrier_parameter: c.num("opt.initial_barrier_parameter", 0.1)?, initial_barrier_tolerance: c.num("opt.initial_barrier_tolerance", 0.1)?, factorization_method: if c.text("opt.factorization_method", "")? == "SVDFactorization" { .Svd } else { .Qr }, keep_feasible: if c.has("keep") { std.Vec.filled(1, c.flag("keep", false)?) } else { [] } }),
         "dogleg" => .Dogleg(trust(c)?),
         "trust-ncg" => .TrustNcg(trust(c)?),
         "trust-exact" => .TrustExact(trust(c)?),
@@ -50,7 +53,10 @@ fn kept(c: replay.Case) -> Kept fails { replay.Skip } {
             con.matrix = .Some(c.f(name)?)
             out.f.push(nothing.clone())
         }
-        match source(c, "${name}.hess", .Absolute)? {
+        if named_update(c, "${name}.hess")? is .Some(u) {
+            con.hess = .Update(u.clone())
+            out.h.push(nothing.clone())
+        } else { match source(c, "${name}.hess", .Absolute)? {
             .Given => {
                 con.hess = .Given
                 out.h.push(tape(c, "${name}.hess")?)
@@ -60,11 +66,20 @@ fn kept(c: replay.Case) -> Kept fails { replay.Skip } {
                 if other == .ThreePoint { con.hess = .ThreePoint }
                 out.h.push(nothing.clone())
             }
-        }
+        } }
         out.g.push(if con.jac == .Given { tape(c, "${name}.jac")? } else { nothing.clone() })
         out.cons.push(con)
     }
     out
+}
+/// The updates of second derivatives that a call asks for by name.
+fn named_update(c: replay.Case, name: str) -> Option<optimize.HessianUpdate> fails { replay.Skip } {
+    if !c.has(name) || is_fn(c, name) { return .None }
+    match c.text(name, "")? {
+        "SR1" => .Some(optimize.hessian_update(0, .Sr1)),
+        "damped" => .Some(optimize.hessian_update(0, .BfgsDamped)),
+        _ => .None,
+    }
 }
 /// A count; none where there is none in the answer to compare with.
 fn counted(want: replay.Val, n: u64) -> replay.Val { if want is .None { .None } else { vn(n) } }
@@ -85,9 +100,27 @@ fn told_result(c: replay.Case, r: optimize.OptimizeResult) -> replay.Val fails {
     if r.direc is .Some(d) { more.push(replay.vf(d)) }
     if c.text("method", "")? == "BFGS" { if r.hess_inv is .Some(h) { more.push(replay.vf(h)) } }
     if c.text("method", "")? == "L-BFGS-B" { if r.lbfgs is .Some(h) { more.push(replay.vf(h.dense())) } }
+    if c.text("method", "")? == "COBYLA" || c.text("method", "")? == "COBYQA" { more.push(.Num(r.maxcv)) }
+    if r.constr_info is .Some(i) {
+        more.push(.Num(i.optimality))
+        more.push(.Num(i.constr_violation))
+        more.push(replay.vl(i.lagrangian_grad))
+        let v = Vec.new<f64>()
+        for part in i.v { for w in part { v.push(w) } }
+        more.push(replay.vl(v))
+        for k in 0..i.v.len() {
+            more.push(vn(i.constr_nfev[k]))
+            more.push(vn(i.constr_njev[k]))
+            more.push(vn(i.constr_nhev[k]))
+        }
+        more.push(vn(i.cg_niter))
+        more.push(vn(i.cg_stop_cond))
+        more.push(.Num(i.tr_radius))
+        more.push(.Num(i.constr_penalty))
+    }
     if (c.text("method", "")? == "SLSQP" || c.has("c0") && !c.has("method")) && r.nfev > 1 { more.push(replay.vl(r.multipliers)) }
     // the original counts the working out of a Hessian it was not given
-    let phantom: u64 = if c.has("hessp") && c.text("method", "")?.starts_with("trust-") { 1 } else { 0 }
+    let phantom: u64 = if c.has("hessp") && c.text("method", "")?.starts_with("trust-") && c.text("method", "")? != "trust-constr" { 1 } else { 0 }
     // and asks once at a start outside the bounds before it moves inside
     let x0 = numbers(c, "x0")?
     let (lb, ub) = (numbers(c, "lb")?, numbers(c, "ub")?)
@@ -117,6 +150,7 @@ fn minimize(c: replay.Case) -> replay.Val fails { replay.Skip } {
             _ => .Unknown,
         }
     }
+    if named_update(c, "hess")? is .Some(u) { o.hess = .Update(u.clone()) }
     let g = if o.jac == .Given { tape(c, "jac")? } else { f.clone() }
     let h = if c.has("hessp") { tape(c, "hessp")? } else if is_fn(c, "hess") { tape(c, "hess")? } else { f.clone() }
     let k = kept(c)?

@@ -1,0 +1,244 @@
+namespace optimize
+
+// The step of COBYLA: inside a ball, first the least violation of the linear models, then, at that violation, the least
+// value of the model of the function. An active set method that keeps the slopes in use as q r.
+
+/// `a` holds the slopes of the constraints a d + c <= 0 and, last, that of the function.
+fn simplex_step(a: [Vec<f64>], c: [f64], delta: f64) -> Vec<f64> {
+    let n = a[0].len()
+    let m = c.len()
+    let cols = Vec.with_capacity<Vec<f64>>(m + 1)
+    let b = std.Vec.from_fn(m + 1, { i => if i < m { -c[i] } else { 0.0 } })
+    for i in 0..m + 1 {
+        let most = norm_inf(a[i])
+        if most > 1e12 {
+            let by = std.f64.max(2.0 * 2.2250738585072014e-308, 1.0 / most)
+            cols.push(scaled(a[i], by))
+            b[i] *= by
+        } else { cols.push(a[i].clone()) }
+    }
+    let s = ActiveSet { n, a: cols, b, m, act: std.Vec.from_fn(m + 1, { i => i }), used: 0, d: zeros(n), cost: zeros(m + 1), q: zeros(n * n), diag: zeros(n) }
+    for i in 0..n { s.q[i * n + i] = 1.0 }
+    s.least_violation(delta)
+    s.least_value(delta)
+    s.d
+}
+/// `act` holds the numbers of the constraints, the `used` active ones first; `cost` their multipliers, and for the others by
+/// how much they are kept. `q` holds one column after the other, `diag` the diagonal of r.
+priv struct ActiveSet {
+    n: u64
+    a: Vec<Vec<f64>>
+    b: Vec<f64>
+    /// how many constraints are looked at; the function counts as one in the second stage
+    m: u64
+    act: Vec<u64>
+    used: u64
+    d: Vec<f64>
+    cost: Vec<f64>
+    q: Vec<f64>
+    diag: Vec<f64>
+}
+priv fn ActiveSet.col(s: ActiveSet, k: u64) -> [f64] from s { s.q[k * s.n..(k + 1) * s.n] }
+priv fn lost(r: f64) -> bool { std.f64.is_nan(r) || std.f64.abs(r) <= EPS * EPS }
+priv fn ActiveSet.least_violation(mut s: ActiveSet, delta: f64) {
+    let worst: f64 = 0.0
+    for i in 0..s.m { worst = std.f64.maximum(worst, -s.b[i]) }
+    for i in 0..s.m { s.cost[i] = worst + s.b[i] }
+    if s.m == 0 || worst <= 0.0 { return }
+    let which = 0
+    for i in 1..s.m { if -s.b[i] > -s.b[which] { which = i } }
+    s.iterate(which, worst, delta, false)
+}
+priv fn ActiveSet.least_value(mut s: ActiveSet, delta: f64) {
+    if dot(s.d, s.d) >= delta * delta { return }
+    let worst = s.violation(s.d, s.act.items.slice(0, s.m).to_vec())
+    s.m += 1
+    s.act[s.m - 1] = s.m - 1
+    s.cost[s.m - 1] = 0.0
+    s.iterate(s.m - 1, worst, delta, true)
+}
+priv fn ActiveSet.violation(s: ActiveSet, d: [f64], of: [u64]) -> f64 {
+    let out: f64 = 0.0
+    for i in of { out = std.f64.maximum(out, dot(d, s.a[i]) - s.b[i]) }
+    out
+}
+priv fn ActiveSet.iterate(mut s: ActiveSet, move which: u64, move worst: f64, delta: f64, second: bool) {
+    let n = s.n
+    let last = s.m - 1
+    for k in 0..s.used { s.diag[k] = dot(s.col(k), s.a[s.act[k]]) }
+    let dir = zeros(n)
+    let old = std.f64.MAX
+    let used_before = s.used
+    let stuck: u64 = 0
+    for _ in 0..std.num.min(10000, 100 * std.num.max(if second { last } else { s.m }, n)) {
+        let now = if second { dot(s.d, s.a[last]) } else { worst }
+        if now < old || s.used > used_before {
+            used_before = s.used
+            stuck = 0
+        } else { stuck += 1 }
+        old = std.f64.min(old, now)
+        if stuck == 3 { return }
+        if which >= s.used {
+            if !s.add(which, second) { return }
+            let k = s.used - 1
+            if second { dir = scaled(s.col(k), -1.0 / s.diag[k]) } else { dir = along(dir, -(dot(dir, s.a[s.act[k]]) + 1.0) / s.diag[k], s.col(k)) }
+        } else {
+            s.remove(which)
+            if s.used == 0 && second || s.used > 0 && lost(s.diag[s.used - 1]) { return }
+            if second { dir = scaled(s.col(s.used - 1), -1.0 / s.diag[s.used - 1]) } else { dir = along(dir, -dot(dir, s.col(s.used)), s.col(s.used)) }
+        }
+        // as far as the ball lets it go
+        let dd = delta * delta - dot(s.d, s.d)
+        let ss = dot(dir, dir)
+        let sd = dot(dir, s.d)
+        if dd <= 0.0 || ss <= EPS * delta * delta || std.f64.is_nan(sd) { return }
+        let root = std.f64.max(std.f64.max(std.f64.sqrt(ss * dd + sd * sd), std.f64.abs(sd)), std.f64.sqrt(ss * dd))
+        let step = if sd > 0.0 { dd / (root + sd) } else { (root - sd) / ss }
+        if step <= 0.0 || !std.f64.is_finite(step) { return }
+        if !second {
+            if is_minor(worst, step) { return }
+            step = std.f64.min(step, worst)
+        }
+        let to = along(s.d, step, dir)
+        if !second { worst = s.violation(to, s.act.items.slice(0, s.used).to_vec()) }
+        let costs = scaled(s.combine(to), -1.0)
+        if second { costs[s.used - 1] = std.f64.max(0.0, costs[s.used - 1]) }
+        for i in s.used..s.m {
+            let j = s.act[i]
+            let v = worst - (dot(to, s.a[j]) - s.b[j])
+            let by = std.f64.abs(s.b[j]) + worst
+            for k in 0..n { by += std.f64.abs(to[k]) * std.f64.abs(s.a[j][k]) }
+            costs.push(if is_minor(v, by) { 0.0 } else { v })
+        }
+        // back to where a multiplier or a constraint would change its sign
+        let share: f64 = 1.0
+        let out: Option<u64> = .None
+        for i in 0..s.m {
+            if !(costs[i] < 0.0) { continue }
+            let t = s.cost[i] / (s.cost[i] - costs[i])
+            if t < share {
+                share = t
+                out = .Some(i)
+            }
+        }
+        let d = std.Vec.from_fn(n, { i => (1.0 - share) * s.d[i] + share * to[i] })
+        let sum: f64 = 0.0
+        for i in 0..s.m {
+            s.cost[i] = std.f64.maximum(0.0, (1.0 - share) * s.cost[i] + share * costs[i])
+            sum += std.f64.abs(s.cost[i])
+        }
+        for v in d { sum += std.f64.abs(v) }
+        if !std.f64.is_finite(sum) { return }
+        s.d = d
+        if !second { worst = s.violation(s.d, std.Vec.from_fn(s.m, { i => i })) }
+        which = if out is .Some(i) { i } else { return }
+    }
+}
+/// The weights of the active slopes that come closest to v.
+priv fn ActiveSet.combine(s: ActiveSet, v: [f64]) -> Vec<f64> {
+    if s.used == 0 { return Vec.new<f64>() }
+    let (n, k) = (s.n, s.used)
+    let a = Vec.with_capacity<f64>(n * k)
+    for i in 0..n { for j in 0..k { a.push(s.a[s.act[j]][i]) } }
+    let r = try { shortest(a, v, n, k, EPS * std.num.max(n, k).to_f64())? }
+    if r is .Ok(x) { x.clone() } else { std.Vec.filled(k, std.f64.NAN) }
+}
+priv fn ActiveSet.exchange(mut s: ActiveSet, i: u64, j: u64) {
+    let t = s.act[i]
+    s.act[i] = s.act[j]
+    s.act[j] = t
+    let t = s.cost[i]
+    s.cost[i] = s.cost[j]
+    s.cost[j] = t
+}
+/// Makes constraint `which` active, in the place of another when its slope is a sum of theirs. False when that ends the search.
+priv fn ActiveSet.add(mut s: ActiveSet, which: u64, second: bool) -> bool {
+    let last = s.m - 1
+    let grown = s.append(s.a[s.act[which]].clone())
+    if grown {
+        s.exchange(which, s.used - 1)
+        s.cost[s.used - 1] = 0.0
+    } else {
+        let by = s.combine(s.a[s.act[which]])
+        let share = std.f64.MAX
+        for i in 0..s.used { if by[i] > 0.0 { share = std.f64.min(share, s.cost[i] / by[i]) } }
+        if share == std.f64.MAX { return false }
+        for i in 0..s.used { s.cost[i] = std.f64.max(0.0, s.cost[i] - share * by[i]) }
+        if lost(s.diag[s.used - 1]) { return false }
+        s.exchange(which, s.used - 1)
+        s.cost[which] = 0.0
+        s.cost[s.used - 1] = share
+    }
+    if second && s.act[s.used - 1] != last {
+        // the function stays the last one
+        if s.used <= 1 { return false }
+        s.to_end(s.used - 2)
+        s.exchange(s.used - 2, s.used - 1)
+    }
+    !lost(s.diag[s.used - 1])
+}
+/// Takes the slope c into q r; false when it is a sum of those there, and then only the last number of the diagonal is new.
+priv fn ActiveSet.append(mut s: ActiveSet, c: [f64]) -> bool {
+    let n = s.n
+    let by = zeros(n)
+    let size = zeros(n)
+    for k in 0..n {
+        let col = s.col(k)
+        for i in 0..n {
+            by[k] += c[i] * col[i]
+            size[k] += std.f64.abs(c[i]) * std.f64.abs(col[i])
+        }
+    }
+    for k in 0..n { if is_minor(by[k], size[k]) { by[k] = 0.0 } }
+    let k = n - 1
+    while k > s.used {
+        k -= 1
+        if std.f64.abs(by[k + 1]) > 0.0 {
+            let (cos, sin) = plane_turn(by[k], by[k + 1])
+            s.turn_columns(k, cos, sin)
+            by[k] = std.f64.hypot(by[k], by[k + 1])
+        }
+    }
+    let grown = s.used < n && std.f64.abs(by[s.used]) > EPS * EPS && !is_minor(by[s.used], size[s.used])
+    if grown { s.used += 1 }
+    if s.used > 0 { s.diag[s.used - 1] = by[s.used - 1] }
+    grown
+}
+priv fn ActiveSet.turn_columns(mut s: ActiveSet, k: u64, cos: f64, sin: f64) {
+    let n = s.n
+    for i in 0..n {
+        let a = s.q[k * n + i]
+        let b = s.q[(k + 1) * n + i]
+        s.q[k * n + i] = cos * a + sin * b
+        s.q[(k + 1) * n + i] = cos * b - sin * a
+    }
+}
+/// q and the diagonal for the active slopes with number `i` moved to the end; `act` itself stays as it is.
+priv fn ActiveSet.to_end(mut s: ActiveSet, i: u64) {
+    let n = s.n
+    let last = s.used - 1
+    for k in i..last {
+        let (cos, sin) = plane_turn(s.diag[k + 1], dot(s.col(k), s.a[s.act[k + 1]]))
+        for j in 0..n {
+            let a = s.q[(k + 1) * n + j]
+            let b = s.q[k * n + j]
+            s.q[k * n + j] = cos * a + sin * b
+            s.q[(k + 1) * n + j] = cos * b - sin * a
+        }
+    }
+    for k in i..last { s.diag[k] = dot(s.col(k), s.a[s.act[k + 1]]) }
+    s.diag[last] = dot(s.col(last), s.a[s.act[i]])
+}
+priv fn ActiveSet.remove(mut s: ActiveSet, which: u64) {
+    s.to_end(which)
+    for k in which..s.used - 1 { s.exchange(k, k + 1) }
+    s.used -= 1
+}
+/// The turn that sends (x, y) to (length, 0).
+priv fn plane_turn(x: f64, y: f64) -> (f64, f64) {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || x == 0.0 && y == 0.0 { return (1.0, 0.0) }
+    if std.f64.abs(y) <= EPS * std.f64.abs(x) { return (if x > 0.0 { 1.0 } else { -1.0 }, 0.0) }
+    if std.f64.abs(x) <= EPS * std.f64.abs(y) { return (0.0, if y > 0.0 { 1.0 } else { -1.0 }) }
+    let r = std.f64.hypot(x, y)
+    (x / r, y / r)
+}
