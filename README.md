@@ -19,12 +19,27 @@ They are not numpy, scipy, scikit-image or OpenCV, and have no link with those p
 
 ## Install
 
+`linalg`, `nprand`, `curves` and `mcubes`:
+
 ```sh
-blood pkg add github:gamenerds/blood-numerics@v0.2.0 --path nd --name nd --caps Scheduler
+blood pkg add github:gamenerds/blood-numerics@v0.2.1 --path linalg --name linalg
 blood pkg lock
 ```
 
-The others work the same way. `curves`, `linalg`, `mcubes` and `nprand` do not need `--caps Scheduler`. `accel` needs `allow_ffi: true`.
+`fourier` and `raster` use many cores and want `--caps Scheduler` as well. `accel` wants `--allow-ffi`.
+
+`nd`, `ndimage` and `skimage` stand on other packages here that use many cores, and Blood asks you to allow each. For `nd`, put this in your `package.blood` and run `blood pkg lock`:
+
+```blood
+deps: [
+    Dep { name: "nd", source: .Git { url: "https://github.com/gamenerds/blood-numerics.git", tag: "v0.2.1", path: "nd" }, caps: [.Scheduler] }
+]
+grants: [
+    Grant { via: ["nd", "fourier"], caps: [.Scheduler] }
+]
+```
+
+`ndimage` needs a grant for `fourier` and `nd`, `skimage` for `fourier`, `nd` and `ndimage`. If one is missing, `blood pkg add` prints the line.
 
 Tested with Blood 0.0.22 on macOS (Apple Silicon).
 
