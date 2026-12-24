@@ -1,0 +1,230 @@
+namespace spatial
+
+/// A turn and then a move of space, or an array of them of any shape: `matrix` has for each a matrix of 4 by 4 with the rotation, the move
+/// in the last column and the last row 0, 0, 0, 1. Where two arrays meet they are stretched to each other as arrays of `nd` are.
+pub struct RigidTransform { pub matrix: nd.Array<f64> }
+
+/// The upper left 3 by 3 of each matrix.
+priv fn RigidTransform.turns(t: RigidTransform) -> nd.Array<f64> { t.matrix.slice([.Rest, .To(3), .To(3)]) }
+priv fn assemble(turns: nd.Array<f64>, moves: nd.Array<f64>) -> RigidTransform {
+    let both = nd.broadcast_shapes(lead(turns.shape, 2), lead(moves.shape, 1))
+    let (a, na) = fit(turns, 2, both)
+    let (b, nb) = fit(moves, 1, both)
+    let r = Vec.with_capacity<f64>(16 * nd.count(both))
+    for i in 0..nd.count(both) {
+        for j in 0..3 {
+            for k in 0..3 { r.push(a.data[na * i + 3 * j + k]) }
+            r.push(b.data[nb * i + j])
+        }
+        for x in [0.0f64, 0.0, 0.0, 1.0] { r.push(x) }
+    }
+    RigidTransform { matrix: nd.of(joined(both, [4, 4]), r) }
+}
+/// From matrices of 4 by 4 with the last row 0, 0, 0, 1. Unless `normalize` is off, a part that is not quite a rotation is replaced by the
+/// nearest that is.
+pub fn RigidTransform.from_matrix(matrix: nd.Array<f64>, normalize: bool = true) -> RigidTransform fails { RotationError } {
+    let n = matrix.shape.len()
+    assert n >= 2 && matrix.shape[n - 1] == 4 && matrix.shape[n - 2] == 4
+    for i in 0..matrix.data.len() / 16 { assert matrix.data[16 * i + 12..16 * i + 16] == [0.0, 0.0, 0.0, 1.0] }
+    let t = RigidTransform { matrix: matrix.clone() }
+    if !normalize { return t }
+    assemble(Rotation.from_matrix(t.turns())?.as_matrix(), t.translation())
+}
+pub fn RigidTransform.from_rotation(rotation: Rotation) -> RigidTransform { assemble(rotation.as_matrix(), nd.zeros([3])) }
+pub fn RigidTransform.from_translation(translation: nd.Array<f64>) -> RigidTransform {
+    assert translation.shape.len() > 0
+    assert translation.shape[translation.shape.len() - 1] == 3
+    assemble(Rotation.identity().as_matrix(), translation)
+}
+/// The turn first, then the move.
+pub fn RigidTransform.from_components(translation: nd.Array<f64>, rotation: Rotation) -> RigidTransform {
+    assert translation.shape.len() > 0
+    assert translation.shape[translation.shape.len() - 1] == 3
+    assemble(rotation.as_matrix(), translation)
+}
+/// From six numbers: a rotation vector and the speed of the origin with which a screw motion gets there in a unit of time.
+/// K. M. Lynch, F. C. Park, "Modern Robotics" (2017), section 3.3.
+pub fn RigidTransform.from_exp_coords(exp_coords: nd.Array<f64>) -> RigidTransform {
+    assert exp_coords.shape.len() > 0
+    assert exp_coords.shape[exp_coords.shape.len() - 1] == 6
+    let v = exp_coords.slice([.Rest, .To(3)])
+    let moves = Vec.with_capacity<f64>(v.data.len())
+    for i in 0..v.data.len() / 3 {
+        let w = v.data[3 * i..3 * i + 3]
+        let x = norm3(w)
+        let x2 = x * x
+        let near = x < 1e-3
+        let k1 = if near { 0.5 - x2 / 24.0 + x2 * x2 / 720.0 } else { (1.0 - std.f64.cos(x)) / x2 }
+        let k2 = if near { 1.0 / 6.0 - x2 / 120.0 + x2 * x2 / 5040.0 } else { (x - std.f64.sin(x)) / (x2 * x) }
+        for y in times3(cross_matrix(w, k1, k2), exp_coords.data[6 * i + 3..6 * i + 6]) { moves.push(y) }
+    }
+    assemble(Rotation.from_rotvec(v).as_matrix(), nd.of(v.shape, moves))
+}
+/// The numbers that `from_exp_coords` takes.
+pub fn RigidTransform.as_exp_coords(t: RigidTransform) -> nd.Array<f64> {
+    let v = Rotation { quat: quats_of(t.turns()) }.as_rotvec()
+    let p = t.translation()
+    let r = Vec.with_capacity<f64>(2 * v.data.len())
+    for i in 0..v.data.len() / 3 {
+        let w = v.data[3 * i..3 * i + 3]
+        let x = norm3(w)
+        let x2 = x * x
+        let k = if x < 1e-3 { 1.0 / 12.0 + x2 / 720.0 + x2 * x2 / 30240.0 } else { (1.0 - 0.5 * x / std.f64.tan(0.5 * x)) / x2 }
+        for y in w { r.push(y) }
+        for y in times3(cross_matrix(w, -0.5, k), p.data[3 * i..3 * i + 3]) { r.push(y) }
+    }
+    nd.of(joined(t.shape(), [6]), r)
+}
+/// Brings dual quaternions, eight numbers each, to a first half of length 1 and a second half at a right angle to it. A first half of 0
+/// becomes 0, 0, 0, 1.
+pub fn normalize_dual_quaternion(dual_quat: nd.Array<f64>) -> nd.Array<f64> {
+    assert dual_quat.shape.len() > 0
+    assert dual_quat.shape[dual_quat.shape.len() - 1] == 8
+    let r = dual_quat.clone()
+    for i in 0..r.data.len() / 8 {
+        let a = r.data[8 * i..8 * i + 8].to_vec()
+        let s: f64 = 0.0
+        for k in 0..4 { s += a[k] * a[k] }
+        s = std.f64.sqrt(s)
+        if s == 0.0 {
+            a[3] = 1.0
+            s = 1.0
+        }
+        let d: f64 = 0.0
+        for k in 0..8 { a[k] /= s }
+        for k in 0..4 { d += a[k] * a[k + 4] }
+        for k in 0..4 {
+            r.data[8 * i + k] = a[k]
+            r.data[8 * i + k + 4] = a[k + 4] - d * a[k]
+        }
+    }
+    r
+}
+/// Turns the four numbers of both halves round by one.
+priv fn both_rolled(q: nd.Array<f64>, by: i64) -> nd.Array<f64> { nd.concat([q.slice([.Rest, .To(4)]).roll(by, -1), q.slice([.Rest, .From(4)]).roll(by, -1)], -1) }
+/// From dual quaternions: the rotation, and half the product of the move and the rotation. Each half is x, y, z, w, or w, x, y, z with
+/// `scalar_first`.
+pub fn RigidTransform.from_dual_quat(dual_quat: nd.Array<f64>, scalar_first: bool = false) -> RigidTransform {
+    let q = normalize_dual_quaternion(if scalar_first { both_rolled(dual_quat, -1) } else { dual_quat.clone() })
+    let turn = Rotation { quat: q.slice([.Rest, .To(4)]) }
+    let move_ = products(q.slice([.Rest, .From(4)]), turn.inv().quat).slice([.Rest, .To(3)])
+    assemble(turn.as_matrix(), move_.with(.Mul, 2.0))
+}
+pub fn RigidTransform.as_dual_quat(t: RigidTransform, scalar_first: bool = false) -> nd.Array<f64> {
+    let real = quats_of(t.turns())
+    let p = t.translation()
+    let moves = nd.concat([p, nd.zeros(joined(t.shape(), [1]))], -1)
+    let r = nd.concat([real, products(moves, real).with(.Mul, 0.5)], -1)
+    if scalar_first { both_rolled(r, 1) } else { r }
+}
+/// Transforms that change nothing; one by default.
+pub fn RigidTransform.identity(shape: Vec<u64> = []) -> RigidTransform { RigidTransform.from_rotation(Rotation.identity(shape)) }
+/// Puts transforms, or arrays of them, one after the other.
+pub fn RigidTransform.concatenate(transforms: [RigidTransform]) -> RigidTransform requires transforms.len() > 0 {
+    let parts = Vec.new<nd.Array<f64>>()
+    for t in transforms { parts.push(if t.single() { t.matrix.expand_dims(0) } else { t.matrix.clone() }) }
+    RigidTransform { matrix: nd.concat(parts, 0) }
+}
+
+/// Whether this is one transform and not an array.
+pub fn RigidTransform.single(t: RigidTransform) -> bool { t.matrix.shape.len() == 2 }
+pub fn RigidTransform.shape(t: RigidTransform) -> Vec<u64> { lead(t.matrix.shape, 2) }
+/// The first length of the array.
+pub fn RigidTransform.len(t: RigidTransform) -> u64 {
+    assert !t.single()
+    t.matrix.shape[0]
+}
+/// A part of the array: `t.slice([.At(-1)])` is its last transform.
+pub fn RigidTransform.slice(t: RigidTransform, cuts: [nd.Cut]) -> RigidTransform {
+    assert cuts.len() + 1 < t.matrix.shape.len()
+    RigidTransform { matrix: t.matrix.slice(cuts) }
+}
+/// The transforms with these numbers along the first length.
+pub fn RigidTransform.take(t: RigidTransform, at: [i64]) -> RigidTransform {
+    assert !t.single()
+    RigidTransform { matrix: t.matrix.take(at, 0) }
+}
+/// The transforms where `mask` is true. It covers the array or its first lengths.
+pub fn RigidTransform.compress(t: RigidTransform, mask: nd.Array<bool>) -> RigidTransform {
+    assert mask.shape.len() + 1 < t.matrix.shape.len()
+    RigidTransform { matrix: masked(t.matrix, mask) }
+}
+/// Writes transforms over a part of the array.
+pub fn RigidTransform.put(mut t: RigidTransform, cuts: [nd.Cut], value: RigidTransform) {
+    assert cuts.len() + 1 < t.matrix.shape.len()
+    t.matrix.put(cuts, value.matrix)
+}
+
+pub fn RigidTransform.as_matrix(t: RigidTransform) -> nd.Array<f64> { t.matrix.clone() }
+pub fn RigidTransform.rotation(t: RigidTransform) -> Rotation { Rotation { quat: quats_of(straight(t.turns())) } }
+pub fn RigidTransform.translation(t: RigidTransform) -> nd.Array<f64> { t.matrix.slice([.Rest, .To(3), .At(3)]) }
+/// The move and the turn that `from_components` takes.
+pub fn RigidTransform.as_components(t: RigidTransform) -> (nd.Array<f64>, Rotation) { (t.translation(), t.rotation()) }
+priv fn straight(turns: nd.Array<f64>) -> nd.Array<f64> {
+    let m = turns.clone()
+    for i in 0..m.data.len() / 9 { straighten(mut m.data, 9 * i) }
+    m
+}
+/// Moves points, or moves them back with `inverse`.
+pub fn RigidTransform.apply(t: RigidTransform, vector: nd.Array<f64>, inverse: bool = false) -> nd.Array<f64> {
+    assert vector.shape.len() > 0
+    assert vector.shape[vector.shape.len() - 1] == 3
+    if inverse { return t.inv().apply(vector) }
+    let both = nd.broadcast_shapes(t.shape(), lead(vector.shape, 1))
+    let (ms, nm) = fit(t.matrix, 2, both)
+    let (vs, nv) = fit(vector, 1, both)
+    let n = nd.count(both)
+    let r = std.Vec.filled(3 * n, 0.0f64)
+    for i in 0..n {
+        let m = ms.data[nm * i..nm * i + 16]
+        let v = vs.data[nv * i..nv * i + 3]
+        for k in 0..3 { r[3 * i + k] = m[4 * k] * v[0] + m[4 * k + 1] * v[1] + m[4 * k + 2] * v[2] + m[4 * k + 3] }
+    }
+    nd.of(joined(both, [3]), r)
+}
+/// The transform `b` and after it the transform `a`.
+pub fn RigidTransform.mul(a: RigidTransform, b: RigidTransform) -> RigidTransform {
+    let both = nd.broadcast_shapes(a.shape(), b.shape())
+    let (ms, na) = fit(a.matrix, 2, both)
+    let (os, nb) = fit(b.matrix, 2, both)
+    let r = Vec.with_capacity<f64>(9 * nd.count(both))
+    let p = Vec.with_capacity<f64>(3 * nd.count(both))
+    for t in 0..nd.count(both) {
+        let m = ms.data[na * t..na * t + 16]
+        let o = os.data[nb * t..nb * t + 16]
+        for i in 0..3 {
+            for j in 0..3 { r.push(m[4 * i] * o[j] + m[4 * i + 1] * o[4 + j] + m[4 * i + 2] * o[8 + j]) }
+            p.push(m[4 * i] * o[3] + m[4 * i + 1] * o[7] + m[4 * i + 2] * o[11] + m[4 * i + 3])
+        }
+    }
+    let turns = nd.of(joined(both, [3, 3]), r)
+    assemble(Rotation { quat: quats_of(straight(turns)) }.as_matrix(), nd.of(joined(both, [3]), p))
+}
+/// The screw motion made `n` times, where `n` may be any number.
+pub fn RigidTransform.pow(t: RigidTransform, n: f64) -> RigidTransform {
+    if n == 0.0 { return RigidTransform.identity(t.shape()) }
+    if n == -1.0 { return t.inv() }
+    if n == 1.0 { return t.clone() }
+    RigidTransform.from_exp_coords(t.as_exp_coords().with(.Mul, n))
+}
+pub fn RigidTransform.inv(t: RigidTransform) -> RigidTransform {
+    let back = t.turns().swapaxes(-1, -2)
+    assemble(back, turned(back, t.translation()).with(.Mul, -1.0))
+}
+/// The mean of the turns, as `Rotation.mean` finds it, and the mean of the moves, along these lengths of the array, all of them by default.
+/// `weights`, none below 0 and not all 0, are stretched to the array.
+pub fn RigidTransform.mean(t: RigidTransform, weights: Option<nd.Array<f64>> = .None, axis: Option<Vec<i64>> = .None) -> RigidTransform fails { linalg.Error } {
+    if axis is .Some(a) { if a.len() == 0 { return t.clone() } }
+    let turn = Rotation { quat: quats_of(t.turns()) }.mean(weights, axis)?
+    let (groups, rest) = cells_along(t.shape(), axis)
+    let w = weights_for(weights, t.shape())
+    let p = t.translation()
+    let sums = std.Vec.filled(3 * nd.count(rest), 0.0f64)
+    let total = std.Vec.filled(nd.count(rest), 0.0f64)
+    for i in 0..w.len() {
+        total[groups[i]] += w[i]
+        for k in 0..3 { sums[3 * groups[i] + k] += w[i] * p.data[3 * i + k] }
+    }
+    for i in 0..sums.len() { sums[i] /= total[i / 3] }
+    assemble(turn.as_matrix(), nd.of(joined(rest, [3]), sums))
+}

@@ -1,0 +1,284 @@
+namespace spatial
+
+/// The mean of the rotations along these lengths of the array, all of them by default: the one with the least sum of squared distances
+/// between matrices. `weights`, none below 0, are stretched to the array.
+pub fn Rotation.mean(r: Rotation, weights: Option<nd.Array<f64>> = .None, axis: Option<Vec<i64>> = .None) -> Rotation fails { linalg.Error } {
+    let shape = r.shape()
+    if axis is .Some(a) { if a.len() == 0 { return r.clone() } }
+    let (groups, rest) = cells_along(shape, axis)
+    let count = nd.count(rest)
+    let k = std.Vec.filled(16 * count, 0.0f64)
+    let w = weights_for(weights, shape)
+    for i in 0..groups.len() {
+        let q = r.quat.data[4 * i..4 * i + 4]
+        for a in 0..4 { for b in 0..4 { k[16 * groups[i] + 4 * a + b] += w[i] * q[a] * q[b] } }
+    }
+    let out = Vec.with_capacity<f64>(4 * count)
+    for g in 0..count {
+        // the vector that belongs to the largest value
+        let e = linalg.eigh(k[16 * g..16 * g + 16], 4)?
+        for a in 0..4 { out.push(e.rows[12 + a]) }
+    }
+    Rotation { quat: nd.of(joined(rest, [4]), out) }
+}
+/// For each place of an array the number of the cell it goes to when the lengths `axis` are taken together, and the shape of the cells.
+fn cells_along(shape: [u64], axis: Option<Vec<i64>>) -> (Vec<u64>, Vec<u64>) {
+    let n = nd.count(shape)
+    assert n > 0
+    let gone = std.Vec.filled(shape.len(), axis == .None)
+    if axis is .Some(a) { for x in a { gone[nd.axis_of(x, shape.len())] = true } }
+    let rest = Vec.new<u64>()
+    for d in 0..shape.len() { if !gone[d] { rest.push(shape[d]) } }
+    let to = std.Vec.filled(n, 0u64)
+    for i in 0..n {
+        let left = i
+        let step: u64 = 1
+        for back in 0..shape.len() {
+            let d = shape.len() - 1 - back
+            if !gone[d] {
+                to[i] += left % shape[d] * step
+                step *= shape[d]
+            }
+            left = left / shape[d]
+        }
+    }
+    (to, rest)
+}
+fn weights_for(weights: Option<nd.Array<f64>>, shape: [u64]) -> Vec<f64> {
+    let .Some(w) = weights else { return std.Vec.filled(nd.count(shape), 1.0f64) }
+    for x in w.data { assert !(x < 0.0) }
+    w.broadcast_to(shape).data
+}
+
+/// A rotation l r m of least angle with l from one group and m from another, and which they were.
+pub struct Reduced { pub rotation: Rotation, pub left: nd.Array<i64>, pub right: nd.Array<i64> }
+
+/// Turns each rotation by elements of the groups `left` and `right`, the first and the last factor, so that its angle is the least. A
+/// group that is left out has one element, which turns nothing.
+pub fn Rotation.reduce(p: Rotation, left: Rotation = Rotation.identity([1]), right: Rotation = Rotation.identity([1])) -> Reduced {
+    assert left.quat.shape.len() <= 2 && right.quat.shape.len() <= 2
+    let l = left.quat.data.view_of()
+    let r = right.quat.data.view_of()
+    let shape = p.shape()
+    let out = std.Vec.filled(p.quat.data.len(), 0.0f64)
+    let lefts = Vec.new<i64>()
+    let rights = Vec.new<i64>()
+    let pr = std.Vec.filled(r.len(), 0.0f64)
+    for t in 0..p.quat.data.len() / 4 {
+        let q = p.quat.data[4 * t..4 * t + 4]
+        for j in 0..r.len() / 4 { put_product(mut pr, 4 * j, q, r[4 * j..4 * j + 4]) }
+        let best: (u64, u64) = (0, 0)
+        let most: f64 = -1.0
+        for i in 0..l.len() / 4 {
+            for j in 0..r.len() / 4 {
+                // the angle is the least where the w of the product is the largest
+                let w = std.f64.abs(l[4 * i + 3] * pr[4 * j + 3] - l[4 * i] * pr[4 * j] - l[4 * i + 1] * pr[4 * j + 1] - l[4 * i + 2] * pr[4 * j + 2])
+                if w > most {
+                    most = w
+                    best = (i, j)
+                }
+            }
+        }
+        let (i, j) = best
+        put_product(mut out, 4 * t, l[4 * i..4 * i + 4], pr[4 * j..4 * j + 4])
+        lefts.push(i.to_i64())
+        rights.push(j.to_i64())
+    }
+    Reduced { rotation: Rotation { quat: nd.of(p.quat.shape, out) }, left: nd.of(shape, lefts), right: nd.of(shape, rights) }
+}
+
+/// The rotations that bring a body back onto itself: C(n), a regular pyramid of n sides; D(n), a prism of n sides; T, O and I, the
+/// tetrahedron, the cube or octahedron, and the dodecahedron or icosahedron.
+@derive(Copy, Eq)
+pub enum Group { C(u64), D(u64), T, O, I }
+@derive(Copy, Eq)
+pub enum Axis { X, Y, Z }
+
+/// All the rotations of a group. `axis` is that of the n sides.
+pub fn Rotation.create_group(group: Group, axis: Axis = .Z) -> Rotation {
+    let k = match axis {
+        .X => 0u64,
+        .Y => 1,
+        .Z => 2,
+    }
+    let q = Vec.new<f64>()
+    match group {
+        .C(n) => return Rotation.from_rotvec(turns_about(n, k, false)),
+        .D(n) => return Rotation.from_rotvec(turns_about(n, k, true)),
+        .T => tetrahedral(mut q),
+        .O => {
+            tetrahedral(mut q)
+            let c = std.f64.sqrt(2.0) / 2.0
+            for f in [[1i64, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1], [0, 0, -1, 1], [0, -1, 0, 1], [-1, 0, 0, 1], [0, 1, 1, 0], [0, -1, 1, 0], [1, 0, 1, 0], [-1, 0, 1, 0], [1, 1, 0, 0], [-1, 1, 0, 0]] {
+                for x in f { q.push(x.to_f64() * c) }
+            }
+        }
+        .I => {
+            tetrahedral(mut q)
+            let phi = (1.0 + std.f64.sqrt(5.0)) / 2.0
+            let size: [f64; 4] = [0.0, 0.5, 0.5 / phi, phi / 2.0]
+            // the even permutations of the four sizes, with every sign of all but the first that is not 0
+            for t in [[[1u64, 2, 3, 0], [1, 3, 0, 2], [1, 0, 2, 3]], [[2, 1, 0, 3], [2, 3, 1, 0], [2, 0, 3, 1]], [[3, 1, 2, 0], [3, 2, 0, 1], [3, 0, 1, 2]]] {
+                for x in [1.0f64, -1.0] {
+                    put_signed(mut q, t[0], size, x)
+                    put_signed(mut q, t[1], size, x)
+                }
+                for x in [1.0f64, -1.0] { put_signed(mut q, t[2], size, x) }
+            }
+            for f in [[0u64, 1, 3, 2], [0, 2, 1, 3], [0, 3, 2, 1]] { for x in [1.0f64, -1.0] { put_signed(mut q, f, size, x) } }
+        }
+    }
+    for i in 0..q.len() / 4 { unit4(mut q, 4 * i) }
+    Rotation { quat: nd.of([q.len() / 4, 4], q) }
+}
+priv fn tetrahedral(mut q: Vec<f64>) {
+    for i in 0..4 { for k in 0..4 { q.push(if i == k { 1.0 } else { 0.0 }) } }
+    for w in [0.5f64, -0.5] { for y in [-0.5f64, 0.5] { for z in [-0.5f64, 0.5] { for x in [0.5f64, y, z, w] { q.push(x) } } } }
+}
+/// Two quaternions with the sizes `f`: the first that is not 0 above 0, the second with the sign x, the third with both.
+priv fn put_signed(mut q: Vec<f64>, f: [u64], size: [f64], x: f64) {
+    for y in [1.0f64, -1.0] {
+        let seen: u64 = 0
+        for k in f {
+            q.push(size[k] * if seen == 0 { 1.0 } else if seen == 1 { x } else { y })
+            if k != 0 { seen += 1 }
+        }
+    }
+}
+/// The rotation vectors of n turns about an axis, and with `over` of the n turns by half a circle about the axes across it.
+priv fn turns_about(n: u64, axis: u64, over: bool) -> nd.Array<f64> {
+    assert n > 0
+    let v = std.Vec.filled(if over { 6 * n } else { 3 * n }, 0.0f64)
+    for i in 0..n {
+        v[3 * i + axis] = i.to_f64() * (2.0 * PI / n.to_f64()) - if over && 2 * i > n { 2.0 * PI } else { 0.0 }
+        if over {
+            let a = i.to_f64() * (PI / n.to_f64())
+            v[3 * (n + i) + (axis + 1) % 3] = PI * std.f64.cos(a)
+            v[3 * (n + i) + (axis + 2) % 3] = PI * std.f64.sin(a)
+        }
+    }
+    nd.of([v.len() / 3, 3], v)
+}
+
+/// The rotation that brings one set of vectors nearest to another.
+pub struct Aligned {
+    pub rotation: Rotation
+    /// The root of the weighted sum of the squared distances that are left.
+    pub rssd: f64
+    /// How the rotation follows errors of the vectors: times the variance of a vector it is the covariance of the rotation vector.
+    /// None where one pair was fixed, inf or nan where the vectors do not settle the rotation.
+    pub sensitivity: Option<nd.Array<f64>>
+}
+/// The rotation that brings the vectors `b` nearest to the vectors `a`, row by row, as Kabsch's algorithm finds it. A pair with the weight
+/// inf, or the only pair, is brought into line exactly and the others settle the turn about it. Without `weights` all count the same.
+/// W. Kabsch, "A discussion of the solution for the best rotation to relate two sets of vectors", Acta Crystallographica A34 (1978).
+pub fn Rotation.align_vectors(a: nd.Array<f64>, b: nd.Array<f64>, weights: Vec<f64> = []) -> Aligned fails { RotationError } {
+    assert a.shape == b.shape
+    let x = if a.shape.len() == 1 { a.expand_dims(0) } else { a.clone() }
+    let y = if b.shape.len() == 1 { b.expand_dims(0) } else { b.clone() }
+    assert x.shape.len() == 2
+    assert x.shape[1] == 3
+    let n = x.shape[0]
+    let w = if weights.len() == 0 { std.Vec.filled(n, 1.0f64) } else { weights.clone() }
+    assert w.len() == n
+    let fixed: Option<u64> = if n == 1 { .Some(0) } else { .None }
+    for i in 0..n {
+        assert !(w[i] < 0.0)
+        if n > 1 && w[i] == std.f64.INFINITY {
+            assert fixed == .None
+            fixed = .Some(i)
+        }
+    }
+    if fixed is .Some(f) { return align_about(x, y, w, f)? }
+    let m = std.Vec.filled(9, 0.0f64)
+    let sizes: f64 = 0.0
+    let total: f64 = 0.0
+    for t in 0..n {
+        let p = x.data[3 * t..3 * t + 3]
+        let q = y.data[3 * t..3 * t + 3]
+        for i in 0..3 { for j in 0..3 { m[3 * i + j] += w[t] * p[i] * q[j] } }
+        sizes += w[t] * (dot3(p, p) + dot3(q, q))
+        total += w[t]
+    }
+    let s = linalg.svd(m, 3, 3) catch { _ => fail .NotFinite }
+    let v = s.values.clone()
+    if v[0] == 0.0 { return Aligned { rotation: Rotation.identity(), rssd: std.f64.sqrt(sizes), sensitivity: .Some(nd.full([3, 3], std.f64.NAN)) } }
+    let c = nd.matmul(nd.of([3, 3], s.u.clone()).t(), nd.of([3, 3], s.v.clone()))
+    if determinant(c.data) < 0.0 {
+        // the best fit is a mirror image; the best rotation turns the weakest direction round
+        v[2] = -v[2]
+        for i in 0..3 { for j in 0..3 { c.data[3 * i + j] -= 2.0 * s.u[6 + i] * s.v[6 + j] } }
+    }
+    let zeta = (v[0] + v[1]) * (v[1] + v[2]) * (v[2] + v[0])
+    let kappa = v[0] * v[1] + v[1] * v[2] + v[2] * v[0]
+    let mean = total / n.to_f64()
+    let sens = Vec.with_capacity<f64>(9)
+    for i in 0..3 { for j in 0..3 { sens.push(mean / zeta * (dot3(m[3 * i..3 * i + 3], m[3 * j..3 * j + 3]) + if i == j { kappa } else { 0.0 })) } }
+    let left = sizes - 2.0 * (v[0] + v[1] + v[2])
+    Aligned { rotation: Rotation { quat: quats_of(c) }, rssd: std.f64.sqrt(if left > 0.0 { left } else { 0.0 }), sensitivity: .Some(nd.of([3, 3], sens)) }
+}
+/// Brings the vector `f` into line and turns about it.
+priv fn align_about(x: nd.Array<f64>, y: nd.Array<f64>, w: Vec<f64>, f: u64) -> Aligned fails { RotationError } {
+    let n = x.shape[0]
+    let a = x.data[3 * f..3 * f + 3].to_vec()
+    let b = y.data[3 * f..3 * f + 3].to_vec()
+    let na = norm3(a)
+    let nb = norm3(b)
+    if na == 0.0 || nb == 0.0 { fail .ZeroVector }
+    for k in 0..3 {
+        a[k] /= na
+        b[k] /= nb
+    }
+    let axis = cross3(b, a)
+    let size = norm3(axis)
+    let angle = std.f64.atan2(size, dot3(a, b))
+    let flip: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+    if PI - angle < 1e-3 {
+        // near half a circle x / sin(x) grows without bound: turn by half a circle and then back by the little that is too much
+        let r = axis.clone()
+        if size < 1e-14 {
+            let i: u64 = 0
+            for k in 1..3 { if std.f64.abs(a[k]) < std.f64.abs(a[i]) { i = k } }
+            r = [0.0, 0.0, 0.0]
+            r[(i + 2) % 3] = a[(i + 1) % 3]
+            r[(i + 1) % 3] = -a[(i + 2) % 3]
+        }
+        // a cross product of vectors nearly on one line has few good digits, but half a turn leads to -b only about an axis across b
+        for _ in 0..2 {
+            let l = norm3(r)
+            let along = dot3(r, b) / l
+            for k in 0..3 { r[k] = r[k] / l - along * b[k] }
+        }
+        let l = norm3(r)
+        put_turn(mut flip, 0, [r[0] / l * PI, r[1] / l * PI, r[2] / l * PI])
+        angle = PI - angle
+        for k in 0..3 { axis[k] = -axis[k] }
+    }
+    let t2 = angle * angle
+    let scale = if angle < 1e-3 { 1.0 + t2 / 6.0 + t2 * t2 * 7.0 / 360.0 } else { angle / std.f64.sin(angle) }
+    let turn = std.Vec.filled(4, 0.0f64)
+    put_turn(mut turn, 0, [axis[0] * scale, axis[1] * scale, axis[2] * scale])
+    let q = std.Vec.filled(4, 0.0f64)
+    put_product(mut q, 0, turn, flip)
+    if n > 1 {
+        let c = turned(Rotation { quat: nd.list(q) }.as_matrix(), y)
+        let up: f64 = 0.0
+        let along: f64 = 0.0
+        for i in 0..n {
+            if i == f { continue }
+            let p = x.data[3 * i..3 * i + 3]
+            let r = c.data[3 * i..3 * i + 3]
+            up += w[i] * dot3(cross3(r, p), a)
+            along += w[i] * (dot3(r, p) - dot3(r, a) * dot3(p, a))
+        }
+        let phi = std.f64.atan2(up, along)
+        put_turn(mut turn, 0, [phi * a[0], phi * a[1], phi * a[2]])
+        let first = q.clone()
+        put_product(mut q, 0, turn, first)
+    }
+    let rotation = Rotation { quat: nd.list(q) }
+    let rest = x.sub(turned(rotation.as_matrix(), y))
+    let sum: f64 = 0.0
+    for i in 0..n { if w[i] != std.f64.INFINITY { sum += w[i] * dot3(rest.data[3 * i..3 * i + 3], rest.data[3 * i..3 * i + 3]) } }
+    Aligned { rotation, rssd: std.f64.sqrt(sum), sensitivity: .None }
+}
