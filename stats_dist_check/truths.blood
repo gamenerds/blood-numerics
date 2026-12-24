@@ -1,0 +1,168 @@
+namespace stats_dist_check
+
+// Second ways to an answer, for the places where SciPy's is the wrong one: mine counts there only when it agrees with one of these.
+
+/// How much of a distribution lies above x, or below it: the density summed over ln |t - x| by equal steps.
+fn beyond(d: stats.Continuous, x: f64, above: bool) -> f64 {
+    let sum: f64 = 0.0
+    let u: f64 = -45.0
+    while u < 60.0 {
+        let s = std.f64.exp(u) * d.scale
+        sum += d.pdf(if above { x + s } else { x - s }) * s
+        u += 0.02
+    }
+    sum * 0.02
+}
+/// Whether mine, a cdf or sf or the logarithm of one, is the sum of the density.
+fn adds_up(d: stats.Continuous, method: str, x: f64, g: f64, rel: f64) -> bool {
+    let chance = if method.starts_with("log") { std.f64.exp(g) } else { g }
+    let above = method.ends_with("sf")
+    // The steps are fine near x: what lies on the other side of the peak is better known as the rest of 1.
+    near(chance, beyond(d, x, above), rel, 1e-300) || near(chance, 1.0 - beyond(d, x, !above), rel, 0.0)
+}
+/// The chances of the counts of an urn, from the least count on. Fisher's have a formula; Wallenius's come from all orders of drawing.
+fn urn_chances(name: str, s: [f64; 4]) -> (f64, Vec<f64>) {
+    let (all, good, drawn, odds) = (s[0], s[1], s[2], s[3])
+    let bad = all - good
+    let low = std.f64.max(0.0, drawn - bad)
+    let high = std.f64.min(good, drawn)
+    let out: Vec<f64> = []
+    if name == "nchypergeom_fisher" {
+        let logs: Vec<f64> = []
+        let most = -std.f64.INFINITY
+        let k = low
+        while k <= high {
+            let l = log_choose(good, k) + log_choose(bad, drawn - k) + k * std.f64.ln(odds)
+            logs.push(l)
+            most = std.f64.max(most, l)
+            k += 1.0
+        }
+        let sum: f64 = 0.0
+        for l in logs { sum += std.f64.exp(l - most) }
+        for l in logs { out.push(std.f64.exp(l - most) / sum) }
+        return (low, out)
+    }
+    let p = std.Vec.filled(high.to_u64() + 1, 0.0f64)
+    p[0] = 1.0
+    for i in 0..drawn.to_u64() {
+        let j = std.num.min(i + 1, high.to_u64()) + 1
+        while j > 0 {
+            j -= 1
+            let k = j.to_f64()
+            let gone = i.to_f64()
+            let v: f64 = 0.0
+            let rest = bad - (gone - k)
+            if gone >= k && rest > 0.0 { v = p[j] * rest / ((good - k) * odds + rest) }
+            if j > 0 {
+                let left = (good - k + 1.0) * odds
+                let other = std.f64.max(bad - (gone - k + 1.0), 0.0)
+                if left > 0.0 { v += p[j - 1] * left / (left + other) }
+            }
+            p[j] = v
+        }
+    }
+    (low, p[low.to_u64()..high.to_u64() + 1].to_vec())
+}
+fn log_choose(n: f64, k: f64) -> f64 { special.gammaln(n + 1.0) - special.gammaln(k + 1.0) - special.gammaln(n - k + 1.0) }
+/// Whether mine is what the chances of the urn give.
+fn urn_agrees(d: stats.Discrete, name: str, method: str, x: f64, g: f64) -> bool {
+    let (low, p) = urn_chances(name, d.shapes)
+    let k = std.f64.floor(x - d.loc)
+    let sum: f64 = 0.0
+    for i in 0..p.len() {
+        let at = low + i.to_f64()
+        if match method {
+            "pmf" | "logpmf" => at == k,
+            "cdf" | "logcdf" => at <= k,
+            _ => at > k,
+        } { sum += p[i] }
+    }
+    // The logarithms of factorials leave 1e-11 for numbers in the thousands.
+    if method.starts_with("log") { near(g, std.f64.ln(sum), 1e-9, 1e-9) || near(std.f64.exp(g), sum, 1e-9, 1e-15) } else { near(g, sum, 1e-9, 1e-300) }
+}
+fn urn_numbers(d: stats.Discrete, name: str) -> stats.DistStats {
+    let (low, p) = urn_chances(name, d.shapes)
+    let mean: f64 = 0.0
+    for i in 0..p.len() { mean += p[i] * (low + i.to_f64()) }
+    let m: [f64; 5] = [0.0; 5]
+    for i in 0..p.len() { for k in 2..5u64 { m[k] += p[i] * std.f64.pow(low + i.to_f64() - mean, k.to_f64()) } }
+    stats.DistStats { mean: mean + d.loc, var: m[2], skew: m[3] / std.f64.pow(m[2], 1.5), kurtosis: m[4] / (m[2] * m[2]) - 3.0 }
+}
+/// Mean, variance, skewness and kurtosis of the density between two places, by Gauss in 200 equal parts, about the middle.
+fn numbers_between(d: stats.Continuous, from: f64, to: f64) -> stats.DistStats {
+    let middle = (from + to) / 2.0
+    let m: [f64; 5] = [0.0; 5]
+    let step = (to - from) / 200.0
+    for i in 0..200u64 {
+        let left = from + step * i.to_f64()
+        for k in 0..5u64 { m[k] += integrate.fixed_quad({ x => d.pdf(x) * std.f64.pow((x - middle) / (to - from), k.to_f64()) }, left, left + step, 12) }
+    }
+    for k in 1..5u64 { m[k] /= m[0] }
+    let a = m[1]
+    let var = m[2] - a * a
+    let third = m[3] - 3.0 * a * m[2] + 2.0 * a * a * a
+    let fourth = m[4] - 4.0 * a * m[3] + 6.0 * a * a * m[2] - 3.0 * a * a * a * a
+    stats.DistStats { mean: middle + a * (to - from), var: var * (to - from) * (to - from), skew: third / std.f64.pow(var, 1.5), kurtosis: fourth / (var * var) - 3.0 }
+}
+fn numbers_agree(d: stats.Continuous, method: str, g: f64, from: f64, to: f64) -> bool {
+    let n = numbers_between(d, from, to)
+    match method {
+        "stats_m" => near(g, n.mean, 1e-9, 0.0),
+        "stats_v" => near(g, n.var, 1e-9, 0.0),
+        "std" => near(g * g, n.var, 1e-9, 0.0),
+        "stats_s" => near(g, n.skew, 1e-7, 1e-8),
+        "stats_k" => near(g, n.kurtosis, 1e-7, 1e-7),
+        _ => false,
+    }
+}
+/// The incomplete gamma function by its series, for x below a, else by its continued fraction; true to what the logarithms of numbers of the size of a leave.
+fn gamma_share(a: f64, x: f64, below: bool) -> f64 {
+    let front = std.f64.exp(a * std.f64.ln(x / a) + (a - x) - 0.5 * std.f64.ln(2.0 * std.f64.PI * a) - 1.0 / (12.0 * a))
+    if x < a {
+        let sum: f64 = 1.0
+        let t: f64 = 1.0
+        let n = a
+        while t > 1e-17 * sum {
+            n += 1.0
+            t *= x / n
+            sum += t
+        }
+        return if below { front * sum } else { 1.0 - front * sum }
+    }
+    let f: f64 = 0.0
+    let n: f64 = 20000.0
+    while n > 0.0 {
+        f = n * (a - n) / (x + 2.0 * n + 1.0 - a + f)
+        n -= 1.0
+    }
+    let above = front * a / (x + 1.0 - a + f)
+    if below { 1.0 - above } else { above }
+}
+/// The upper share of gausshyper, over (1 - t)^b, which takes the pole away.
+fn hyper_share(s: [f64; 4], x: f64) -> f64 {
+    let (a, b, c, z) = (s[0], s[1], s[2], s[3])
+    let end = std.f64.pow(1.0 - x, b)
+    let sum: f64 = 0.0
+    for i in 0..100u64 {
+        let from = end * i.to_f64() / 100.0
+        sum += integrate.fixed_quad({ u =>
+            let t = 1.0 - std.f64.pow(u, 1.0 / b)
+            std.f64.pow(t, a - 1.0) * std.f64.pow(1.0 + z * t, -c)
+        }, from, from + end / 100.0, 20)
+    }
+    sum / b / (special.beta(a, b) * special.hyp2f1(c, a, a + b, -z))
+}
+/// The chance of a difference of two Poisson counts, term by term.
+fn skellam_chance(s: [f64; 4], k: f64) -> f64 {
+    let logs: Vec<f64> = []
+    let most = -std.f64.INFINITY
+    for i in 0..2000u64 {
+        let j = i.to_f64() + std.f64.max(-k, 0.0)
+        let l = special.xlogy(j + k, s[0]) - s[0] - special.gammaln(j + k + 1.0) + special.xlogy(j, s[1]) - s[1] - special.gammaln(j + 1.0)
+        logs.push(l)
+        most = std.f64.max(most, l)
+    }
+    let sum: f64 = 0.0
+    for l in logs { sum += std.f64.exp(l - most) }
+    std.f64.ln(sum) + most
+}

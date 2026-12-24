@@ -24,8 +24,6 @@ const FROM_MOMENTS: str = "rv_histogram rice argus burr burr12 exponweib fisk ge
 /// Moments and entropies that are integrals, and those among them whose integrand has a pole, where quad stops short of its aim.
 const BY_QUAD: str = "kappa4 invgauss ncx2 recipinvgauss boltzmann betaprime crystalball exponweib johnsonsb johnsonsu powerlognorm invgamma beta f"
 const BY_HARD_QUAD: str = "kappa4 ncf crystalball exponweib gibrat burr12 lognorm"
-/// Those that ask the incomplete gamma function with a parameter of the size of their own.
-const OF_GAMMA: str = "chi chi2 gamma erlang poisson pearson3"
 /// How much of the rounding of 1 a family has: truncnorm goes over logarithms of the size of the square of its bounds.
 fn rounding(name: str) -> f64 { if !among(FROM_ONE, name) && !among("betabinom betanbinom nhypergeom", name) { 0.0 } else if name == "truncnorm" { 5e-13 } else if among("betabinom betanbinom nhypergeom", name) { 1e-12 } else if among("skewnorm", name) { 1e-12 } else if name == "gausshyper" { 1e-11 } else if name == "argus" { 64.0 * EPS } else { 16.0 * EPS } }
 
@@ -60,36 +58,35 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
     if near(g, w, NEAR, 0.0) { return .Same }
     if e is .Whole(d) {
         // SciPy hands a place between two whole numbers on as it is, which makes a cdf without steps, or a nan.
-        if among("cdf sf logcdf logsf", method) && among("hypergeom logser yulesimon", name) && x != std.f64.floor(x) { return .Better }
-        if among("logcdf logsf", method) && std.f64.is_infinite(x) && std.f64.is_nan(w) { return .Better }
+        if among("cdf sf logcdf logsf", method) && among("hypergeom logser yulesimon", name) && x != std.f64.floor(x) { return same_as(asked(e, method, std.f64.floor(x)) ?? std.f64.NAN, g) }
+        if among("logcdf logsf", method) && std.f64.is_infinite(x) && std.f64.is_nan(w) { return same_as(if (x > 0.0) == (method == "logcdf") { 0.0 } else { -std.f64.INFINITY }, g) }
         // The logarithm of a chance that 1 minus the cdf made negative.
-        if method == "logsf" && std.f64.is_nan(w) && g < -28.0 { return .Better }
+        if method == "logsf" && std.f64.is_nan(w) { return same_as(std.f64.ln(d.sf(x)), g) }
         // With millions of trials SciPy has 8 digits, against sums of the chances themselves with 40.
         if among("binom hypergeom", name) && d.shapes[0] >= 1e6 && among("cdf sf", method) && near(g, w, 1e-7, 0.0) { return .Better }
-        if name == "skellam" && ((method == "pmf" && w == 0.0 && g < 1e-280) || (method == "logpmf" && w == -std.f64.INFINITY && g < -644.0)) { return .Better }
+        if name == "skellam" && ((method == "pmf" && w == 0.0) || (method == "logpmf" && w == -std.f64.INFINITY)) { return same_as(skellam_chance(d.shapes, x - d.loc), if method == "pmf" { std.f64.ln(g) } else { g }) }
         // Of a value that never varies there is no skewness and no kurtosis.
         if among("stats_s stats_k", method) && d.var() == 0.0 && !std.f64.is_finite(g) { return .Same }
     }
-    // SciPy leaves out chances below 1e-10 and rounds Wallenius's to about 1e-11; the sums over all orders of drawing give mine, to 13 digits.
-    if name.starts_with("nchypergeom") {
-        if among("pmf cdf sf", method) && near(g, w, 0.0, 1e-10) { return .Better }
-        if among("logpmf logcdf logsf", method) && near(std.f64.exp(g), std.f64.exp(w), 0.0, 1e-10) { return .Better }
-        if among("stats_v stats_s stats_k std", method) && near(g, w, 1e-6, 2e-7) { return .Better }
-        // The fourth power of the distance brings the chances left out back into sight.
-        if method == "stats_k" && near(g, w, 1e-4, 0.0) { return .Better }
-        // Beside a value that is all but certain, the rest of it is below SciPy's rounding.
-        if e is .Whole(d) && d.std() < 1e-6 && among("stats_s stats_k", method) { return .Better }
+    // SciPy leaves out chances below 1e-10 and rounds Wallenius's to about 1e-11.
+    if name.starts_with("nchypergeom") && e is .Whole(d) {
+        if among("pmf cdf sf logpmf logcdf logsf", method) && std.f64.is_finite(x) && urn_agrees(d, name, method, x, g) { return .Better }
+        if among("stats_v stats_s stats_k std", method) {
+            // The variance is of the size of the chances left out when a value is all but certain, and the fourth power brings them back into sight.
+            let n = urn_numbers(d, name)
+            let truth = match method {
+                "stats_v" => n.var,
+                "std" => std.f64.sqrt(n.var),
+                "stats_s" => n.skew,
+                _ => n.kurtosis,
+            }
+            if near(g, truth, 1e-7, 1e-9) { return .Better }
+        }
         if among("entropy nnlf", method) && near(g, w, 0.0, 1e-13) { return .Same }
     }
-    if among("cdf sf", method) && (w < 0.0 || w > 1.0) && g >= 0.0 && g <= 1.0 { return .Better }
-    if among("logcdf logsf", method) && (w > 0.0 || std.f64.is_nan(w)) && g <= 0.0 && std.f64.is_finite(x) { return .Better }
-    // SciPy integrates these densities to an absolute error of 1.5e-8. Six of them, and one of nct, were done by 40000 points of Gauss.
-    if among("geninvgauss norminvgauss genhyperbolic nct", name) {
-        let least = if name == "nct" { 1e-13 } else { 1e-11 }
-        if among("cdf sf", method) && near(g, w, 0.0, least) { return .Better }
-        if among("logcdf logsf", method) && near(std.f64.exp(g), std.f64.exp(w), 0.0, least) { return .Better }
-    }
-    if name == "geninvgauss" && e is .Smooth(d) && among("cdf sf", method) && std.f64.is_finite(x) && near(g, gig_share((x - d.loc) / d.scale, d.shapes[0], d.shapes[1], method == "sf"), NEAR, 0.0) { return .Better }
+    // SciPy integrates these densities to an absolute error of 1.5e-8.
+    if among("norminvgauss genhyperbolic nct", name) && e is .Smooth(d) && among("cdf sf logcdf logsf", method) && std.f64.is_finite(x) && adds_up(d, method, x, g, NEAR) { return .Better }
+    if name == "geninvgauss" && e is .Smooth(d) && among("cdf sf logcdf logsf", method) && std.f64.is_finite(x) && near(if method.starts_with("log") { std.f64.exp(g) } else { g }, gig_share((x - d.loc) / d.scale, d.shapes[0], d.shapes[1], method.ends_with("sf")), NEAR, 0.0) { return .Better }
     // Two nested integrals that SciPy ends at an absolute error of 1e-11; with k = 2 the tail is that of t, and mine has all digits of it.
     if name == "studentized_range" {
         if e is .Smooth(d) && among("pdf logpdf sf logsf", method) && range_better(d, x) { return .Better }
@@ -97,29 +94,37 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         if among("logpdf logcdf logsf", method) && near(std.f64.exp(g), std.f64.exp(w), 1e-7, 1e-10) { return if near(std.f64.exp(g), std.f64.exp(w), NEAR, 1e-11) { .Same } else { .Better } }
     }
     if name == "levy_stable" && e is .Smooth(d) && std.f64.is_finite(x) && stable_better(d, method, x, g, w) { return .Better }
-    if among("nct ncf", name) && std.f64.is_nan(w) && among("cdf logcdf", method) && std.f64.is_finite(x) { return if g < 1e-20 { .Better } else { .Off } }
-    if name == "gausshyper" && e is .Smooth(d) && d.shapes[1] < 1.0 && x > d.loc + 0.99 * d.scale && among("cdf sf logcdf logsf", method) { return .Better }
+    if name == "ncf" && std.f64.is_nan(w) && method == "cdf" && std.f64.is_finite(x) { return if e is .Smooth(d) { if adds_up(d, method, x, g, 1e-8) { .Better } else { .Off } } else { .Off } }
+    if name == "gausshyper" && e is .Smooth(d) && d.shapes[1] < 1.0 && x > d.loc + 0.99 * d.scale && x < d.loc + d.scale && among("cdf sf logcdf logsf", method) {
+        let above = hyper_share(d.shapes, (x - d.loc) / d.scale)
+        let mine = if method.starts_with("log") { std.f64.exp(g) } else { g }
+        return if near(if method.ends_with("sf") { mine } else { 1.0 - mine }, above, 1e-8, 1e-12) { .Better } else { .Off }
+    }
+    if e is .Smooth(d) && std.f64.is_finite(x) && ((among("cdf sf", method) && (w < 0.0 || w > 1.0)) || (among("logcdf logsf", method) && (w > 0.0 || std.f64.is_nan(w)))) && adds_up(d, method, x, g, 1e-8) { return .Better }
     // The derivative is a quotient of differences.
     if name == "kstwo" && among("pdf logpdf", method) { return same_if(near(g, w, 1e-7, 0.0)) }
-    if name == "rice" && std.f64.is_nan(w) && among("stats_m stats_v stats_s stats_k std", method) { return .Better }
+    if name == "rice" && std.f64.is_nan(w) && among("stats_m stats_v stats_s stats_k std", method) && e is .Smooth(d) { return if numbers_agree(d, method, g, d.ppf(1e-18), d.isf(1e-18)) { .Better } else { .Off } }
     // Integrals in SciPy, formulas in the package.
     if among("kappa4 powerlognorm", name) && among("stats_m stats_v stats_s stats_k std", method) && near(g, w, QUAD, QUAD) { return .Same }
     if name == "kappa4" && std.f64.is_nan(w) && method == "isf" && e is .Smooth(d) && d.shapes[0] < 0.0 && d.shapes[1] == 0.0 { return by_chance(e, g, g, x, true, 0.0) }
     if name == "recipinvgauss" && among("stats_m stats_v stats_s stats_k std", method) { return same_if(near(g, w, QUAD, 1e-7)) }
     // At chances below 1e-50 SciPy's sum for ncx2 is off by up to a fifth, against the same sum with 80 digits.
-    if name == "ncx2" && among("pdf logpdf cdf sf", method) && w < 1e-50 && near(g, w, 0.3, 0.0) { return .Better }
-    if name == "ncx2" && among("logcdf logsf", method) && w < -115.0 && near(g, w, 0.0, 0.3) { return .Better }
+    if name == "ncx2" && e is .Smooth(d) && among("pdf logpdf cdf logcdf", method) {
+        let exact = std.f64.ln(poisson_sum(d.shapes[0], d.shapes[1], (x - d.loc) / d.scale, method.ends_with("cdf")))
+        if method.ends_with("pdf") { exact -= std.f64.ln(d.scale) }
+        if exact < -115.0 && near(if method.starts_with("log") { g } else { std.f64.ln(g) }, exact, 0.0, NEAR) { return .Better }
+    }
     // The density in the thin tail, integrated by quad to its usual aim.
     if name == "skewnorm" && ((among("cdf sf", method) && g < 1e-6 && near(g, w, 1e-3, 0.0)) || (among("logcdf logsf", method) && g < -13.0 && near(g, w, 0.0, 1e-3))) { return .Same }
     let one = if name == "beta" && among("ppf isf median interval", method) && e is .Smooth(d) && std.f64.max(d.shapes[0], d.shapes[1]) >= 1e8 { 1e-8 } else { rounding(name) }
-    if bradford_like(e, name) && among("stats_m stats_v stats_s stats_k std", method) { return .Better }
+    if bradford_like(e, name) && among("stats_m stats_v stats_s stats_k std", method) && e is .Smooth(d) && numbers_agree(d, method, g, d.support().0, d.support().1) { return .Better }
     match method {
         "ppf" => by_chance(e, g, w, x, false, one),
         "isf" => by_chance(e, g, w, x, true, one),
         "median" => by_chance(e, g, w, 0.5, false, one),
         "interval" => by_chance(e, g, w, if i == 0 { (1.0 - x) / 2.0 } else { (1.0 + x) / 2.0 }, false, one),
-        "cdf" | "sf" => if near(g, w, 0.0, one) { .Same } else if name == "jf_skew_t" && near(g, w, 0.0, 1e-8) { .Better } else { large_gamma(e, name, g, w) },
-        "logcdf" | "logsf" => if near(std.f64.exp(g), std.f64.exp(w), 0.0, std.f64.max(one, 1e-307)) { .Same } else if name == "jf_skew_t" && near(std.f64.exp(g), std.f64.exp(w), 0.0, 1e-8) { .Better } else { large_gamma(e, name, std.f64.exp(g), std.f64.exp(w)) },
+        "cdf" | "sf" => if near(g, w, 0.0, one) { .Same } else { weigh_share(e, name, method, x, g) },
+        "logcdf" | "logsf" => if near(std.f64.exp(g), std.f64.exp(w), 0.0, std.f64.max(one, 1e-307)) { .Same } else { weigh_share(e, name, method, x, std.f64.exp(g)) },
         "stats_m" => same_if(near(g, w, 0.0, 16.0 * EPS * size(e))),
         "stats_v" | "std" => same_if(among(FROM_MOMENTS, name) && near(g, w, 1e4 * EPS * std.f64.pow(spread(e), 2.0), 0.0)),
         "stats_s" => same_if(among(FROM_MOMENTS, name) && near(g, w, 0.0, lost(name) * EPS * std.f64.pow(spread(e), 3.0))),
@@ -130,6 +135,8 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         }
         "entropy" => same_if((among(BY_QUAD, name) && near(g, w, QUAD, 0.0)) || (among(BY_HARD_QUAD, name) && near(g, w, 1e-6, 0.0))),
         "expect" => {
+            // Of a mean that is infinite both give what quad makes of an integral without end.
+            if name == "jf_skew_t" && e is .Smooth(d) && std.f64.min(d.shapes[0], d.shapes[1]) <= 0.5 { return .Same }
             if std.f64.is_nan(w) && std.f64.is_finite(g) { return if among("kappa4 jf_skew_t", name) { .Better } else { .Off } }
             // Its quad has met the place where the density is infinite.
             if e is .Smooth(d) && std.f64.is_infinite(w) && std.f64.is_finite(g) && d.pdf(d.loc) == std.f64.INFINITY { return .Better }
@@ -142,18 +149,29 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
             if among("vonmises vonmises_line", name) && e is .Smooth(d) && d.scale != 1.0 { return .Better }
             same_if(near(g, w, QUAD, QUAD) || (among(BY_HARD_QUAD, name) && near(g, w, 1e-6, 0.0)))
         }
-        "pdf" | "logpdf" => if name == "jf_skew_t" && ((std.f64.is_nan(w) && (g == 0.0 || g == -std.f64.INFINITY)) || (w == std.f64.INFINITY && e is .Smooth(d) && near(if method == "pdf" { std.f64.ln(g) } else { g }, jf_log(d, x), NEAR, 0.0))) { .Better } else { .Off },
+        "pdf" | "logpdf" => if name == "jf_skew_t" && e is .Smooth(d) && (if method == "pdf" { near(g, std.f64.exp(jf_log(d, x)), NEAR, 1e-320) } else { near(g, jf_log(d, x), NEAR, 0.0) }) { .Better } else { .Off },
         _ => .Off,
     }
 }
 /// A moment of a whole order. The sum of its terms has the rounding of the largest of them, an integral has the error of quad.
 fn weigh_moment(e: Either, name: str, order: f64, g: f64, w: f64) -> Mark {
     if near(g, w, NEAR, 0.0) { return .Same }
-    if bradford_like(e, name) { return .Better }
+    if bradford_like(e, name) && e is .Smooth(d) {
+        let (from, to) = d.support()
+        return if near(g, integrate.fixed_quad({ x => std.f64.pow(x, order) * d.pdf(x) }, from, to, 40), NEAR, 0.0) { .Better } else { .Off }
+    }
     // SciPy integrates the second moment, for which it has a formula.
     if name == "johnsonsu" && order <= 4.0 && near(g, w, 0.1, 0.0) { return .Better }
     // The sum of its formula cancels when the shape is nearly 0.
-    if name == "genpareto" && e is .Smooth(d) && std.f64.abs(d.shapes[0]) < 1e-6 { return .Better }
+    if name == "genpareto" && e is .Smooth(d) && std.f64.abs(d.shapes[0]) < 1e-6 {
+        let sum: f64 = 0.0
+        let part: f64 = 1.0
+        for k in 0..=order.to_u64() {
+            if k > 0 { part *= k.to_f64() / (1.0 - k.to_f64() * d.shapes[0]) }
+            sum += special.binom(order, k.to_f64()) * std.f64.pow(d.loc, order - k.to_f64()) * std.f64.pow(d.scale, k.to_f64()) * part
+        }
+        return if near(g, sum, NEAR, 0.0) { .Better } else { .Off }
+    }
     // A value that never varies has the powers of itself for moments; SciPy has the infinite skewness in it.
     if e is .Whole(d) && d.var() == 0.0 && std.f64.is_nan(w) { return if near(g, std.f64.pow(d.mean(), order), NEAR, 0.0) { .Better } else { .Off } }
     // SciPy stops after 1000 terms.
@@ -161,7 +179,7 @@ fn weigh_moment(e: Either, name: str, order: f64, g: f64, w: f64) -> Mark {
         let exact = whole_moment(d, name, order.to_u64())
         if near(g, exact, NEAR, 1e-12 * std.f64.pow(size(e), order)) && !near(w, exact, NEAR, 0.0) { return .Better }
     }
-    if name == "rice" && std.f64.is_nan(w) { return .Better }
+    if name == "rice" && std.f64.is_nan(w) && e is .Smooth(d) { return if near(g, integrate.quad({ x => std.f64.pow(x, order) * d.pdf(x) }, d.ppf(1e-18), d.isf(1e-18)).value, 1e-8, 0.0) { .Better } else { .Off } }
     if e is .Smooth(d) { if order >= first_endless(name, d.shapes) && !std.f64.is_finite(g) { return .Better } }
     let whole = std.f64.pow(size(e), order)
     if near(g, w, 0.0, 1e-12 * whole) { return .Same }
@@ -187,13 +205,25 @@ fn first_endless(name: str, s: [f64; 4]) -> f64 {
         _ => std.f64.INFINITY,
     }
 }
-/// From a parameter of 1e5 on SciPy's incomplete gamma function loses digits a few standard deviations from the middle.
-fn large_gamma(e: Either, name: str, g: f64, w: f64) -> Mark {
-    let a = match e {
-        .Smooth(d) => if name == "pearson3" { 4.0 / (d.shapes[0] * d.shapes[0]) } else { d.shapes[0] },
-        .Whole(d) => d.shapes[0],
+/// Cdf or sf where SciPy's formula cancels (jf_skew_t), or where its incomplete gamma function loses digits: from a parameter of 1e5 on, a few standard
+/// deviations from the middle.
+fn weigh_share(e: Either, name: str, method: str, x: f64, g: f64) -> Mark {
+    let above = method.ends_with("sf")
+    match e {
+        .Smooth(d) => {
+            if name == "jf_skew_t" { return if adds_up(d, if above { "sf" } else { "cdf" }, x, g, 1e-8) { .Better } else { .Off } }
+            let z = (x - d.loc) / d.scale
+            let (a, at, turned) = match name {
+                "pearson3" => (4.0 / (d.shapes[0] * d.shapes[0]), 4.0 / (d.shapes[0] * d.shapes[0]) + 2.0 * z / d.shapes[0], d.shapes[0] < 0.0),
+                "chi" => (d.shapes[0] / 2.0, z * z / 2.0, false),
+                "chi2" => (d.shapes[0] / 2.0, z / 2.0, false),
+                "gamma" | "erlang" => (d.shapes[0], z, false),
+                _ => return .Off,
+            }
+            if a >= 1e5 && near(g, gamma_share(a, at, above == turned), 1e-6, 0.0) { .Better } else { .Off }
+        }
+        .Whole(d) => if name == "poisson" && d.shapes[0] >= 1e5 && near(g, gamma_share(std.f64.floor(x - d.loc) + 1.0, d.shapes[0], above), 1e-6, 0.0) { .Better } else { .Off },
     }
-    if among(OF_GAMMA, name) && a >= 1e5 && near(g, w, 0.01, 0.0) { .Better } else { .Off }
 }
 /// SciPy's integrals for levy_stable miss the far tail: its sf is 0 where the chance is 5e-5. There another way is the judge: the series in
 /// x^-alpha (Zolotarev), and with alpha 1 the integral of the characteristic function along the imaginary axis.
@@ -201,7 +231,13 @@ fn large_gamma(e: Either, name: str, g: f64, w: f64) -> Mark {
 fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64, w: f64) -> bool {
     let a = d.shapes[0]
     let moved = a == 1.0 && d.shapes[2] == 0.0
-    if moved && d.scale != 1.0 && among("sf logsf logpdf logcdf ppf isf median interval nnlf", method) { return true }
+    if among("ppf isf median interval nnlf", method) { return moved && d.scale != 1.0 }
+    // The logarithms are those of the answers that are looked at below.
+    if method.starts_with("log") {
+        let bare = method.replace("log", "")
+        let mine = std.f64.exp(g)
+        return near(mine, asked(.Smooth(d.clone()), bare, x) ?? std.f64.NAN, 1e-9, 0.0) && (moved || stable_better(d, bare, x, mine, std.f64.exp(w)))
+    }
     let z = (x - d.loc) / d.scale
     if moved { z -= 2.0 * d.shapes[1] * std.f64.ln(d.scale) / std.f64.PI }
     if d.shapes[2] == 1.0 && a != 1.0 { z += d.shapes[1] * std.f64.tan(std.f64.PI / 2.0 * a) }
@@ -209,7 +245,7 @@ fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64, w: f64) -> bo
     let far = z > 0.0
     z = std.f64.abs(z)
     // SciPy moves a place within 0.005 alpha^(1/alpha) of the middle into it, and its integrals have 5 to 8 digits near alpha 1.
-    if a != 2.0 && z < 10.0 && among("pdf cdf sf", method) {
+    if a != 2.0 && (z < 10.0 || (a == 1.0 && z < 60.0)) && among("pdf cdf sf", method) {
         // SciPy adds beta tan(pi alpha / 2) to a place and takes it off again, so a small place loses its last digits.
         if a < 1.0 && z < 1e-6 { return near(g, w, 4.0 * EPS / z, 0.0) }
         let wave = stable_waves(a, b, z, method == "pdf")
@@ -222,8 +258,6 @@ fn stable_better(d: stats.Continuous, method: str, x: f64, g: f64, w: f64) -> bo
         "pdf" => g * d.scale,
         "sf" => if far { g } else { 1.0 - g },
         "cdf" => if far { 1.0 - g } else { g },
-        "logsf" => if far { std.f64.exp(g) } else { -std.f64.expm1(g) },
-        "logcdf" => if far { -std.f64.expm1(g) } else { std.f64.exp(g) },
         _ => return false,
     }
     near(mine, tail, 1e-9, 4.0 * EPS)
@@ -285,14 +319,28 @@ fn bradford_like(e: Either, name: str) -> bool {
         _ => false,
     }
 }
-/// The logarithm of the density of jf_skew_t, whose powers run over.
+/// Cdf or density of ncx2: chi-squares with 2 j degrees of freedom more, each with Poisson's chance of j.
+fn poisson_sum(df: f64, nc: f64, x: f64, below: bool) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..3000u64 {
+        let j = i.to_f64()
+        let chance = std.f64.exp(special.xlogy(j, nc / 2.0) - nc / 2.0 - special.gammaln(j + 1.0))
+        let a = df / 2.0 + j
+        sum += chance * (if below { special.gammainc(a, x / 2.0) } else { std.f64.exp(special.xlogy(a - 1.0, x / 2.0) - x / 2.0 - special.gammaln(a)) / 2.0 })
+    }
+    sum
+}
+/// The logarithm of the density of jf_skew_t, whose powers run over and whose 1 - |x| / h cancels, h = sqrt(a + b + x^2): it is (a + b) / (h (h + |x|)).
 fn jf_log(d: stats.Continuous, x: f64) -> f64 {
     let z = (x - d.loc) / d.scale
-    let a = d.shapes[0]
-    let b = d.shapes[1]
-    let share = z / std.f64.sqrt(a + b + z * z)
-    (a + 0.5) * std.f64.log1p(share) + (b + 0.5) * std.f64.log1p(-share) - (a + b - 1.0) * std.f64.ln(2.0) - special.betaln(a, b) - 0.5 * std.f64.ln(a + b) - std.f64.ln(d.scale)
+    let (a, b) = if z < 0.0 { (d.shapes[0], d.shapes[1]) } else { (d.shapes[1], d.shapes[0]) }
+    let all = a + b
+    let h = std.f64.hypot(std.f64.sqrt(all), z)
+    if std.f64.is_infinite(z) { return -std.f64.INFINITY }
+    (a + 0.5) * (std.f64.ln(all) - std.f64.ln(h) - std.f64.ln(h + std.f64.abs(z))) + (b + 0.5) * std.f64.log1p(std.f64.abs(z) / h) - (all - 1.0) * std.f64.ln(2.0) - special.betaln(a, b) - 0.5 * std.f64.ln(all) - std.f64.ln(d.scale)
 }
+/// SciPy's error, when mine is the right answer.
+fn same_as(truth: f64, g: f64) -> Mark { if near(g, truth, NEAR, 1e-300) { .Better } else { .Off } }
 fn same_if(b: bool) -> Mark { if b { .Same } else { .Off } }
 /// The place and the width of a distribution, whichever is larger: |loc| + |mean| + std.
 fn size(e: Either) -> f64 {
