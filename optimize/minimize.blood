@@ -1,0 +1,189 @@
+namespace optimize
+
+/// A method with its own options.
+pub enum Method {
+    NelderMead(NelderMead)
+    Powell(Powell)
+    Cg(Cg)
+    Bfgs(Bfgs)
+    NewtonCg(NewtonCg)
+    LbfgsB(LbfgsB)
+}
+/// What `minimize` can be told. Without a method it takes L-BFGS-B when there are bounds, and BFGS when there are none.
+pub struct Minimize {
+    pub method: Option<Method> = .None
+    /// Takes the place of the tolerances among the method's options.
+    pub tol: Option<f64> = .None
+    /// One number for each variable, infinite where it is free; empty without bounds.
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+    /// How to find the gradient when the function comes without one. Differences with a relative step take the step from
+    /// the method's `finite_diff_rel_step`.
+    pub jac: Jac = .Absolute
+    /// The same for the second derivatives.
+    pub hess: Hess = .Unknown
+}
+priv fn Minimize.chosen(o: Minimize) -> Method {
+    if o.method is .Some(m) { return m.clone() }
+    if o.lb.len() > 0 { return .LbfgsB(LbfgsB {}) }
+    .Bfgs(Bfgs {})
+}
+/// The method's options with the tolerance and the bounds of `minimize`.
+priv fn Minimize.settled(o: Minimize) -> Method {
+    match o.chosen() {
+        .NelderMead(p) => {
+            let q = p.clone()
+            q.xatol = o.tol ?? q.xatol
+            q.fatol = o.tol ?? q.fatol
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .NelderMead(q)
+        }
+        .Powell(p) => {
+            let q = p.clone()
+            q.xtol = o.tol ?? q.xtol
+            q.ftol = o.tol ?? q.ftol
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .Powell(q)
+        }
+        .Cg(p) => {
+            let q = p.clone()
+            q.gtol = o.tol ?? q.gtol
+            .Cg(q)
+        }
+        .Bfgs(p) => {
+            let q = p.clone()
+            q.gtol = o.tol ?? q.gtol
+            .Bfgs(q)
+        }
+        .NewtonCg(p) => {
+            let q = p.clone()
+            q.xtol = o.tol ?? q.xtol
+            .NewtonCg(q)
+        }
+        .LbfgsB(p) => {
+            let q = p.clone()
+            q.ftol = o.tol ?? q.ftol
+            q.gtol = o.tol ?? q.gtol
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .LbfgsB(q)
+        }
+    }
+}
+/// The least value of `f` near `x0`, with gradients by differences where the method needs them.
+pub fn minimize(x0: [f64], f: [f64] -> f64 from {}, o: Minimize = Minimize {}) -> OptimizeResult {
+    assert o.jac != .Given
+    minimize_ask(x0, { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 => f(x) }, o)
+}
+/// The same with the gradient.
+pub fn minimize_jac(x0: [f64], f: [f64] -> f64 from {}, jac: [f64] -> Vec<f64> from {}, move o: Minimize = Minimize {}) -> OptimizeResult {
+    o.jac = .Given
+    minimize_ask(x0, { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        if ask == .Value { return f(x) }
+        copy_to(mut out, jac(x))
+        0.0
+    }, o)
+}
+/// The same with the gradient and the Hessian.
+pub fn minimize_hess(x0: [f64], f: [f64] -> f64 from {}, jac: [f64] -> Vec<f64> from {}, hess: [f64] -> nd.Array<f64> from {}, move o: Minimize = Minimize {}) -> OptimizeResult {
+    o.jac = .Given
+    o.hess = .Given
+    minimize_ask(x0, { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        match ask {
+            .Value => return f(x),
+            .Grad => copy_to(mut out, jac(x)),
+            _ => copy_to(mut out, hess(x).data),
+        }
+        0.0
+    }, o)
+}
+/// The same with the gradient and the product of the Hessian at x with a vector: hessp(x, p).
+pub fn minimize_hessp(x0: [f64], f: [f64] -> f64 from {}, jac: [f64] -> Vec<f64> from {}, hessp: ([f64], [f64]) -> Vec<f64> from {}, move o: Minimize = Minimize {}) -> OptimizeResult {
+    o.jac = .Given
+    o.hess = .Product
+    minimize_ask(x0, { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        match ask {
+            .Value => return f(x),
+            .Grad => copy_to(mut out, jac(x)),
+            _ => copy_to(mut out, hessp(x, out.clone())),
+        }
+        0.0
+    }, o)
+}
+/// The same for a function that gives its value and its gradient at once.
+pub fn minimize_joint(x0: [f64], f: [f64] -> (f64, Vec<f64>) from {}, move o: Minimize = Minimize {}) -> OptimizeResult {
+    o.jac = .Given
+    let at = Vec.new<f64>()
+    let value: f64 = 0.0
+    let slope = Vec.new<f64>()
+    minimize_ask(x0, { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        if at.len() == 0 || !same(at, x) {
+            let r = f(x)
+            copy_to(mut at, x)
+            value = r.0
+            copy_to(mut slope, r.1)
+        }
+        if ask == .Grad { copy_to(mut out, slope) }
+        value
+    }, o)
+}
+
+/// Everything at once: `tell` answers whatever the options say is given.
+pub fn minimize_ask(x0: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Minimize = Minimize {}) -> OptimizeResult {
+    let method = o.settled()
+    if o.lb.len() > 0 {
+        let n = x0.len()
+        assert o.lb.len() == n && o.ub.len() == n
+        if method is .LbfgsB(_) {
+            let free = Vec.new<u64>()
+            for i in 0..n { if o.lb[i] != o.ub[i] { free.push(i) } }
+            if free.len() == 0 { return all_fixed(o.lb, tell) }
+            if free.len() < n && o.jac != .Given { return without_fixed(x0, free, method, tell, o) }
+        }
+    }
+    run_method(x0, method, tell, o)
+}
+priv fn all_fixed(x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> OptimizeResult {
+    let none = Vec.new<f64>()
+    OptimizeResult { x: x.to_vec(), fun: tell(.Value, x, mut none), nfev: 1, success: true, status: 0, message: "All independent variables were fixed by bounds." }
+}
+priv fn picked(x: [f64], which: [u64]) -> Vec<f64> { std.Vec.from_fn(which.len(), { i => x[which[i]] }) }
+/// The search over the variables that are not fixed by equal bounds; differences could not leave those.
+priv fn without_fixed(x0: [f64], free: [u64], move method: Method, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Minimize) -> OptimizeResult {
+    let n = x0.len()
+    let less = o.clone()
+    less.lb = picked(o.lb, free)
+    less.ub = picked(o.ub, free)
+    less.method = .Some(method)
+    let full = o.lb.clone()
+    let r = run_method(picked(x0, free), less.settled(), { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        for i in 0..free.len() { full[free[i]] = x[i] }
+        let v = tell(ask, full, mut out)
+        if ask != .Value { copy_to(mut out, picked(out, free)) }
+        v
+    }, less)
+    let x = o.lb.clone()
+    let jac = std.Vec.filled(n, std.f64.NAN)
+    for i in 0..free.len() {
+        x[free[i]] = r.x[i]
+        if r.jac.len() > 0 { jac[free[i]] = r.jac[i] }
+    }
+    r.x = x
+    if r.jac.len() > 0 { r.jac = jac }
+    r.hess_inv = .None
+    r.lbfgs = .None
+    r
+}
+priv fn run_method(x0: [f64], method: Method, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Minimize) -> OptimizeResult {
+    let none = Vec.new<f64>()
+    match method {
+        .NelderMead(p) => nelder_mead(x0, { x => tell(.Value, x, mut none) }, p),
+        .Powell(p) => powell(x0, { x => tell(.Value, x, mut none) }, p),
+        .Cg(p) => cg(x0, o.jac, tell, p),
+        .Bfgs(p) => bfgs(x0, o.jac, tell, p),
+        .NewtonCg(p) => newton_cg(x0, o.hess, tell, p),
+        .LbfgsB(p) => lbfgsb(x0, o.jac, tell, p),
+    }
+}
