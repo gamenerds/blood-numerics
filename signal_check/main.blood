@@ -93,7 +93,10 @@ fn loose(c: replay.Case) -> replay.Loose {
         // a pole that comes twice is as exact as the root of a rounding error, and the usual times come from it
         "impulse" | "step" => if c.has("T") { .{} } else { .{ rel: 5e-8 } },
         // a line without its trend is nothing but the rounding of its numbers, squared
-        "welch" | "csd" | "periodogram" => .{ abs: 1e-28 * largest(c, ["x"]) * largest(c, ["x"]) },
+        "welch" | "periodogram" | "ShortTimeFFT.spectrogram" => .{ abs: 1e-28 * square_of(c) },
+        // only one of the two may be such a line
+        "csd" => .{ abs: (if is_line(c.f("x") ?? nd.zeros([0])) || is_line(c.f("y") ?? nd.zeros([0])) { 1e-15 } else { 1e-28 }) * largest(c, ["x"]) * largest(c, ["y"]) },
+        "spectrogram" => if c.has("mode") { .{} } else { .{ abs: 1e-28 * square_of(c) } },
         "ShortTimeFFT.stft_detrend" => .{ abs: 1e-15 * largest(c, ["x"]) },
         "ShortTimeFFT.istft" => .{ abs: 1e-16 * largest(c, ["S"]) },
         // an angle of 1e7 radians is known to 1e-9
@@ -101,6 +104,9 @@ fn loose(c: replay.Case) -> replay.Loose {
         "group_delay" => .{ abs: 4.0 * (delay_noise(c) ?? 0.0) },
         // the edges of a band-stop are where a function is least, looked for to 1e-5
         "buttord" | "cheb1ord" | "cheb2ord" | "ellipord" => .{ rel: 1e-6 },
+        "cont2discrete" => .{ abs: 1e-14 * discrete_size(c) },
+        // decibels and degrees of a response of 1
+        "bode" | "dbode" => .{ abs: 1e-13 },
         "iirdesign" => if is_stop(c) ?? false { .{ rel: 1e-4, scale: 1e-6 } } else { .{} },
         _ => .{},
     }
@@ -111,6 +117,8 @@ fn is_stop(c: replay.Case) -> bool fails { replay.Skip } {
     wp.len() == 2 && wp[0] < row_f(c, "ws")?[0]
 }
 fn taps_in(c: replay.Case, name: str) -> u64 { ((c.get(name) ?? replay.Val.None).any() ?? nd.Any.F64(nd.zeros([0]))).shape()[0] }
+fn square_of(c: replay.Case) -> f64 { largest(c, ["x"]) * largest(c, ["x", "y"]) }
+fn gave_zpk(c: replay.Case) -> bool { if c.want is .List(l) { l.len() == 4 } else { false } }
 /// Answers that scipy itself did not get right. BUGS.md beside the recordings has the proofs.
 fn theirs(c: replay.Case) -> str {
     if c.name == "sosfiltfilt" {
@@ -122,6 +130,10 @@ fn theirs(c: replay.Case) -> str {
     if kind_in(c.name, ["freqs_zpk", "freqz_zpk"]) && any_complex(c, ["k"]) { return "the imaginary part of the gain is dropped" }
     if c.name == "resample_poly" && is_one(c, "x") && kind_in(c.text("padtype", "") ?? "", ["reflect", "antireflect", "smooth", "line"]) { return "from one number it reads outside the signal or divides 0 by 0" }
     if c.name == "envelope" && (from_zero(c) ?? false) { return "a band from 0 on takes everything out of the rest" }
+    if c.name == "coherence" && (c.text("detrend", "constant") ?? "") == "linear" {
+        if is_line(c.f("x") ?? nd.zeros([0])) || is_line(c.f("y") ?? nd.zeros([0])) { return "of a line without its trend only rounding is left, and it divides that by itself" }
+    }
+    if c.name == "lombscargle" && is_one(c, "x") && (c.text("normalize", "") ?? "") == "amplitude" { return "one number has no wave: it divides a rounding error by another" }
     if c.name == "sepfir2d" {
         let x = c.get("input") ?? replay.Val.None
         let n = (x.any() ?? nd.Any.F64(nd.zeros([1, 1]))).shape().clone()
@@ -135,6 +147,9 @@ fn in_form(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
         "group_delay" => known_delays(c, v)?,
         "residue" | "residuez" => parted(v)?,
         "firls" => in_bands(c, v)?,
+        "dfreqresp" => without_poles(v)?,
+        "spectrogram" => if c.text("mode", "psd")? == "angle" || c.text("mode", "psd")? == "phase" { as_arrows(v)? } else { all_nan(v)? },
+        "stft" => all_nan(v)?,
         "tf2sos" => multiplied(v)?,
         "vectorstrength" => arrow(v),
         _ => rebuilt(v)?,
@@ -153,12 +168,25 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
     if kind_in(c.name, ["vectorstrength", "group_delay", "residue", "residuez"]) { return both_as_form(c, got) }
     let v = replay.verdict(c, got, loose(c))
     if !(v is .Differs(_, _)) { return v }
-    if kind_in(c.name, ["tf2zpk", "sos2zpk", "tf2sos", "firls"]) { return both_as_form(c, got) }
+    if kind_in(c.name, ["tf2zpk", "sos2zpk", "tf2sos", "firls", "dfreqresp", "stft"]) || c.name == "cont2discrete" && gave_zpk(c) {
+        let formed = both_as_form(c, got)
+        if formed is .Agrees { return formed }
+    }
     if c.name == "whittaker_henderson" && !(c.has("lamb") && (c.num("lamb", -1.0) ?? -1.0) >= 0.0) { if among_nudged(c) ?? false { return .Agrees } }
     if c.name == "find_peaks_cwt" { if same_when_nudged(c) ?? false { return .Agrees } }
     if c.name == "find_peaks" && c.has("distance") { if got is .Ok(a) { if thinned_as_well(c, a) ?? false { return .Agrees } } }
+    if c.name == "spectrogram" {
+        let whole = if got is .Ok(a) { (c.text("mode", "psd") ?? "") != "phase" || (unwound(c, a) ?? false) } else { false }
+        if whole { return both_as_form(c, got) }
+    }
+    if kind_in(c.name, ["istft", "ShortTimeFFT.istft"]) {
+        if got is .Ok(a) {
+            let why = wrong_way_back(c, a) ?? ""
+            if why != "" { return .Theirs(why) }
+        }
+    }
     if c.name == "place_poles" { if got is .Ok(a) { if placed_as_well(c, a) ?? false { return .Agrees } } }
-    if kind_in(c.name, ["bode", "freqresp"]) && !c.has("w") {
+    if kind_in(c.name, ["bode", "freqresp"]) && !has_points(c) {
         let d = at_its_points(c) ?? return v
         return replay.verdict(d, try { answered(d)? }, loose(c))
     }
