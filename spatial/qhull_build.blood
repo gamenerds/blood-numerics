@@ -1,0 +1,497 @@
+namespace spatial
+
+// The course of the algorithm: a first simplex, then one point after the other from the farthest on.
+
+/// Builds the hull of the rows of `points`, or for `delaunay` that of the points lifted onto a paraboloid.
+fn Hull.build(points: [f64], dim: u64, move o: Options) -> Hull fails { QhullError } {
+    let count = points.len() / dim
+    let merging = o.exact || (!o.no_premerge && !o.joggled) || o.premerge || o.postmerge
+    let d = if o.delaunay { dim + 1 } else { dim }
+    if !o.no_premerge && !o.exact && !o.premerge && !o.joggled { if dim <= 4 { o.premerge = true } else { o.exact = true } }
+    if o.joggled && o.delaunay { o.scale_last = true }
+    if o.delaunay && o.keep_coplanar { o.keep_inside = true }
+    if (o.infinity || o.upper) && !o.delaunay || (o.infinity && o.upper) || (o.test_neighbors && !merging) { fail .Options }
+    if dim == 2 { o.pinched = false }
+    if d > 6 { o.merge_vertices = false }
+    let check_max = !o.skip_check && (merging || o.outside >= 0.0)
+    let zero = merging && !o.postmerge && o.premerge_cos > FAR && o.premerge_centrum == 0.0
+    let h = Hull {
+        dim: d, numpoints: count, total: count, points: [], merging, premerge: o.premerge, exact: o.exact, zero_centrum: zero, zero_all_ok: zero, check_max,
+        keep_near_inside: check_max && !(o.keep_inside && o.keep_coplanar) && !o.no_near_inside, voronoi_centers: !merging && o.voronoi,
+        near_zero: std.Vec.filled(d, 0.0f64), gm: std.Vec.filled((d + 1) * d, 0.0f64), gm_row: std.Vec.filled(d + 1, 0u64),
+        min_visible: o.visible, max_coplanar: o.coplanar, premerge_cos: o.premerge_cos, postmerge_cos: o.postmerge_cos,
+        premerge_centrum: o.premerge_centrum, postmerge_centrum: o.postmerge_centrum, joggle: o.joggle, o: move o,
+    }
+    if h.o.delaunay { h.lift_all(points) } else { h.points = points.to_vec() }
+    if h.numpoints < d + 1 + if h.o.good != 0 { 1 } else { 0 } { fail .TooFew }
+    if h.o.good != 0 {
+        let p = if h.o.good > 0 { h.o.good - 1 } else { -h.o.good - 1 }
+        if p.to_u64() >= h.numpoints { fail .Options }
+        h.good_point = p.to_u64()
+    }
+    h.run()?
+    if h.o.voronoi {
+        h.use_voronoi_centers()
+        h.find_vertex_neighbors()
+    }
+    if h.o.split { h.triangulate()? }
+    h.find_good()
+    h
+}
+/// Lifts the points onto the paraboloid and with `infinity` adds one far above them, which keeps the hull from being flat.
+priv fn Hull.lift_all(mut h: Hull, points: [f64]) {
+    let m = h.dim - 1
+    let n = h.numpoints
+    let mean = std.Vec.filled(m, 0.0f64)
+    let most: f64 = 0.0
+    let r = Vec.with_capacity<f64>((n + 1) * h.dim)
+    for i in 0..n {
+        let s: f64 = 0.0
+        for k in 0..m {
+            let x = points[i * m + k]
+            s = std.f64.fma(x, x, s)
+            mean[k] += x
+            r.push(x)
+        }
+        r.push(s)
+        most = std.f64.max(most, s)
+    }
+    if h.o.infinity {
+        for k in 0..m { r.push(mean[k] / n.to_f64()) }
+        r.push(most * 1.1)
+        h.numpoints += 1
+        h.total += 1
+    }
+    h.points = move r
+}
+/// The last coordinate of the points from `from` on.
+fn Hull.lift(mut h: Hull, from: u64) fails { QhullError } {
+    for p in from..h.total {
+        let s: f64 = 0.0
+        for k in 0..h.dim - 1 { s = std.f64.fma(h.points[p * h.dim + k], h.points[p * h.dim + k], s) }
+        h.points[p * h.dim + h.dim - 1] = s
+    }
+    if h.scaled { h.scale_last(from, h.last_low, h.last_high, h.last_newhigh)? }
+}
+
+priv fn Hull.run(mut h: Hull) fails { QhullError } {
+    if h.o.joggled { h.run_joggled()? } else {
+        h.first_simplex()?
+        h.add_all()?
+    }
+    if h.zero_all_ok && !h.o.test_neighbors && h.exact { let _ = h.check_zero(true) }
+    if h.zero_all_ok && !h.o.test_neighbors && !h.was_coplanar { h.check_max = false } else {
+        if h.exact || (h.dim > 5 && h.premerge) { h.post_merge(h.premerge_centrum, h.premerge_cos, !h.o.postmerge && h.o.test_neighbors)? } else if !h.o.postmerge && h.o.test_neighbors { h.post_merge(h.premerge_centrum, h.premerge_cos, true)? }
+        if h.o.postmerge { h.post_merge(h.postmerge_centrum, h.postmerge_cos, h.o.test_neighbors)? }
+        if h.visible_list == h.facet_list {
+            h.find_best_new = true
+            h.partition_visible()?
+            h.find_best_new = false
+            h.delete_visible()?
+            h.reset_lists(true)
+        }
+        let _ = h.all_vertex_merges(0)?
+    }
+    if h.check_max { h.check_max_outside()? }
+    if h.keep_near_inside && !h.maxoutdone { h.near_coplanar() }
+}
+/// Moves all points a little at random, by more each time, until the hull comes out without a doubt.
+priv fn Hull.run_joggled(mut h: Hull) fails { QhullError } {
+    h.input = h.points.clone()
+    h.may_restart = true
+    let tries: u64 = 0
+    while true {
+        if tries > 50 { fail .Precision }
+        tries += 1
+        h.clear()
+        h.joggle_input(tries)?
+        h.restart = false
+        try {
+            h.first_simplex()?
+            h.add_all()?
+            if !h.merging { h.check_convex(false)? }
+        } catch { e => if h.restart { continue } else { fail e } }
+        break
+    }
+    h.may_restart = false
+}
+priv fn Hull.clear(mut h: Hull) {
+    h.facets.clear()
+    h.ridges.clear()
+    h.vertices.clear()
+    h.free_facets.clear()
+    h.free_ridges.clear()
+    h.free_vertices.clear()
+    h.planes.clear()
+    h.centers.clear()
+    h.free_centers.clear()
+    h.del_vertices.clear()
+    h.facet_mergeset.clear()
+    h.degen_mergeset.clear()
+    h.vertex_mergeset.clear()
+    h.vertex_neighbors = false
+    h.visible_list = 0
+    h.newfacet_list = 0
+    h.newvertex_list = 0
+}
+/// The generator of Park and Miller.
+priv fn Hull.random(mut h: Hull) -> f64 {
+    h.seed = h.seed * 16807 % 2147483647
+    h.seed.to_f64()
+}
+priv fn Hull.joggle_input(mut h: Hull, tries: u64) fails { QhullError } {
+    if tries == 1 {
+        if h.joggle == 0.0 { h.joggle = h.first_joggle() }
+    } else if tries > 2 {
+        let most = h.max_width * 1.0e-2
+        if h.joggle < most { h.joggle = std.f64.min(h.joggle * 10.0, most) }
+    }
+    if tries > 1 && h.joggle > std.f64.max(h.max_width / 4.0, 0.1) { fail .Scale }
+    // the first number of each try is not used
+    let _ = h.random()
+    let a = 2.0 * h.joggle / 2147483646.0
+    for i in 0..h.points.len() { h.points[i] = h.input[i] + std.f64.fma(h.random(), a, -h.joggle) }
+    if h.o.delaunay {
+        h.scaled = false
+        h.lift(0)?
+    }
+}
+priv fn Hull.first_joggle(h: Hull) -> f64 {
+    let most = -std.f64.MAX
+    let sum: f64 = 0.0
+    let width: f64 = 0.0
+    for k in 0..h.dim {
+        let size = width
+        if !(h.o.scale_last && k == h.dim - 1) {
+            let hi = -std.f64.MAX
+            let lo = std.f64.MAX
+            for p in 0..h.numpoints {
+                hi = std.f64.max(hi, h.input[p * h.dim + k])
+                lo = std.f64.min(lo, h.input[p * h.dim + k])
+            }
+            width = std.f64.max(width, hi - lo)
+            size = std.f64.max(hi, -lo)
+        }
+        sum += size
+        most = std.f64.max(most, size)
+    }
+    let x = if h.o.roundoff >= 0.0 { h.o.roundoff } else { round_error(h.dim, most, sum) }
+    std.f64.max(x, std.f64.EPSILON) * 30000.0
+}
+
+/// The first simplex, and all other points given to its facets.
+priv fn Hull.first_simplex(mut h: Hull) fails { QhullError } {
+    h.facet_id = 0
+    h.vertex_id = 0
+    h.ridge_id = 0
+    h.visit_id = 0
+    h.vertex_visit = 0
+    h.maxoutdone = false
+    let extremes = h.extremes()
+    if h.o.scale_last { h.scale_last(0, h.min_last, h.max_last, h.max_abs)? }
+    h.set_roundoff()?
+    for _ in 0..3 {
+        h.facets.push(Facet {})
+        for _ in 0..h.dim + 1 { h.planes.push(0.0) }
+    }
+    h.ridges.push(Ridge {})
+    h.vertices.push(Vertex {})
+    for _ in 0..h.dim { h.centers.push(0.0) }
+    let tail = h.new_facet()
+    h.facet_list = tail
+    h.newfacet_list = tail
+    h.facet_tail = tail
+    h.num_facets = 0
+    h.num_vertices = 0
+    h.num_visible = 0
+    let end = h.new_vertex(NOWHERE)
+    h.vertex_list = end
+    h.newvertex_list = end
+    h.vertex_tail = end
+    let points = h.first_points(extremes)?
+    // the last point is the newest vertex and goes first
+    let vertices = Vec.with_capacity<u64>(points.len())
+    for p in points { vertices.push(h.new_vertex(p)) }
+    vertices.reverse()
+    h.first_hull(vertices)?
+    h.partition_all(vertices)?
+    h.reset_lists(true)
+    h.facet_next = h.facet_list
+    h.farthest_next()
+    if h.premerge {
+        h.cos_max = h.premerge_cos
+        h.centrum_radius = h.premerge_centrum
+    }
+}
+/// Points far from each other. In many dimensions the extreme ones are taken as they come, since trying all is slow.
+priv fn Hull.first_points(mut h: Hull, extremes: [u64]) -> Vec<u64> fails { QhullError } {
+    let r = Vec.with_capacity<u64>(h.dim + 1)
+    if h.o.all_points {
+        h.largest_simplex(h.dim, [], true, mut r)?
+        return r
+    }
+    if h.dim < 8 {
+        h.largest_simplex(h.dim, extremes, true, mut r)?
+        return r
+    }
+    r.push(extremes[0])
+    put_new(mut r, extremes[1])
+    h.largest_simplex(6, extremes, true, mut r)?
+    let tested = Vec.new<u64>()
+    for odd in [1u64, 0] {
+        for i in 0..extremes.len() {
+            if r.len() >= h.dim { break }
+            if i % 2 != odd || is_in(r, extremes[i]) || is_in(tested, extremes[i]) { continue }
+            let (_, near) = h.simplex_det(extremes[i], r, r.len())?
+            if near { tested.push(extremes[i]) } else { r.push(extremes[i]) }
+        }
+    }
+    let rest = Vec.new<u64>()
+    for p in extremes { if !is_in(r, p) && !is_in(tested, p) { rest.push(p) } }
+    for p in 0..h.numpoints {
+        if r.len() >= h.dim { break }
+        if is_in(r, p) || is_in(tested, p) { continue }
+        let (_, near) = h.simplex_det(p, r, r.len())?
+        if !near { r.push(p) }
+    }
+    h.largest_simplex(h.dim, rest, true, mut r)?
+    r
+}
+priv fn Hull.first_hull(mut h: Hull, vertices: [u64]) fails { QhullError } {
+    let d = h.dim
+    let top = true
+    for i in 0..vertices.len() {
+        let f = h.new_facet()
+        h.facets[f].vertices = without(vertices, i, false)
+        h.facets[f].toporient = top
+        h.append_facet(f)
+        h.append_vertex(vertices[i])
+        top = !top
+    }
+    let all = h.from_facet(h.newfacet_list)
+    for f in all { for g in all { if f != g { h.facets[f].neighbors.push(g) } } }
+    h.reset_lists(true)
+    h.facet_next = h.facet_list
+    h.interior = std.Vec.filled(d, 0.0f64)
+    for k in 0..d {
+        let s: f64 = 0.0
+        for v in vertices { s += h.points[h.vertices[v].point * d + k] }
+        h.interior[k] = s / vertices.len().to_f64()
+    }
+    let first = all[0]
+    h.set_plane(first)?
+    h.facets[first].flipped = false
+    if h.interior_distance(first) > h.dist_round {
+        for f in all { h.facets[f].toporient = !h.facets[f].toporient }
+        h.set_plane(first)?
+    }
+    for f in all { if f != first { h.set_plane(f)? } }
+    for f in all {
+        h.facets[f].flipped = false
+        if h.interior_distance(f) > h.dist_round {
+            for g in all {
+                h.facets[g].flipped = false
+                h.facets[g].toporient = !h.facets[g].toporient
+                h.face_outside(g)
+            }
+            break
+        }
+    }
+    let least: f64 = 1.0
+    for f in all {
+        if !h.check_flipped(f)? {
+            h.imprecise(.Flat)?
+            fail .Flat
+        }
+        for g in h.facets[f].neighbors { least = std.f64.min(least, h.angle(f, g)) }
+    }
+    if least < -0.99999999 && !h.o.no_narrow { h.narrow = true }
+    h.check_convex(true)?
+}
+priv fn Hull.add_all(mut h: Hull) fails { QhullError } {
+    h.facet_next = h.facet_list
+    while h.next_farthest() is .Some((p, f)) {
+        h.num_outside -= 1
+        h.add_point(p, f, h.o.only_max)?
+    }
+    if h.narrow {
+        for f in h.from_facet(h.facet_list) {
+            for p in h.facets[f].outside.clone() {
+                h.num_outside -= 1
+                if h.o.keep_coplanar || h.keep_near_inside { h.partition_coplanar(p, f, .Some(h.distance(p, f)), h.find_best_new)? }
+            }
+            h.facets[f].outside.clear()
+        }
+    }
+    if h.num_outside != 0 { fail .Broken }
+}
+/// The next point to add and the facet it is outside of.
+priv fn Hull.next_farthest(mut h: Hull) -> Option<(u64, u64)> {
+    while h.facet_next != h.facet_tail {
+        let f = h.facet_next
+        let n = h.facets[f].outside.len()
+        if n == 0 {
+            h.facet_next = h.facets[f].next
+            continue
+        }
+        if h.narrow {
+            if h.facets[f].notfurthest { h.sort_farthest(f) }
+            if h.facets[f].furthest < h.min_outside {
+                h.facet_next = h.facets[f].next
+                continue
+            }
+        }
+        if h.o.depth_first {
+            f = h.facets[h.facet_tail].previous
+            if h.facets[f].outside.len() == 0 {
+                h.remove_facet(f)
+                h.insert_facet(f, h.facet_list)
+                continue
+            }
+        } else if h.o.pick_furthest {
+            h.farthest_next()
+            f = h.facet_next
+        }
+        n = h.facets[f].outside.len()
+        let p = h.facets[f].outside[n - 1]
+        h.facets[f].outside.truncate(n - 1)
+        return .Some((p, f))
+    }
+    .None
+}
+/// Puts the facet with the farthest point next.
+priv fn Hull.farthest_next(mut h: Hull) {
+    let best: u64 = 0
+    let most = -std.f64.MAX
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        if h.facets[f].outside.len() > 0 && h.facets[f].furthest > most {
+            best = f
+            most = h.facets[f].furthest
+        }
+        f = h.facets[f].next
+    }
+    if best != 0 {
+        h.remove_facet(best)
+        h.insert_facet(best, h.facet_next)
+        h.facet_next = best
+    }
+}
+/// Puts the farthest point of a facet last again.
+priv fn Hull.sort_farthest(mut h: Hull, f: u64) {
+    let best = NOWHERE
+    let most = -std.f64.MAX
+    for p in h.facets[f].outside {
+        let x = h.distance(p, f)
+        if x > most {
+            best = p
+            most = x
+        }
+    }
+    if best != NOWHERE {
+        drop_one(mut h.facets[f].outside, best)
+        h.facets[f].outside.push(best)
+        h.facets[f].furthest = most
+    }
+    h.facets[f].notfurthest = false
+}
+
+/// Adds a point above facet f. With `check` it is first asked whether it still is outside.
+fn Hull.add_point(mut h: Hull, p: u64, f: u64, check: bool) fails { QhullError } {
+    let at = f
+    let ask = check
+    while true {
+        h.maxoutdone = false
+        h.set_outer()
+        if ask {
+            let r = h.find_best(p, at, false, false, false)?
+            at = r.facet
+            if !r.outside {
+                h.facets[at].notfurthest = true
+                h.partition_coplanar(p, at, .Some(r.dist), h.find_best_new)?
+                return
+            }
+        }
+        h.find_horizon(p, at)?
+        let (apex, again) = h.build_cone(p, at)?
+        if apex != 0 {
+            h.retry = 0
+            return h.settle(h.vertices[apex].point)?
+        }
+        if again == 0 {
+            h.retry = 0
+            return
+        }
+        if h.retry >= h.num_vertices { fail .Broken }
+        h.retry += 1
+        at = again
+        ask = true
+    }
+}
+/// Merges the new facets where they are not convex, and gives them the points of those they replace.
+priv fn Hull.settle(mut h: Hull, apex: u64) fails { QhullError } {
+    h.find_best_new = false
+    let merges = h.premerge || h.exact
+    if merges {
+        h.pre_merge(h.premerge_centrum, h.premerge_cos)?
+        h.find_best_new = h.num_merges > 50
+        let f = h.newfacet_list
+        while !h.find_best_new && h.facets[f].next != 0 {
+            if !h.facets[f].simplicial { h.find_best_new = true }
+            f = h.facets[f].next
+        }
+    } else if h.o.best_outside { h.find_best_new = true }
+    h.partition_visible()?
+    h.find_best_new = false
+    h.not_sharp = false
+    h.delete_visible()?
+    h.new_facets = false
+    h.reset_lists(true)
+    if merges { let _ = h.all_vertex_merges(0)? }
+}
+/// Moves all facets that see the point to the end of the list.
+priv fn Hull.find_horizon(mut h: Hull, p: u64, f: u64) fails { QhullError } {
+    h.facet_to_end(f)
+    h.num_visible = 1
+    h.visible_list = f
+    h.facets[f].visible = true
+    h.facets[f].link = 0
+    h.visit_id += 1
+    let visit = h.visit_id
+    let horizon: u64 = 0
+    let at = f
+    while h.facets[at].visible {
+        if (h.facets[at].tricoplanar && !h.o.own_normals) || h.facets[at].neighbors.len() == 0 { fail .Broken }
+        h.facets[at].visit = visit
+        for i in 0..h.facets[at].neighbors.len() {
+            let g = h.facets[at].neighbors[i]
+            if h.facets[g].visit == visit { continue }
+            h.facets[g].visit = visit
+            let x = h.distance(p, g)
+            if x > h.min_visible {
+                h.facet_to_end(g)
+                h.facets[g].visible = true
+                h.facets[g].link = 0
+                h.num_visible += 1
+                continue
+            }
+            h.facets[g].coplanarhorizon = x >= -h.max_coplanar
+            if x >= -h.max_coplanar {
+                h.imprecise(.Precision)?
+                if h.merging {
+                    if x > 0.0 {
+                        h.max_outside = std.f64.max(h.max_outside, x)
+                        h.max_vertex = std.f64.max(h.max_vertex, x)
+                        h.facets[g].maxoutside = std.f64.max(h.facets[g].maxoutside, x)
+                    } else { h.min_vertex = std.f64.min(h.min_vertex, x) }
+                }
+            }
+            horizon += 1
+        }
+        at = h.facets[at].next
+    }
+    if horizon == 0 {
+        h.imprecise(.Topology)?
+        fail .Topology
+    }
+}
