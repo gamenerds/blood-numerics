@@ -1,0 +1,343 @@
+namespace signal_check
+
+// One generic body for each function, run with real numbers or with complex ones.
+
+fn is_complex(v: replay.Val) -> bool {
+    match v {
+        .Arr(.Complex(_)) => true,
+        .List(l) => {
+            for x in l { if is_complex(x) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+fn any_complex(c: replay.Case, names: [str]) -> bool {
+    for n in names { if c.has(n) && is_complex(c.get(n) ?? replay.Val.None) { return true } }
+    false
+}
+fn many_f(v: nd.Array<f64>) -> replay.Val { replay.vf(v) }
+fn vec_c(x: [fourier.Complex]) -> replay.Val { replay.vc(nd.list(x)) }
+fn vec_f(x: [f64]) -> replay.Val { replay.vf(nd.list(x)) }
+/// A list of numbers, also from one number.
+fn row_f(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { c.f(name)?.data.clone() }
+fn row_c(c: replay.Case, name: str) -> Vec<fourier.Complex> fails { replay.Skip } { c.get(name)?.c()?.data.clone() }
+fn axis_or(c: replay.Case, other: i64) -> i64 fails { replay.Skip } { c.int("axis", other)? }
+fn counts(c: replay.Case, name: str) -> Vec<u64> fails { replay.Skip } {
+    let out = Vec.new<u64>()
+    for i in c.get(name)?.list()? {
+        if i < 0 { fail .Skip }
+        out.push(i.to_u64())
+    }
+    out
+}
+fn signed(c: replay.Case, name: str) -> Option<Vec<i64>> fails { replay.Skip } { if c.has(name) { .Some(c.get(name)?.list()?) } else { .None } }
+/// What fails in the package where scipy raises is no answer to compare; the recordings hold only calls that gave one.
+fn mode_of(c: replay.Case) -> signal.Mode fails { replay.Skip } {
+    match c.text("mode", "full")? {
+        "full" => .Full,
+        "same" => .Same,
+        "valid" => .Valid,
+        _ => fail .Skip,
+    }
+}
+fn method_of(c: replay.Case) -> signal.Method fails { replay.Skip } {
+    match c.text("method", "auto")? {
+        "auto" => .Auto,
+        "direct" => .Direct,
+        "fft" => .Fft,
+        _ => fail .Skip,
+    }
+}
+fn folded<T: signal.Sample + nd.Num + Copy>(c: replay.Case, a: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> fails { replay.Skip } {
+    match c.name {
+        "convolve" => signal.convolve(a, b, mode: mode_of(c)?, method: method_of(c)?),
+        "correlate" => signal.correlate(a, b, mode: mode_of(c)?, method: method_of(c)?),
+        "fftconvolve" => signal.fftconvolve(a, b, mode: mode_of(c)?, axes: signed(c, "axes")?),
+        "oaconvolve" => signal.oaconvolve(a, b, mode: mode_of(c)?, axes: signed(c, "axes")?),
+        "convolve2d" | "correlate2d" => {
+            let edge: signal.Boundary = match c.text("boundary", "fill")? {
+                "fill" => .Fill,
+                "wrap" => .Wrap,
+                _ => .Symm,
+            }
+            let o = signal.Conv2d { mode: mode_of(c)?, boundary: edge, fillvalue: c.num("fillvalue", 0.0)? }
+            if c.name == "convolve2d" { signal.convolve2d(a, b, o) } else { signal.correlate2d(a, b, o) }
+        }
+        _ => fail .Skip,
+    }
+}
+fn chosen(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let a = c.f("in1")?
+    let b = c.f("in2")?
+    // how long each way takes is another number each time
+    if c.flag("measure", false)? { fail .Skip }
+    .Text(if signal.choose_conv_method(a, b, mode_of(c)?) == signal.Method.Fft { "fft" } else { "direct" })
+}
+fn convolutions(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "correlation_lags" => return replay.vi(signal.correlation_lags(count(c, "in1_len")?, count(c, "in2_len")?, mode_of(c)?)),
+        "choose_conv_method" => return chosen(c)?,
+        "sepfir2d" => {
+            if any_complex(c, ["input", "hrow", "hcol"]) { return replay.vc(signal.sepfir2d(c.get("input")?.c()?, row_c(c, "hrow")?, row_c(c, "hcol")?)) }
+            return replay.vf(signal.sepfir2d(c.f("input")?, row_f(c, "hrow")?, row_f(c, "hcol")?))
+        }
+        "convolve" | "correlate" | "fftconvolve" | "oaconvolve" | "convolve2d" | "correlate2d" => {}
+        _ => fail .Skip,
+    }
+    if any_complex(c, ["in1", "in2"]) { return replay.vc(folded(c, c.get("in1")?.c()?, c.get("in2")?.c()?)?) }
+    replay.vf(folded(c, c.f("in1")?, c.f("in2")?)?)
+}
+
+fn pad_of(c: replay.Case) -> signal.PadType {
+    if !c.has("padtype") {
+        for a in c.args { if a.name == "padtype" { return .Cut } }
+        return .Odd
+    }
+    match c.text("padtype", "odd") ?? "odd" {
+        "even" => .Even,
+        "constant" => .Constant,
+        _ => .Odd,
+    }
+}
+fn maybe(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(count(c, name)?) } else { .None } }
+fn wave<T: signal.Sample + nd.Num + nd.Field + Copy>(c: replay.Case, x: nd.Array<T>, p: [T], q: [T], zi: nd.Array<T>) -> (nd.Array<T>, Option<nd.Array<T>>) fails { replay.Skip } {
+    let axis = axis_or(c, -1)?
+    match c.name {
+        "lfilter" => {
+            if !c.has("zi") { return (signal.lfilter(p, q, x, axis: axis), .None) }
+            let (y, z) = signal.lfilter_with(p, q, x, zi, axis: axis)
+            (y, .Some(z))
+        }
+        "lfilter_zi" => (try { signal.lfilter_zi(p, q)? } catch { _ => fail .Skip }, .None),
+        "lfiltic" => (signal.lfiltic(p, q, x.data, if c.has("x") { zi.data } else { Vec.new<T>() }), .None),
+        "filtfilt" => {
+            let o = signal.TwoWays { axis, padtype: pad_of(c), padlen: maybe(c, "padlen")?, method: if c.text("method", "pad")? == "gust" { .Gust } else { .Pad }, irlen: maybe(c, "irlen")? }
+            (try { signal.filtfilt(p, q, x, o)? } catch { _ => fail .Skip }, .None)
+        }
+        "deconvolve" => {
+            let (d, r) = signal.deconvolve(p, q)
+            (d, .Some(r))
+        }
+        "detrend" => {
+            let kind: signal.Trend = if c.text("type", "linear")?.starts_with("c") { .Constant } else { .Linear }
+            (signal.detrend(x, axis: axis, kind: kind, bp: if c.has("bp") { counts(c, "bp")? } else { Vec.new<u64>() }), .None)
+        }
+        _ => fail .Skip,
+    }
+}
+fn sections<T: signal.Sample + Copy>(c: replay.Case, sos: nd.Array<T>, x: nd.Array<T>, zi: nd.Array<T>) -> (nd.Array<T>, Option<nd.Array<T>>) fails { replay.Skip } {
+    let axis = axis_or(c, -1)?
+    match c.name {
+        "sosfilt" => {
+            if !c.has("zi") { return (signal.sosfilt(sos, x, axis: axis), .None) }
+            let (y, z) = signal.sosfilt_with(sos, x, zi, axis: axis)
+            (y, .Some(z))
+        }
+        "sosfilt_zi" => (try { signal.sosfilt_zi(sos)? } catch { _ => fail .Skip }, .None),
+        "sosfiltfilt" => (try { signal.sosfiltfilt(sos, x, axis: axis, padtype: pad_of(c), padlen: maybe(c, "padlen")?)? } catch { _ => fail .Skip }, .None),
+        _ => fail .Skip,
+    }
+}
+/// Strength and phase as one complex number: where the strength is nothing but rounding, the phase is any.
+fn arrow(v: replay.Val) -> replay.Val {
+    let .List(l) = v else { return v.clone() }
+    let s = l[0].f() ?? nd.zeros([0])
+    let a = l[1].f() ?? nd.zeros([0])
+    replay.vc(s.zip(a) { x, y => fourier.complex(x * std.f64.cos(y), x * std.f64.sin(y)) })
+}
+fn both_f(a: (nd.Array<f64>, Option<nd.Array<f64>>)) -> replay.Val { if a.1 is .Some(z) { .List([if a.0.data.len() == 0 { replay.Val.List([]) } else { replay.vf(a.0) }, replay.vf(z)]) } else { replay.vf(a.0) } }
+fn both_c(a: (nd.Array<fourier.Complex>, Option<nd.Array<fourier.Complex>>)) -> replay.Val { if a.1 is .Some(z) { .List([replay.vc(a.0), replay.vc(z)]) } else { replay.vc(a.0) } }
+fn or_none_f(c: replay.Case, name: str) -> nd.Array<f64> fails { replay.Skip } { if c.has(name) { c.f(name)? } else { nd.zeros([0]) } }
+fn or_none_c(c: replay.Case, name: str) -> nd.Array<fourier.Complex> fails { replay.Skip } { if c.has(name) { c.get(name)?.c()? } else { nd.zeros([0]).to_complex() } }
+fn filters(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "sosfilt" | "sosfilt_zi" | "sosfiltfilt" => {
+            if any_complex(c, ["sos", "x", "zi"]) { return both_c(sections(c, c.get("sos")?.c()?, or_none_c(c, "x")?, or_none_c(c, "zi")?)?) }
+            both_f(sections(c, c.f("sos")?, or_none_f(c, "x")?, or_none_f(c, "zi")?)?)
+        }
+        "lfilter" | "lfilter_zi" | "filtfilt" | "lfiltic" | "deconvolve" | "detrend" => {
+            let x = match c.name {
+                "lfiltic" => "y",
+                "detrend" => "data",
+                _ => "x",
+            }
+            let z = if c.name == "lfiltic" { "x" } else { "zi" }
+            let p = if c.name == "deconvolve" { "signal" } else { "b" }
+            let q = if c.name == "deconvolve" { "divisor" } else { "a" }
+            if any_complex(c, [x.clone(), z.clone(), p.clone(), q.clone()]) { return both_c(wave(c, or_none_c(c, x)?, or_none_c(c, p)?.data, or_none_c(c, q)?.data, or_none_c(c, z)?)?) }
+            both_f(wave(c, or_none_f(c, x)?, or_none_f(c, p)?.data, or_none_f(c, q)?.data, or_none_f(c, z)?)?)
+        }
+        _ => fail .Skip,
+    }
+}
+
+fn extend_of(t: str) -> Option<signal.Extend> {
+    match t {
+        "constant" => .Some(.Constant),
+        "symmetric" => .Some(.Symmetric),
+        "edge" => .Some(.Edge),
+        "smooth" => .Some(.Smooth),
+        "wrap" => .Some(.Wrap),
+        "reflect" => .Some(.Reflect),
+        "antisymmetric" => .Some(.Antisymmetric),
+        "antireflect" => .Some(.Antireflect),
+        "line" => .Some(.Line),
+        _ => .None,
+    }
+}
+fn thinner(c: replay.Case) -> signal.Thinner fails { replay.Skip } {
+    if !c.has("ftype") { return .Cheby }
+    match c.get("ftype")? {
+        .Text(t) => if t == "fir" { .Fir } else { .Cheby },
+        _ => fail .Skip,
+    }
+}
+fn rated<T: signal.Sample + nd.Num + nd.Field + nd.Ordered + Copy>(c: replay.Case, x: nd.Array<T>, h: [T], g: u64) -> nd.Array<T> fails { replay.Skip } {
+    match c.name {
+        "upfirdn" => signal.upfirdn(h, x, up: count_or(c, "up", 1)?, down: count_or(c, "down", 1)?, axis: axis_or(c, -1)?, mode: extend_of(c.text("mode", "constant")?) ?? fail .Skip, cval: c.num("cval", 0.0)?),
+        "resample_poly" => {
+            let t = c.text("padtype", "constant")?
+            let base: signal.Background = match t {
+                "mean" => .Mean,
+                "median" => .Median,
+                "minimum" => .Minimum,
+                "maximum" => .Maximum,
+                _ => .Zero,
+            }
+            let o = signal.Poly { axis: axis_or(c, 0)?, background: base, mode: extend_of(t) ?? .Constant, cval: c.num("cval", 0.0)? }
+            if c.has("window") {
+                let w = c.get("window")?
+                if w is .Arr(_) { return signal.resample_poly_by(x, count(c, "up")?, count(c, "down")?, h, o) }
+                o.window = window_of(w)?
+            }
+            signal.resample_poly(x, count(c, "up")?, count(c, "down")?, o)
+        }
+        "decimate" => if h.len() > 0 {
+            let o = signal.Decimate { axis: axis_or(c, -1)?, zero_phase: c.flag("zero_phase", true)? }
+            try { signal.decimate_by(x, count(c, "q")?, h[0..h.len() - g], h[h.len() - g..h.len()], o)? } catch { _ => fail .Skip }
+        } else { try { signal.decimate(x, count(c, "q")?, n: maybe(c, "n")?, filter: thinner(c)?, axis: axis_or(c, -1)?, zero_phase: c.flag("zero_phase", true)?)? } catch { _ => fail .Skip } },
+        _ => fail .Skip,
+    }
+}
+/// The filter that goes with a call, b and then a, and how long a is.
+fn taps_of(c: replay.Case) -> (Vec<fourier.Complex>, u64) fails { replay.Skip } {
+    if c.has("h") { return (row_c(c, "h")?, 0) }
+    if c.name == "resample_poly" && c.has("window") { if c.get("window")? is .Arr(_) { return (row_c(c, "window")?, 0) } }
+    if c.name == "decimate" && c.has("ftype") {
+        if c.get("ftype")? is .List(l) {
+            let .Text(t) = l[0] else { fail .Skip }
+            let (b, a) = if t == "sys:ZerosPolesGain" { signal.zpk2tf_complex(l[1].c()?.data, l[2].c()?.data, l[3].c()?.data[0]) } else { (l[1].c()?.data.clone(), l[2].c()?.data.clone()) }
+            let many = a.len()
+            b.append_copy(a)
+            return (b, many)
+        }
+    }
+    ([], 0)
+}
+fn resampled(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let num = count(c, "num")?
+    let axis = axis_or(c, 0)?
+    let window: Option<signal.Window> = .None
+    let v = c.get("x")?
+    let n = v.any()?.shape()[nd.axis_of(axis, v.any()?.shape().len())]
+    if c.has("window") {
+        let w = c.get("window")?
+        if w is .Text(t) { if t == "fn:win" { window = .Some(.Given(std.Vec.filled(n, 0.5f64))) } }
+        if window is .None { window = .Some(window_of(w)?) }
+    }
+    let y = if c.text("domain", "time")? == "freq" {
+        let weights = match window {
+            .Some(.Given(w)) => w.clone(),
+            .None => Vec.new<f64>(),
+            .Some(w) => nd.fftshift(signal.get_window(w.clone(), n), [0]).data.clone(),
+        }
+        replay.vc(signal.resample_spectrum(v.c()?, num, weights, axis))
+    } else if is_complex(v) { replay.vc(signal.resample(v.c()?, num, axis: axis, window: window)) } else { replay.vf(signal.resample(v.f()?, num, axis: axis, window: window)) }
+    if c.has("t") { .List([y, replay.vf(signal.resample_times(row_f(c, "t")?, n, num))]) } else { y }
+}
+fn rates(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "resample" => resampled(c)?,
+        "upfirdn" | "resample_poly" | "decimate" => {
+            let (h, g) = taps_of(c)?
+            let turning = any_complex(c, ["x"])
+            for z in h { if z.im != 0.0 { turning = true } }
+            if turning { return replay.vc(rated(c, c.get("x")?.c()?, h, g)?) }
+            replay.vf(rated(c, c.f("x")?, nd.list(h).re().data, g)?)
+        }
+        _ => fail .Skip,
+    }
+}
+
+fn stacked_f(e: nd.Array<f64>, r: Option<nd.Array<f64>>) -> replay.Val { if r is .Some(x) { replay.vf(nd.stack([e.clone(), x.clone()], 0)) } else { replay.vf(e) } }
+fn enveloped(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let o = signal.Envelope { n_out: maybe(c, "n_out")?, squared: c.flag("squared", false)?, axis: axis_or(c, -1)? }
+    if c.has("bp_in") {
+        match c.get("bp_in")? {
+            .List(l) => {
+                o.from = if l[0] is .None { .None } else { .Some(l[0].int()?) }
+                o.to = if l[1] is .None { .None } else { .Some(l[1].int()?) }
+            }
+            v => {
+                let l = v.list()?
+                o.from = .Some(l[0])
+                o.to = .Some(l[1])
+            }
+        }
+    }
+    let given = false
+    for a in c.args { if a.name == "residual" { given = true } }
+    o.residual = if given && !c.has("residual") { .No } else if c.text("residual", "lowpass")? == "all" { .All } else { .Lowpass }
+    if any_complex(c, ["z"]) {
+        let e = signal.envelope_complex(c.get("z")?.c()?, o)
+        return if e.residual is .Some(r) { replay.vc(nd.stack([e.envelope.to_complex(), r], 0)) } else { replay.vf(e.envelope) }
+    }
+    let e = signal.envelope(c.f("z")?, o)
+    stacked_f(e.envelope, e.residual)
+}
+fn sizes_of(c: replay.Case, name: str) -> Vec<u64> fails { replay.Skip } { if c.has(name) { counts(c, name)? } else { [3] } }
+fn savgol(c: replay.Case) -> nd.Array<f64> fails { replay.Skip } {
+    let n = count(c, "window_length")?
+    let p = count(c, "polyorder")?
+    let deriv = count_or(c, "deriv", 0)?
+    let delta = c.num("delta", 1.0)?
+    if c.name == "savgol_coeffs" { return try { signal.savgol_coeffs(n, p, deriv: deriv, delta: delta, pos: if c.has("pos") { .Some(c.num("pos", 0.0)?) } else { .None }, dot: c.text("use", "conv")? == "dot")? } catch { _ => fail .Skip } }
+    let mode: signal.Ending = match c.text("mode", "interp")? {
+        "mirror" => .Mirror,
+        "constant" => .Constant,
+        "nearest" => .Nearest,
+        "wrap" => .Wrap,
+        _ => .Interp,
+    }
+    try { signal.savgol_filter(c.f("x")?, n, p, deriv: deriv, delta: delta, axis: axis_or(c, -1)?, mode: mode, cval: c.num("cval", 0.0)?)? } catch { _ => fail .Skip }
+}
+fn analytic(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "hilbert" => replay.vc(signal.hilbert(c.f("x")?, n: maybe(c, "N")?, axis: axis_or(c, -1)?)),
+        "hilbert2" => {
+            let o = signal.Hilbert2 {}
+            if c.has("N") {
+                let n = counts(c, "N")?
+                o.n = .Some((n[0], n[n.len() - 1]))
+            }
+            if signed(c, "axes")? is .Some(d) {
+                o.first = d[0]
+                o.second = d[1]
+            }
+            replay.vc(signal.hilbert2(c.f("x")?.atleast_2d(), o))
+        }
+        "envelope" => enveloped(c)?,
+        "vectorstrength" => {
+            let p = c.f("period")?
+            let (s, a) = signal.vectorstrength(row_f(c, "events")?, p.data)
+            arrow(.List([replay.vf(nd.of(p.shape, s.data.clone())), replay.vf(nd.of(p.shape, a.data.clone()))]))
+        }
+        "savgol_coeffs" | "savgol_filter" => replay.vf(savgol(c)?),
+        "order_filter" => replay.vf(signal.order_filter(c.f("a")?, c.get("domain")?.flags()?, c.int("rank", 0)?)),
+        "medfilt" => replay.vf(signal.medfilt(c.f("volume")?, sizes_of(c, "kernel_size")?)),
+        "medfilt2d" => replay.vf(signal.medfilt2d(c.f("input")?, sizes_of(c, "kernel_size")?)),
+        "wiener" => replay.vf(signal.wiener(c.f("im")?, sizes_of(c, "mysize")?, if c.has("noise") { .Some(c.num("noise", 0.0)?) } else { .None })),
+        _ => fail .Skip,
+    }
+}

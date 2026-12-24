@@ -3,7 +3,84 @@ namespace signal_check
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
     try { return windows(c)? } catch { replay.Skip.Skip => () }
+    try { return convolutions(c)? } catch { replay.Skip.Skip => () }
+    try { return filters(c)? } catch { replay.Skip.Skip => () }
+    try { return rates(c)? } catch { replay.Skip.Skip => () }
+    try { return analytic(c)? } catch { replay.Skip.Skip => () }
     fail .Skip
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+/// The largest number that goes in.
+fn largest(c: replay.Case, names: [str]) -> f64 {
+    let most: f64 = 0.0
+    for n in names {
+        let x = c.get(n) ?? replay.Val.None
+        for z in (x.c() ?? nd.zeros([0]).to_complex()).data { if std.f64.is_finite(nd.c_abs(z)) { most = std.f64.max(most, nd.c_abs(z)) } }
+    }
+    most
+}
+fn kind_in(kind: str, kinds: [str]) -> bool {
+    for k in kinds { if kind == k { return true } }
+    false
+}
+/// Whether every number of an answer is one of float32, as they are when scipy worked in that kind.
+fn is_narrow(v: replay.Val) -> bool {
+    if v is .List(l) {
+        for x in l { if !is_narrow(x) { return false } }
+        return true
+    }
+    let a = v.c() ?? return true
+    for z in a.data { for x in [z.re, z.im] { if std.f64.is_finite(x) && x.to_f32().to_f64() != x { return false } } }
+    true
+}
+/// Whether an argument was float32 or complex64: the kind of a complex one is not written down, but its fractions tell.
+fn came_narrow(c: replay.Case, name: str) -> bool {
+    if c.kind(name) == "f4" { return true }
+    let v = c.get(name) ?? return false
+    let .Arr(.Complex(a)) = v else { return false }
+    let whole = true
+    for z in a.data { if std.f64.floor(z.re) != z.re || std.f64.floor(z.im) != z.im { whole = false } }
+    !whole && is_narrow(v)
+}
+/// How far an answer may be from scipy's, where that is more than the usual.
+fn loose(c: replay.Case) -> replay.Loose {
+    match c.name {
+        // what is left when nearly all of the signal goes away is as exact as the signal was, not as itself
+        "detrend" => .{ abs: 1e-14 * largest(c, ["data"]) },
+        "hilbert2" => .{ abs: 1e-15 * largest(c, ["x"]) },
+        // the length of a sum of unit vectors
+        "vectorstrength" => .{ abs: 1e-15 },
+        // poles close together near 1 make 1e5 of a rounding error
+        "filtfilt" => .{ abs: 1e-11 * largest(c, ["x"]) },
+        // scipy solves with the powers of up to 15 as they are; from degree 9 on that costs it 1e-5
+        "savgol_coeffs" => if (c.num("polyorder", 0.0) ?? 0.0) >= 9.0 { .{ rel: 1e-5, scale: 1e-7 } } else { .{} },
+        _ => .{},
+    }
+}
+/// Answers that scipy itself did not get right. BUGS.md beside the recordings has the proofs.
+fn theirs(c: replay.Case) -> str {
+    if c.name == "sosfiltfilt" {
+        let s = c.f("sos") ?? nd.zeros([0])
+        if s.data.len() == 6 && s.data[0] == s.data[3] && s.data[1] == s.data[4] && s.data[2] == s.data[5] { return "a filter that changes nothing changes the signal by 5e-11" }
+    }
+    ""
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    // whole numbers of few bits go round in scipy's sums, and there are none here
+    let folds = kind_in(c.name, ["convolve", "correlate", "fftconvolve", "convolve2d", "correlate2d"])
+    if folds && kind_in(c.to, ["u1", "u2", "u4", "u8", "i1", "i2"]) { return .NotOffered }
+    let got: Result<replay.Val, replay.Skip> = try { answer(c)? }
+    if c.name == "vectorstrength" { return replay.verdict(replay.Case { name: c.name.clone(), args: c.args.clone(), want: arrow(c.want) }, got, loose(c)) }
+    let v = replay.verdict(c, got, loose(c))
+    if !(v is .Differs(_, _)) { return v }
+    let why = theirs(c)
+    if why != "" { return .Theirs(why) }
+    // a transform of float32 is done in float32, whatever it is multiplied with then
+    let half = folds && (came_narrow(c, "in1") || came_narrow(c, "in2"))
+    if half || is_narrow(c.want) {
+        // a filter with feedback in float32 is another filter
+        if kind_in(c.name, ["lfilter", "sosfilt"]) && (came_narrow(c, "x") || came_narrow(c, "b")) { return .NotOffered }
+        return replay.verdict(c, got, .{ rel: 1e-5, scale: 1e-6 })
+    }
+    v
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

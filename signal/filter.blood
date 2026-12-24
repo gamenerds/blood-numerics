@@ -1,0 +1,343 @@
+namespace signal
+
+/// The filter a[0] y[n] = b[0] x[n] + b[1] x[n - 1] + ... - a[1] y[n - 1] - a[2] y[n - 2] - ..., from rest.
+pub fn lfilter<T: Sample + Copy>(b: [T], a: [T], x: nd.Array<T>, o: Along = Along {}) -> nd.Array<T> {
+    let l = lanes_of(x, o.axis)
+    let z = std.Vec.filled(lane_count(l) * (std.num.max(a.len(), b.len()) - 1), Sample.nil<T>())
+    let y = filter_rows(b, a, l.rows, l.cols, mut z)
+    put_back(l, y, l.cols, o.axis)
+}
+/// The same from the state `zi`, with the state at the end: it goes on where the signal goes on.
+/// `zi` has the length max(len(a), len(b)) - 1 along the axis and spreads over the other dimensions.
+pub fn lfilter_with<T: Sample + Copy>(b: [T], a: [T], x: nd.Array<T>, zi: nd.Array<T>, o: Along = Along {}) -> (nd.Array<T>, nd.Array<T>) {
+    let l = lanes_of(x, o.axis)
+    let order = std.num.max(a.len(), b.len()) - 1
+    let shape = l.shape.clone()
+    shape[shape.len() - 1] = order
+    let z = zi.moveaxis(o.axis, -1).broadcast_to(shape).data.clone()
+    let y = filter_rows(b, a, l.rows, l.cols, mut z)
+    (put_back(l, y, l.cols, o.axis), put_back(l, z, order, o.axis))
+}
+priv fn over_first<T: Sample + Copy>(b: [T], a0: T, n: u64) -> Vec<T> from {} {
+    let out = padded(b, n)
+    for i in 0..n { out[i] = Sample.over(out[i], a0) }
+    out
+}
+priv fn filter_rows<T: Sample + Copy>(b: [T], a: [T], x: [T], cols: u64, mut z: [T]) -> Vec<T> {
+    let n = std.num.max(a.len(), b.len())
+    assert a.len() > 0 && b.len() > 0
+    let p = over_first(b, a[0], n)
+    let q = over_first(a, a[0], n)
+    let y = std.Vec.filled(x.len(), Sample.nil<T>())
+    if cols == 0 { return y }
+    let m = n - 1
+    for r in 0..x.len() / cols {
+        let row = x[r * cols..(r + 1) * cols]
+        if a.len() == 1 { finite_row(p, row, mut y[r * cols..(r + 1) * cols], mut z[r * m..(r + 1) * m]) } else { recursive_row(p, q, row, mut y[r * cols..(r + 1) * cols], mut z[r * m..(r + 1) * m]) }
+    }
+    y
+}
+priv fn filter_line<T: Sample + Copy>(b: [T], a: [T], x: [T], zi: [T]) -> Vec<T> {
+    let z = zi.to_vec()
+    filter_rows(b, a, x, x.len(), mut z)
+}
+/// Transposed direct form II.
+@overflow(wrap)
+priv fn recursive_row<T: Sample + Copy>(b: [T], a: [T], x: [T], mut y: [T], mut z: [T]) {
+    let n = b.len()
+    let last = n - 2
+    let a = a[0..n]
+    let b = b[0..n]
+    assert y.len() == x.len()
+    for k in 0..x.len() {
+        let v = x[k]
+        let w = Sample.plus(z[0], Sample.times(b[0], v))
+        for i in 0..last { z[i] = Sample.minus(Sample.plus(z[i + 1], Sample.times(v, b[i + 1])), Sample.times(w, a[i + 1])) }
+        z[last] = Sample.minus(Sample.times(v, b[last + 1]), Sample.times(w, a[last + 1]))
+        y[k] = w
+    }
+}
+/// Without feedback the filter is a convolution.
+priv fn finite_row<T: Sample + Copy>(b: [T], x: [T], mut y: [T], mut z: [T]) {
+    let m = b.len()
+    let n = x.len()
+    let wide = std.Vec.filled(n + 2 * (m - 1), Sample.nil<T>())
+    for i in 0..n { wide[m - 1 + i] = x[i].clone() }
+    let full = std.Vec.filled(n + m - 1, Sample.nil<T>())
+    Sample.slide(mut full, wide, reversed(b))
+    for i in 0..m - 1 { full[i] = Sample.plus(full[i], z[i]) }
+    for i in 0..n { y[i] = full[i].clone() }
+    for i in 0..m - 1 { z[i] = full[n + i].clone() }
+}
+/// The state after the outputs y (and inputs x), the latest first.
+pub fn lfiltic<T: Sample + Copy>(b: [T], a: [T], y: [T], x: [T] = []) -> nd.Array<T> {
+    let n = a.len() - 1
+    let m = b.len() - 1
+    let xs = padded(x, m)
+    let ys = padded(y, n)
+    let z = std.Vec.filled(std.num.max(m, n), Sample.nil<T>())
+    for i in 0..m { for k in 0..m - i { z[i] = Sample.plus(z[i], Sample.times(b[i + 1 + k], xs[k])) } }
+    for i in 0..n { for k in 0..n - i { z[i] = Sample.minus(z[i], Sample.times(a[i + 1 + k], ys[k])) } }
+    for i in 0..z.len() { z[i] = Sample.over(z[i], a[0]) }
+    nd.list(z)
+}
+/// The state in which a steady signal of 1 stays steady. Fails for a filter with a pole at 1.
+pub fn lfilter_zi<T: Sample + Copy>(b: [T], a: [T]) -> nd.Array<T> fails { linalg.Error } {
+    let n = std.num.max(a.len(), b.len())
+    if Sample.size(a[0]) == 0.0 { fail .Singular }
+    let p = over_first(b, a[0], n)
+    let q = over_first(a, a[0], n)
+    let down = total(q)
+    if Sample.size(down) == 0.0 { fail .Singular }
+    let level = Sample.over(total(p), down)
+    let z = std.Vec.filled(n - 1, Sample.nil<T>())
+    let sum: T = Sample.nil()
+    for back in 1..n {
+        let i = n - back
+        sum = Sample.plus(sum, Sample.minus(p[i], Sample.times(level, q[i])))
+        z[i - 1] = sum
+    }
+    nd.list(z)
+}
+priv fn total<T: Sample + Copy>(x: [T]) -> T {
+    let sum: T = Sample.nil()
+    for v in x { sum = Sample.plus(sum, v) }
+    sum
+}
+
+/// Filters second-order sections one after another; row i of `sos` is b0, b1, b2, 1, a1, a2.
+pub fn sosfilt<T: Sample + Copy>(sos: nd.Array<T>, x: nd.Array<T>, o: Along = Along {}) -> nd.Array<T> {
+    let l = lanes_of(x, o.axis)
+    let z = std.Vec.filled(lane_count(l) * sos.shape[0] * 2, Sample.nil<T>())
+    let y = l.rows.clone()
+    sections_rows(sos, mut y, l.cols, mut z)
+    put_back(l, y, l.cols, o.axis)
+}
+/// The same from the state `zi`, with the state at the end. Its shape is that of x with 2 along the axis, and the sections in front.
+pub fn sosfilt_with<T: Sample + Copy>(sos: nd.Array<T>, x: nd.Array<T>, zi: nd.Array<T>, o: Along = Along {}) -> (nd.Array<T>, nd.Array<T>) {
+    let rank = x.shape.len()
+    let d = nd.axis_of(o.axis, rank)
+    let want: Vec<u64> = [sos.shape[0]]
+    want.append_copy(x.shape)
+    want[d + 1] = 2
+    assert zi.shape == want
+    let l = lanes_of(x, o.axis)
+    let state = zi.moveaxes([0, d.to_i64() + 1], [-2, -1])
+    let y = l.rows.clone()
+    sections_rows(sos, mut y, l.cols, mut state.data)
+    (put_back(l, y, l.cols, o.axis), state.moveaxes([-2, -1], [0, d.to_i64() + 1]))
+}
+@overflow(wrap)
+priv fn sections_rows<T: Sample + Copy>(sos: nd.Array<T>, mut x: [T], cols: u64, mut z: [T]) {
+    assert sos.shape.len() == 2 && sos.shape[1] == 6
+    let many = sos.shape[0]
+    let s = sos.data[0..6 * many]
+    for i in 0..many { assert Sample.size(Sample.minus(s[6 * i + 3], Sample.real(1.0))) == 0.0 }
+    if cols == 0 { return }
+    for r in 0..x.len() / cols { sections_row(s, mut x[r * cols..(r + 1) * cols], mut z[r * 2 * many..(r + 1) * 2 * many]) }
+}
+priv fn sections_line<T: Sample + Copy>(sos: nd.Array<T>, x: [T], zi: [T]) -> Vec<T> from {} {
+    let y = padded(x, x.len())
+    let z = padded(zi, zi.len())
+    sections_rows(sos, mut y, x.len(), mut z)
+    padded(y, y.len())
+}
+@overflow(wrap)
+priv fn sections_row<T: Sample + Copy>(s: [T], mut row: [T], mut state: [T]) {
+    let many = s.len() / 6
+    for k in 0..row.len() {
+        let v = row[k].clone()
+        for i in 0..many {
+            let c = s[6 * i..6 * i + 6]
+            let w = Sample.plus(Sample.times(c[0], v), state[2 * i])
+            state[2 * i] = Sample.plus(Sample.minus(Sample.times(c[1], v), Sample.times(c[4], w)), state[2 * i + 1])
+            state[2 * i + 1] = Sample.minus(Sample.times(c[2], v), Sample.times(c[5], w))
+            v = w
+        }
+        row[k] = v
+    }
+}
+/// The state in which a steady signal of 1 stays steady: 2 numbers a section.
+pub fn sosfilt_zi<T: Sample + Copy>(sos: nd.Array<T>) -> nd.Array<T> fails { linalg.Error } {
+    assert sos.shape.len() == 2 && sos.shape[1] == 6
+    let out = Vec.new<T>()
+    let scale: T = Sample.real(1.0)
+    for i in 0..sos.shape[0] {
+        let b = sos.data[6 * i..6 * i + 3]
+        let a = sos.data[6 * i + 3..6 * i + 6]
+        for z in lfilter_zi(b, a)?.data { out.push(Sample.times(scale, z)) }
+        scale = Sample.times(scale, Sample.over(total(b), total(a)))
+    }
+    nd.of([sos.shape[0], 2], out)
+}
+
+/// How a signal goes on beyond its ends while it is filtered both ways.
+@derive(Copy, Eq) pub enum PadType {
+    /// Turned round the end point by half a circle.
+    Odd
+    /// Mirrored.
+    Even
+    /// The end point again and again.
+    Constant
+    /// Not at all.
+    Cut
+}
+@derive(Copy, Eq) pub enum Start {
+    /// The signal is made longer at both ends.
+    Pad
+    /// The states at both ends that make the order of the two ways not matter (Gustafsson 1996).
+    Gust
+}
+/// Without `padlen` it is 3 * max(len(a), len(b)). `irlen` is where the answer to one impulse has died away, for `.Gust`.
+pub struct TwoWays { pub axis: i64 = -1, pub padtype: PadType = .Odd, pub padlen: Option<u64> = .None, pub method: Start = .Pad, pub irlen: Option<u64> = .None }
+
+/// The rows with `edge` numbers more at both ends.
+priv fn widened<T: Sample + Copy>(x: [T], edge: u64, how: PadType) -> Vec<T> {
+    let n = x.len()
+    let out = Vec.with_capacity<T>(n + 2 * edge)
+    for k in 0..edge { out.push(beyond(x[0], x[if how == PadType.Constant { 0 } else { edge - k }], how)) }
+    for v in x { out.push(v.clone()) }
+    for k in 0..edge { out.push(beyond(x[n - 1], x[if how == PadType.Constant { n - 1 } else { n - 2 - k }], how)) }
+    out
+}
+@inline priv fn beyond<T: Sample + Copy>(end: T, inner: T, how: PadType) -> T { if how == PadType.Odd { Sample.minus(Sample.grown(end, 2.0), inner) } else { inner.clone() } }
+/// Runs the filter there and back over every lane, each way from the steady state `zi` of its first number.
+priv fn there_and_back<T: Sample + Copy>(x: nd.Array<T>, zi: [T], ntaps: u64, o: TwoWays, run: |[T], [T]| -> Vec<T> from {}) -> nd.Array<T> {
+    let l = lanes_of(x, o.axis)
+    let edge = if o.padtype == PadType.Cut { 0 } else { o.padlen ?? 3 * ntaps }
+    assert l.cols > edge
+    let out = Vec.with_capacity<T>(l.rows.len())
+    for r in 0..lane_count(l) {
+        let line = widened(l.rows[r * l.cols..(r + 1) * l.cols], edge, o.padtype)
+        for _ in 0..2 {
+            let z = zi.to_vec()
+            for i in 0..z.len() { z[i] = Sample.times(z[i], line[0]) }
+            line = run(line, z)
+            line.reverse()
+        }
+        for v in line[edge..edge + l.cols] { out.push(v.clone()) }
+    }
+    put_back(l, out, l.cols, o.axis)
+}
+/// Filters there and back, so that nothing is shifted in time.
+pub fn filtfilt<T: Sample + nd.Num + nd.Field + Copy>(b: [T], a: [T], x: nd.Array<T>, o: TwoWays = TwoWays {}) -> nd.Array<T> fails { linalg.Error } {
+    if o.method == Start.Gust { return filtfilt_gust(b, a, x, o)? }
+    let zi = lfilter_zi(b, a)?
+    let n = std.num.max(a.len(), b.len())
+    there_and_back(x, zi.data, n, o) { line, zi => filter_line(b, a, line, zi) }
+}
+pub fn sosfiltfilt<T: Sample + Copy>(sos: nd.Array<T>, x: nd.Array<T>, o: TwoWays = TwoWays {}) -> nd.Array<T> fails { linalg.Error } {
+    let zi = sosfilt_zi(sos)?
+    let many = sos.shape[0]
+    let empty_b: u64 = 0
+    let empty_a: u64 = 0
+    for i in 0..many {
+        if Sample.size(sos.data[6 * i + 2]) == 0.0 { empty_b += 1 }
+        if Sample.size(sos.data[6 * i + 5]) == 0.0 { empty_a += 1 }
+    }
+    there_and_back(x, zi.data, 2 * many + 1 - std.num.min(empty_a, empty_b), o) { line, zi => sections_line(sos, line, zi) }
+}
+/// F. Gustafsson, "Determining the initial states in forward-backward filtering", 1996.
+priv fn filtfilt_gust<T: Sample + nd.Num + nd.Field + Copy>(b: [T], a: [T], x: nd.Array<T>, o: TwoWays) -> nd.Array<T> fails { linalg.Error } {
+    let order = std.num.max(a.len(), b.len()) - 1
+    if order == 0 {
+        let k = Sample.over(b[0], a[0])
+        return x.with(.Mul, Sample.times(k, k))
+    }
+    let l = lanes_of(x, o.axis)
+    let n = l.cols
+    let rows = lane_count(l)
+    let m = if o.irlen is .Some(k) { if n <= 2 * k { n } else { k } } else { n }
+    // column k of `seen` is what comes out of a state of 1 at place k; `back` is that filtered the other way
+    let first = std.Vec.filled(order, Sample.nil<T>())
+    first[0] = Sample.real(1.0)
+    let quiet = std.Vec.filled(m, Sample.nil<T>())
+    let one = filter_rows(b, a, quiet, m, mut first)
+    let seen = nd.full([m, order], Sample.nil<T>())
+    for k in 0..order { for i in k..m { seen.data[i * order + k] = one[i - k].clone() } }
+    let back = lfilter(b, a, seen.flip(0), axis: 0)
+    let left = back.flip(0).sub(seen)
+    let right = seen.flip(0).sub(back)
+    let whole = m == n
+    let tall = if whole { m } else { 2 * m }
+    let gap = nd.full([tall, 2 * order], Sample.nil<T>())
+    let add = nd.full([tall, 2 * order], Sample.nil<T>())
+    let low = (tall - m).to_i64()
+    let k = order.to_i64()
+    let mi = m.to_i64()
+    gap.put([.To(mi), .To(k)], left)
+    gap.put([.From(low), .From(k)], right)
+    add.put([.To(mi), .To(k)], back.flip(0))
+    add.put([.From(low), .From(k)], seen.flip(0))
+    let there = from_rest(b, a, l.rows, n)
+    let fb = flip_rows(from_rest(b, a, flip_rows(there, n), n), n)
+    let bf = from_rest(b, a, flip_rows(from_rest(b, a, flip_rows(l.rows, n), n), n), n)
+    // where each row of the matrix stands in a lane
+    let at = Vec.with_capacity<u64>(tall)
+    for i in 0..tall { at.push(if i < m { i } else { n - tall + i }) }
+    let far = nd.full([tall, rows], Sample.nil<T>())
+    for r in 0..rows { for i in 0..tall { far.data[i * rows + r] = Sample.minus(bf[r * n + at[i]], fb[r * n + at[i]]) } }
+    let fix = add.dot(nd.lstsq(gap, far, .Some(std.f64.EPSILON))?.x)
+    for r in 0..rows { for i in 0..tall { fb[r * n + at[i]] = Sample.plus(fb[r * n + at[i]], fix.data[i * rows + r]) } }
+    put_back(l, fb, n, o.axis)
+}
+priv fn from_rest<T: Sample + Copy>(b: [T], a: [T], x: [T], cols: u64) -> Vec<T> {
+    let z = std.Vec.filled(x.len() / std.num.max(cols, 1) * (std.num.max(a.len(), b.len()) - 1), Sample.nil<T>())
+    filter_rows(b, a, x, cols, mut z)
+}
+priv fn flip_rows<T: Copy>(x: [T], cols: u64) -> Vec<T> {
+    let out = x.to_vec()
+    for r in 0..x.len() / std.num.max(cols, 1) { for i in 0..cols { out[r * cols + i] = x[(r + 1) * cols - 1 - i].clone() } }
+    out
+}
+
+/// The q and r of signal = divisor * q + r, as long division of polynomials.
+pub fn deconvolve<T: Sample + nd.Num + Copy>(signal: [T], divisor: [T]) -> (nd.Array<T>, nd.Array<T>) requires signal.len() > 0 && divisor.len() > 0 {
+    let n = signal.len()
+    let m = divisor.len()
+    if m > n { return (nd.of([0], Vec.new<T>()), nd.list(signal)) }
+    let one = std.Vec.filled(n - m + 1, Sample.nil<T>())
+    one[0] = Sample.real(1.0)
+    let q = lfilter(signal, divisor, nd.list(one))
+    let p = convolve(nd.list(divisor), q)
+    (q, nd.list(signal).sub(p))
+}
+
+@derive(Copy, Eq) pub enum Trend { Linear, Constant }
+/// `bp` are the places where one straight line ends and the next begins.
+pub struct Detrend { pub axis: i64 = -1, pub kind: Trend = .Linear, pub bp: Vec<u64> = [] }
+/// Without the straight line that fits best, or without the mean.
+pub fn detrend<T: Sample + Copy>(x: nd.Array<T>, o: Detrend = Detrend {}) -> nd.Array<T> {
+    let l = lanes_of(x, o.axis)
+    let n = l.cols
+    let cuts: Vec<u64> = [0, n]
+    if o.kind == Trend.Linear {
+        for b in o.bp {
+            assert b <= n
+            if !cuts.contains(b) { cuts.push(b) }
+        }
+        cuts.sort()
+    }
+    let y = l.rows.clone()
+    for r in 0..lane_count(l) {
+        for k in 0..cuts.len() - 1 { level(mut y[r * n + cuts[k]..r * n + cuts[k + 1]], o.kind) }
+    }
+    put_back(l, y, n, o.axis)
+}
+priv fn level<T: Sample + Copy>(mut y: [T], kind: Trend) {
+    let n = y.len()
+    if n == 0 { return }
+    let mean = Sample.grown(total(y), 1.0 / n.to_f64())
+    let middle = (n.to_f64() - 1.0) / 2.0
+    let slope: T = Sample.nil()
+    if kind == Trend.Linear && n > 1 {
+        let wide: f64 = 0.0
+        for i in 0..n {
+            let t = i.to_f64() - middle
+            slope = Sample.plus(slope, Sample.grown(Sample.minus(y[i], mean), t))
+            wide += t * t
+        }
+        slope = Sample.grown(slope, 1.0 / wide)
+    }
+    for i in 0..n { y[i] = Sample.minus(y[i], Sample.plus(mean, Sample.grown(slope, i.to_f64() - middle))) }
+}

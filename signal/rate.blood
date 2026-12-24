@@ -1,0 +1,267 @@
+namespace signal
+
+/// How a signal goes on beyond its ends.
+@derive(Copy, Eq) pub enum Extend {
+    /// With `cval`.
+    Constant
+    /// c b a | a b c | c b a
+    Symmetric
+    /// a a a | a b c | c c c
+    Edge
+    /// On the line through the last two numbers.
+    Smooth
+    /// a b c | a b c | a b c
+    Wrap
+    /// c b | a b c | b a
+    Reflect
+    /// -c -b -a | a b c | -c -b -a
+    Antisymmetric
+    /// Turned round the end point by half a circle.
+    Antireflect
+    /// On the line through the first and the last number.
+    Line
+}
+/// `up` - 1 zeros go between the numbers, then the filter runs, then one number out of `down` stays.
+pub struct Upfirdn { pub up: u64 = 1, pub down: u64 = 1, pub axis: i64 = -1, pub mode: Extend = .Constant, pub cval: f64 = 0.0 }
+
+/// The number at place i of an endless signal.
+priv fn extended<T: Sample + Copy>(x: [T], i: i64, mode: Extend, cval: f64) -> T from {} {
+    let n = x.len().to_i64()
+    if i >= 0 && i < n { return Sample.same(x[i.to_u64()]) }
+    let last = n - 1
+    let first_x = x[0]
+    let last_x = x[last.to_u64()]
+    match mode {
+        .Constant => Sample.real(cval),
+        .Edge => Sample.same(if i < 0 { first_x } else { last_x }),
+        .Wrap => Sample.same(x[remainder(i, n).to_u64()]),
+        .Symmetric | .Antisymmetric => {
+            let k = remainder(i, 2 * n)
+            if k < n { Sample.same(x[k.to_u64()]) } else { Sample.grown(x[(2 * n - 1 - k).to_u64()], if mode == Extend.Symmetric { 1.0 } else { -1.0 }) }
+        }
+        .Reflect | .Antireflect => {
+            assert n > 1
+            let k = remainder(i, 2 * last)
+            let folded = x[(if k <= last { k } else { 2 * last - k }).to_u64()]
+            if mode == Extend.Reflect { return Sample.same(folded) }
+            // each turn adds the height between the ends twice
+            let height = Sample.minus(last_x, first_x)
+            let round = Sample.grown(height, 2.0 * ((i - k) / (2 * last)).to_f64())
+            Sample.plus(round, if k <= last { Sample.same(folded) } else { Sample.minus(Sample.grown(last_x, 2.0), folded) })
+        }
+        .Smooth => {
+            assert n > 1
+            if i < 0 { Sample.plus(first_x, Sample.grown(Sample.minus(x[1], first_x), i.to_f64())) } else { Sample.plus(last_x, Sample.grown(Sample.minus(last_x, x[(last - 1).to_u64()]), (i - last).to_f64())) }
+        }
+        .Line => {
+            assert n > 1
+            let slope = Sample.grown(Sample.minus(last_x, first_x), 1.0 / last.to_f64())
+            if i < 0 { Sample.plus(first_x, Sample.grown(slope, i.to_f64())) } else { Sample.plus(last_x, Sample.grown(slope, (i - last).to_f64())) }
+        }
+    }
+}
+/// Raises the rate of a signal, filters it with h and lowers the rate, without working out what is thrown away.
+pub fn upfirdn<T: Sample + Copy>(h: [T], x: nd.Array<T>, o: Upfirdn = Upfirdn {}) -> nd.Array<T> requires h.len() > 0 && o.up > 0 && o.down > 0 {
+    let l = lanes_of(x, o.axis)
+    let n = l.cols
+    assert n > 0
+    let count = ((n - 1) * o.up + h.len() - 1) / o.down + 1
+    // every o.up-th number of h, turned round, for each of the places between two numbers of x
+    let each = (h.len() + o.up - 1) / o.up
+    let phases = std.Vec.filled(each * o.up, Sample.nil<T>())
+    for i in 0..h.len() { phases[i % o.up * each + each - 1 - i / o.up] = Sample.same(h[i]) }
+    let edge = each - 1
+    let wide = std.Vec.filled(n + 2 * edge, Sample.nil<T>())
+    let rows = lane_count(l)
+    let out = std.Vec.filled(count * rows, Sample.nil<T>())
+    let zero = o.mode == Extend.Constant && o.cval == 0.0
+    for r in 0..rows {
+        let row = l.rows[r * n..(r + 1) * n]
+        for i in 0..n { wide[edge + i] = Sample.same(row[i]) }
+        if !zero {
+            for i in 0..edge {
+                wide[i] = extended(row, i.to_i64() - edge.to_i64(), o.mode, o.cval)
+                wide[edge + n + i] = extended(row, (n + i).to_i64(), o.mode, o.cval)
+            }
+        }
+        if o.up == 1 && o.down == 1 { Sample.slide(mut out[r * count..(r + 1) * count], wide, phases) } else {
+            let phase: u64 = 0
+            let at: u64 = 0
+            for k in 0..count {
+                out[r * count + k] = Sample.dot(wide[at..at + each], phases[phase * each..(phase + 1) * each])
+                phase += o.down
+                at += phase / o.up
+                phase = phase % o.up
+            }
+        }
+    }
+    put_back(l, out, count, o.axis)
+}
+
+/// What is taken away before filtering and added again, so that the ends do not fall to 0.
+@derive(Copy, Eq) pub enum Background { Zero, Mean, Median, Minimum, Maximum }
+/// `window` is what the filter is made with.
+pub struct Poly { pub axis: i64 = 0, pub window: Window = .Kaiser(5.0), pub background: Background = .Zero, pub mode: Extend = .Constant, pub cval: f64 = 0.0 }
+/// The signal at up / down times its rate, by a filter that lets only the shared band through.
+pub fn resample_poly<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, up: u64, down: u64, o: Poly = Poly {}) -> nd.Array<T> requires up > 0 && down > 0 {
+    let shared = nd.gcd(up.to_i64(), down.to_i64()).to_u64()
+    let most = std.num.max(up, down) / shared
+    if most == 1 { return x.clone() }
+    resample_poly_by(x, up, down, of_real<T>(firwin(20 * most + 1, [1.0 / most.to_f64()], window: o.window.clone()).data), o)
+}
+/// The same with a filter of your own, for the rate up / gcd times that of x.
+pub fn resample_poly_by<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, up: u64, down: u64, taps: [T], o: Poly = Poly {}) -> nd.Array<T> requires up > 0 && down > 0 && taps.len() > 0 {
+    assert o.background == Background.Zero || (o.mode == Extend.Constant && o.cval == 0.0)
+    let shared = nd.gcd(up.to_i64(), down.to_i64()).to_u64()
+    let up: u64 = up / shared
+    let down: u64 = down / shared
+    if up == 1 && down == 1 { return x.clone() }
+    let n = x.shape[nd.axis_of(o.axis, x.shape.len())]
+    let count = (n * up + down - 1) / down
+    let half = (taps.len() - 1) / 2
+    // zeros in front bring the middle of the filter onto a place that stays
+    let before = down - half % down
+    let skip = (half + before) / down
+    let h = std.Vec.filled(before + taps.len(), Sample.nil<T>())
+    for i in 0..taps.len() { h[before + i] = Sample.grown(taps[i], up.to_f64()) }
+    while ((n - 1) * up + h.len() - 1) / down + 1 < count + skip { h.push(Sample.nil()) }
+    if o.background == Background.Zero { return span(upfirdn(h, x, up: up, down: down, axis: o.axis, mode: o.mode, cval: o.cval), skip, skip + count, o.axis) }
+    let l = lanes_of(x, o.axis)
+    let levels = Vec.with_capacity<T>(lane_count(l))
+    for r in 0..lane_count(l) { levels.push(level_of(l.rows[r * l.cols..(r + 1) * l.cols], o.background)) }
+    let base = put_back(l, levels, 1, o.axis)
+    span(upfirdn(h, x.sub(base), up: up, down: down, axis: o.axis), skip, skip + count, o.axis).add(base)
+}
+priv fn level_of<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: [T], how: Background) -> T from {} {
+    match how {
+        .Zero => Sample.nil(),
+        .Mean => Sample.grown(total(x), 1.0 / x.len().to_f64()),
+        .Median => Sample.same(nd.median_of(x)),
+        .Minimum => {
+            let order = nd.order_of(x)
+            Sample.same(x[order[0]])
+        }
+        .Maximum => {
+            let order = nd.order_of(x)
+            Sample.same(x[order[order.len() - 1]])
+        }
+    }
+}
+
+/// `window` weighs the frequencies; `.Given` holds a weight for each in the order of the transform, starting at 0.
+pub struct Resample { pub axis: i64 = 0, pub window: Option<Window> = .None }
+/// The periodic signal through all the numbers, read at `num` places.
+pub fn resample<T: Sample + Copy>(x: nd.Array<T>, num: u64, o: Resample = Resample {}) -> nd.Array<T> requires num > 0 {
+    let far = x.moveaxis(o.axis, -1)
+    Sample.resized(far, num, bin_weights(o.window, far.shape[far.shape.len() - 1])).moveaxis(-1, o.axis)
+}
+/// The times of the `num` places that a signal of n samples is brought to, when t holds the first of its times, at equal steps.
+pub fn resample_times(t: [f64], n: u64, num: u64) -> nd.Array<f64> requires t.len() > 1 {
+    let step = (t[1] - t[0]) * n.to_f64() / num.to_f64()
+    let out = Vec.with_capacity<f64>(num)
+    for i in 0..num { out.push(t[0] + step * i.to_f64()) }
+    nd.list(out)
+}
+priv fn bin_weights(w: Option<Window>, n: u64) -> Vec<f64> {
+    match w {
+        .None => Vec.new<f64>(),
+        .Some(.Given(x)) => {
+            assert x.len() == n
+            x.clone()
+        }
+        .Some(v) => nd.fftshift(get_window(v.clone(), n), [0]).data.clone(),
+    }
+}
+/// The same for a signal that is given by its transform; `weights` may be empty.
+pub fn resample_spectrum(x: nd.Array<fourier.Complex>, num: u64, weights: [f64] = [], axis: i64 = 0) -> nd.Array<fourier.Complex> requires num > 0 {
+    let l = lanes_of(x, axis)
+    let n = l.cols
+    let m = std.num.min(num, n)
+    let by = num.to_f64() / n.to_f64()
+    let rows = lane_count(l)
+    let y = std.Vec.filled(rows * num, c(0.0, 0.0))
+    for r in 0..rows {
+        let row = Vec.with_capacity<fourier.Complex>(n)
+        for i in 0..n { row.push(l.rows[r * n + i].scale(if weights.len() == 0 { by } else { by * weights[i] })) }
+        let low = m / 2 + 1
+        for i in 0..std.num.min(low, m) { y[r * num + i] = row[i] }
+        for k in 1..(if m > low { m - low } else { 0 }) + 1 { y[r * num + num - k] = row[n - k] }
+        // the frequency at the border stands for the one above and the one below
+        if m % 2 == 0 {
+            let at = r * num + m / 2
+            if num < n { y[at] = y[at].add(row[n - m / 2]) }
+            if num > n {
+                y[at] = y[at].scale(0.5)
+                y[r * num + num - m / 2] = y[at]
+            }
+        }
+    }
+    nd.ifft(put_back(l, y, num, -1)).moveaxis(-1, axis)
+}
+priv fn resized_real(x: nd.Array<f64>, num: u64, weights: [f64]) -> nd.Array<f64> {
+    let f = nd.rfft(x)
+    let n = x.shape[x.shape.len() - 1]
+    let wide = f.shape[f.shape.len() - 1]
+    let m = std.num.min(num, n)
+    let half = m / 2 + 1
+    let by = Vec.with_capacity<f64>(half)
+    for i in 0..half {
+        let w = if weights.len() == 0 { 1.0 } else if i == 0 { weights[0] } else { 0.5 * (weights[i] + weights[n - i]) }
+        if m % 2 == 0 && i == m / 2 && num != n { w *= if num < n { 2.0 } else { 0.5 } }
+        by.push(w * num.to_f64() / n.to_f64())
+    }
+    let out = Vec.with_capacity<fourier.Complex>(f.data.len() / wide * half)
+    for r in 0..f.data.len() / wide { for i in 0..half { out.push(f.data[r * wide + i].scale(by[i])) } }
+    let shape = f.shape.clone()
+    shape[shape.len() - 1] = half
+    nd.irfft(nd.of(shape, out), n: .Some(num))
+}
+
+/// The filter that keeps high frequencies from folding back.
+pub enum Thinner {
+    /// Chebyshev of the first kind, of order 8.
+    Cheby
+    /// A Hamming window, 20 q + 1 long.
+    Fir
+    /// Any filter: with a.len() == 1 it runs as one without feedback.
+    Ba(Ba)
+    Zpk(Zpk)
+}
+/// `n` is the order, or one less than the length. `zero_phase` keeps everything where it is in time.
+pub struct Decimate { pub n: Option<u64> = .None, pub filter: Thinner = .Cheby, pub axis: i64 = -1, pub zero_phase: bool = true }
+/// Filters, then keeps one number out of q.
+pub fn decimate<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, q: u64, o: Decimate = Decimate {}) -> nd.Array<T> fails { linalg.Error } requires q > 0 {
+    match o.filter {
+        .Cheby => thinned_by_sections(x, q, cheby1(o.n ?? 8, 0.05, [0.8 / q.to_f64()]).sos(), o)?,
+        .Fir => thinned_by_taps(x, q, of_real<T>(firwin((o.n ?? 20 * q) + 1, [1.0 / q.to_f64()]).data), o),
+        .Ba(f) => decimate_by(x, q, of_real<T>(f.b), of_real<T>(f.a), o)?,
+        .Zpk(f) => {
+            let turning = false
+            for z in f.p { if z.im != 0.0 { turning = true } }
+            if f.p.len() == 0 || turning {
+                let g = f.ba()
+                decimate_by(x, q, of_real<T>(g.b), of_real<T>(g.a), o)?
+            } else { thinned_by_sections(x, q, f.sos(), o)? }
+        }
+    }
+}
+priv fn of_real<T: Sample + Copy>(x: [f64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    for v in x { out.push(Sample.real(v)) }
+    out
+}
+priv fn one_of<T: Copy>(x: nd.Array<T>, q: u64, axis: i64) -> nd.Array<T> { x.take(nd.range(0, x.shape[nd.axis_of(axis, x.shape.len())].to_i64(), q.to_i64()).data, axis) }
+priv fn thinned_by_sections<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, q: u64, sos: nd.Array<f64>, o: Decimate) -> nd.Array<T> fails { linalg.Error } {
+    let s = nd.of(sos.shape, of_real<T>(sos.data))
+    one_of(if o.zero_phase { sosfiltfilt(s, x, axis: o.axis)? } else { sosfilt(s, x, axis: o.axis) }, q, o.axis)
+}
+/// The same with the filter b over a, which may be complex when x is; with one number in a it runs as one without feedback. `n` and `filter` are not looked at.
+pub fn decimate_by<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, q: u64, b: [T], a: [T], o: Decimate = Decimate {}) -> nd.Array<T> fails { linalg.Error } requires q > 0 && a.len() > 0 {
+    if a.len() == 1 { return thinned_by_taps(x, q, over_first(b, a[0], b.len()), o) }
+    one_of(if o.zero_phase { filtfilt(b, a, x, axis: o.axis)? } else { lfilter(b, a, x, axis: o.axis) }, q, o.axis)
+}
+priv fn thinned_by_taps<T: Sample + nd.Num + nd.Field + nd.Ordered + Copy>(x: nd.Array<T>, q: u64, taps: [T], o: Decimate) -> nd.Array<T> {
+    if o.zero_phase { return resample_poly_by(x, 1, q, taps, axis: o.axis) }
+    let n = x.shape[nd.axis_of(o.axis, x.shape.len())]
+    span(upfirdn(taps, x, down: q, axis: o.axis), 0, (n + q - 1) / q, o.axis)
+}

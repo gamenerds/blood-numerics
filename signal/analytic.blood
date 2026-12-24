@@ -1,0 +1,118 @@
+namespace signal
+
+/// `n` cuts the signal or fills it with zeros first.
+pub struct Hilbert { pub n: Option<u64> = .None, pub axis: i64 = -1 }
+/// The analytic signal: x and, as its imaginary part, x with every frequency turned by a quarter.
+pub fn hilbert(x: nd.Array<f64>, o: Hilbert = Hilbert {}) -> nd.Array<fourier.Complex> {
+    let n = o.n ?? x.shape[nd.axis_of(o.axis, x.shape.len())]
+    assert n > 0
+    let half = nd.rfft(x, n: .Some(n), axis: o.axis)
+    let both = half.along(o.axis) { f =>
+        let out = std.Vec.filled(n, c(0.0, 0.0))
+        for i in 0..f.len() { out[i] = if i == 0 || 2 * i == n { f[i] } else { f[i].scale(2.0) } }
+        out
+    }
+    nd.ifft(both, axis: o.axis)
+}
+pub struct Hilbert2 { pub n: Option<(u64, u64)> = .None, pub first: i64 = -2, pub second: i64 = -1 }
+/// The analytic signal of two dimensions: only frequencies above 0 in both stay.
+pub fn hilbert2(x: nd.Array<f64>, o: Hilbert2 = Hilbert2 {}) -> nd.Array<fourier.Complex> {
+    let rank = x.shape.len()
+    let first = nd.axis_of(o.first, rank)
+    let second = nd.axis_of(o.second, rank)
+    assert first != second
+    let (n, m) = o.n ?? (x.shape[first], x.shape[second])
+    assert n > 0 && m > 0
+    let axes: Vec<i64> = [o.first, o.second]
+    let f = nd.fftn(x.to_complex().fitted([n, m], axes), axes, .Backward)
+    let g = f.along(o.first) { row => one_side(row) }.along(o.second) { row => one_side(row) }
+    nd.ifftn(g, axes, .Backward)
+}
+priv fn one_side(f: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let out = std.Vec.filled(f.len(), c(0.0, 0.0))
+    for i in 0..(f.len() + 1) / 2 { out[i] = if i == 0 { f[0] } else { f[i].scale(2.0) } }
+    out
+}
+
+/// What of the signal is given back beside its envelope.
+@derive(Copy, Eq) pub enum Residual { Lowpass, All, No }
+/// The band runs from frequency `from` up to, not with, `to`, counted in steps of the transform, also below 0; without them it reaches the end of the spectrum.
+/// `n_out` is how many numbers come out.
+pub struct Envelope { pub from: Option<i64> = .Some(1), pub to: Option<i64> = .None, pub n_out: Option<u64> = .None, pub squared: bool = false, pub residual: Residual = .Lowpass, pub axis: i64 = -1 }
+pub struct Enveloped<T> { pub envelope: nd.Array<f64>, pub residual: Option<nd.Array<T>> }
+/// How strong the band of a signal is at each time, and what the signal is without the band.
+pub fn envelope(x: nd.Array<f64>, o: Envelope = Envelope {}) -> Enveloped<f64> {
+    let far = x.moveaxis(o.axis, -1)
+    let n = far.shape[far.shape.len() - 1]
+    let (from, to) = band_of(o, n)
+    let count = o.n_out ?? n
+    // the frequencies below 0 say nothing new: they go into those above
+    let f = nd.rfft(far).along(-1) { row =>
+        let out = std.Vec.filled(n, c(0.0, 0.0))
+        for i in 0..row.len() { out[i] = if i > 0 && i.to_i64() >= from && i.to_i64() < to { row[i].scale(2.0) } else { row[i] } }
+        out
+    }
+    let strength = band_strength(f, from, to, count, o.squared).moveaxis(-1, o.axis)
+    if o.residual == Residual.No { return Enveloped { envelope: strength, residual: .None } }
+    let least = std.num.min(n, count)
+    let rest = without_band(f, from, to, o.residual).along(-1) { row =>
+        let out = std.Vec.filled(count / 2 + 1, c(0.0, 0.0))
+        for i in 0..std.num.min(out.len(), n / 2 + 1) { out[i] = row[i].scale(count.to_f64() / n.to_f64() * (if count != n && 2 * i == least { if count < n { 2.0 } else { 0.5 } } else { 1.0 })) }
+        out
+    }
+    Enveloped { envelope: strength, residual: .Some(nd.irfft(rest, n: .Some(count)).moveaxis(-1, o.axis)) }
+}
+pub fn envelope_complex(x: nd.Array<fourier.Complex>, o: Envelope = Envelope {}) -> Enveloped<fourier.Complex> {
+    let f = nd.fft(x.moveaxis(o.axis, -1))
+    let n = f.shape[f.shape.len() - 1]
+    let (from, to) = band_of(o, n)
+    let count = o.n_out ?? n
+    let strength = band_strength(f, from, to, count, o.squared).moveaxis(-1, o.axis)
+    if o.residual == Residual.No { return Enveloped { envelope: strength, residual: .None } }
+    Enveloped { envelope: strength, residual: .Some(resample_spectrum(without_band(f, from, to, o.residual), count, [], -1).moveaxis(-1, o.axis)) }
+}
+priv fn band_of(o: Envelope, n: u64) -> (i64, i64) {
+    let from = o.from ?? -(n / 2).to_i64()
+    let to = o.to ?? ((n + 1) / 2).to_i64()
+    assert n > 0 && from >= -((n + 1) / 2).to_i64() && from < to && to <= ((n + 1) / 2).to_i64()
+    (from, to)
+}
+priv fn band_strength(f: nd.Array<fourier.Complex>, from: i64, to: i64, count: u64, squared: bool) -> nd.Array<f64> {
+    let n = f.shape[f.shape.len() - 1]
+    let part = f.along(-1) { row =>
+        let out = Vec.new<fourier.Complex>()
+        for i in from..to { out.push(row[remainder(i, n.to_i64()).to_u64()]) }
+        out
+    }
+    let by = count.to_f64() / n.to_f64()
+    nd.ifft(part, n: .Some(count)).map { z =>
+        let y = (z.re * z.re + z.im * z.im) * by * by
+        if squared { y } else { nd.c_abs(z) * by }
+    }
+}
+priv fn without_band(f: nd.Array<fourier.Complex>, from: i64, to: i64, what: Residual) -> nd.Array<fourier.Complex> {
+    let half = ((f.shape[f.shape.len() - 1] + 1) / 2).to_i64()
+    f.along(-1) { row =>
+        let out = row.to_vec()
+        for i in 0..out.len() {
+            let k = if i.to_i64() < half { i.to_i64() } else { i.to_i64() - out.len().to_i64() }
+            let above = what == Residual.Lowpass && k >= to
+            if (k >= from && k < to) || above { out[i] = c(0.0, 0.0) }
+        }
+        out
+    }
+}
+
+/// How well events keep to a period: 1 when they all come at the same phase, 0 when at any. Also that phase, both for each period.
+pub fn vectorstrength(events: [f64], period: [f64]) -> (nd.Array<f64>, nd.Array<f64>) {
+    let strength = Vec.with_capacity<f64>(period.len())
+    let phase = Vec.with_capacity<f64>(period.len())
+    for p in period {
+        assert p > 0.0
+        let sum = c(0.0, 0.0)
+        for t in events { sum = sum.add(turn(2.0 * std.f64.PI / p * t)) }
+        strength.push(nd.c_abs(sum) / events.len().to_f64())
+        phase.push(std.f64.atan2(sum.im, sum.re))
+    }
+    (nd.list(strength), nd.list(phase))
+}

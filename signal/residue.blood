@@ -1,0 +1,180 @@
+namespace signal
+
+/// Which of the roots that count as one stands for them.
+@derive(Copy, Eq) pub enum Merge { Min, Max, Mean }
+priv fn merged(x: [fourier.Complex], how: Merge) -> fourier.Complex {
+    let out = x[0]
+    let sum = c(0.0, 0.0)
+    for z in x {
+        sum = sum.add(z)
+        // complex numbers are ordered by their real parts first
+        let below = z.re < out.re || (z.re == out.re && z.im < out.im)
+        let above = z.re > out.re || (z.re == out.re && z.im > out.im)
+        if (how == Merge.Min && below) || (how == Merge.Max && above) { out = z }
+    }
+    if how == Merge.Mean { sum.scale(1.0 / x.len().to_f64()) } else { out }
+}
+/// The roots without repetition, and how often each comes: those within `tol` of the first of a group are one.
+pub fn unique_roots(p: [fourier.Complex], tol: f64 = 0.001, how: Merge = .Min) -> (Vec<fourier.Complex>, Vec<u64>) {
+    let used = std.Vec.filled(p.len(), false)
+    let out = Vec.new<fourier.Complex>()
+    let times = Vec.new<u64>()
+    for i in 0..p.len() {
+        if used[i] { continue }
+        let group = Vec.new<fourier.Complex>()
+        for j in 0..p.len() {
+            if used[j] || nd.c_abs(p[j].sub(p[i])) > tol { continue }
+            group.push(p[j])
+            used[j] = true
+        }
+        out.push(merged(group, how))
+        times.push(group.len())
+    }
+    (out, times)
+}
+/// A quotient of polynomials as a sum: r[i] / (s - p[i])^m, where m counts up while a pole repeats, and the polynomial k.
+pub struct Residues<T> { pub r: Vec<fourier.Complex>, pub p: Vec<fourier.Complex>, pub k: Vec<T> }
+/// How roots are taken together; `Residues` of b / a depend on it.
+pub struct Grouping { pub tol: f64 = 0.001, pub how: Merge = .Mean }
+
+/// For each pole, and each power of it if asked, the product of all the other factors; also the whole product.
+priv fn factors(roots: [fourier.Complex], times: [u64], powers: bool) -> (Vec<Vec<fourier.Complex>>, Vec<fourier.Complex>) {
+    let out = Vec.new<Vec<fourier.Complex>>()
+    let whole: Vec<fourier.Complex> = [c(1.0, 0.0)]
+    for i in 0..roots.len() {
+        let rest: Vec<fourier.Complex> = [c(1.0, 0.0)]
+        for j in i + 1..roots.len() { for _ in 0..times[j] { rest = poly_times(rest, [c(1.0, 0.0), roots[j].scale(-1.0)]) } }
+        let block = Vec.new<Vec<fourier.Complex>>()
+        for m in 0..times[i] {
+            if m == 0 || powers { block.push(poly_times(whole, rest)) }
+            whole = poly_times(whole, [c(1.0, 0.0), roots[i].scale(-1.0)])
+        }
+        for m in 0..block.len() { out.push(block[block.len() - 1 - m].clone()) }
+    }
+    (out, whole)
+}
+priv fn residues_at(poles: [fourier.Complex], times: [u64], num: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let (others, _) = factors(poles, times, false)
+    let out = Vec.new<fourier.Complex>()
+    for i in 0..poles.len() {
+        if times[i] == 1 {
+            out.push(nd.c_div(value_at(num, poles[i]), value_at(others[i], poles[i])))
+            continue
+        }
+        let one: Vec<fourier.Complex> = [c(1.0, 0.0), poles[i].scale(-1.0)]
+        let (factor, d) = poly_divide(others[i], one)
+        let rest = num.to_vec()
+        let block = Vec.new<fourier.Complex>()
+        for _ in 0..times[i] {
+            let (whole, left) = poly_divide(rest, one)
+            let r = nd.c_div(left[0], d[0])
+            rest = poly_plus(whole, poly_scaled(factor, r.scale(-1.0)))
+            block.push(r)
+        }
+        for m in 0..block.len() { out.push(block[block.len() - 1 - m]) }
+    }
+    out
+}
+priv fn by_size(x: [fourier.Complex]) -> Vec<u64> {
+    let size = Vec.with_capacity<f64>(x.len())
+    for z in x { size.push(nd.c_abs(z)) }
+    nd.order_of(size)
+}
+/// Partial fractions of b(s) / a(s), highest power first.
+pub fn residue<T: Sample + nd.Num + nd.Field + Copy>(b: [T], a: [T], o: Grouping = Grouping {}) -> Residues<T> fails { linalg.Error } {
+    let den = no_lead(a)
+    let num = padded(no_lead(b), no_lead(b).len())
+    assert den.len() > 0
+    let poles = roots_of(den)?
+    if num.len() == 0 { return Residues { r: std.Vec.filled(poles.len(), c(0.0, 0.0)), p: in_order(poles, by_size(poles)), k: Vec.new<T>() } }
+    let k = Vec.new<T>()
+    if num.len() >= den.len() {
+        let (whole, rest) = poly_divide(num, den)
+        k = whole
+        num = rest
+    }
+    let (some, count) = unique_roots(poles, o.tol, o.how)
+    let order = by_size(some)
+    let places = in_order(some, order)
+    let times = Vec.with_capacity<u64>(order.len())
+    for i in order { times.push(count[i]) }
+    let r = residues_at(places, times, wide_of(num))
+    let p = Vec.with_capacity<fourier.Complex>(r.len())
+    for i in 0..places.len() { for _ in 0..times[i] { p.push(places[i]) } }
+    let first = Sample.wide(den[0])
+    for i in 0..r.len() { r[i] = nd.c_div(r[i], first) }
+    Residues { r, p, k }
+}
+priv fn in_order(x: [fourier.Complex], order: [u64]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for i in order { out.push(x[i]) }
+    out
+}
+/// Partial fractions of b(z) / a(z) in powers of 1 / z: r[i] / (1 - p[i] / z)^m, and k.
+pub fn residuez<T: Sample + nd.Num + nd.Field + Copy>(b: [T], a: [T], o: Grouping = Grouping {}) -> Residues<T> fails { linalg.Error } {
+    let den = no_tail(a)
+    let num = reversed(no_tail(b))
+    assert den.len() > 0 && Sample.size(den[0]) != 0.0
+    let poles = roots_of(den)?
+    if num.len() == 0 { return Residues { r: std.Vec.filled(poles.len(), c(0.0, 0.0)), p: in_order(poles, by_size(poles)), k: Vec.new<T>() } }
+    let back = reversed(den)
+    let k = Vec.new<T>()
+    if num.len() >= back.len() {
+        let (whole, rest) = poly_divide(num, back)
+        k = whole
+        num = rest
+    }
+    let (some, count) = unique_roots(poles, o.tol, o.how)
+    let order = by_size(some)
+    let places = in_order(some, order)
+    let times = Vec.with_capacity<u64>(order.len())
+    let under = Vec.with_capacity<fourier.Complex>(order.len())
+    for i in order {
+        times.push(count[i])
+        under.push(nd.c_div(c(1.0, 0.0), some[i]))
+    }
+    let r = residues_at(under, times, wide_of(num))
+    let p = Vec.with_capacity<fourier.Complex>(r.len())
+    let first = Sample.wide(back[0])
+    for i in 0..places.len() {
+        let by = nd.c_div(c(1.0, 0.0), first)
+        for _ in 0..times[i] {
+            by = by.mul(places[i].scale(-1.0))
+            r[p.len()] = r[p.len()].mul(by)
+            p.push(places[i])
+        }
+    }
+    k.reverse()
+    Residues { r, p, k }
+}
+/// Neighbours within `tol` of the first of them become one.
+priv fn neighbours(p: [fourier.Complex], o: Grouping) -> (Vec<fourier.Complex>, Vec<u64>) {
+    let out = Vec.new<fourier.Complex>()
+    let times = Vec.new<u64>()
+    for i in 0..p.len() {
+        let last = out.len()
+        if last > 0 && nd.c_abs(p[i].sub(out[last - 1])) <= o.tol { times[last - 1] += 1 } else {
+            out.push(p[i])
+            times.push(1)
+        }
+    }
+    (out, times)
+}
+/// Back from partial fractions to b and a. A pole that repeats has to stand beside itself; the first of a group stands for all.
+pub fn invres(r: [fourier.Complex], p: [fourier.Complex], k: [fourier.Complex], o: Grouping = Grouping {}) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) requires r.len() == p.len() {
+    let (some, times) = neighbours(p, o)
+    let (parts, a) = factors(some, times, true)
+    let b: Vec<fourier.Complex> = poly_times(no_lead(k), a)
+    if b.len() == 0 { b.push(c(0.0, 0.0)) }
+    for i in 0..r.len() { b = poly_plus(b, poly_scaled(parts[i], r[i])) }
+    (b, a)
+}
+pub fn invresz(r: [fourier.Complex], p: [fourier.Complex], k: [fourier.Complex], o: Grouping = Grouping {}) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) requires r.len() == p.len() {
+    let (some, times) = neighbours(p, o)
+    let (parts, a) = factors(some, times, true)
+    let b: Vec<fourier.Complex> = poly_times(reversed(no_tail(k)), reversed(a))
+    if b.len() == 0 { b.push(c(0.0, 0.0)) }
+    for i in 0..r.len() { b = poly_plus(b, poly_scaled(reversed(parts[i]), r[i])) }
+    b.reverse()
+    (b, a)
+}

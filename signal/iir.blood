@@ -1,0 +1,401 @@
+namespace signal
+
+@derive(Copy, Eq) pub enum Band { Lowpass, Highpass, Bandpass, Bandstop }
+/// `fs` is the sampling rate that the frequencies are measured with; without it 1 is half that rate.
+pub struct Design { pub btype: Band = .Lowpass, pub analog: bool = false, pub fs: Option<f64> = .None }
+/// A kind of filter with its ripples in decibels: `rp` in the passband, `rs` down in the stopband.
+pub enum Iir {
+    Butter
+    Cheby1(f64)
+    Cheby2(f64)
+    Ellip(f64, f64)
+    Bessel(BesselNorm)
+}
+priv fn prototype(kind: Iir, n: u64) -> Zpk fails { linalg.Error } {
+    match kind {
+        .Butter => buttap(n),
+        .Cheby1(rp) => cheb1ap(n, rp),
+        .Cheby2(rs) => cheb2ap(n, rs),
+        .Ellip(rp, rs) => ellipap(n, rp, rs)?,
+        .Bessel(norm) => besselap(n, norm)?,
+    }
+}
+/// A filter of order n with one critical frequency, or two for a band. `.ba()` and `.sos()` of the answer give its other forms.
+pub fn iirfilter(n: u64, wn: [f64], kind: Iir, o: Design = Design {}) -> Zpk fails { linalg.Error } { moved(prototype(kind, n)?, wn, o) }
+pub fn butter(n: u64, wn: [f64], o: Design = Design {}) -> Zpk { moved(buttap(n), wn, o) }
+pub fn cheby1(n: u64, rp: f64, wn: [f64], o: Design = Design {}) -> Zpk { moved(cheb1ap(n, rp), wn, o) }
+pub fn cheby2(n: u64, rs: f64, wn: [f64], o: Design = Design {}) -> Zpk { moved(cheb2ap(n, rs), wn, o) }
+pub fn ellip(n: u64, rp: f64, rs: f64, wn: [f64], o: Design = Design {}) -> Zpk fails { linalg.Error } { moved(ellipap(n, rp, rs)?, wn, o) }
+pub fn bessel(n: u64, wn: [f64], norm: BesselNorm = .Phase, o: Design = Design {}) -> Zpk fails { linalg.Error } { moved(besselap(n, norm)?, wn, o) }
+
+/// The prototype with its band where it is asked for, and sampled if the filter is digital.
+priv fn moved(f: Zpk, wn: [f64], o: Design) -> Zpk {
+    assert !(o.analog && o.fs is .Some(_))
+    let two = o.btype == Band.Bandpass || o.btype == Band.Bandstop
+    assert wn.len() == (if two { 2 } else { 1 })
+    let w = Vec.with_capacity<f64>(wn.len())
+    for x in wn {
+        let y = if o.fs is .Some(fs) { x / (fs / 2.0) } else { x }
+        assert y > 0.0 && (o.analog || y < 1.0)
+        // the bilinear map bends the frequencies; this bends them back
+        w.push(if o.analog { y } else { 4.0 * std.f64.tan(std.f64.PI * y / 2.0) })
+    }
+    assert !two || w[0] < w[1]
+    let g = match o.btype {
+        .Lowpass => lp2lp_zpk(f.z, f.p, f.k, w[0]),
+        .Highpass => lp2hp_zpk(f.z, f.p, f.k, w[0]),
+        .Bandpass => lp2bp_zpk(f.z, f.p, f.k, std.f64.sqrt(w[0] * w[1]), w[1] - w[0]),
+        .Bandstop => lp2bs_zpk(f.z, f.p, f.k, std.f64.sqrt(w[0] * w[1]), w[1] - w[0]),
+    }
+    if o.analog { g } else { bilinear_zpk(g.z, g.p, g.k, 2.0) }
+}
+priv fn scaled(x: [fourier.Complex], by: f64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for z in x { out.push(z.scale(by)) }
+    out
+}
+/// The bilinear map s = 2 fs (z - 1) / (z + 1) from an analog filter to a digital one.
+pub fn bilinear_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, fs: f64) -> Zpk requires p.len() >= z.len() {
+    let twice = c(2.0 * fs, 0.0)
+    let zs = Vec.new<fourier.Complex>()
+    let ps = Vec.new<fourier.Complex>()
+    let top = c(1.0, 0.0)
+    let low = c(1.0, 0.0)
+    for x in z {
+        zs.push(nd.c_div(twice.add(x), twice.sub(x)))
+        top = top.mul(twice.sub(x))
+    }
+    for x in p {
+        ps.push(nd.c_div(twice.add(x), twice.sub(x)))
+        low = low.mul(twice.sub(x))
+    }
+    for _ in z.len()..p.len() { zs.push(c(-1.0, 0.0)) }
+    Zpk { z: zs, p: ps, k: k * nd.c_div(top, low).re }
+}
+/// From a low-pass filter that ends at 1 to one that ends at wo.
+pub fn lp2lp_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, wo: f64 = 1.0) -> Zpk requires p.len() >= z.len() {
+    Zpk { z: scaled(z, wo), p: scaled(p, wo), k: k * std.f64.pow(wo, (p.len() - z.len()).to_f64()), analog: true }
+}
+/// To a high-pass filter that begins at wo.
+pub fn lp2hp_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, wo: f64 = 1.0) -> Zpk requires p.len() >= z.len() {
+    let zs = under(wo, z)
+    for _ in z.len()..p.len() { zs.push(c(0.0, 0.0)) }
+    Zpk { z: zs, p: under(wo, p), k: k * nd.c_div(product(negative(z)), product(negative(p))).re, analog: true }
+}
+priv fn under(w: f64, x: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for z in x { out.push(nd.c_div(c(w, 0.0), z)) }
+    out
+}
+/// x + sqrt(x^2 - wo^2) for each, then x - sqrt(x^2 - wo^2).
+priv fn both_sides(x: [fourier.Complex], wo: f64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(2 * x.len())
+    for sign in [1.0f64, -1.0] { for v in x { out.push(v.add(nd.c_sqrt(v.mul(v).sub(c(wo * wo, 0.0))).scale(sign))) } }
+    out
+}
+/// To a band-pass filter around wo that is bw wide.
+pub fn lp2bp_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, wo: f64 = 1.0, bw: f64 = 1.0) -> Zpk requires p.len() >= z.len() {
+    let zs = both_sides(scaled(z, bw / 2.0), wo)
+    for _ in z.len()..p.len() { zs.push(c(0.0, 0.0)) }
+    Zpk { z: zs, p: both_sides(scaled(p, bw / 2.0), wo), k: k * std.f64.pow(bw, (p.len() - z.len()).to_f64()), analog: true }
+}
+/// To a band-stop filter around wo that is bw wide.
+pub fn lp2bs_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, wo: f64 = 1.0, bw: f64 = 1.0) -> Zpk requires p.len() >= z.len() {
+    let zs = both_sides(under(bw / 2.0, z), wo)
+    for sign in [1.0f64, -1.0] { for _ in z.len()..p.len() { zs.push(c(0.0, sign * wo)) } }
+    Zpk { z: zs, p: both_sides(under(bw / 2.0, p), wo), k: k * nd.c_div(product(negative(z)), product(negative(p))).re, analog: true }
+}
+
+/// The same changes of band for a filter as two polynomials.
+pub fn lp2lp(b: [f64], a: [f64], wo: f64 = 1.0) -> Ba {
+    let n = b.len()
+    let d = a.len()
+    let top = std.f64.pow(wo, (d - 1).to_f64())
+    let num = Vec.with_capacity<f64>(n)
+    let den = Vec.with_capacity<f64>(d)
+    for i in 0..n { num.push(b[i] * top / std.f64.pow(wo, (n - 1 - i).to_f64())) }
+    for i in 0..d { den.push(a[i] * top / std.f64.pow(wo, (d - 1 - i).to_f64())) }
+    normalize(num, den)
+}
+pub fn lp2hp(b: [f64], a: [f64], wo: f64 = 1.0) -> Ba {
+    let m = std.num.max(a.len(), b.len())
+    normalize(high_poly(b, m, wo), high_poly(a, m, wo))
+}
+/// Puts wo / s for s, times s^(m - 1).
+priv fn high_poly(p: [f64], m: u64, wo: f64) -> Vec<f64> {
+    let out = std.Vec.filled(m, 0.0f64)
+    for i in 0..p.len() { out[i] = p[p.len() - 1 - i] * std.f64.pow(wo, i.to_f64()) }
+    out
+}
+priv fn choose(n: u64, k: u64) -> f64 {
+    let out: f64 = 1.0
+    for i in 0..k { out = std.f64.round(out * (n - i).to_f64() / (i + 1).to_f64()) }
+    out
+}
+/// Puts (s^2 + wo^2) / (bw s) for s, times (bw s)^m.
+priv fn band_poly(p: [f64], m: u64, wo: f64, bw: f64) -> Vec<f64> {
+    let n = p.len() - 1
+    let out = std.Vec.filled(n + m + 1, 0.0f64)
+    for i in 0..n + 1 { for k in 0..i + 1 { out[n + i - 2 * k] += choose(i, k) * p[n - i] * std.f64.pow(wo * wo, (i - k).to_f64()) / std.f64.pow(bw, i.to_f64()) } }
+    out
+}
+pub fn lp2bp(b: [f64], a: [f64], wo: f64 = 1.0, bw: f64 = 1.0) -> Ba {
+    let m = std.num.max(a.len(), b.len()) - 1
+    normalize(band_poly(b, m, wo, bw), band_poly(a, m, wo, bw))
+}
+/// Puts bw s / (s^2 + wo^2) for s, times (s^2 + wo^2)^m.
+priv fn stop_poly(p: [f64], m: u64, wo: f64, bw: f64) -> Vec<f64> {
+    let n = p.len() - 1
+    let out = std.Vec.filled(2 * m + 1, 0.0f64)
+    for i in 0..n + 1 { for k in 0..m - i + 1 { out[2 * m - i - 2 * k] += choose(m - i, k) * p[n - i] * std.f64.pow(wo * wo, (m - i - k).to_f64()) * std.f64.pow(bw, i.to_f64()) } }
+    out
+}
+pub fn lp2bs(b: [f64], a: [f64], wo: f64 = 1.0, bw: f64 = 1.0) -> Ba {
+    let m = std.num.max(a.len(), b.len()) - 1
+    normalize(stop_poly(b, m, wo, bw), stop_poly(a, m, wo, bw))
+}
+pub fn bilinear(b: [f64], a: [f64], fs: f64 = 1.0) -> Ba {
+    let (num, den) = bilinear_parts(b, a, fs)
+    normalize(num, den)
+}
+pub fn bilinear_complex(b: [fourier.Complex], a: [fourier.Complex], fs: f64 = 1.0) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) {
+    let (num, den) = bilinear_parts(b, a, fs)
+    normalized(num, den)
+}
+priv fn bilinear_parts<T: Sample + Copy>(b: [T], a: [T], fs: f64) -> (Vec<T>, Vec<T>) {
+    let num = no_lead(b)
+    let den = no_lead(a)
+    let n = std.num.max(num.len(), den.len()) - 1
+    (bilinear_poly(num, n, fs), bilinear_poly(den, n, fs))
+}
+/// The sum of p[q] ((z + 1) / f)^(n - q) ((z - 1) f)^q, f being the root of 2 fs.
+priv fn bilinear_poly<T: Sample + Copy>(p: [T], n: u64, fs: f64) -> Vec<T> from {} {
+    let f = std.f64.sqrt(2.0 * fs)
+    let out = std.Vec.filled(n + 1, Sample.nil<T>())
+    for q in 0..p.len() {
+        let term: Vec<f64> = [1.0]
+        for _ in 0..n - q { term = nd.convolve(term, [1.0 / f, 1.0 / f], .Full) }
+        for _ in 0..q { term = nd.convolve(term, [f, -f], .Full) }
+        for i in 0..n + 1 { out[i] = Sample.plus(out[i], Sample.grown(p[p.len() - 1 - q], term[i])) }
+    }
+    out
+}
+
+/// The least order that is enough, and the critical frequencies to design with.
+pub struct Order { pub n: u64, pub wn: Vec<f64> }
+/// How the frequencies are meant, as in `Design`.
+pub struct Measure { pub analog: bool = false, pub fs: Option<f64> = .None }
+/// The kinds of filter that the order can be worked out for.
+@derive(Copy, Eq) pub enum Ordered { Butter, Cheby1, Cheby2, Ellip }
+
+/// The filter of least order that loses at most `gpass` decibels up to wp and at least `gstop` from ws on.
+pub fn iirdesign(wp: [f64], ws: [f64], gpass: f64, gstop: f64, kind: Ordered = .Ellip, o: Measure = Measure {}) -> Zpk fails { linalg.Error } {
+    let two = wp.len() == 2
+    assert !two || (ws[0] < wp[0] && wp[1] < ws[1]) || (wp[0] < ws[0] && ws[1] < wp[1])
+    let at = match kind {
+        .Butter => buttord(wp, ws, gpass, gstop, o),
+        .Cheby1 => cheb1ord(wp, ws, gpass, gstop, o),
+        .Cheby2 => cheb2ord(wp, ws, gpass, gstop, o),
+        .Ellip => ellipord(wp, ws, gpass, gstop, o),
+    }
+    let how: Iir = match kind {
+        .Butter => .Butter,
+        .Cheby1 => .Cheby1(gpass),
+        .Cheby2 => .Cheby2(gstop),
+        .Ellip => .Ellip(gpass, gstop),
+    }
+    let btype: Band = if two { if wp[0] >= ws[0] { .Bandpass } else { .Bandstop } } else if wp[0] >= ws[0] { .Highpass } else { .Lowpass }
+    iirfilter(at.n, at.wn, how, btype: btype, analog: o.analog, fs: o.fs)?
+}
+
+/// The order, not yet whole, that a band-stop filter needs when its passband edge `ind` moves to wp.
+pub fn band_stop_obj(wp: f64, ind: u64, passb: [f64], stopb: [f64], gpass: f64, gstop: f64, kind: Ordered) -> f64 {
+    let p = passb.to_vec()
+    p[ind] = wp
+    order_for(selectivity(stopb, p, .Bandstop), gpass, gstop, kind)
+}
+/// How far the stopband begins beyond the passband, for the low-pass filter behind the one that is asked for.
+priv fn selectivity(stopb: [f64], p: [f64], band: Band) -> f64 {
+    let least = std.f64.INFINITY
+    for i in 0..stopb.len() {
+        let s = stopb[i]
+        let x = match band {
+            .Lowpass => s / p[0],
+            .Highpass => p[0] / s,
+            .Bandstop => s * (p[0] - p[1]) / (s * s - p[0] * p[1]),
+            .Bandpass => (s * s - p[0] * p[1]) / (s * (p[0] - p[1])),
+        }
+        least = std.f64.min(least, std.f64.abs(x))
+    }
+    least
+}
+priv fn order_for(nat: f64, gpass: f64, gstop: f64, kind: Ordered) -> f64 {
+    let stop = std.f64.pow(10.0, 0.1 * gstop) - 1.0
+    let pass = std.f64.pow(10.0, 0.1 * gpass) - 1.0
+    match kind {
+        .Butter => std.f64.log10(stop / pass) / (2.0 * std.f64.log10(nat)),
+        .Cheby1 | .Cheby2 => acosh(std.f64.sqrt(stop / pass)) / acosh(nat),
+        .Ellip => {
+            let m1 = pow10m1(0.1 * gpass) / pow10m1(0.1 * gstop)
+            let m = 1.0 / nat * (1.0 / nat)
+            ellipk(m) * ellipkm1(m1) / (ellipkm1(m) * ellipk(m1))
+        }
+    }
+}
+priv fn bent(x: f64, o: Measure) -> f64 {
+    let y = if o.fs is .Some(fs) { 2.0 * x / fs } else { x }
+    if o.analog { y } else { std.f64.tan(std.f64.PI * y / 2.0) }
+}
+priv struct Edges { pass: Vec<f64>, band: Band, order: f64 }
+priv fn edges(wp: [f64], ws: [f64], gpass: f64, gstop: f64, kind: Ordered, o: Measure) -> Edges {
+    assert gpass > 0.0 && gstop > 0.0 && gpass <= gstop
+    assert wp.len() == ws.len() && (wp.len() == 1 || wp.len() == 2) && !(o.analog && o.fs is .Some(_))
+    let pass = Vec.with_capacity<f64>(2)
+    let stop = Vec.with_capacity<f64>(2)
+    for x in wp { pass.push(bent(x, o)) }
+    for x in ws { stop.push(bent(x, o)) }
+    let band: Band = if wp.len() == 2 { if wp[0] >= ws[0] { .Bandpass } else { .Bandstop } } else if wp[0] >= ws[0] { .Highpass } else { .Lowpass }
+    if band == Band.Bandstop {
+        let first = fminbound(pass[0], stop[0] - 1e-12) { x => band_stop_obj(x, 0, pass, stop, gpass, gstop, kind) }
+        let second = fminbound(stop[1] + 1e-12, pass[1]) { x => band_stop_obj(x, 1, pass, stop, gpass, gstop, kind) }
+        pass = [first, second]
+    }
+    let order = order_for(selectivity(stop, pass, band), gpass, gstop, kind)
+    Edges { pass, band, order }
+}
+priv fn unbent(w: [f64], o: Measure) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(w.len())
+    for x in w {
+        let y = if o.analog { x } else { std.f64.atan(x) * 2.0 / std.f64.PI }
+        out.push(if o.fs is .Some(fs) { y * fs / 2.0 } else { y })
+    }
+    out
+}
+pub fn buttord(wp: [f64], ws: [f64], gpass: f64, gstop: f64, o: Measure = Measure {}) -> Order {
+    let e = edges(wp, ws, gpass, gstop, .Butter, o)
+    let n = std.f64.ceil(e.order)
+    let w0 = if n == 0.0 { 1.0 } else { std.f64.pow(std.f64.pow(10.0, 0.1 * gpass) - 1.0, -1.0 / (2.0 * n)) }
+    let p = e.pass.clone()
+    let w: Vec<f64> = match e.band {
+        .Lowpass => [w0 * p[0]],
+        .Highpass => [p[0] / w0],
+        .Bandstop => {
+            let wide = p[1] - p[0]
+            let root = std.f64.sqrt(wide * wide + 4.0 * w0 * w0 * p[0] * p[1])
+            [std.f64.abs((wide - root) / (2.0 * w0)), std.f64.abs((wide + root) / (2.0 * w0))]
+        }
+        .Bandpass => {
+            let wide = p[1] - p[0]
+            let root = std.f64.sqrt(w0 * w0 / 4.0 * wide * wide + p[0] * p[1])
+            [std.f64.abs(root - w0 * wide / 2.0), std.f64.abs(root + w0 * wide / 2.0)]
+        }
+    }
+    Order { n: n.to_u64(), wn: unbent(w, o) }
+}
+pub fn cheb1ord(wp: [f64], ws: [f64], gpass: f64, gstop: f64, o: Measure = Measure {}) -> Order {
+    let e = edges(wp, ws, gpass, gstop, .Cheby1, o)
+    Order { n: std.f64.ceil(e.order).to_u64(), wn: unbent(e.pass, o) }
+}
+pub fn cheb2ord(wp: [f64], ws: [f64], gpass: f64, gstop: f64, o: Measure = Measure {}) -> Order {
+    let e = edges(wp, ws, gpass, gstop, .Cheby2, o)
+    let n = std.f64.ceil(e.order)
+    let v = acosh(std.f64.sqrt((std.f64.pow(10.0, 0.1 * gstop) - 1.0) / (std.f64.pow(10.0, 0.1 * gpass) - 1.0)))
+    let f = 1.0 / std.f64.cosh(v / n)
+    let p = e.pass.clone()
+    let w: Vec<f64> = match e.band {
+        .Lowpass => [p[0] / f],
+        .Highpass => [p[0] * f],
+        .Bandstop | .Bandpass => {
+            let by = if e.band == Band.Bandstop { f } else { 1.0 / f }
+            let wide = p[1] - p[0]
+            let first = -by / 2.0 * wide + std.f64.sqrt(by * by * wide * wide / 4.0 + p[1] * p[0])
+            [first, p[1] * p[0] / first]
+        }
+    }
+    Order { n: n.to_u64(), wn: unbent(w, o) }
+}
+pub fn ellipord(wp: [f64], ws: [f64], gpass: f64, gstop: f64, o: Measure = Measure {}) -> Order {
+    let e = edges(wp, ws, gpass, gstop, .Ellip, o)
+    Order { n: std.f64.ceil(e.order).to_u64(), wn: unbent(e.pass, o) }
+}
+/// Where f is least between two places, to 1e-5.
+priv fn fminbound(low: f64, high: f64, f: |f64| -> f64 from {}) -> f64 {
+    assert low <= high
+    let x = low + 0.5 * (3.0 - std.f64.sqrt(5.0)) * (high - low)
+    let fx = f(x)
+    descend(low, high, x, fx, std.f64.sqrt(2.2e-16), 1e-5 / 3.0, f)
+}
+/// Takes out the one frequency w0; Q is w0 over the width of the gap 3 decibels down.
+pub fn iirnotch(w0: f64, q: f64, fs: f64 = 2.0) -> Ba {
+    let (gain, turn) = notch_parts(w0, q, fs)
+    Ba { b: [gain, -2.0 * gain * turn, gain], a: [1.0, -2.0 * gain * turn, 2.0 * gain - 1.0] }
+}
+/// Lets only w0 through.
+pub fn iirpeak(w0: f64, q: f64, fs: f64 = 2.0) -> Ba {
+    let (gain, turn) = notch_parts(w0, q, fs)
+    Ba { b: [1.0 - gain, 0.0, -(1.0 - gain)], a: [1.0, -2.0 * gain * turn, 2.0 * gain - 1.0] }
+}
+priv fn notch_parts(w0: f64, q: f64, fs: f64) -> (f64, f64) {
+    let w = 2.0 * w0 / fs
+    assert w >= 0.0 && w <= 1.0
+    (1.0 / (1.0 + std.f64.tan(w / q * std.f64.PI / 2.0)), std.f64.cos(w * std.f64.PI))
+}
+@derive(Copy, Eq) pub enum Comb { Notch, Peak }
+/// Takes out, or lets through, w0 and all its multiples. `pass_zero` moves the gaps, or peaks, half way.
+pub fn iircomb(w0: f64, q: f64, kind: Comb = .Notch, fs: f64 = 2.0, pass_zero: bool = false) -> Ba requires w0 > 0.0 && w0 < fs / 2.0 {
+    let n = std.f64.round_ties_even(fs / w0)
+    assert std.f64.abs(w0 - fs / n) / fs <= 1e-14
+    let beta = std.f64.tan(n * (2.0 * std.f64.PI * w0 / fs / q) / 4.0)
+    let notch = kind == Comb.Notch
+    let sign = if notch != pass_zero { -1.0 } else { 1.0 }
+    let size = n.to_u64() + 1
+    let b = std.Vec.filled(size, 0.0f64)
+    let a = std.Vec.filled(size, 0.0f64)
+    b[0] = (if notch { 1.0 } else { beta }) / (1.0 + beta)
+    b[size - 1] = sign * (if notch { 1.0 } else { -beta }) / (1.0 + beta)
+    a[0] = 1.0
+    a[size - 1] = sign * (1.0 - beta) / (1.0 + beta)
+    Ba { b, a }
+}
+@derive(Copy, Eq) pub enum Gammatone { Fir, Iir }
+/// The filter of one place in the ear (Slaney 1993). `order` (4) and `numtaps` (15 ms, at least 15) are for `.Fir`; the other is always of order 4.
+pub fn gammatone(freq: f64, kind: Gammatone, order: u64 = 4, numtaps: Option<u64> = .None, fs: f64 = 2.0) -> Ba requires freq > 0.0 && freq < fs / 2.0 && order > 0 && order <= 24 {
+    let wide = freq / 9.26449 + 24.7
+    if kind == Gammatone.Fir {
+        let n = numtaps ?? std.num.max((fs * 0.015).to_u64(), 15)
+        let bw = 1.019 * wide
+        let scale = 2.0 * std.f64.pow(2.0 * std.f64.PI * bw, order.to_f64()) / fs
+        for i in 1..order { scale = scale / i.to_f64() }
+        let b = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let t = i.to_f64() / fs
+            b.push(std.f64.pow(t, (order - 1).to_f64()) * std.f64.exp(-2.0 * std.f64.PI * bw * t) * std.f64.cos(2.0 * std.f64.PI * freq * t) * scale)
+        }
+        return Ba { b, a: [1.0] }
+    }
+    let t = 1.0 / fs
+    let fr = 2.0 * freq * std.f64.PI * t
+    let bt = 2.0 * std.f64.PI * 1.019 * wide * t
+    let g1 = turn(2.0 * fr).scale(-2.0 * t)
+    let g2 = turn(fr).scale(2.0 * std.f64.exp(-1.0 * bt) * t)
+    let g = c(1.0, 0.0)
+    for s in [-1.0f64, 1.0] { for r in [std.f64.sqrt(3.0 - std.f64.pow(2.0, 1.5)), std.f64.sqrt(3.0 + std.f64.pow(2.0, 1.5))] { g = g.mul(g1.add(g2.scale(std.f64.cos(1.0 * fr) + s * r * std.f64.sin(fr)))) } }
+    let low = c(-2.0 * std.f64.exp(-2.0 * bt), 0.0).sub(turn(2.0 * fr).scale(2.0)).add(c(1.0, 0.0).add(turn(2.0 * fr)).scale(2.0 * std.f64.exp(-1.0 * bt)))
+    let size = std.f64.pow(nd.c_abs(low), 4.0) / nd.c_abs(g) * std.f64.pow(t, 4.0)
+    let mixed = 6.0 * std.f64.cos(1.0 * fr) + std.f64.cos(3.0 * fr)
+    let twice = 4.0 + 3.0 * std.f64.cos(2.0 * fr)
+    Ba {
+        b: [size, -4.0 * std.f64.cos(1.0 * fr) * std.f64.exp(-1.0 * bt) * size, 6.0 * std.f64.cos(2.0 * fr) * std.f64.exp(-2.0 * bt) * size, -4.0 * std.f64.cos(3.0 * fr) * std.f64.exp(-3.0 * bt) * size, std.f64.cos(4.0 * fr) * std.f64.exp(-4.0 * bt) * size],
+        a: [
+            1.0,
+            -8.0 * std.f64.cos(1.0 * fr) * std.f64.exp(-1.0 * bt),
+            4.0 * twice * std.f64.exp(-2.0 * bt),
+            -8.0 * mixed * std.f64.exp(-3.0 * bt),
+            2.0 * (18.0 + 16.0 * std.f64.cos(2.0 * fr) + std.f64.cos(4.0 * fr)) * std.f64.exp(-4.0 * bt),
+            -8.0 * mixed * std.f64.exp(-5.0 * bt),
+            4.0 * twice * std.f64.exp(-6.0 * bt),
+            -8.0 * std.f64.cos(1.0 * fr) * std.f64.exp(-7.0 * bt),
+            std.f64.exp(-8.0 * bt),
+        ],
+    }
+}

@@ -12,14 +12,19 @@ pub trait Sample {
     fn over(a: Self, b: Self) -> Self from {};
     fn grown(a: Self, by: f64) -> Self from {};
     fn mirror(a: Self) -> Self from {};
+    /// The number itself, as a value that borrows nothing.
+    fn same(a: Self) -> Self from {};
     fn size(a: Self) -> f64 from {};
     /// out[i] += h[0] x[i] + h[1] x[i + 1] + ...
     fn slide(mut out: [Self], x: [Self], h: [Self]);
+    fn dot(x: [Self], h: [Self]) -> Self from {};
     /// The product of the transforms of lengths `sizes` along `axes`, back in time.
     fn by_spectra(a: nd.Array<Self>, b: nd.Array<Self>, sizes: [u64], axes: [i64]) -> nd.Array<Self> from {};
     /// The rows of x, `cols` long and filled with zeros to n, each convolved in a circle with h.
     fn round(x: [Self], cols: u64, h: [Self], n: u64) -> Vec<Self> from {};
     fn spectrum(a: nd.Array<Self>, o: nd.Fft) -> nd.Array<fourier.Complex> from {};
+    /// The rows of x by their frequencies at `num` places, each frequency times its weight.
+    fn resized(x: nd.Array<Self>, num: u64, weights: [f64]) -> nd.Array<Self> from {};
 }
 impl Sample for f64 {
     @inline fn nil() -> Self { 0.0 }
@@ -32,6 +37,7 @@ impl Sample for f64 {
     @inline fn over(a: Self, b: Self) -> Self { a / b }
     @inline fn grown(a: Self, by: f64) -> Self { a * by }
     @inline fn mirror(a: Self) -> Self { a }
+    @inline fn same(a: Self) -> Self { a }
     @inline fn size(a: Self) -> f64 { std.f64.abs(a) }
     @overflow(wrap)
     fn slide(mut out: [Self], x: [Self], h: [Self]) {
@@ -64,6 +70,7 @@ impl Sample for f64 {
             i += 1
         }
     }
+    @inline fn dot(x: [Self], h: [Self]) -> Self { linalg.dot(x, h) }
     fn by_spectra(a: nd.Array<Self>, b: nd.Array<Self>, sizes: [u64], axes: [i64]) -> nd.Array<Self> {
         let last = sizes[sizes.len() - 1]
         let x = nd.rfftn(a.fitted(sizes, axes), axes, .Backward)
@@ -86,6 +93,7 @@ impl Sample for f64 {
     fn spectrum(a: nd.Array<Self>, o: nd.Fft) -> nd.Array<fourier.Complex> {
         both_halves(nd.rfft(a, o), o.n ?? a.shape[nd.axis_of(o.axis, a.shape.len())], o.axis)
     }
+    fn resized(x: nd.Array<Self>, num: u64, weights: [f64]) -> nd.Array<Self> { resized_real(x, num, weights) }
 }
 impl Sample for fourier.Complex {
     @inline fn nil() -> Self { fourier.complex(0.0, 0.0) }
@@ -98,6 +106,7 @@ impl Sample for fourier.Complex {
     @inline fn over(a: Self, b: Self) -> Self { nd.c_div(a, b) }
     @inline fn grown(a: Self, by: f64) -> Self { a.scale(by) }
     @inline fn mirror(a: Self) -> Self { conj(a) }
+    @inline fn same(a: Self) -> Self { a }
     @inline fn size(a: Self) -> f64 { nd.c_abs(a) }
     fn slide(mut out: [Self], x: [Self], h: [Self]) {
         let n = out.len()
@@ -112,6 +121,17 @@ impl Sample for fourier.Complex {
         Sample.slide(mut im, xr, hi)
         Sample.slide(mut im, xi, hr)
         for i in 0..n { out[i] = out[i].add(fourier.complex(re[i], im[i])) }
+    }
+    @overflow(wrap)
+    fn dot(x: [Self], h: [Self]) -> Self {
+        let h = h[0..x.len()]
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for i in 0..x.len() {
+            re += x[i].re * h[i].re - x[i].im * h[i].im
+            im += x[i].re * h[i].im + x[i].im * h[i].re
+        }
+        fourier.complex(re, im)
     }
     fn by_spectra(a: nd.Array<Self>, b: nd.Array<Self>, sizes: [u64], axes: [i64]) -> nd.Array<Self> {
         let x = nd.fftn(a.fitted(sizes, axes), axes, .Backward)
@@ -131,6 +151,7 @@ impl Sample for fourier.Complex {
         out
     }
     fn spectrum(a: nd.Array<Self>, o: nd.Fft) -> nd.Array<fourier.Complex> { nd.fft(a, o) }
+    fn resized(x: nd.Array<Self>, num: u64, weights: [f64]) -> nd.Array<Self> { resample_spectrum(nd.fft(x), num, weights, -1) }
 }
 /// The n frequencies of a real signal from the half that `nd.rfft` gives.
 priv fn both_halves(half: nd.Array<fourier.Complex>, n: u64, axis: i64) -> nd.Array<fourier.Complex> {
@@ -161,9 +182,9 @@ priv fn lanes_of<T: Copy>(x: nd.Array<T>, axis: i64) -> Lanes<T> {
     let far = x.moveaxis(axis, -1)
     Lanes { cols: far.shape[far.shape.len() - 1], rows: far.data.clone(), shape: far.shape.clone() }
 }
-priv fn Lanes.count<T: Copy>(l: Lanes<T>) -> u64 { nd.count(l.shape[0..l.shape.len() - 1]) }
+priv fn lane_count<T: Copy>(l: Lanes<T>) -> u64 { nd.count(l.shape[0..l.shape.len() - 1]) }
 /// Rows of `cols` numbers, one for each lane, put where the lanes were.
-priv fn Lanes.back<T: Copy, V: Copy>(l: Lanes<T>, move rows: Vec<V>, cols: u64, axis: i64) -> nd.Array<V> {
+priv fn put_back<T: Copy, V: Copy>(l: Lanes<T>, move rows: Vec<V>, cols: u64, axis: i64) -> nd.Array<V> {
     let shape = l.shape.clone()
     shape[shape.len() - 1] = cols
     nd.of(shape, rows).moveaxis(-1, axis)
@@ -183,9 +204,9 @@ priv fn span<T: Copy>(x: nd.Array<T>, from: u64, to: u64, axis: i64) -> nd.Array
     x.take(nd.range(from.to_i64(), to.to_i64(), 1).data, axis)
 }
 /// With zeros behind it up to n numbers.
-priv fn padded<T: Sample + Copy>(x: [T], n: u64) -> Vec<T> {
+priv fn padded<T: Sample + Copy>(x: [T], n: u64) -> Vec<T> from {} {
     let out = std.Vec.filled(n, Sample.nil<T>())
-    for i in 0..std.num.min(n, x.len()) { out[i] = x[i] }
+    for i in 0..std.num.min(n, x.len()) { out[i] = Sample.same(x[i]) }
     out
 }
 /// The remainder from 0 to m - 1, also of a number below 0.

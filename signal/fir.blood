@@ -1,0 +1,205 @@
+namespace signal
+
+/// The beta of a Kaiser window whose filter is `a` decibels down in the stopband.
+pub fn kaiser_beta(a: f64) -> f64 {
+    if a > 50.0 { 0.1102 * (a - 8.7) } else if a > 21.0 { 0.5842 * std.f64.pow(a - 21.0, 0.4) + 0.07886 * (a - 21.0) } else { 0.0 }
+}
+/// The decibels that a Kaiser filter of so many numbers reaches when it falls over `width`, a share of half the sampling rate.
+pub fn kaiser_atten(numtaps: u64, width: f64) -> f64 { 2.285 * (numtaps.to_f64() - 1.0) * std.f64.PI * width + 7.95 }
+/// How many numbers a Kaiser filter needs, and its beta.
+pub fn kaiserord(ripple: f64, width: f64) -> (u64, f64) {
+    let a = std.f64.abs(ripple)
+    // the formula knows nothing below 8 decibels
+    assert a >= 8.0
+    (std.f64.ceil((a - 7.95) / 2.285 / (std.f64.PI * width) + 1.0).to_u64(), kaiser_beta(a))
+}
+
+/// `pass_zero`: whether the frequency 0 gets through. `width` asks for a Kaiser window with a fall that wide in place of `window`.
+/// `scale` makes the gain exactly 1 in the middle of the first passband. `fs` is the sampling rate; without it 1 is half that rate.
+pub struct Firwin { pub width: Option<f64> = .None, pub window: Window = .Hamming, pub pass_zero: bool = true, pub scale: bool = true, pub fs: f64 = 2.0 }
+priv fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) } }
+/// A filter without feedback by the window method; at each frequency of `cutoff` it goes from letting through to holding back or the other way.
+pub fn firwin(numtaps: u64, cutoff: [f64], o: Firwin = Firwin {}) -> nd.Array<f64> requires numtaps > 0 && cutoff.len() > 0 {
+    let nyquist = o.fs / 2.0
+    let edge: Vec<f64> = if o.pass_zero { [0.0] } else { [] }
+    for x in cutoff {
+        assert x > 0.0 && x < nyquist && (edge.len() == 0 || x / nyquist > edge[edge.len() - 1])
+        edge.push(x / nyquist)
+    }
+    if edge.len() % 2 == 1 {
+        // with an even count the gain at half the sampling rate is always 0
+        assert numtaps % 2 == 1
+        edge.push(1.0)
+    }
+    let window: Window = if o.width is .Some(w) { .Kaiser(kaiser_beta(kaiser_atten(numtaps, w / nyquist))) } else { o.window.clone() }
+    let h = get_window(window, numtaps, false)
+    let middle = 0.5 * (numtaps.to_f64() - 1.0)
+    let at = if edge[0] == 0.0 { 0.0 } else if edge[1] == 1.0 { 1.0 } else { 0.5 * (edge[0] + edge[1]) }
+    let sum: f64 = 0.0
+    for i in 0..numtaps {
+        let m = i.to_f64() - middle
+        let y: f64 = 0.0
+        for j in 0..edge.len() / 2 {
+            y += edge[2 * j + 1] * sinc(edge[2 * j + 1] * m)
+            y -= edge[2 * j] * sinc(edge[2 * j] * m)
+        }
+        h.data[i] *= y
+        sum += h.data[i] * std.f64.cos(std.f64.PI * m * at)
+    }
+    if o.scale { h.with(.Div, sum) } else { h }
+}
+/// `nfreqs` is how finely the gain is drawn, `window` may be none, `antisymmetric` makes the second half the first one turned round and below zero.
+pub struct Firwin2 { pub nfreqs: Option<u64> = .None, pub window: Option<Window> = .Some(.Hamming), pub antisymmetric: bool = false, pub fs: f64 = 2.0 }
+/// A filter with straight lines through the points (freq, gain); a frequency that comes twice is a jump.
+pub fn firwin2(numtaps: u64, freq: [f64], gain: [f64], o: Firwin2 = Firwin2 {}) -> nd.Array<f64> requires freq.len() == gain.len() && freq.len() > 1 && numtaps > 0 {
+    let nyquist = 0.5 * o.fs
+    let last = freq.len() - 1
+    let n = o.nfreqs ?? 1 + next_power(numtaps)
+    assert n > numtaps && freq[0] == 0.0 && freq[last] == nyquist && freq[1] != 0.0 && freq[last - 1] != nyquist
+    let even = numtaps % 2 == 0
+    // each symmetry has a gain of 0 at one end or at both
+    assert !((even != o.antisymmetric || o.antisymmetric && !even) && gain[last] != 0.0 && !(o.antisymmetric && even)) && !(o.antisymmetric && gain[0] != 0.0)
+    let f = freq.to_vec()
+    for k in 0..last {
+        assert f[k + 1] >= f[k]
+        if f[k] == f[k + 1] {
+            f[k] = f[k] - std.f64.EPSILON * nyquist
+            f[k + 1] = f[k + 1] + std.f64.EPSILON * nyquist
+        }
+    }
+    for k in 0..last { assert f[k + 1] > f[k] }
+    let x = nd.linspace(0.0, nyquist, n)
+    let fx = nd.interp(x, f, gain)
+    let spectrum = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n {
+        let z = turn(-(numtaps.to_f64() - 1.0) / 2.0 * std.f64.PI * x.data[i] / nyquist).scale(fx.data[i])
+        spectrum.push(if o.antisymmetric { c(-z.im, z.re) } else { z })
+    }
+    let out = span(nd.irfft(nd.list(spectrum)), 0, numtaps, -1)
+    if o.window is .Some(w) { out = out.mul(get_window(w, numtaps, false)) }
+    if o.antisymmetric && !even { out.data[numtaps / 2] = 0.0 }
+    out
+}
+/// The least power of 2 that is n or more.
+priv fn next_power(n: u64) -> u64 {
+    let out: u64 = 1
+    while out < n { out *= 2 }
+    out
+}
+
+/// How much the error in each band weighs, and the sampling rate.
+pub struct Firls { pub weight: Option<Vec<f64>> = .None, pub fs: f64 = 2.0 }
+/// The filter with the least squared error from straight lines: `bands` holds the ends of each band and `desired` the gains there.
+pub fn firls(numtaps: u64, bands: [f64], desired: [f64], o: Firls = Firls {}) -> nd.Array<f64> fails { linalg.Error } requires numtaps % 2 == 1 && bands.len() % 2 == 0 && bands.len() == desired.len() {
+    let half = (numtaps - 1) / 2
+    let many = bands.len() / 2
+    let weight = o.weight ?? std.Vec.filled(many, 1.0f64)
+    assert weight.len() == many
+    let e = Vec.with_capacity<f64>(2 * many)
+    for f in bands {
+        let x = f / (o.fs / 2.0)
+        assert x >= 0.0 && x <= 1.0
+        e.push(x)
+    }
+    for k in 0..many { assert e[2 * k + 1] > e[2 * k] && (k == 0 || e[2 * k] >= e[2 * k - 1]) && desired[2 * k] >= 0.0 && desired[2 * k + 1] >= 0.0 && weight[k] >= 0.0 }
+    let q = Vec.with_capacity<f64>(numtaps)
+    for n in 0..numtaps {
+        let sum: f64 = 0.0
+        for k in 0..many { sum += weight[k] * (e[2 * k + 1] * sinc(e[2 * k + 1] * n.to_f64()) - e[2 * k] * sinc(e[2 * k] * n.to_f64())) }
+        q.push(sum)
+    }
+    // a Toeplitz matrix and a Hankel matrix together
+    let size = half + 1
+    let m = nd.zeros([size, size])
+    let b = nd.zeros([size])
+    for i in 0..size {
+        for j in 0..size { m.data[i * size + j] = q[if i > j { i - j } else { j - i }] + q[i + j] }
+        for k in 0..many {
+            let slope = (desired[2 * k + 1] - desired[2 * k]) / (e[2 * k + 1] - e[2 * k])
+            let base = desired[2 * k] - e[2 * k] * slope
+            b.data[i] += weight[k] * (line_term(e[2 * k + 1], slope, base, i) - line_term(e[2 * k], slope, base, i))
+        }
+    }
+    let a = solve_or_fit(m, b)?
+    let out = Vec.with_capacity<f64>(numtaps)
+    for i in 0..half { out.push(a.data[half - i]) }
+    out.push(2.0 * a.data[0])
+    for i in 1..size { out.push(a.data[i]) }
+    nd.list(out)
+}
+/// The integral of (slope f + base) cos(pi n f) up to x.
+priv fn line_term(x: f64, slope: f64, base: f64, n: u64) -> f64 {
+    let y = x * (slope * x + base) * sinc(x * n.to_f64())
+    if n == 0 { return y - slope * x * x / 2.0 }
+    let t = std.f64.PI * n.to_f64()
+    y + slope * std.f64.cos(t * x) / (t * t)
+}
+/// Solves by Cholesky; a matrix that is singular as far as f64 can tell has many answers, and the least of them is taken.
+priv fn solve_or_fit(m: nd.Array<f64>, b: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let clear = try { nd.cond(m, .One)?.data[0] < 1.0 / std.f64.EPSILON } catch { _ => false }
+    if clear { nd.solve(m, b)? } else { nd.lstsq(m, b, .Some(std.f64.EPSILON))?.x }
+}
+
+@derive(Copy, Eq) pub enum Fold {
+    /// By the logarithm of the spectrum; keeps the size of the response, or its root when the filter is halved.
+    Homomorphic
+    /// By the Hilbert transform (Selesnick), for filters with equal ripples and gains of 0 and 1.
+    Hilbert
+}
+pub struct MinimumPhase { pub method: Fold = .Homomorphic, pub n_fft: Option<u64> = .None, pub half: bool = true }
+/// The filter that acts as early as it can and has the size of the response of h, or with `half` its square root in half the length.
+pub fn minimum_phase(h: [f64], o: MinimumPhase = MinimumPhase {}) -> nd.Array<f64> requires h.len() > 2 {
+    let hilbert = o.method == Fold.Hilbert
+    assert o.half || !hilbert
+    let n = o.n_fft ?? next_power(std.f64.ceil(2.0 * (h.len().to_f64() - 1.0) / 0.01).to_u64())
+    assert n >= h.len()
+    let half = h.len() / 2
+    let spectrum = nd.fft(nd.list(h).to_complex(), n: .Some(n))
+    let size = Vec.with_capacity<f64>(n)
+    if hilbert {
+        let most = -std.f64.INFINITY
+        let least = std.f64.INFINITY
+        for i in 0..n {
+            let y = spectrum.data[i].mul(turn(i.to_f64() * (2.0 * std.f64.PI / n.to_f64() * half.to_f64()))).re
+            size.push(y)
+            most = std.f64.max(most, y)
+            least = std.f64.min(least, y)
+        }
+        let dp = most - 1.0
+        let ds = -least
+        let s = 4.0 / std.f64.pow(std.f64.sqrt(1.0 + dp + ds) + std.f64.sqrt(1.0 - dp + ds), 2.0)
+        for i in 0..n { size[i] = std.f64.ln(std.f64.sqrt((size[i] + ds) * s) + 1e-10) }
+    } else {
+        let least = std.f64.INFINITY
+        for z in spectrum.data {
+            let y = nd.c_abs(z)
+            if y > 0.0 { least = std.f64.min(least, y) }
+            size.push(y)
+        }
+        for i in 0..n { size[i] = (if o.half { 0.5 } else { 1.0 }) * std.f64.ln(size[i] + 1e-7 * least) }
+    }
+    // the cepstrum, folded so that all of it comes after time 0
+    let cepstrum = nd.ifft(nd.list(size).to_complex()).re()
+    let middle = n / 2
+    for i in 1..n {
+        let by: f64 = if i < middle { 2.0 } else if i == middle && !hilbert { (1 + n % 2).to_f64() } else if i == middle { 1.0 } else { 0.0 }
+        cepstrum.data[i] *= by
+    }
+    let out = nd.ifft(nd.fft(cepstrum.to_complex()).map { z => nd.c_exp(z) }).re()
+    span(out, 0, if o.half { half + h.len() % 2 } else { h.len() }, -1)
+}
+
+/// The filter of two dimensions as the product of one for the rows and one for the columns.
+pub fn firwin_2d(hsize: (u64, u64), window: (Window, Window), fc: [f64], fs: f64 = 2.0) -> nd.Array<f64> {
+    nd.outer(firwin(hsize.0, fc, window: window.0.clone(), fs: fs), firwin(hsize.1, fc, window: window.1.clone(), fs: fs))
+}
+/// The filter of two dimensions that is the same in all directions: one filter, turned round.
+pub fn firwin_circular(hsize: (u64, u64), window: Window, fc: [f64], fs: f64 = 2.0) -> nd.Array<f64> {
+    let n = std.num.max(hsize.0, hsize.1) * 8
+    let ray = firwin(n, fc, window: window.clone(), fs: fs)
+    let at = nd.linspace(0.0, 1.0, n)
+    let r = nd.from_fn([hsize.1, hsize.0]) { i => std.f64.hypot(spread(i[1], hsize.0), spread(i[0], hsize.1)) }
+    nd.interp(r, at.data, ray.data)
+}
+/// The i-th of n places from -1 to 1.
+priv fn spread(i: u64, n: u64) -> f64 { if n < 2 { -1.0 } else { -1.0 + 2.0 * i.to_f64() / (n - 1).to_f64() } }
