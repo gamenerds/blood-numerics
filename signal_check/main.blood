@@ -6,7 +6,14 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
     try { return convolutions(c)? } catch { replay.Skip.Skip => () }
     try { return filters(c)? } catch { replay.Skip.Skip => () }
     try { return rates(c)? } catch { replay.Skip.Skip => () }
-    try { return analytic(c)? } catch { replay.Skip.Skip => () }
+    try { return analytic(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
+    try { return shapes(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
     try { return forms(c)? } catch {
         replay.Skip.Skip => ()
         _ => ?
@@ -66,12 +73,19 @@ fn loose(c: replay.Case) -> replay.Loose {
         "filtfilt" => .{ abs: 1e-11 * largest(c, ["x"]) },
         // scipy solves with the powers of up to 15 as they are; from degree 9 on that costs it 1e-5
         "savgol_coeffs" => if (c.num("polyorder", 0.0) ?? 0.0) >= 9.0 { .{ rel: 1e-5, scale: 1e-7 } } else { .{} },
+        "minimum_phase" => .{ scale: 1e-12 + (phase_noise(c) ?? 0.0) },
+        // with taps of 1/6 in float32
+        "spline_filter" => .{ rel: 1e-6, scale: 1e-6 },
+        // the least smooth part of a smooth signal is as exact as the signal; the best lamb is looked for to 1e-8 where its function is flat
+        "whittaker_henderson" => .{ rel: if c.has("lamb") { 1e-9 } else { 1e-6 }, abs: 1e-14 * largest(c, ["signal"]) + (smooth_noise(c) ?? 0.0) },
+        // what the least squares do not see is as small as a rounding error in the square of the response
+        "firls" => .{ abs: 3e-8 },
         "freqz" => .{ abs: 4.0 * (freqz_noise(c) ?? 0.0) },
         // the parameter m of an elliptic filter comes so close to 1 at high orders that 1 - m has half of its digits: one rounding in
         // K moves scipy's own gain by 2e-10 at order 16 and by 2e-8 at order 21
         "ellip" | "iirfilter" => {
             let n = if c.name == "ellip" || (c.text("ftype", "") ?? "") == "ellip" { c.num("N", 0.0) ?? 0.0 } else { 0.0 }
-            if n >= 20.0 { .{ rel: 1e-6, scale: 1e-8 } } else if n >= 16.0 { .{ rel: 1e-7, scale: 1e-9 } } else { .{} }
+            if n >= 22.0 { .{ rel: 1e-5, scale: 1e-7 } } else if n >= 20.0 { .{ rel: 1e-6, scale: 1e-8 } } else if n >= 16.0 { .{ rel: 1e-7, scale: 1e-9 } } else { .{} }
         }
         "group_delay" => .{ abs: 4.0 * (delay_noise(c) ?? 0.0) },
         // the edges of a band-stop are where a function is least, looked for to 1e-5
@@ -79,11 +93,18 @@ fn loose(c: replay.Case) -> replay.Loose {
         _ => .{},
     }
 }
+fn taps_in(c: replay.Case, name: str) -> u64 { ((c.get(name) ?? replay.Val.None).any() ?? nd.Any.F64(nd.zeros([0]))).shape()[0] }
 /// Answers that scipy itself did not get right. BUGS.md beside the recordings has the proofs.
 fn theirs(c: replay.Case) -> str {
     if c.name == "sosfiltfilt" {
         let s = c.f("sos") ?? nd.zeros([0])
         if s.data.len() == 6 && s.data[0] == s.data[3] && s.data[1] == s.data[4] && s.data[2] == s.data[5] { return "a filter that changes nothing changes the signal by 5e-11" }
+    }
+    if c.name == "cspline1d" && c.has("lamb") { return "the second of its starting sums takes the first two numbers the wrong way round" }
+    if c.name == "sepfir2d" {
+        let x = c.get("input") ?? replay.Val.None
+        let n = (x.any() ?? nd.Any.F64(nd.zeros([1, 1]))).shape().clone()
+        if taps_in(c, "hrow") > n[1] || taps_in(c, "hcol") > n[0] { return "with more taps than numbers it reads beyond the picture" }
     }
     ""
 }
@@ -91,6 +112,8 @@ fn theirs(c: replay.Case) -> str {
 fn in_form(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
     match c.name {
         "group_delay" => known_delays(c, v)?,
+        "residue" | "residuez" => parted(v)?,
+        "firls" => in_bands(c, v)?,
         "vectorstrength" => arrow(v),
         _ => rebuilt(v)?,
     }
@@ -105,10 +128,10 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
     let folds = kind_in(c.name, ["convolve", "correlate", "fftconvolve", "convolve2d", "correlate2d"])
     if folds && kind_in(c.to, ["u1", "u2", "u4", "u8", "i1", "i2"]) { return .NotOffered }
     let got: Result<replay.Val, replay.Skip> = try { answered(c)? }
-    if kind_in(c.name, ["vectorstrength", "group_delay"]) { return both_as_form(c, got) }
+    if kind_in(c.name, ["vectorstrength", "group_delay", "residue", "residuez"]) { return both_as_form(c, got) }
     let v = replay.verdict(c, got, loose(c))
     if !(v is .Differs(_, _)) { return v }
-    if kind_in(c.name, ["tf2zpk", "sos2zpk"]) { return both_as_form(c, got) }
+    if kind_in(c.name, ["tf2zpk", "sos2zpk", "firls"]) { return both_as_form(c, got) }
     let why = theirs(c)
     if why != "" { return .Theirs(why) }
     // a transform of float32 is done in float32, whatever it is multiplied with then
@@ -116,6 +139,7 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
     if half || is_narrow(c.want) {
         // a filter with feedback in float32 is another filter
         if kind_in(c.name, ["lfilter", "sosfilt"]) && (came_narrow(c, "x") || came_narrow(c, "b")) { return .NotOffered }
+        if c.name == "minimum_phase" { return .NotOffered }
         return replay.verdict(c, got, .{ rel: 1e-5, scale: 1e-6 })
     }
     v
