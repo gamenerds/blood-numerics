@@ -1,0 +1,108 @@
+namespace optimize
+
+/// What a test says of a step. `Force` takes it whatever the other tests say.
+@derive(Copy, Eq, Show)
+pub enum Hop { Accept, Reject, Force }
+
+pub struct Basinhopping {
+    /// How many jumps; there is one local search more.
+    pub niter: u64 = 100
+    /// How much worse a place may be and still be taken now and then: about the difference between the minima.
+    pub temperature: f64 = 1.0
+    /// The farthest a variable moves at once; adjusted on the way.
+    pub stepsize: f64 = 0.5
+    pub minimizer: Minimize = Minimize {}
+    /// The step size is adjusted each time so many steps are done, by `stepwise_factor`, for the wanted share of steps that are taken.
+    pub interval: u64 = 50
+    pub target_accept_rate: f64 = 0.5
+    pub stepwise_factor: f64 = 0.9
+    /// The search ends when the best place stayed the same for so many steps.
+    pub niter_success: Option<u64> = .None
+}
+pub struct BasinhoppingResult {
+    pub x: Vec<f64>
+    pub fun: f64
+    pub nit: u64
+    pub nfev: u64
+    pub njev: u64
+    pub nhev: u64
+    /// Local searches that did not end well.
+    pub minimization_failures: u64
+    pub success: bool
+    pub message: str
+    pub lowest_optimization_result: OptimizeResult
+}
+
+/// The lowest minimum of `f` that is found by jumps with a local search after each (D. J. Wales and J. P. K. Doye, "Global optimization by
+/// basin-hopping", Journal of Physical Chemistry A 101, 1997).
+pub fn basinhopping(f: [f64] -> f64 from {}, x0: [f64], mut rng: nprand.Generator, o: Basinhopping = Basinhopping {}) -> BasinhoppingResult {
+    basinhopping_ask(
+        { (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 => f(x) }, { (x: [f64], size: f64, mut g: nprand.Generator) -> Vec<f64> => displaced(x, size, mut g) },
+        { new, x_new, old, x_old => Hop.Accept }, { x, fun, taken => false }, x0, mut rng, o,
+    )
+}
+/// The usual step: every variable moves by `size` at most.
+pub fn displaced(x: [f64], size: f64, mut rng: nprand.Generator) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x { out.push(v + rng.uniform(-size, size)) }
+    out
+}
+/// The same with all that can be told: `tell` answers what the local method asks; `step(x, size, rng)` jumps; `judge(f_new, x_new, f_old,
+/// x_old)` is asked before the test by temperature; `stop(x, fun, taken)` sees every local minimum and may end the search.
+pub fn basinhopping_ask(
+    tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, step: ([f64], f64, mut nprand.Generator) -> Vec<f64> from {}, judge: (f64, [f64], f64, [f64]) -> Hop from {},
+    stop: ([f64], f64, bool) -> bool from {}, x0: [f64], mut rng: nprand.Generator, o: Basinhopping = Basinhopping {},
+) -> BasinhoppingResult {
+    let at = minimize_ask(x0, tell, o.minimizer)
+    let best = at.clone()
+    let failures: u64 = if at.success { 0 } else { 1 }
+    let (nfev, njev, nhev) = (at.nfev, at.njev, at.nhev)
+    let _ = stop(at.x, at.fun, true)
+    let size = o.stepsize
+    let patience = o.niter_success ?? (o.niter + 2)
+    let (steps, taken, same): (u64, u64, u64) = (0, 0, 0)
+    let message = "requested number of basinhopping iterations completed successfully"
+    while steps < o.niter {
+        steps += 1
+        if steps % o.interval == 0 {
+            if taken.to_f64() / steps.to_f64() > o.target_accept_rate { size /= o.stepwise_factor } else { size *= o.stepwise_factor }
+        }
+        let new = minimize_ask(step(at.x, size, mut rng), tell, o.minimizer)
+        if !new.success { failures += 1 }
+        nfev += new.nfev
+        njev += new.njev
+        nhev += new.nhev
+        let accept = true
+        let hop = judge(new.fun, new.x, at.fun, at.x)
+        if hop != .Force {
+            // Metropolis; a difference of 0 is taken also at temperature 0
+            let per = if o.temperature == 0.0 { std.f64.INFINITY } else { 1.0 / o.temperature }
+            let worth = -(new.fun - at.fun) * per
+            let chance = std.f64.exp(if worth < 0.0 { worth } else { 0.0 })
+            accept = chance >= rng.random() && (new.success || !at.success) && hop == .Accept
+        }
+        let found = false
+        let (x, fun) = (new.x.clone(), new.fun)
+        if accept {
+            taken += 1
+            if new.success && (new.fun < best.fun || !best.success) {
+                best = new.clone()
+                found = true
+            }
+            at = new
+        }
+        if stop(x, fun, accept) {
+            message = "callback function requested stop early by returning True"
+            break
+        }
+        same = if found { 0 } else { same + 1 }
+        if same > patience {
+            message = "success condition satisfied"
+            break
+        }
+    }
+    BasinhoppingResult {
+        x: best.x.clone(), fun: best.fun, nit: std.num.max(steps, 1u64), nfev, njev, nhev, minimization_failures: failures, success: best.success, message,
+        lowest_optimization_result: best,
+    }
+}
