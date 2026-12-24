@@ -31,7 +31,7 @@ SciPy 1.18.1's own tests ran with a recorder around its functions, methods and o
 | | Calls | Same answer | SciPy's own answer is wrong | Not offered here |
 | --- | --- | --- | --- | --- |
 | From SciPy's tests | 19,597 | 18,834 | 0 | 763 |
-| Cases of their own | 46,012 | 45,535 | 459 | 18 |
+| Cases of their own | 46,252 | 45,775 | 459 | 18 |
 
 - "Same" means to about 9 digits, and to 8 for `laplacian`, where SciPy takes a node's own edge off its sum again. Where only the choice of stored zeros differs, the full arrays are compared.
 - SciPy's 459: comparisons and extremes with `nan`, `argmax` with `explicit`, complex numbers divided by 0, and a `coo_array` of one row times a vector.
