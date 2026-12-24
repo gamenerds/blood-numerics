@@ -1,0 +1,500 @@
+namespace spatial
+
+// Merged facets can leave vertices that are no corners: all ridges of such a vertex get another vertex instead.
+
+/// Removes redundant vertices of the merged facets; says whether facets were merged for it.
+fn Hull.reduce_vertices(mut h: Hull) -> bool fails { QhullError } {
+    if h.dim == 2 { return false }
+    let merged = h.merge_degenerate()?
+    while h.reduce_once()? { merged = true }
+    h.o.merge_vertices && merged
+}
+/// Stops with true when facets were merged, as the lists have changed then.
+priv fn Hull.reduce_once(mut h: Hull) -> bool fails { QhullError } {
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        if h.facets[f].newmerge {
+            if !h.o.merge_vertices { h.facets[f].newmerge = false }
+            if h.drop_loose_corners(f) {
+                h.test_redundant(f)?
+                if h.merge_degenerate()? { return true }
+            }
+        }
+        f = h.facets[f].next
+    }
+    if !h.o.merge_vertices { return false }
+    f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        if h.facets[f].newmerge {
+            h.facets[f].newmerge = false
+            let i: u64 = 0
+            while i < h.facets[f].vertices.len() {
+                let v = h.facets[f].vertices[i]
+                if h.vertices[v].delridge && h.rename_shared(v, f)? {
+                    if h.merge_degenerate()? { return true }
+                } else { i += 1 }
+            }
+        }
+        f = h.facets[f].next
+    }
+    let v = h.newvertex_list
+    while h.vertices[v].next != 0 {
+        if h.vertices[v].delridge && !h.vertices[v].deleted {
+            h.vertices[v].delridge = false
+            if h.dim >= 4 && h.rename_redundant(v)? && h.merge_degenerate()? { return true }
+        }
+        v = h.vertices[v].next
+    }
+    false
+}
+/// Drops the corners of a facet that are in none of its ridges.
+fn Hull.drop_loose_corners(mut h: Hull, f: u64) -> bool {
+    if h.facets[f].simplicial { return false }
+    for i in 0..h.facets[f].vertices.len() { h.vertices[h.facets[f].vertices[i]].seen = false }
+    for r in h.facets[f].ridges { for v in h.ridges[r].vertices { h.vertices[v].seen = true } }
+    let found = false
+    let i: u64 = 0
+    while i < h.facets[f].vertices.len() {
+        let v = h.facets[f].vertices[i]
+        if h.vertices[v].seen {
+            i += 1
+            continue
+        }
+        found = true
+        cut_at(mut h.facets[f].vertices, i)
+        drop_one(mut h.vertices[v].neighbors, f)
+        if h.vertices[v].neighbors.len() == 0 { h.lose_vertex(v) }
+    }
+    found
+}
+/// Renames a vertex that all its facets share with another one.
+priv fn Hull.rename_redundant(mut h: Hull, v: u64) -> bool fails { QhullError } {
+    let vertices = h.common_corners(v)
+    if vertices.len() == 0 { return false }
+    let ridges = h.vertex_ridges(v, false)
+    let new = h.find_new_vertex(v, move vertices, ridges)
+    if new == 0 { return false }
+    h.rename_vertex(v, new, ridges, 0, 0)?
+    true
+}
+/// Renames a corner of f that only one neighbour of f shares.
+priv fn Hull.rename_shared(mut h: Hull, v: u64, f: u64) -> bool fails { QhullError } {
+    let g: u64 = 0
+    if h.vertices[v].neighbors.len() == 2 { g = if h.vertices[v].neighbors[0] == f { h.vertices[v].neighbors[1] } else { h.vertices[v].neighbors[0] } } else if h.dim == 3 { return false } else {
+        h.visit_id += 1
+        for i in 0..h.facets[f].neighbors.len() { h.facets[h.facets[f].neighbors[i]].visit = h.visit_id }
+        for k in h.vertices[v].neighbors {
+            if h.facets[k].visit != h.visit_id { continue }
+            if g != 0 { return false }
+            g = k
+        }
+    }
+    if g == 0 { fail .Broken }
+    h.visit_id += 1
+    h.facets[g].visit = h.visit_id
+    let ridges = Vec.new<u64>()
+    h.ridges_of_facet(v, f, mut ridges)
+    let vertices = h.shared(h.facets[f].vertices, h.facets[g].vertices)
+    drop_one(mut vertices, v)
+    let new = h.find_new_vertex(v, move vertices, ridges)
+    if new == 0 { return false }
+    h.rename_vertex(v, new, ridges, f, g)?
+    true
+}
+/// The vertices in both sets, which are sorted from the newest to the oldest.
+priv fn Hull.shared(h: Hull, a: [u64], b: [u64]) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if a[i] == b[k] {
+            r.push(a[i])
+            i += 1
+            k += 1
+        } else if h.vertices[a[i]].id > h.vertices[b[k]].id { i += 1 } else { k += 1 }
+    }
+    r
+}
+/// The other corners that all facets of a vertex have; none if one of them is a simplex.
+priv fn Hull.common_corners(h: Hull, v: u64) -> Vec<u64> {
+    let n = h.vertices[v].neighbors.view_of()
+    for f in n { if h.facets[f].simplicial { return [] } }
+    if n.len() == 0 { return [] }
+    let r = h.facets[n[0]].vertices.view_of().to_vec()
+    cut_one(mut r, v)
+    for i in 1..n.len() { r = h.shared(r, h.facets[n[i]].vertices) }
+    r
+}
+/// The ridges of a vertex. Those of the last facet are only looked at with `all`; the others have them already.
+priv fn Hull.vertex_ridges(mut h: Hull, v: u64, all: bool) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    h.visit_id += 2
+    let n = h.vertices[v].neighbors.len()
+    for i in 0..n { h.facets[h.vertices[v].neighbors[i]].visit = h.visit_id }
+    for i in 0..n { if all || i + 1 < n { h.ridges_of_facet(v, h.vertices[v].neighbors[i], mut r) } }
+    r
+}
+/// Adds the ridges of f with the corner v to marked facets, and unmarks f.
+priv fn Hull.ridges_of_facet(mut h: Hull, v: u64, f: u64, mut r: Vec<u64>) {
+    for k in h.facets[f].ridges { if h.facets[h.other(k, f)].visit == h.visit_id && is_in(h.ridges[k].vertices, v) { r.push(k) } }
+    h.facets[f].visit = h.visit_id - 1
+}
+/// The vertex that can take the place of `old` in these ridges without making a ridge twice, 0 if there is none. Vertices in few ridges
+/// are tried first.
+priv fn Hull.find_new_vertex(mut h: Hull, old: u64, move vertices: Vec<u64>, ridges: [u64]) -> u64 {
+    for r in ridges { for v in h.ridges[r].vertices { h.vertices[v].seen = false } }
+    for v in vertices {
+        h.vertices[v].visit = 0
+        h.vertices[v].seen = true
+    }
+    for r in ridges { for v in h.ridges[r].vertices { if h.vertices[v].seen { h.vertices[v].visit += 1 } } }
+    let i: u64 = 0
+    while i < vertices.len() { if h.vertices[vertices[i]].visit == 0 { drop_at(mut vertices, i) } else { i += 1 } }
+    h.vertex_visit = std.num.max(h.vertex_visit, ridges.len())
+    if vertices.len() == 0 { return 0 }
+    sort_places(mut vertices, { a, b => h.vertices[a].visit > h.vertices[b].visit })
+    h.new_table(ridges.len())
+    for r in ridges {
+        let at = h.ridge_slot(r, old)
+        while h.table[at] != 0 && h.table[at] != r { at = (at + 1) & (h.table.len() - 1) }
+        h.table[at] = r
+    }
+    for v in vertices {
+        let clash = false
+        for r in h.vertex_ridges(v, false) {
+            if h.has_ridge(r, v, old) {
+                clash = true
+                break
+            }
+        }
+        if !clash { return v }
+    }
+    0
+}
+/// Where the search in the table starts for a ridge without one of its corners.
+priv fn Hull.ridge_slot(h: Hull, r: u64, skip: u64) -> u64 {
+    let s: u64 = 0
+    for v in h.ridges[r].vertices { if v != skip { s = s.wrapping_add(mixed(v)) } }
+    (s ^ (s >> 32)) & (h.table.len() - 1)
+}
+/// Is there a ridge in the table that equals r but for `old` in place of v?
+priv fn Hull.has_ridge(h: Hull, r: u64, v: u64, old: u64) -> bool {
+    let at = h.ridge_slot(r, v)
+    while h.table[at] != 0 {
+        let k = h.table[at]
+        let i = place_in(h.ridges[r].vertices, v)
+        let j = place_in(h.ridges[k].vertices, old)
+        if k != r && i != NOWHERE && j != NOWHERE && same_without(h.ridges[r].vertices, i, h.ridges[k].vertices, j) { return true }
+        at = (at + 1) & (h.table.len() - 1)
+    }
+    false
+}
+/// Puts `new` in the place of `old` in the ridges. With f, `old` is a corner of f and g only and may stay in others.
+priv fn Hull.rename_vertex(mut h: Hull, old: u64, new: u64, ridges: [u64], f: u64, g: u64) fails { QhullError } {
+    for r in ridges {
+        if !h.rename_in_ridge(r, old, new)? { continue }
+        if !h.is_simplex_with(h.ridges[r].top, new) && !h.is_simplex_with(h.ridges[r].bottom, new) { h.find_double_ridge(r) }
+    }
+    if f == 0 {
+        let i: u64 = 0
+        while i < h.vertices[old].neighbors.len() {
+            let k = h.vertices[old].neighbors[i]
+            if h.facets[k].simplicial {
+                h.test_redundant(k)?
+                i += 1
+                continue
+            }
+            h.drop_lost_neighbors(k)?
+            cut_one(mut h.facets[k].vertices, old)
+            // a facet that lost corners is looked at once more
+            if !h.drop_loose_corners(k) { i += 1 }
+            h.test_redundant(k)?
+            h.test_redundant_neighbors(k)?
+            h.test_degenerate_neighbors(k)?
+        }
+        if !h.vertices[old].deleted { h.lose_vertex(old) }
+        return
+    }
+    if h.vertices[old].neighbors.len() == 2 {
+        for i in 0..2 {
+            let k = h.vertices[old].neighbors[i]
+            cut_one(mut h.facets[k].vertices, old)
+            h.test_redundant(k)?
+        }
+        h.lose_vertex(old)
+    } else {
+        cut_one(mut h.facets[f].vertices, old)
+        drop_one(mut h.vertices[old].neighbors, f)
+        if h.drop_loose_corners(g) { h.test_redundant(g)? }
+    }
+    h.test_redundant(f)?
+}
+priv fn Hull.is_simplex_with(h: Hull, f: u64, v: u64) -> bool {
+    let size = h.facets[f].vertices.len()
+    size < h.dim || (size == h.dim && !h.facets[f].simplicial && is_in(h.facets[f].vertices, v))
+}
+/// Says whether the ridge is still there: one that has `new` already is deleted.
+priv fn Hull.rename_in_ridge(mut h: Hull, r: u64, old: u64, new: u64) -> bool fails { QhullError } {
+    let from = place_in(h.ridges[r].vertices, old)
+    if from == NOWHERE { fail .Broken }
+    cut_at(mut h.ridges[r].vertices, from)
+    let to: u64 = 0
+    while to < h.ridges[r].vertices.len() {
+        let v = h.ridges[r].vertices[to]
+        if v == new {
+            h.delete_ridge(r)
+            return false
+        }
+        if h.vertices[v].id < h.vertices[new].id { break }
+        to += 1
+    }
+    put_at(mut h.ridges[r].vertices, to, new)
+    h.ridges[r].simplicialtop = false
+    h.ridges[r].simplicialbot = false
+    if from % 2 != to % 2 {
+        let top = h.ridges[r].top
+        h.ridges[r].top = h.ridges[r].bottom
+        h.ridges[r].bottom = top
+    }
+    true
+}
+/// Parts facets that share no ridge any more.
+priv fn Hull.drop_lost_neighbors(mut h: Hull, f: u64) fails { QhullError } {
+    h.visit_id += 1
+    if h.facets[f].simplicial { fail .Broken }
+    for r in h.facets[f].ridges {
+        h.facets[h.ridges[r].top].visit = h.visit_id
+        h.facets[h.ridges[r].bottom].visit = h.visit_id
+    }
+    let i: u64 = 0
+    while i < h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        if h.facets[g].visible { fail .Broken }
+        if h.facets[g].visit == h.visit_id {
+            i += 1
+            continue
+        }
+        if h.facets[g].simplicial { fail .Broken }
+        drop_one(mut h.facets[g].neighbors, f)
+        if h.facets[g].neighbors.len() < h.dim { h.append_merge(g, g, .Degen, 0.0, 2.0)? }
+        drop_at(mut h.facets[f].neighbors, i)
+    }
+    if h.facets[f].neighbors.len() < h.dim { h.append_merge(f, f, .Degen, 0.0, 2.0)? }
+}
+
+/// Notes that two ridges have the same corners: two of these are to become one.
+priv fn Hull.append_double(mut h: Hull, r: u64, s: u64) {
+    let (x, v, w) = h.nearest_two(h.ridges[r].vertices)
+    h.vertex_mergeset.push(Merge { kind: .Vertices, facet1: 0, facet2: 0, distance: x, angle: 2.0, vertex1: w, vertex2: v, ridge1: r, ridge2: s })
+}
+/// Looks for a ridge with the same corners as r in the merged facets on its sides.
+priv fn Hull.find_double_ridge(mut h: Hull, r: u64) {
+    if h.dim < 3 { return }
+    for f in [h.ridges[r].top, h.ridges[r].bottom] {
+        if h.facets[f].simplicial || h.facets[f].merges == 0 { continue }
+        for i in 0..h.facets[f].ridges.len() {
+            let s = h.facets[f].ridges[i]
+            if s != r && same_set(h.ridges[s].vertices, h.ridges[r].vertices) {
+                let (x, v, w) = h.nearest_two(h.ridges[s].vertices)
+                h.vertex_mergeset.push(Merge { kind: .Vertices, facet1: 0, facet2: 0, distance: x, angle: 2.0, vertex1: w, vertex2: v, ridge1: r, ridge2: s })
+            }
+        }
+    }
+}
+/// Looks for ridges of f with the same corners.
+fn Hull.find_double_ridges(mut h: Hull, f: u64) {
+    if h.dim < 3 || !h.o.duplicates { return }
+    let n = h.facets[f].ridges.len()
+    for i in 0..n {
+        let r = h.facets[f].ridges[i]
+        if h.is_doomed(h.other(r, f)) { continue }
+        for k in i + 1..n {
+            let s = h.facets[f].ridges[k]
+            if !h.is_doomed(h.other(s, f)) && same_set(h.ridges[r].vertices, h.ridges[s].vertices) { h.append_double(r, s) }
+        }
+    }
+}
+priv fn Hull.is_doomed(h: Hull, f: u64) -> bool { h.facets[f].degenerate || h.facets[f].redundant || h.facets[f].dupridge || h.facets[f].flipped }
+
+/// Merges the pairs of vertices that are too close, the closest pair first.
+fn Hull.merge_pinched(mut h: Hull) fails { QhullError } {
+    if !h.vertex_neighbors { h.find_vertex_neighbors() }
+    if h.visible_list != 0 || h.newfacet_list != 0 || h.newvertex_list != 0 { fail .Broken }
+    h.visible_list = h.facet_tail
+    h.newfacet_list = h.facet_tail
+    h.newvertex_list = h.vertex_tail
+    while h.next_vertex_merge()? is .Some(m) {
+        if m.kind == .Subridge {
+            let i: u64 = 0
+            while i < h.vertex_mergeset.len() { if h.vertex_mergeset[i].kind == .Subridge { drop_merge(mut h.vertex_mergeset, i) } else { i += 1 } }
+        }
+        h.rename_adjacent(m.vertex1, m.vertex2)?
+        let _ = h.merge_degenerate()?
+    }
+}
+priv fn Hull.next_vertex_merge(mut h: Hull) -> Option<Merge> fails { QhullError } {
+    let best = NOWHERE
+    let least = std.f64.MAX
+    let i: u64 = 0
+    while i < h.vertex_mergeset.len() {
+        let m = h.vertex_mergeset[i]
+        if h.vertices[m.vertex1].deleted || h.vertices[m.vertex2].deleted {
+            drop_merge(mut h.vertex_mergeset, i)
+            continue
+        }
+        if m.distance < least {
+            least = m.distance
+            best = i
+        }
+        i += 1
+    }
+    if best == NOWHERE { return .None }
+    if least / h.one_merge > 100.0 { fail .Topology }
+    let m = h.vertex_mergeset[best]
+    drop_merge(mut h.vertex_mergeset, best)
+    .Some(m)
+}
+/// Renames a vertex to another one close to it.
+priv fn Hull.rename_adjacent(mut h: Hull, old: u64, new: u64) fails { QhullError } {
+    h.num_merges += 1
+    if h.vertices[old].deleted || h.vertices[new].deleted { return }
+    if h.vertices[old].neighbors.len() == 0 || h.vertices[new].neighbors.len() == 0 { fail .Broken }
+    for i in 0..h.vertices[old].neighbors.len() {
+        let f = h.vertices[old].neighbors[i]
+        if !h.facets[f].simplicial { continue }
+        if is_in(h.facets[f].vertices, new) { h.make_ridges(f) } else {
+            h.replace_corner(f, old, new)?
+            let _ = put_new(mut h.vertices[new].neighbors, f)
+            h.renew_vertices(f)
+        }
+    }
+    let ridges = h.vertex_ridges(old, true)
+    for i in 0..h.vertices[old].neighbors.len() {
+        let f = h.vertices[old].neighbors[i]
+        if h.facets[f].simplicial { continue }
+        let _ = h.add_corner(f, new)
+        let _ = put_new(mut h.vertices[new].neighbors, f)
+        h.renew_vertices(f)
+        if h.newfacet_list == h.facet_tail {
+            h.facet_to_end(f)
+            h.facets[f].newfacet = true
+        }
+    }
+    h.rename_vertex(old, new, ridges, 0, 0)?
+    if h.vertices[old].deleted && !h.vertices[old].partitioned {
+        let best: u64 = 0
+        let most = -std.f64.MAX
+        for f in h.vertices[new].neighbors {
+            if h.facets[f].visible { continue }
+            let x = h.vertex_distance(old, f)
+            if x > most {
+                most = x
+                best = f
+            }
+        }
+        h.partition_coplanar(h.vertices[old].point, best, .None, false)?
+        h.vertices[old].partitioned = true
+    }
+}
+/// Puts `new` in the place of `old` in a simplex and keeps the corners sorted, with the neighbours opposite to them.
+priv fn Hull.replace_corner(mut h: Hull, f: u64, old: u64, new: u64) fails { QhullError } {
+    let from = place_in(h.facets[f].vertices, old)
+    if from == NOWHERE || is_in(h.facets[f].vertices, new) { fail .Broken }
+    cut_at(mut h.facets[f].vertices, from)
+    let to: u64 = 0
+    while to < h.facets[f].vertices.len() && h.vertices[h.facets[f].vertices[to]].id > h.vertices[new].id { to += 1 }
+    put_at(mut h.facets[f].vertices, to, new)
+    if from % 2 != to % 2 { h.facets[f].toporient = !h.facets[f].toporient }
+    let g = h.facets[f].neighbors[from]
+    cut_at(mut h.facets[f].neighbors, from)
+    put_at(mut h.facets[f].neighbors, to, g)
+}
+
+/// New facets claim the same ridge: looks for two vertices close together that explain it. Says whether there are some, and whether the
+/// new point itself is one of them.
+fn Hull.pinched_merges(mut h: Hull, apex: u64, most: f64) -> (bool, bool) fails { QhullError } {
+    let usual = std.f64.max(std.f64.max(std.f64.max(h.one_merge, h.min_outside) + h.dist_round, h.max_outside), -h.min_vertex)
+    let least = std.f64.MAX / 4.0
+    let pair: Option<(u64, u64)> = .None
+    h.mark_dupridges(false)?
+    for m in std.mem.take(mut h.facet_mergeset) {
+        let (w, v, x) = h.closest_pair(m, apex)?
+        if w == apex && x < 3.0 * least {
+            least = x / 3.0
+            pair = .Some((w, v))
+        } else if x < least {
+            least = x
+            pair = .Some((w, v))
+        }
+    }
+    let .Some((w, v)) = pair else { return (false, false) }
+    if least >= most || least / usual > 100.0 { return (false, false) }
+    if w == apex {
+        h.coplanar_apex = h.vertices[apex].point
+        return (true, true)
+    }
+    h.vertex_mergeset.push(Merge { kind: .Subridge, facet1: 0, facet2: 0, distance: least, angle: 2.0, vertex1: w, vertex2: v })
+    (true, false)
+}
+/// Two vertices near the corners that both facets of a merge have: the one to rename, the other one and their distance.
+priv fn Hull.closest_pair(mut h: Hull, m: Merge, apex: u64) -> (u64, u64, f64) fails { QhullError } {
+    let enough = (h.one_merge + h.dist_round) * 10.0
+    if !h.facets[m.facet1].simplicial || !h.facets[m.facet2].simplicial { fail .Broken }
+    let common = h.shared(h.facets[m.facet1].vertices, h.facets[m.facet2].vertices)
+    if common.len() == h.dim {
+        let (x, v, w) = h.nearest_two(common)
+        return if v == apex { (apex, w, x) } else { (w, v, x) }
+    }
+    drop_one(mut common, apex)
+    if common.len() != h.dim - 2 { fail .Broken }
+    let best = (0, 0, std.f64.MAX)
+    for v in common {
+        let x = h.apart(v, apex)
+        if x < best.2 { best = (apex, v, x) }
+    }
+    if best.2 > enough {
+        for v in common {
+            for w in common {
+                if h.vertices[w].id <= h.vertices[v].id { continue }
+                let x = h.apart(w, v)
+                if x < best.2 { best = (w, v, x) }
+            }
+        }
+    }
+    if best.2 > enough {
+        for w in common {
+            for v in h.vertices_around(w, common) {
+                let x = h.apart(v, w)
+                if x < best.2 { best = (w, v, x) }
+            }
+        }
+    }
+    if best.1 == 0 { fail .Broken }
+    best
+}
+/// The vertices that share a ridge with v, without those of `known`.
+priv fn Hull.vertices_around(mut h: Hull, v: u64, known: [u64]) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let n = h.vertices[v].neighbors.len()
+    h.visit_id += 1
+    for i in 0..n { h.facets[h.vertices[v].neighbors[i]].visit = h.visit_id }
+    h.vertex_visit += 1
+    h.vertices[v].visit = h.vertex_visit
+    for w in known { h.vertices[w].visit = h.vertex_visit }
+    for i in 0..n - 1 {
+        let f = h.vertices[v].neighbors[i]
+        if h.facets[f].simplicial { for w in h.facets[f].vertices { h.note_vertex(w, mut r) } } else {
+            for k in h.facets[f].ridges {
+                if h.facets[h.other(k, f)].visit != h.visit_id || !is_in(h.ridges[k].vertices, v) { continue }
+                for w in h.ridges[k].vertices { h.note_vertex(w, mut r) }
+            }
+        }
+        h.facets[f].visit = h.visit_id - 1
+    }
+    r
+}
+priv fn Hull.note_vertex(mut h: Hull, v: u64, mut r: Vec<u64>) {
+    if h.vertices[v].visit == h.vertex_visit { return }
+    h.vertices[v].visit = h.vertex_visit
+    r.push(v)
+}

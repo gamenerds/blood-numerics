@@ -1,0 +1,129 @@
+namespace spatial_check
+
+/// The points that a call adds later, and whether it starts anew for them.
+fn added(c: replay.Case) -> Vec<(nd.Array<f64>, bool)> fails { replay.Skip } {
+    let r = Vec.new<(nd.Array<f64>, bool)>()
+    let i: u64 = 0
+    while c.has("add$i") {
+        let x = c.f("add$i")?
+        r.push((x, c.flag("restart$i", false)?))
+        i += 1
+    }
+    r
+}
+fn letters(c: replay.Case) -> Option<str> fails { replay.Skip } { if c.has("qhull_options") { .Some(c.text("qhull_options", "")?) } else { .None } }
+/// Options that are not offered: those about output, tracing, random input and scaling, and "QV".
+fn known(c: replay.Case) fails { replay.Skip } {
+    if letters(c)? is .Some(s) { for bad in ["Qb0", "Qb1", "QB0", "QB1", "QbB", "Qbk", "QBk", "QR", "QV", "Qg", "Qa", "T", "F", "G", "Pd", "PD", "Pg", "PF", "PA", "s", "R"] { if s.contains(bad) { fail .Skip } } }
+}
+fn triangulation(c: replay.Case) -> spatial.Delaunay fails { replay.Skip, spatial.QhullError } {
+    known(c)?
+    let t = spatial.Delaunay.new(c.f("points")?, spatial.SiteOptions { furthest_site: c.flag("furthest_site", false)?, incremental: c.flag("incremental", false)?, qhull_options: letters(c)? })?
+    for (x, again) in added(c)? { t.add_points(x, again)? }
+    t
+}
+fn hull(c: replay.Case) -> spatial.ConvexHull fails { replay.Skip, spatial.QhullError } {
+    known(c)?
+    let t = spatial.ConvexHull.new(c.f("points")?, spatial.HullOptions { incremental: c.flag("incremental", false)?, qhull_options: letters(c)? })?
+    for (x, again) in added(c)? { t.add_points(x, again)? }
+    t
+}
+fn qhull(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.QhullError } {
+    match c.name {
+        "ConvexHull" => {
+            let t = hull(c)?
+            let good: replay.Val = if t.good is .Some(g) { replay.vb(g) } else { .None }
+            .List([replay.vi(t.vertices), replay.vi(t.simplices), replay.vi(t.neighbors), replay.vf(t.equations), replay.vi(t.coplanar), good, .Num(t.area), .Num(t.volume), replay.vf(t.min_bound), replay.vf(t.max_bound)])
+        }
+        "Delaunay" => {
+            let t = triangulation(c)?
+            .List([replay.vi(t.simplices), replay.vi(t.neighbors), replay.vf(t.equations), replay.vi(t.coplanar), replay.vi(t.good.map({ g => if g { 1i64 } else { 0i64 } })), replay.vf(t.transform), .Num(t.paraboloid_scale), .Num(t.paraboloid_shift), replay.vf(t.min_bound), replay.vf(t.max_bound)])
+        }
+        "Delaunay.find_simplex" => {
+            let o = spatial.FindSimplex { bruteforce: c.flag("bruteforce", false)? }
+            if c.has("tol") { o.tol = c.num("tol", 0.0)? }
+            replay.vi(triangulation(c)?.find_simplex(c.f("xi")?, o))
+        }
+        "Delaunay.plane_distance" => replay.vf(triangulation(c)?.plane_distance(c.f("xi")?)),
+        "Delaunay.lift_points" => replay.vf(triangulation(c)?.lift_points(c.f("xi")?)),
+        "Delaunay.convex_hull" => replay.vi(triangulation(c)?.convex_hull()),
+        "Delaunay.vertex_to_simplex" => replay.vi(triangulation(c)?.vertex_to_simplex()),
+        "Delaunay.vertex_neighbor_vertices" => {
+            let r = triangulation(c)?.vertex_neighbor_vertices()
+            .List([replay.vi(r.indptr), replay.vi(r.indices)])
+        }
+        _ => fail .Skip,
+    }
+}
+/// The names of what comes out, to say what differs.
+fn parts(name: str) -> Vec<str> {
+    if name == "ConvexHull" { return ["vertices", "simplices", "neighbors", "equations", "coplanar", "good", "area", "volume", "min_bound", "max_bound"] }
+    ["simplices", "neighbors", "equations", "coplanar", "good", "transform", "scale", "shift", "min_bound", "max_bound"]
+}
+/// The answer has to be the same, simplex by simplex. Only when points were added later may it be another right one: SciPy then merges
+/// tied simplices by centres that are off (BUGS.md, 2), which decides about ties, and about giving up.
+fn hulls(c: replay.Case) -> replay.Verdict {
+    let failed = false
+    if c.want is .Text(s) { failed = s.ends_with("Error") || s == "Exit" }
+    let got = try { qhull(c)? } catch {
+        replay.Skip.Skip => return .NotOffered,
+        e => return if failed { replay.Verdict.Agrees } else { .Differs("fails: $e", "") },
+    }
+    let exact = if failed { replay.Verdict.Differs("does not fail", "") } else { compared(c, got) }
+    if exact is .Agrees { return exact }
+    if c.name == "Delaunay.vertex_to_simplex" { return corners_of_points(c) catch { _ => exact } }
+    if !c.has("add0") || c.has("furthest_site") { return exact }
+    let flaw: Option<str> = match c.name {
+        "ConvexHull" => hull_flaw(hull(c) catch { _ => return exact }),
+        "Delaunay" => triangulation_flaw(triangulation(c) catch { _ => return exact }),
+        _ => return exact,
+    }
+    if flaw is .Some(s) { return .Differs(s, "") }
+    if failed { return .Theirs("gives up on points that were added later") }
+    if c.name == "ConvexHull" { if got is .List(a) { if c.want is .List(b) { if !replay.matches(a[6], b[6]) { return .Theirs("adds the old area of facets that grew") } } } }
+    .Agrees
+}
+/// SciPy gives the nearest corner in the place of a simplex for coplanar points (BUGS.md, 3).
+fn corners_of_points(c: replay.Case) -> replay.Verdict fails { replay.Skip, spatial.QhullError } {
+    let t = triangulation(c)?
+    let r = t.vertex_to_simplex()
+    let want = c.want.ints()?
+    for i in 0..t.coplanar.shape[0] {
+        let p = t.coplanar.data[3 * i].to_u64()
+        if want.data[p] != t.coplanar.data[3 * i + 2] || r.data[p] != t.coplanar.data[3 * i + 1] { return .Differs("point $p", "") }
+        want.data[p] = r.data[p]
+    }
+    if want.data != r.data { return .Differs("other points, too", "") }
+    .Theirs("gives a point for a simplex")
+}
+/// The inverse of a nearly flat simplex is only as good as its condition allows: 1e-9 of it, and the rounding error times the condition.
+fn same_transforms(got: replay.Val, want: replay.Val, c: replay.Case) -> bool fails { replay.Skip } {
+    let a = got.f()?
+    let b = want.f()?
+    if a.shape != b.shape { return false }
+    let p = c.f("points")?
+    let extent = p.max() - p.min()
+    let d = a.shape[2]
+    for s in 0..a.shape[0] {
+        let most: f64 = 0.0
+        for i in 0..d * d { most = std.f64.max(most, std.f64.abs(b.data[s * (d + 1) * d + i])) }
+        let slack = most * (1e-9 + 1e-15 * most * extent)
+        for i in s * (d + 1) * d..(s + 1) * (d + 1) * d {
+            if std.f64.is_nan(a.data[i]) != std.f64.is_nan(b.data[i]) || std.f64.abs(a.data[i] - b.data[i]) > slack { return false }
+        }
+    }
+    true
+}
+fn compared(c: replay.Case, got: replay.Val) -> replay.Verdict {
+    if c.name == "ConvexHull" || c.name == "Delaunay" {
+        if got is .List(a) { if c.want is .List(b) {
+            let names = parts(c.name)
+            for i in 0..a.len() {
+                if names[i] == "transform" { if same_transforms(a[i], b[i], c) catch { _ => false } { continue } }
+                if !replay.matches(a[i], b[i], replay.Loose {}) { return .Differs("${names[i]}: ${replay.difference(a[i], b[i])}", "") }
+            }
+            return .Agrees
+        } }
+    }
+    replay.verdict(c, .Ok(got.clone()), replay.Loose {})
+}
