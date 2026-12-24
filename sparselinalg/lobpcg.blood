@@ -1,0 +1,341 @@
+namespace sparselinalg
+
+/// `b` of A x = w B x (else 1), positive definite; `m` a matrix near A^-1 that makes it faster; `y` columns that the answer has to be square to; `tol`
+/// how long A x - w B x may be (n times the root of the last digit); `largest` which end of the values; `restart_control` by how many powers of 2 the
+/// error may grow before A x is worked out anew.
+pub struct Lobpcg<T> { pub b: Option<sparse.Csr<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub y: Option<nd.Array<T>> = .None, pub tol: Option<f64> = .None, pub maxiter: u64 = 20, pub largest: bool = true, pub restart_control: f64 = 20.0 }
+/// The values and, as columns, their vectors. `lambda_history` and `residual_history` have a row for every round, the last one of the answer itself,
+/// and none when the matrix was small enough to be solved whole; `converged` is false when a residual is longer than `tol`.
+pub struct LobpcgAnswer<T> { pub w: Vec<f64>, pub v: nd.Array<T>, pub lambda_history: nd.Array<f64>, pub residual_history: nd.Array<f64>, pub converged: bool }
+
+/// Some of the largest or smallest eigenvalues of a Hermitian A, as many as `x` has columns, from the guess `x`. The locally optimal block
+/// preconditioned conjugate gradient method of Knyazev (2001). Fails when the columns of `x` or of `y` depend on each other.
+pub fn lobpcg<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, x: nd.Array<T>, o: Lobpcg<T>) -> LobpcgAnswer<T> fails { linalg.Error } {
+    let none = eye<T>(0)
+    let general = o.b is .Some(_)
+    let b = if o.b is .Some(m) { m } else { none }
+    let near = o.m is .Some(_)
+    let m = if o.m is .Some(p) { p } else { none }
+    lobpcg_with<T>(x, { v => times_block(a, v) }, { v => if general { times_block(b, v) } else { copied(v) } }, { v => if near { times_block(m, v) } else { copied(v) } }, general, o)?
+}
+/// The same for functions that multiply all columns of an array by A, by B and by M. `general` says whether B is anything but 1.
+pub fn lobpcg_with<T: Number + nd.Field + nd.Num + Copy>(x: nd.Array<T>, a: nd.Array<T> -> nd.Array<T> from { a }, b: nd.Array<T> -> nd.Array<T> from { b }, m: nd.Array<T> -> nd.Array<T> from { m }, general: bool, o: Lobpcg<T>) -> LobpcgAnswer<T> fails { linalg.Error } requires x.shape.len() == 2 {
+    let (n, k) = (x.shape[0], x.shape[1])
+    let bound = if o.y is .Some(y) { y.shape[1] } else { 0 }
+    let tol = o.tol ?? 0.0
+    if tol <= 0.0 { tol = std.f64.sqrt(std.f64.EPSILON) * n.to_f64() }
+    if n < 5 * k + bound {
+        assert bound == 0
+        return solve_whole(n, std.num.min(k, n), a(nd.identity<T>(n)), b(nd.identity<T>(n)), general, o.largest)?
+    }
+    let held: Option<Held<T>> = if o.y is .Some(y) { .Some(Held.of(y.clone(), b(y))?) } else { .None }
+    let x = x.clone()
+    if held is .Some(h) { x = h.square_off(x) }
+    let first = square_block(x, if general { b(x) } else { x.clone() }, general)?
+    x = first.v
+    let bx = first.bv
+    let ax = a(x)
+    let (w, z) = nd.eigh(cross(x, ax))?
+    let lambda = Vec.with_capacity<f64>(k)
+    let start = ends(w, z, k, o.largest)
+    for v in start.w { lambda.push(v) }
+    x = nd.matmul(x, start.v)
+    ax = nd.matmul(ax, start.v)
+    bx = if general { nd.matmul(bx, start.v) } else { x.clone() }
+
+    let (lambdas, residuals) = (lambda.clone(), Vec.new<f64>())
+    let active = std.Vec.filled(k, true)
+    let p: Option<Direction<T>> = .None
+    let (least, best, chosen) = (std.f64.MAX, o.maxiter, x.clone())
+    let (forced, exact): (bool, bool) = (false, false)
+    let round: u64 = 0
+    while round <= o.maxiter {
+        let r = residual(ax, bx, lambda)
+        let sizes = lengths(r)
+        for s in sizes { residuals.push(s) }
+        let mean = mean_of(sizes)
+        if mean < least {
+            least = mean
+            best = round
+            chosen = x.clone()
+        } else if mean > std.f64.exp2(o.restart_control) * least {
+            forced = true
+            ax = a(x)
+            bx = if general { b(x) } else { x.clone() }
+        }
+        for j in 0..k { active[j] = active[j] && sizes[j] > tol }
+        if !any_of(active) { break }
+        // the new directions: the residuals, made better by M and square to Y, to X and to each other
+        let w = m(marked(r, active))
+        if held is .Some(h) { w = h.square_off(w) }
+        w = less_block(w, nd.matmul(x, cross(bx, w)))
+        let bw = if general { b(w) } else { w.clone() }
+        let new = square_block(w, bw, general) ?? break
+        let aw = a(new.v)
+        // and those of the round before
+        let old: Option<Direction<T>> = .None
+        if p is .Some(d) {
+            let (v, bv) = (marked(d.v, active), marked(d.bv, active))
+            let s: Option<Squared<T>> = try square_block(v, bv, general)
+            if s is .Some(q) { if !forced { old = .Some(Direction { v: q.v.clone(), av: over_factor(marked(d.av, active), q.l), bv: q.bv.clone() }) } }
+        }
+        let largest: f64 = 0.0
+        for s in sizes { largest = std.f64.max(largest, s) }
+        exact = exact || !(largest > std.f64.sqrt(std.f64.EPSILON))
+        let found: Option<Ends<T>> = .None
+        if old is .Some(d) {
+            let (ga, gb) = gram([x.clone(), new.v.clone(), d.v.clone()], [ax.clone(), aw.clone(), d.av.clone()], [bx.clone(), new.bv.clone(), d.bv.clone()], lambda, exact)
+            found = try eigh_of_two(ga, gb, k, o.largest)
+            if found is .None { old = .None }
+        }
+        if found is .None {
+            let (ga, gb) = gram([x.clone(), new.v.clone()], [ax.clone(), aw.clone()], [bx.clone(), new.bv.clone()], lambda, exact)
+            found = .Some(eigh_of_two(ga, gb, k, o.largest) ?? break)
+        }
+        if found is .Some(f) {
+            lambda = f.w.clone()
+            for v in lambda { lambdas.push(v) }
+            let c = new.v.shape[1]
+            let (part_x, part_w) = (band_of(f.v, 0, k), band_of(f.v, k, k + c))
+            let next = Direction { v: nd.matmul(new.v, part_w), av: nd.matmul(aw, part_w), bv: if general { nd.matmul(new.bv, part_w) } else { no_block<T>([0, 0]) } }
+            if old is .Some(d) {
+                let part_p = band_of(f.v, k + c, f.v.shape[0])
+                next.v = more_block(next.v, nd.matmul(d.v, part_p))
+                next.av = more_block(next.av, nd.matmul(d.av, part_p))
+                if general { next.bv = more_block(next.bv, nd.matmul(d.bv, part_p)) }
+            }
+            x = more_block(nd.matmul(x, part_x), next.v)
+            ax = more_block(nd.matmul(ax, part_x), next.av)
+            if general { bx = more_block(nd.matmul(bx, part_x), next.bv) } else {
+                bx = x.clone()
+                next.bv = next.v.clone()
+            }
+            p = .Some(next)
+        }
+        round += 1
+    }
+    let last = lengths(residual(ax, bx, lambda))
+    // after the last round allowed the histories have one more row, of the vectors it gave
+    if round > o.maxiter { round = o.maxiter }
+    lambdas.truncate((round + 1) * k)
+    for v in lambda { lambdas.push(v) }
+    residuals.truncate((round + 1) * k)
+    for v in last { residuals.push(v) }
+    if mean_of(last) < least {
+        best = round + 1
+        chosen = x.clone()
+    }
+    // the best vectors once more by themselves
+    if held is .Some(h) { chosen = h.square_off(chosen) }
+    let ac = a(chosen)
+    let bc = if general { b(chosen) } else { chosen.clone() }
+    let f = eigh_of_two(halved(cross(chosen, ac)), halved(cross(chosen, bc)), k, o.largest)?
+    let v = nd.matmul(chosen, f.v)
+    let bv = if general { nd.matmul(bc, f.v) } else { v.clone() }
+    let end = lengths(residual(nd.matmul(ac, f.v), bv, f.w))
+    let rows = best + 2
+    let converged = true
+    for s in end { if s > tol { converged = false } }
+    LobpcgAnswer { v, lambda_history: closed(lambdas, f.w, rows, k), residual_history: closed(residuals, end, rows, k), converged, w: f.w }
+}
+/// `rows` rows of a history, of which the last is `end`.
+fn closed(h: [f64], end: [f64], rows: u64, k: u64) -> nd.Array<f64> {
+    let out = h[0..std.num.min(h.len(), (rows - 1) * k)].to_vec()
+    while out.len() < (rows - 1) * k { out.push(0.0) }
+    for v in end { out.push(v) }
+    nd.of([rows, k], out)
+}
+/// All of a small matrix at once.
+fn solve_whole<T: Number + nd.Field + nd.Num + Copy>(n: u64, k: u64, a: nd.Array<T>, b: nd.Array<T>, general: bool, largest: bool) -> LobpcgAnswer<T> fails { linalg.Error } {
+    let f = if general { eigh_of_two(a, b, k, largest)? } else {
+        let (w, z) = nd.eigh(a)?
+        ends(w, z, k, largest)
+    }
+    LobpcgAnswer { w: f.w, v: f.v, lambda_history: no_block<f64>([0, k]), residual_history: no_block<f64>([0, k]), converged: true }
+}
+
+/// Columns, A times them and B times them.
+struct Direction<T> { v: nd.Array<T>, av: nd.Array<T>, bv: nd.Array<T> }
+/// The columns the answer has to be square to, B times them, and the factor of Y^H B Y.
+struct Held<T> { y: nd.Array<T>, by: nd.Array<T>, l: nd.Array<T> }
+fn Held.of<T: Number + nd.Field + nd.Num + Copy>(move y: nd.Array<T>, move by: nd.Array<T>) -> Held<T> fails { linalg.Error } {
+    let l = nd.cholesky(cross(y, by))?
+    Held { y, by, l }
+}
+/// V - Y (Y^H B Y)^-1 Y^H B V
+fn Held.square_off<T: Number + nd.Field + nd.Num + Copy>(h: Held<T>, v: nd.Array<T>) -> nd.Array<T> { less_block(v, nd.matmul(h.y, under_h(h.l, under(h.l, cross(h.by, v))))) }
+
+/// Columns with V^H B V = 1, B times them, and the factor that made them so.
+struct Squared<T> { v: nd.Array<T>, bv: nd.Array<T>, l: nd.Array<T> }
+fn square_block<T: Number + nd.Field + nd.Num + Copy>(v: nd.Array<T>, bv: nd.Array<T>, general: bool) -> Squared<T> fails { linalg.Error } {
+    let l = nd.cholesky(cross(v, bv))?
+    let out = over_factor(v, l)
+    Squared { bv: if general { over_factor(bv, l) } else { out.clone() }, v: out, l }
+}
+/// V L^-H
+fn over_factor<T: Number + nd.Field + nd.Num + Copy>(v: nd.Array<T>, l: nd.Array<T>) -> nd.Array<T> { nd.turn_h(under(l, nd.turn_h(v))) }
+/// L^-1 X
+fn under<T: Number + nd.Field + nd.Num + Copy>(l: nd.Array<T>, x: nd.Array<T>) -> nd.Array<T> {
+    let (n, k) = (x.shape[0], x.shape[1])
+    let out = owned(x.data)
+    for i in 0..n {
+        for j in 0..i {
+            let by = Number.minus(zero<T>(), l.data[i * n + j])
+            for c in 0..k { out[i * k + c] = Number.plus(out[i * k + c], Number.by(by, out[j * k + c])) }
+        }
+        for c in 0..k { out[i * k + c] = Number.over(out[i * k + c], l.data[i * n + i]) }
+    }
+    nd.of(x.shape, out)
+}
+/// L^-H X
+fn under_h<T: Number + nd.Field + nd.Num + Copy>(l: nd.Array<T>, x: nd.Array<T>) -> nd.Array<T> {
+    let (n, k) = (x.shape[0], x.shape[1])
+    let out = owned(x.data)
+    for back in 1..n + 1 {
+        let i = n - back
+        for j in i + 1..n {
+            let by = Number.minus(zero<T>(), Number.conj(l.data[j * n + i]))
+            for c in 0..k { out[i * k + c] = Number.plus(out[i * k + c], Number.by(by, out[j * k + c])) }
+        }
+        let d = Number.conj(l.data[i * n + i])
+        for c in 0..k { out[i * k + c] = Number.over(out[i * k + c], d) }
+    }
+    nd.of(x.shape, out)
+}
+/// X^H Y
+fn cross<T: Number + nd.Field + nd.Num + Copy>(x: nd.Array<T>, y: nd.Array<T>) -> nd.Array<T> { nd.matmul(nd.turn_h(x), y) }
+fn times_block<T: Number + Copy>(a: sparse.Csr<T>, x: nd.Array<T>) -> nd.Array<T> {
+    let k = x.shape[1]
+    let out = zeros_of<T>(a.rows * k)
+    for i in 0..a.rows {
+        for at in a.indptr[i]..a.indptr[i + 1] {
+            let (by, from) = (a.data[at].own(), a.indices[at] * k)
+            for c in 0..k { out[i * k + c] = out[i * k + c].plus(by.by(x.data[from + c])) }
+        }
+    }
+    nd.of([a.rows, k], out)
+}
+fn copied<T: Number + Copy>(x: nd.Array<T>) -> nd.Array<T> { nd.of(x.shape, owned(x.data)) }
+fn no_block<T: Number + Copy>(shape: [u64]) -> nd.Array<T> { nd.of(shape, zeros_of<T>(shape[0] * shape[1])) }
+fn less_block<T: Number + Copy>(x: nd.Array<T>, y: nd.Array<T>) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(x.data.len())
+    for i in 0..x.data.len() { out.push(x.data[i].minus(y.data[i])) }
+    nd.of(x.shape, out)
+}
+fn more_block<T: Number + Copy>(x: nd.Array<T>, y: nd.Array<T>) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(x.data.len())
+    for i in 0..x.data.len() { out.push(x.data[i].plus(y.data[i])) }
+    nd.of(x.shape, out)
+}
+/// The columns that are marked.
+fn marked<T: Number + Copy>(x: nd.Array<T>, on: [bool]) -> nd.Array<T> {
+    let (n, k) = (x.shape[0], x.shape[1])
+    let out = Vec.new<T>()
+    for i in 0..n { for j in 0..k { if on[j] { out.push(x.data[i * k + j].own()) } } }
+    let many: u64 = 0
+    for v in on { if v { many += 1 } }
+    nd.of([n, many], out)
+}
+fn band_of<T: Number + Copy>(x: nd.Array<T>, from: u64, to: u64) -> nd.Array<T> {
+    let k = x.shape[1]
+    nd.of([to - from, k], owned(x.data[from * k..to * k]))
+}
+/// A X - B X diag(w)
+fn residual<T: Number + Copy>(ax: nd.Array<T>, bx: nd.Array<T>, w: [f64]) -> nd.Array<T> {
+    let k = w.len()
+    let out = Vec.with_capacity<T>(ax.data.len())
+    for i in 0..ax.data.len() { out.push(ax.data[i].minus(bx.data[i].grow(w[i % k]))) }
+    nd.of(ax.shape, out)
+}
+/// The length of every column.
+fn lengths<T: Number + Copy>(x: nd.Array<T>) -> Vec<f64> {
+    let k = x.shape[1]
+    let out = std.Vec.filled(k, 0.0f64)
+    for i in 0..x.data.len() {
+        let (re, im) = (x.data[i].re(), x.data[i].im())
+        out[i % k] += re * re + im * im
+    }
+    for j in 0..k { out[j] = std.f64.sqrt(out[j]) }
+    out
+}
+fn mean_of(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v }
+    sum / x.len().to_f64()
+}
+fn any_of(x: [bool]) -> bool {
+    for v in x { if v { return true } }
+    false
+}
+/// (A + A^H) / 2
+fn halved<T: Number + Copy>(a: nd.Array<T>) -> nd.Array<T> {
+    let n = a.shape[0]
+    let out = Vec.with_capacity<T>(n * n)
+    for i in 0..n { for j in 0..n { out.push(a.data[i * n + j].plus(a.data[j * n + i].conj()).grow(0.5)) } }
+    nd.of(a.shape, out)
+}
+/// S^H A S and S^H B S of all directions S = [X W P] together. What is known of them, that X^H A X is the values and that X^H B X, W^H B W and
+/// P^H B P are 1, is worked out only when `exact`, which is near the end, where rounding would count.
+fn gram<T: Number + nd.Field + nd.Num + Copy>(s: [nd.Array<T>], at: [nd.Array<T>], bt: [nd.Array<T>], w: [f64], exact: bool) -> (nd.Array<T>, nd.Array<T>) {
+    let starts = [0u64].to_vec()
+    for v in s { starts.push(starts[starts.len() - 1] + v.shape[1]) }
+    let n = starts[s.len()]
+    let (a, b) = (zeros_of<T>(n * n), zeros_of<T>(n * n))
+    for i in 0..s.len() {
+        for j in i..s.len() {
+            let own = i == j
+            // X^H B W is 0 but for rounding
+            let known = !exact && (own || i == 0 && j == 1)
+            let pa = if own && i == 0 && !exact { diagonal<T>(w) } else { cross(s[i], at[j]) }
+            if own && exact { pa = halved(pa) }
+            let pb = if known { if own { nd.identity<T>(s[i].shape[1]) } else { no_block<T>([s[i].shape[1], s[j].shape[1]]) } } else { cross(s[i], bt[j]) }
+            place(mut a, pa, n, starts[i], starts[j])
+            place(mut b, pb, n, starts[i], starts[j])
+        }
+    }
+    (nd.of([n, n], a), nd.of([n, n], b))
+}
+/// A block and, on the other side of the diagonal, what mirrors it.
+fn place<T: Number + Copy>(mut a: [T], part: nd.Array<T>, n: u64, row: u64, col: u64) {
+    let (h, w) = (part.shape[0], part.shape[1])
+    for i in 0..h {
+        for j in 0..w {
+            a[(row + i) * n + col + j] = part.data[i * w + j].own()
+            if row != col { a[(col + j) * n + row + i] = part.data[i * w + j].conj() }
+        }
+    }
+}
+fn diagonal<T: Number + Copy>(w: [f64]) -> nd.Array<T> {
+    let k = w.len()
+    let out = zeros_of<T>(k * k)
+    for i in 0..k { out[i * k + i] = Number.of(w[i]) }
+    nd.of([k, k], out)
+}
+
+/// `k` values from one end and, as columns, their vectors.
+struct Ends<T> { w: Vec<f64>, v: nd.Array<T> }
+/// Of values that go up: the last ones, largest first, or the first ones.
+fn ends<T: Number + Copy>(w: nd.Array<f64>, z: nd.Array<T>, k: u64, largest: bool) -> Ends<T> {
+    let n = w.data.len()
+    let out = Vec.with_capacity<T>(n * k)
+    for i in 0..n { for j in 0..k { out.push(z.data[i * n + (if largest { n - 1 - j } else { j })].own()) } }
+    let values = Vec.with_capacity<f64>(k)
+    for j in 0..k { values.push(w.data[if largest { n - 1 - j } else { j }]) }
+    Ends { w: values, v: nd.of([n, k], out) }
+}
+/// Of A x = w B x, both Hermitian and B positive definite, or it fails.
+fn eigh_of_two<T: Number + nd.Field + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, k: u64, largest: bool) -> Ends<T> fails { linalg.Error } {
+    let l = nd.cholesky(b)?
+    let (w, z) = nd.eigh(under(l, nd.turn_h(under(l, a))))?
+    let e = ends(w, z, k, largest)
+    Ends { w: e.w, v: under_h(l, e.v) }
+}
+test "blocks of eigenvectors" {
+    // -u'' on a line of 60 points, its two smallest values with the inverse of its diagonal in front
+    let a = scaled(LaplacianNd { grid_shape: [60], boundary_conditions: .Dirichlet }.tosparse(), -1.0)
+    let x = Vec.with_capacity<f64>(120)
+    for i in 0u64..120 { x.push(std.f64.sin((i * i + 1).to_f64())) }
+    let e = lobpcg(a, nd.of([60, 2], x), Lobpcg { largest: false, maxiter: 200, tol: .Some(1e-9) })?
+    assert e.converged
+    for j in 0u64..2 { assert std.f64.abs(e.w[j] - 2.0 + 2.0 * std.f64.cos(3.141592653589793 * (j + 1).to_f64() / 61.0)) < 1e-12 }
+}

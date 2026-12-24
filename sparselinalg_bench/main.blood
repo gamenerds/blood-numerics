@@ -1,0 +1,86 @@
+namespace sparselinalg_bench
+
+/// -u'' and a wind `wind` to one side on a square grid of `g` points a side.
+priv fn grid(g: u64, wind: f64) -> sparse.Csr<f64> {
+    let n = g * g
+    let (indptr, indices, data) = ([0u64].to_vec(), Vec.with_capacity<u64>(5 * n), Vec.with_capacity<f64>(5 * n))
+    for i in 0..g {
+        for j in 0..g {
+            let at = i * g + j
+            if i > 0 {
+                indices.push(at - g)
+                data.push(-1.0)
+            }
+            if j > 0 {
+                indices.push(at - 1)
+                data.push(-1.0 - wind)
+            }
+            indices.push(at)
+            data.push(4.0 + (at % 7).to_f64() / 10.0)
+            if j + 1 < g {
+                indices.push(at + 1)
+                data.push(-1.0 + wind)
+            }
+            if i + 1 < g {
+                indices.push(at + g)
+                data.push(-1.0)
+            }
+            indptr.push(data.len())
+        }
+    }
+    sparse.Csr { rows: n, cols: n, indptr, indices, data }
+}
+/// The matrices and lists that all calls are made with.
+priv struct Stage { a: sparse.Csr<f64>, s: sparse.Csr<f64>, b: Vec<f64>, x: nd.Array<f64>, f: sparselinalg.SuperLU<f64> }
+const NAMES: [str; 21] = ["splu", "spsolve", "spilu", "splu.solve", "cg 50", "bicgstab 50", "minres 50", "gmres 5 of 20", "lgmres 3", "lsqr 50", "lsmr 50", "eigsh LA", "eigsh sigma=0", "eigs LM", "lobpcg 20", "svds arpack", "svds propack", "expm_multiply", "onenormest", "norm", "expm"]
+priv fn call(name: str, g: Stage) -> f64 {
+    let of_b: Option<Vec<f64>> = .Some(g.b.clone())
+    match name {
+        "splu" => (sparselinalg.splu(g.a) ?? return 0.0).factors().0.data[0],
+        "spsolve" => (sparselinalg.spsolve(g.a, g.b) ?? return 0.0)[0],
+        "spilu" => (sparselinalg.spilu(g.a) ?? return 0.0).solve(g.b)[0],
+        "splu.solve" => g.f.solve(g.b)[0],
+        "cg 50" => sparselinalg.cg(g.s, g.b, sparselinalg.Iter<f64> { rtol: 0.0, maxiter: .Some(50) }).x[0],
+        "bicgstab 50" => sparselinalg.bicgstab(g.a, g.b, sparselinalg.Iter<f64> { rtol: 0.0, maxiter: .Some(50) }).x[0],
+        "minres 50" => sparselinalg.minres(g.s, g.b, sparselinalg.Minres<f64> { rtol: 0.0, maxiter: .Some(50) }).x[0],
+        "gmres 5 of 20" => sparselinalg.gmres(g.a, g.b, sparselinalg.Gmres<f64> { rtol: 0.0, restart: .Some(20), maxiter: .Some(5) }).x[0],
+        "lgmres 3" => sparselinalg.lgmres(g.a, g.b, sparselinalg.Lgmres<f64> { rtol: 0.0, maxiter: 3 }).x[0],
+        "lsqr 50" => sparselinalg.lsqr(g.a, g.b, sparselinalg.Lsqr<f64> { atol: 0.0, btol: 0.0, conlim: 0.0, iter_lim: .Some(50) }).x[0],
+        "lsmr 50" => sparselinalg.lsmr(g.a, g.b, sparselinalg.Lsmr<f64> { atol: 0.0, btol: 0.0, conlim: 0.0, maxiter: .Some(50) }).x[0],
+        "eigsh LA" => (sparselinalg.eigsh(g.s, sparselinalg.Eigsh<f64> { which: .LA, tol: 1e-6, v0: of_b }) ?? return 0.0).w[0],
+        "eigsh sigma=0" => (sparselinalg.eigsh(g.s, sparselinalg.Eigsh<f64> { sigma: .Some(0.0), v0: of_b }) ?? return 0.0).w[0],
+        "eigs LM" => (sparselinalg.eigs(g.a, sparselinalg.Eigs<f64> { tol: 1e-6, v0: of_b }) ?? return 0.0).w[0].re,
+        "lobpcg 20" => (sparselinalg.lobpcg(g.s, g.x, sparselinalg.Lobpcg<f64> { tol: .Some(1e-14), largest: false }) ?? return 0.0).w[0],
+        "svds arpack" => (sparselinalg.svds(g.a, sparselinalg.Svds<f64> { tol: 1e-3, v0: of_b }) ?? return 0.0).s[0],
+        "svds propack" => (sparselinalg.svds(g.a, sparselinalg.Svds<f64> { tol: 1e-3, v0: of_b, solver: .Propack, maxiter: .Some(300) }) ?? return 0.0).s[0],
+        "expm_multiply" => sparselinalg.expm_multiply(g.a, g.b)[0],
+        "onenormest" => sparselinalg.onenormest(g.a).est,
+        "norm" => sparselinalg.norm(g.a),
+        _ => (sparselinalg.expm(sparselinalg.scaled(g.a, 0.01)) ?? return 0.0).data[0],
+    }
+}
+/// Milliseconds of the main functions: the best of at least 3 calls, and of as many as fit into a fifth of a second. The same calls of scipy are
+/// timed by a script of its own.
+pub fn main() needs { std.sys.Stdio } {
+    for g in [20u64, 60, 150] {
+        let n = g * g
+        let (b, x) = (Vec.with_capacity<f64>(n), Vec.with_capacity<f64>(4 * n))
+        for i in 0..n { b.push(1.0 + (i % 5).to_f64()) }
+        for i in 0..4 * n { x.push(std.f64.sin((i * i % 1000003).to_f64())) }
+        let a = grid(g, 0.3)
+        let f = sparselinalg.splu(a) ?? return
+        let stage = Stage { a, s: grid(g, 0.0), b, x: nd.of([n, 4], x), f }
+        for name in NAMES {
+            if name == "expm" && g > 20 { continue }
+            let (best, rounds) = (std.f64.INFINITY, 0u64)
+            let begun = std.perf.now_ns()
+            while rounds < 3 || rounds < 200 && std.perf.now_ns() - begun < 200000000 {
+                let t = std.perf.now_ns()
+                call(name, stage).black_box()
+                best = std.f64.min(best, (std.perf.now_ns() - t).to_f64() / 1e6)
+                rounds += 1
+            }
+            std.sys.Stdio.eprintln("$name\t$n\t${std.text.fmt_f64_fixed_ties_even(best, 4)}")
+        }
+    }
+}

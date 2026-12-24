@@ -1,0 +1,215 @@
+namespace sparselinalg
+
+// Least squares by the bidiagonal form that Golub and Kahan's process makes of A.
+
+/// Least |b - A x|^2 + damp^2 |x - x0|^2. The search ends when the residual is below btol |b| + atol |A| |x|, when |A^H r| is below atol |A| |r|,
+/// when the condition number is beyond `conlim`, or after `iter_lim` rounds (2 n). `calc_var` asks for the diagonal of (A^H A + damp^2)^-1.
+pub struct Lsqr<T> { pub damp: f64 = 0.0, pub atol: f64 = 1e-6, pub btol: f64 = 1e-6, pub conlim: f64 = 1e8, pub iter_lim: Option<u64> = .None, pub calc_var: bool = false, pub x0: Option<Vec<T>> = .None }
+/// `istop` says why it ended: 0: x0 is the answer; 1: A x = b is met; 2: x is the least squares answer; 3: the condition number is beyond
+/// `conlim`; 4, 5, 6: as 1, 2, 3 as far as rounding allows; 7: too many rounds. `itn` counts the rounds, `r1norm` is |b - A x|, `r2norm` is the root
+/// of what is made least, `anorm` and `acond` estimate the Frobenius norm and the condition number, `arnorm` is |A^H r - damp^2 x|.
+pub struct LsqrAnswer<T> { pub x: Vec<T>, pub istop: u64, pub itn: u64, pub r1norm: f64, pub r2norm: f64, pub anorm: f64, pub acond: f64, pub arnorm: f64, pub xnorm: f64, pub var: Vec<T> }
+
+fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x } }
+/// A rotation that makes (a, b) into (r, 0).
+fn rotation(a: f64, b: f64) -> (f64, f64, f64) {
+    if b == 0.0 { return (sign(a), 0.0, std.f64.abs(a)) }
+    if a == 0.0 { return (0.0, sign(b), std.f64.abs(b)) }
+    if std.f64.abs(b) > std.f64.abs(a) {
+        let tau = a / b
+        let s = sign(b) / std.f64.sqrt(1.0 + tau * tau)
+        return (s * tau, s, b / s)
+    }
+    let tau = b / a
+    let c = sign(a) / std.f64.sqrt(1.0 + tau * tau)
+    (c, c * tau, a / c)
+}
+/// C. C. Paige and M. A. Saunders, ACM Trans. Math. Softw. 8 (1982).
+pub fn lsqr<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Lsqr<T>) -> LsqrAnswer<T> { lsqr_with(a.cols, { x => times(a, x) }, { x => times_h(a, x) }, b, o) }
+/// `n` is the number of columns.
+pub fn lsqr_with<T: Number + Copy>(n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: [T], o: Lsqr<T>) -> LsqrAnswer<T> {
+    let eps = std.f64.EPSILON
+    let iter_lim = o.iter_lim ?? 2 * n
+    let ctol = if o.conlim > 0.0 { 1.0 / o.conlim } else { 0.0 }
+    let dampsq = o.damp * o.damp
+    let bnorm = length(b)
+    let x = begin(o.x0, n)
+    let u = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
+    let beta = length(u)
+    let v = Vec.new<T>()
+    let alfa: f64 = 0.0
+    if beta > 0.0 {
+        grow_all(mut u, 1.0 / beta)
+        v = owned(a_h(u))
+        alfa = length(v)
+    } else { v = owned(x) }
+    if alfa > 0.0 { grow_all(mut v, 1.0 / alfa) }
+    let w = owned(v)
+    let (rhobar, phibar) = (alfa, beta)
+    let s = LsqrAnswer { x, istop: 0, itn: 0, r1norm: beta, r2norm: beta, anorm: 0.0, acond: 0.0, arnorm: alfa * beta, xnorm: 0.0, var: zeros_of<T>(n) }
+    if s.arnorm == 0.0 { return s }
+    let (ddnorm, res2, xxnorm, z): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let (cs2, sn2): (f64, f64) = (-1.0, 0.0)
+    while s.itn < iter_lim && s.istop == 0 {
+        s.itn += 1
+        turn_to(mut u, a(v), Number.of(-alfa))
+        beta = length(u)
+        if beta > 0.0 {
+            grow_all(mut u, 1.0 / beta)
+            s.anorm = std.f64.sqrt(s.anorm * s.anorm + alfa * alfa + beta * beta + dampsq)
+            turn_to(mut v, a_h(u), Number.of(-beta))
+            alfa = length(v)
+            if alfa > 0.0 { grow_all(mut v, 1.0 / alfa) }
+        }
+        let (rhobar1, psi): (f64, f64) = (rhobar, 0.0)
+        if o.damp > 0.0 {
+            rhobar1 = std.f64.sqrt(rhobar * rhobar + dampsq)
+            psi = o.damp / rhobar1 * phibar
+            phibar *= rhobar / rhobar1
+        }
+        let (cs, sn, rho) = rotation(rhobar1, beta)
+        let theta = sn * alfa
+        rhobar = -cs * alfa
+        let phi = cs * phibar
+        phibar = sn * phibar
+        let tau = sn * phi
+        let long = length(w) / rho
+        ddnorm += long * long
+        if o.calc_var { for i in 0..n { s.var[i] = s.var[i].plus(w[i].grow(1.0 / rho).by(w[i].grow(1.0 / rho))) } }
+        Number.add_scaled(mut s.x, Number.of(phi / rho), w)
+        turn_to(mut w, v, Number.of(-theta / rho))
+        // a rotation from the right gives the length of x
+        let delta = sn2 * rho
+        let gambar = -cs2 * rho
+        let rhs = phi - delta * z
+        let zbar = rhs / gambar
+        s.xnorm = std.f64.sqrt(xxnorm + zbar * zbar)
+        let gamma = std.f64.sqrt(gambar * gambar + theta * theta)
+        cs2 = gambar / gamma
+        sn2 = theta / gamma
+        z = rhs / gamma
+        xxnorm += z * z
+        s.acond = s.anorm * std.f64.sqrt(ddnorm)
+        res2 += psi * psi
+        let rnorm = std.f64.sqrt(phibar * phibar + res2)
+        s.arnorm = alfa * std.f64.abs(tau)
+        s.r2norm = rnorm
+        s.r1norm = rnorm
+        if o.damp > 0.0 {
+            let square = rnorm * rnorm - dampsq * xxnorm
+            s.r1norm = std.f64.sqrt(std.f64.abs(square))
+            if square < 0.0 { s.r1norm = -s.r1norm }
+        }
+        let test1 = rnorm / bnorm
+        let test2 = s.arnorm / (s.anorm * rnorm + eps)
+        let test3 = 1.0 / (s.acond + eps)
+        s.istop = stopped(test1, test2, test3, s.anorm * s.xnorm / bnorm, o.atol, o.btol, ctol, s.itn >= iter_lim)
+    }
+    s
+}
+fn stopped(test1: f64, test2: f64, test3: f64, long: f64, atol: f64, btol: f64, ctol: f64, last: bool) -> u64 {
+    if test1 <= btol + atol * long { 1 } else if test2 <= atol { 2 } else if test3 <= ctol { 3 } else if 1.0 + test1 / (1.0 + long) <= 1.0 { 4 } else if 1.0 + test2 <= 1.0 { 5 } else if 1.0 + test3 <= 1.0 { 6 } else if last { 7 } else { 0 }
+}
+
+/// As `Lsqr`; `maxiter` is the lesser side of A.
+pub struct Lsmr<T> { pub damp: f64 = 0.0, pub atol: f64 = 1e-6, pub btol: f64 = 1e-6, pub conlim: f64 = 1e8, pub maxiter: Option<u64> = .None, pub x0: Option<Vec<T>> = .None }
+/// `istop` and `itn` are as in `LsqrAnswer`; `normr` is |b - A x|, `normar` is |A^H r - damp^2 x|, `norma` and `conda` estimate the Frobenius norm
+/// and the condition number, `normx` is |x|.
+pub struct LsmrAnswer<T> { pub x: Vec<T>, pub istop: u64, pub itn: u64, pub normr: f64, pub normar: f64, pub norma: f64, pub conda: f64, pub normx: f64 }
+/// Like `lsqr`, but |A^H r| falls in every round: D. C.-L. Fong and M. A. Saunders, SIAM J. Sci. Comput. 33 (2011).
+pub fn lsmr<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Lsmr<T>) -> LsmrAnswer<T> { lsmr_with(a.cols, { x => times(a, x) }, { x => times_h(a, x) }, b, o) }
+/// `n` is the number of columns.
+pub fn lsmr_with<T: Number + Copy>(n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: [T], o: Lsmr<T>) -> LsmrAnswer<T> {
+    let maxiter = o.maxiter ?? std.num.min(n, b.len())
+    let ctol = if o.conlim > 0.0 { 1.0 / o.conlim } else { 0.0 }
+    let normb = length(b)
+    let x = begin(o.x0, n)
+    let u = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
+    let beta = length(u)
+    let v = zeros_of<T>(n)
+    let alpha: f64 = 0.0
+    if beta > 0.0 {
+        grow_all(mut u, 1.0 / beta)
+        v = owned(a_h(u))
+        alpha = length(v)
+    }
+    if alpha > 0.0 { grow_all(mut v, 1.0 / alpha) }
+    let s = LsmrAnswer { x, istop: 0, itn: 0, normr: beta, normar: alpha * beta, norma: alpha, conda: 1.0, normx: 0.0 }
+    if s.normar == 0.0 { return s }
+    if normb == 0.0 {
+        s.x = zeros_of<T>(n)
+        return s
+    }
+    let (zetabar, alphabar) = (alpha * beta, alpha)
+    let (rho, rhobar, cbar, sbar): (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.0)
+    let h = owned(v)
+    let hbar = zeros_of<T>(n)
+    let (betadd, betad, rhodold, tautildeold): (f64, f64, f64, f64) = (beta, 0.0, 1.0, 0.0)
+    let (thetatilde, zeta, d): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let square = alpha * alpha
+    let (maxrbar, minrbar): (f64, f64) = (0.0, 1e100)
+    while s.itn < maxiter && s.istop == 0 {
+        s.itn += 1
+        turn_to(mut u, a(v), Number.of(-alpha))
+        beta = length(u)
+        if beta > 0.0 {
+            grow_all(mut u, 1.0 / beta)
+            turn_to(mut v, a_h(u), Number.of(-beta))
+            alpha = length(v)
+            if alpha > 0.0 { grow_all(mut v, 1.0 / alpha) }
+        }
+        let (chat, shat, alphahat) = rotation(alphabar, o.damp)
+        let rhoold = rho
+        let (c, sn, r) = rotation(alphahat, beta)
+        rho = r
+        let thetanew = sn * alpha
+        alphabar = c * alpha
+        let (rhobarold, zetaold) = (rhobar, zeta)
+        let thetabar = sbar * rho
+        let rhotemp = cbar * rho
+        let (cb, sb, rb) = rotation(rhotemp, thetanew)
+        cbar = cb
+        sbar = sb
+        rhobar = rb
+        zeta = cbar * zetabar
+        zetabar = -sbar * zetabar
+        turn_to(mut hbar, h, Number.of(-(thetabar * rho / (rhoold * rhobarold))))
+        Number.add_scaled(mut s.x, Number.of(zeta / (rho * rhobar)), hbar)
+        turn_to(mut h, v, Number.of(-(thetanew / rho)))
+        // |r|
+        let betaacute = chat * betadd
+        let betacheck = -shat * betadd
+        let betahat = c * betaacute
+        betadd = -sn * betaacute
+        let thetatildeold = thetatilde
+        let (ctilde, stilde, rhotilde) = rotation(rhodold, thetabar)
+        thetatilde = stilde * rhobar
+        rhodold = ctilde * rhobar
+        betad = -stilde * betad + ctilde * betahat
+        tautildeold = (zetaold - thetatildeold * tautildeold) / rhotilde
+        let taud = (zeta - thetatilde * tautildeold) / rhodold
+        d += betacheck * betacheck
+        s.normr = std.f64.sqrt(d + (betad - taud) * (betad - taud) + betadd * betadd)
+        square += beta * beta
+        s.norma = std.f64.sqrt(square)
+        square += alpha * alpha
+        maxrbar = std.f64.max(maxrbar, rhobarold)
+        if s.itn > 1 { minrbar = std.f64.min(minrbar, rhobarold) }
+        s.conda = std.f64.max(maxrbar, rhotemp) / std.f64.min(minrbar, rhotemp)
+        s.normar = std.f64.abs(zetabar)
+        s.normx = length(s.x)
+        let test1 = s.normr / normb
+        let test2 = if s.norma * s.normr != 0.0 { s.normar / (s.norma * s.normr) } else { std.f64.INFINITY }
+        s.istop = stopped(test1, test2, 1.0 / s.conda, s.norma * s.normx / normb, o.atol, o.btol, ctol, s.itn >= maxiter)
+    }
+    s
+}
+test "least squares" {
+    // a line through (0, 1), (1, 3), (2, 5.3)
+    let a = from_full([1.0f64, 0.0, 1.0, 1.0, 1.0, 2.0], 3, 2)
+    let b: Vec<f64> = [1.0, 3.0, 5.3]
+    let x = lsqr(a, b, Lsqr { calc_var: true })
+    assert x.istop == 2 && x.itn == 2 && std.f64.abs(x.x[0] - 0.95) < 1e-9 && std.f64.abs(x.x[1] - 2.15) < 1e-9
+    let y = lsmr(a, b, Lsmr { atol: 1e-12, btol: 1e-12 })
+    assert std.f64.abs(y.x[0] - 0.95) < 1e-9 && std.f64.abs(y.x[1] - 2.15) < 1e-9
+}

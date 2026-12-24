@@ -1,0 +1,414 @@
+namespace sparselinalg
+
+// Solvers that keep a basis of everything they have tried, and start again when it is full.
+
+/// `restart` is the size of the basis (20, at most n), `maxiter` the number of times it is built (10 n), the rest is as in `Iter`.
+pub struct Gmres<T> { pub x0: Option<Vec<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub atol: f64 = 0.0, pub restart: Option<u64> = .None, pub maxiter: Option<u64> = .None }
+/// Generalized minimal residuals: Y. Saad and M. H. Schultz, SIAM J. Sci. Stat. Comput. 7 (1986).
+pub fn gmres<T: Number + Copy>(a: sparse.Csr<T>, b: [T], o: Gmres<T>) -> Solved<T> {
+    assert a.rows == a.cols
+    gmres_with({ x => times(a, x) }, { r => eased(o.m, r) }, b, o)
+}
+pub fn gmres_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], o: Gmres<T>) -> Solved<T> {
+    let n = b.len()
+    let size = length(b)
+    let atol = tolerance(size, o.rtol, o.atol)
+    if size == 0.0 { return Solved { x: owned(b), info: 0 } }
+    let eps = std.f64.EPSILON
+    let maxiter = o.maxiter ?? 10 * n
+    let restart = std.num.min(o.restart ?? 20, n)
+    assert restart > 0
+    let x = begin(o.x0, n)
+    let r = if any_there(x) { left_over(b, a(x)) } else { owned(b) }
+    if length(r) < atol { return Solved { x, info: 0 } }
+    // how far the preconditioned residual, which the rotations give for nothing, has to fall before the true one is looked at
+    let factor: f64 = 1.0
+    let near = length(m(b)) * std.f64.min(factor, atol / size)
+    for _ in 0..maxiter {
+        let first = owned(m(r))
+        let beta = length(first)
+        grow_all(mut first, 1.0 / beta)
+        let vs: Vec<Vec<T>> = [first]
+        let turns = Turns.new<T>(beta)
+        let broken = false
+        for col in 0..restart {
+            let w = owned(m(a(vs[col])))
+            let before = length(w)
+            let h = Vec.with_capacity<T>(col + 2)
+            for v in vs {
+                let part = Number.inner(v, w)
+                Number.add_scaled(mut w, neg(part), v)
+                h.push(part)
+            }
+            let after = length(w)
+            broken = after <= eps * before
+            if !broken { grow_all(mut w, 1.0 / after) }
+            h.push(Number.of(if broken { 0.0 } else { after }))
+            vs.push(w)
+            Turns.take(mut turns, h)
+            if Turns.left(turns) <= near || broken { break }
+        }
+        let y = Turns.solution(turns)
+        for k in 0..y.len() { Number.add_scaled(mut x, y[k], vs[k]) }
+        r = left_over(b, a(x))
+        let long = length(r)
+        if long <= atol { return Solved { x, info: 0 } }
+        if broken { break }
+        factor = if Turns.left(turns) <= near { std.f64.max(eps, 0.25 * factor) } else { std.f64.min(1.0, 1.5 * factor) }
+        near = Turns.left(turns) * std.f64.min(factor, atol / long)
+    }
+    Solved { x, info: maxiter.to_i64() }
+}
+/// The rotation (c, s, -conj(s), c) that makes (f, g) into (r, 0).
+fn givens<T: Number + Copy>(f: T, g: T) -> (f64, T, T) {
+    if is_zero(g) { return (1.0, zero<T>(), f) }
+    let size = Number.of<T>(g.size())
+    if is_zero(f) { return (0.0, g.conj().over(size), size) }
+    let d = std.f64.hypot(f.size(), g.size())
+    let phase = f.over(Number.of(f.size()))
+    (f.size() / d, phase.by(g.conj()).over(Number.of(d)), phase.grow(d))
+}
+/// The triangle that rotations make of a matrix with one row more than it has columns, and of the right side (size, 0, 0, ...).
+struct Turns<T> { cols: Vec<Vec<T>>, c: Vec<f64>, s: Vec<T>, right: Vec<T> }
+fn Turns.new<T: Number + Copy>(size: f64) -> Turns<T> { Turns { cols: Vec.new<Vec<T>>(), c: Vec.new<f64>(), s: Vec.new<T>(), right: [Number.of(size)] } }
+/// One more column, which has one number more than the one before.
+fn Turns.take<T: Number + Copy>(mut t: Turns<T>, h: [T]) {
+    let k = t.cols.len()
+    assert h.len() == k + 2
+    let h = owned(h)
+    for i in 0..k {
+        let (p, q) = (h[i].own(), h[i + 1].own())
+        h[i] = p.grow(t.c[i]).plus(t.s[i].by(q))
+        h[i + 1] = q.grow(t.c[i]).minus(t.s[i].conj().by(p))
+    }
+    let (f, g) = (h[k].own(), h[k + 1].own())
+    let (c, s, r) = givens(f, g)
+    h[k] = r
+    h.truncate(k + 1)
+    let last = t.right[k].own()
+    t.right[k] = last.grow(c)
+    t.right.push(neg(s.conj().by(last)))
+    t.c.push(c)
+    t.s.push(s)
+    t.cols.push(h)
+}
+/// The length of what no combination of the columns reaches.
+fn Turns.left<T: Number + Copy>(t: Turns<T>) -> f64 { t.right[t.cols.len()].size() }
+/// The combination of the columns nearest to the right side. A last column that adds nothing gets 0.
+fn Turns.solution<T: Number + Copy>(t: Turns<T>) -> Vec<T> {
+    let n = t.cols.len()
+    let y = t.right[0..n].to_vec()
+    if is_zero(t.cols[n - 1][n - 1]) { y[n - 1] = zero<T>() }
+    for back in 0..n {
+        let k = n - 1 - back
+        if is_zero(y[k]) { continue }
+        let v = y[k].over(t.cols[k][k])
+        y[k] = v
+        for i in 0..k { y[i] = y[i].minus(v.by(t.cols[k][i])) }
+    }
+    y
+}
+/// The shortest of the best combinations, when columns depend on each other.
+fn Turns.least<T: Number + nd.Field + nd.Num + Copy>(t: Turns<T>) -> Option<Vec<T>> {
+    let n = t.cols.len()
+    let (low, high) = (std.f64.INFINITY, 0.0f64)
+    for k in 0..n {
+        let d = Number.size(t.cols[k][k])
+        if !std.f64.is_finite(d) { return .None }
+        low = std.f64.min(low, d)
+        high = std.f64.max(high, d)
+    }
+    if low > 1e-8 * high || high == 0.0 { return .Some(Turns.solution(t)) }
+    let r = zeros_of<T>(n * n)
+    for k in 0..n { for i in 0..k + 1 { r[i * n + k] = Number.over(t.cols[k][i], Number.of(high)) } }
+    let right = t.right[0..n].to_vec()
+    let fit = nd.lstsq(nd.of([n, n], r), nd.of([n], right), .Some(std.f64.EPSILON)) ?? return .None
+    let y = owned(fit.x.data)
+    for i in 0..n { y[i] = Number.over(y[i], Number.of(high)) }
+    .Some(y)
+}
+
+/// A direction worth keeping for the next equation with a like matrix, and what the matrix makes of it, when that is known.
+pub struct Kept<T> { pub u: Vec<T>, pub image: Option<Vec<T>> }
+/// `info` is as in `Solved`; `kept` goes into the options of the next call.
+pub struct Recycled<T> { pub x: Vec<T>, pub info: i64, pub kept: Vec<Kept<T>> }
+
+/// Z, V and H with left A right Z = V H, C of the directions held apart, and the y for which |v0 - V H y| is least.
+struct Flexible<T> { zs: Vec<Vec<T>>, vs: Vec<Vec<T>>, h: Vec<Vec<T>>, b: Vec<Vec<T>>, turns: Turns<T>, y: Vec<T> }
+/// Flexible GMRES from v0, of length 1: at most m new directions and those of `outer`, which come first or last, all against `cs`.
+fn flexible<T: Number + nd.Field + nd.Num + Copy>(a: [T] -> Vec<T> from { a }, left: [T] -> Vec<T> from { left }, right: [T] -> Vec<T> from { right }, v0: [T], m: u64, atol: f64, cs: [Kept<T>], outer: [Kept<T>], outer_first: bool) -> Option<Flexible<T>> {
+    let vs: Vec<Vec<T>> = [owned(v0)]
+    let zs = Vec.new<Vec<T>>()
+    let hs = Vec.new<Vec<T>>()
+    let bs = Vec.new<Vec<T>>()
+    let turns = Turns.new<T>(1.0)
+    let all = m + outer.len()
+    for j in 0..all {
+        let held: Option<u64> = if outer_first { if j < outer.len() { .Some(j) } else { .None } } else if j >= m { .Some(j - m) } else { .None }
+        let z = if held is Some(i) { owned(outer[i].u) } else if outer_first && j == outer.len() { owned(right(v0)) } else { owned(right(vs[j])) }
+        let known: Option<Vec<T>> = if held is Some(i) { if outer[i].image is Some(w) { .Some(owned(w)) } else { .None } } else { .None }
+        let w = if known is Some(w) { w } else { owned(left(a(z))) }
+        let before = length(w)
+        let b = Vec.with_capacity<T>(cs.len())
+        for c in cs {
+            if c.image is Some(q) {
+                let part = Number.inner(q, w)
+                Number.add_scaled(mut w, neg(part), q)
+                b.push(part)
+            }
+        }
+        let h = Vec.with_capacity<T>(j + 2)
+        for v in vs {
+            let part = Number.inner(v, w)
+            Number.add_scaled(mut w, neg(part), v)
+            h.push(part)
+        }
+        let after = length(w)
+        h.push(Number.of(after))
+        if std.f64.is_finite(1.0 / after) { grow_all(mut w, 1.0 / after) }
+        vs.push(w)
+        zs.push(z)
+        bs.push(b)
+        Turns.take(mut turns, h)
+        hs.push(h)
+        // the space is used up
+        if Turns.left(turns) < atol || !(after > std.f64.EPSILON * before) { break }
+    }
+    let y = Turns.least(turns) ?? return .None
+    .Some(Flexible { zs, vs, h: hs, b: bs, turns, y })
+}
+/// The last `most` of those kept.
+fn lasting<T: Number + Copy>(kept: [Kept<T>], most: u64) -> Vec<Kept<T>> { kept[(if kept.len() > most { kept.len() - most } else { 0 })..kept.len()].to_vec() }
+fn combined<T: Number + Copy>(vs: [Vec<T>], by: [T]) -> Vec<T> {
+    let out = zeros_of<T>(vs[0].len())
+    for k in 0..by.len() { Number.add_scaled(mut out, by[k], vs[k]) }
+    out
+}
+/// V H y, which is A Z y
+fn Flexible.image<T: Number + Copy>(f: Flexible<T>, y: [T]) -> Vec<T> {
+    let by = zeros_of<T>(y.len() + 1)
+    for k in 0..y.len() { for i in 0..f.h[k].len() { by[i] = by[i].plus(f.h[k][i].by(y[k])) } }
+    combined(f.vs, by)
+}
+
+/// Which of the directions kept goes when there are too many.
+@derive(Copy)
+pub enum Truncate {
+    /// The one kept longest.
+    Oldest
+    /// What matters least by the singular values of the part of A they cover.
+    Smallest
+}
+/// `m` is taken by the preconditioner, so the size of the inner basis is `inner_m`. `k` is how many directions are kept (inner_m); `kept` are
+/// those of an earlier call, whose images are thrown away with `discard_c`, as they must be for another matrix.
+pub struct Gcrotmk<T> { pub x0: Option<Vec<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub atol: f64 = 0.0, pub maxiter: u64 = 1000, pub inner_m: u64 = 20, pub k: Option<u64> = .None, pub kept: Vec<Kept<T>> = [], pub discard_c: bool = false, pub truncate: Truncate = .Oldest }
+/// Flexible GCROT(m, k): E. de Sturler, SIAM J. Numer. Anal. 36 (1999), and J. E. Hicken and D. W. Zingg, SIAM J. Sci. Comput. 32 (2010).
+pub fn gcrotmk<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, b: [T], o: Gcrotmk<T>) -> Recycled<T> {
+    assert a.rows == a.cols
+    gcrotmk_with({ x => times(a, x) }, { r => eased(o.m, r) }, b, o)
+}
+pub fn gcrotmk_with<T: Number + nd.Field + nd.Num + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], o: Gcrotmk<T>) -> Recycled<T> {
+    let n = b.len()
+    let size = length(b)
+    assert std.f64.is_finite(size) && o.inner_m > 0
+    let atol = tolerance(size, o.rtol, o.atol)
+    if size == 0.0 { return Recycled { x: owned(b), info: 0, kept: o.kept.clone() } }
+    let k = o.k ?? o.inner_m
+    let x = begin(o.x0, n)
+    let r = if o.x0 is Some(_) { left_over(b, a(x)) } else { owned(b) }
+    let kept = squared<T>({ v => a(v) }, o.kept, o.discard_c)
+    for d in kept {
+        if d.image is Some(c) {
+            let part = Number.inner(c, r)
+            Number.add_scaled(mut x, part, d.u)
+            Number.add_scaled(mut r, neg(part), c)
+        }
+    }
+    let info = o.maxiter.to_i64()
+    for round in 0..o.maxiter {
+        let beta = length(r)
+        if beta <= atol && (round > 0 || kept.len() > 0) {
+            r = left_over(b, a(x))
+            beta = length(r)
+        }
+        if beta <= atol {
+            info = 0
+            break
+        }
+        let v0 = owned(r)
+        grow_all(mut v0, 1.0 / beta)
+        let inner = o.inner_m + (if k > kept.len() { k - kept.len() } else { 0 })
+        let f = flexible<T>({ v => a(v) }, { v => owned(v) }, { v => m(v) }, v0, inner, atol / beta, kept, [], false) ?? {
+            info = round.to_i64() + 1
+            break
+        }
+        let y = owned(f.y)
+        grow_all(mut y, beta)
+        let u = combined(f.zs, y)
+        for j in 0..kept.len() {
+            let part = zero<T>()
+            for i in 0..y.len() { part = Number.plus(part, Number.by(f.b[i][j], y[i])) }
+            Number.add_scaled(mut u, neg(part), kept[j].u)
+        }
+        let c = Flexible.image(f, y)
+        let by = 1.0 / length(c)
+        if !std.f64.is_finite(by) { continue }
+        grow_all(mut c, by)
+        grow_all(mut u, by)
+        let part = Number.inner(c, r)
+        Number.add_scaled(mut r, neg(part), c)
+        Number.add_scaled(mut x, part, u)
+        if kept.len() >= k && kept.len() > 0 {
+            match o.truncate {
+                .Oldest => kept = lasting(kept, if k > 0 { k - 1 } else { 0 }),
+                .Smallest => { kept = strongest(f, kept, k) },
+            }
+        }
+        kept.push(Kept { u, image: .Some(c) })
+    }
+    kept.push(Kept { u: owned(x), image: .None })
+    if o.discard_c { for i in 0..kept.len() { kept[i].image = .None } }
+    Recycled { x, info, kept }
+}
+/// Directions whose images are of length 1 and square to each other, the strongest last. Those that depend on others are gone.
+fn squared<T: Number + Copy>(a: [T] -> Vec<T> from { a }, kept: [Kept<T>], discard: bool) -> Vec<Kept<T>> {
+    let us = Vec.new<Vec<T>>()
+    let cs = Vec.new<Vec<T>>()
+    // first those without an image
+    for d in kept {
+        if d.image is None || discard {
+            cs.push(owned(a(d.u)))
+            us.push(owned(d.u))
+        }
+    }
+    for d in kept {
+        if discard { break }
+        if d.image is Some(c) {
+            cs.push(owned(c))
+            us.push(owned(d.u))
+        }
+    }
+    let out = Vec.new<Kept<T>>()
+    let most: f64 = 0.0
+    while cs.len() > 0 {
+        let best: u64 = 0
+        for j in 1..cs.len() { if length(cs[j]) > length(cs[best]) { best = j } }
+        let c = cs.remove(best) ?? break
+        let u = us.remove(best) ?? break
+        let size = length(c)
+        if out.len() == 0 { most = size }
+        if size < 1e-12 * most || size == 0.0 { break }
+        grow_all(mut c, 1.0 / size)
+        grow_all(mut u, 1.0 / size)
+        for j in 0..cs.len() {
+            for _ in 0..2 {
+                let part = Number.inner(c, cs[j])
+                Number.add_scaled(mut cs[j], neg(part), c)
+                Number.add_scaled(mut us[j], neg(part), u)
+            }
+        }
+        out.push(Kept { u, image: .Some(c) })
+    }
+    out.reverse()
+    out
+}
+/// The k - 1 combinations of the directions kept that the last step leaned on most.
+fn strongest<T: Number + nd.Field + nd.Num + Copy>(f: Flexible<T>, kept: [Kept<T>], k: u64) -> Vec<Kept<T>> {
+    let (rows, cols) = (kept.len(), f.y.len())
+    // D R = B
+    let d = zeros_of<T>(rows * cols)
+    for i in 0..rows {
+        for j in 0..cols {
+            let s = f.b[j][i].own()
+            for p in 0..j { s = s.minus(d[i * cols + p].by(f.turns.cols[j][p])) }
+            d[i * cols + j] = s.over(f.turns.cols[j][j])
+        }
+    }
+    let out = Vec.new<Kept<T>>()
+    let (w, _, _) = nd.svd(nd.of([rows, cols], d), complete: true) ?? return out
+    for j in 0..std.num.min(k - 1, rows) {
+        let c = zeros_of<T>(kept[0].u.len())
+        let u = zeros_of<T>(kept[0].u.len())
+        for i in 0..rows {
+            if kept[i].image is Some(q) { Number.add_scaled(mut c, w.data[i * rows + j], q) }
+            Number.add_scaled(mut u, w.data[i * rows + j], kept[i].u)
+        }
+        for d in out {
+            if d.image is Some(q) {
+                let part = Number.inner(q, c)
+                Number.add_scaled(mut c, neg(part), q)
+                Number.add_scaled(mut u, neg(part), d.u)
+            }
+        }
+        let size = length(c)
+        grow_all(mut c, 1.0 / size)
+        grow_all(mut u, 1.0 / size)
+        out.push(Kept { u, image: .Some(c) })
+    }
+    out
+}
+
+/// `inner_m` new directions a round, and the last `outer_k` steps besides. `kept` are the steps of an earlier call; their images are not
+/// kept without `store_outer_av`; with `prepend_outer_v` they are tried first.
+pub struct Lgmres<T> { pub x0: Option<Vec<T>> = .None, pub m: Option<sparse.Csr<T>> = .None, pub rtol: f64 = 1e-5, pub atol: f64 = 0.0, pub maxiter: u64 = 1000, pub inner_m: u64 = 30, pub outer_k: u64 = 3, pub kept: Vec<Kept<T>> = [], pub store_outer_av: bool = true, pub prepend_outer_v: bool = false }
+/// "Loose" GMRES, which remembers its last steps when it starts again: A. H. Baker, E. R. Jessup and T. Manteuffel, SIAM J. Matrix Anal.
+/// Appl. 26 (2005).
+pub fn lgmres<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, b: [T], o: Lgmres<T>) -> Recycled<T> {
+    assert a.rows == a.cols
+    lgmres_with({ x => times(a, x) }, { r => eased(o.m, r) }, b, o)
+}
+pub fn lgmres_with<T: Number + nd.Field + nd.Num + Copy>(a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, b: [T], o: Lgmres<T>) -> Recycled<T> {
+    let size = length(b)
+    assert std.f64.is_finite(size)
+    let atol = tolerance(size, o.rtol, o.atol)
+    let kept = o.kept.clone()
+    if size == 0.0 { return Recycled { x: owned(b), info: 0, kept } }
+    let x = begin(o.x0, b.len())
+    let factor: f64 = 1.0
+    for round in 0..o.maxiter {
+        let r = left_over(b, a(x))
+        let long = length(r)
+        if long <= atol { return Recycled { x, info: 0, kept } }
+        let v0 = owned(m(r))
+        let beta = length(v0)
+        // a preconditioner may not make nothing of something
+        assert beta != 0.0
+        grow_all(mut v0, 1.0 / beta)
+        let near = std.f64.min(factor, atol / long)
+        let f = flexible<T>({ v => a(v) }, { v => m(v) }, { v => owned(v) }, v0, o.inner_m, near, [], kept, o.prepend_outer_v) ?? return Recycled { x, info: round.to_i64() + 1, kept }
+        let y = owned(f.y)
+        grow_all(mut y, beta)
+        if !std.f64.is_finite(length(y)) { return Recycled { x, info: round.to_i64() + 1, kept } }
+        factor = if Turns.left(f.turns) > near { std.f64.min(1.0, 1.5 * factor) } else { std.f64.max(1e-16, 0.25 * factor) }
+        let step = combined(f.zs, y)
+        let far = length(step)
+        Number.add_scaled(mut x, Number.of(1.0), step)
+        if far > 0.0 {
+            grow_all(mut step, 1.0 / far)
+            let image: Option<Vec<T>> = if o.store_outer_av {
+                let w = Flexible.image(f, y)
+                grow_all(mut w, 1.0 / far)
+                .Some(w)
+            } else { .None }
+            kept.push(Kept { u: step, image })
+        }
+        kept = lasting(kept, o.outer_k)
+    }
+    Recycled { x, info: o.maxiter.to_i64(), kept }
+}
+test "restarted solvers" {
+    let wind: Vec<f64> = std.Vec.from_fn(2500, { k => if k % 50 == k / 50 + 1 { 0.7 } else { 0.0 } })
+    let a = sum_of(LaplacianNd { grid_shape: [50], boundary_conditions: .Dirichlet }.tosparse(), -1.0, from_full(wind[0..2500], 50, 50), 1.0)
+    let b = std.Vec.from_fn(50, { i => std.f64.sin(i.to_f64()) })
+    let g = gmres(a, b, Gmres { rtol: 1e-9 })
+    assert g.info == 0 && length(left_over(b, times(a, g.x))) < 1e-7
+    for truncate in [Truncate.Oldest, Truncate.Smallest] {
+        let s = gcrotmk(a, b, Gcrotmk { rtol: 1e-9, inner_m: 6, k: .Some(4), truncate })
+        assert s.info == 0 && length(left_over(b, times(a, s.x))) < 1e-7
+        // the same equation again is solved at once
+        let again = gcrotmk(a, b, Gcrotmk { rtol: 1e-9, inner_m: 6, k: .Some(4), truncate, kept: s.kept.clone(), maxiter: 1 })
+        assert again.info == 0
+    }
+    let l = lgmres(a, b, Lgmres { rtol: 1e-9, inner_m: 10 })
+    assert l.info == 0 && l.kept.len() == 3 && length(left_over(b, times(a, l.x))) < 1e-7
+}

@@ -1,0 +1,177 @@
+namespace sparselinalg
+
+// A matrix as a function on lists of numbers.
+
+/// a x
+pub fn times<T: Number + Copy>(a: sparse.Csr<T>, x: [T]) -> Vec<T> {
+    assert x.len() == a.cols
+    let out = Vec.with_capacity<T>(a.rows)
+    for i in 0..a.rows { out.push(Number.gather(a.data[a.indptr[i]..a.indptr[i + 1]], a.indices[a.indptr[i]..a.indptr[i + 1]], x)) }
+    out
+}
+/// The transposed matrix times x, without the matrix being turned over.
+@overflow(wrap)
+pub fn times_t<T: Number + Copy>(a: sparse.Csr<T>, x: [T]) -> Vec<T> {
+    assert x.len() == a.rows
+    let out = zeros_of<T>(a.cols)
+    for i in 0..a.rows {
+        let s = x[i]
+        for k in a.indptr[i]..a.indptr[i + 1] { out[a.indices[k]] = out[a.indices[k]].plus(a.data[k].by(s)) }
+    }
+    out
+}
+/// The transposed matrix with conjugate numbers, times x.
+@overflow(wrap)
+pub fn times_h<T: Number + Copy>(a: sparse.Csr<T>, x: [T]) -> Vec<T> {
+    assert x.len() == a.rows
+    let out = zeros_of<T>(a.cols)
+    for i in 0..a.rows {
+        let s = x[i]
+        for k in a.indptr[i]..a.indptr[i + 1] { out[a.indices[k]] = out[a.indices[k]].plus(a.data[k].conj().by(s)) }
+    }
+    out
+}
+/// Rows become columns. The columns of each row rise, also when those of `a` did not.
+@overflow(wrap)
+pub fn turned<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> {
+    let nnz = a.indptr[a.rows]
+    let indptr = std.Vec.filled(a.cols + 1, 0u64)
+    for k in 0..nnz { indptr[a.indices[k] + 1] += 1 }
+    for j in 0..a.cols { indptr[j + 1] += indptr[j] }
+    let next = indptr.clone()
+    let indices = std.Vec.filled(nnz, 0u64)
+    let data = zeros_of<T>(nnz)
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let j = a.indices[k]
+            let at = next[j]
+            indices[at] = i
+            data[at] = a.data[k].own()
+            next[j] = at + 1
+        }
+    }
+    sparse.Csr { rows: a.cols, cols: a.rows, indptr, indices, data }
+}
+pub fn turned_h<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> {
+    let out = turned(a)
+    for k in 0..out.data.len() { out.data[k] = out.data[k].conj() }
+    out
+}
+pub fn eye<T: Number + Copy>(n: u64) -> sparse.Csr<T> {
+    let indptr = Vec.with_capacity<u64>(n + 1)
+    let indices = Vec.with_capacity<u64>(n)
+    indptr.push(0)
+    for i in 0..n {
+        indices.push(i)
+        indptr.push(i + 1)
+    }
+    sparse.Csr { rows: n, cols: n, indptr, indices, data: std.Vec.filled(n, Number.of(1.0)) }
+}
+/// ca * a + cb * b, with the places of both.
+pub fn sum_of<T: Number + Copy>(a: sparse.Csr<T>, ca: T, b: sparse.Csr<T>, cb: T) -> sparse.Csr<T> {
+    assert a.rows == b.rows && a.cols == b.cols
+    let indptr = Vec.with_capacity<u64>(a.rows + 1)
+    let indices = Vec.with_capacity<u64>(a.data.len() + b.data.len())
+    let data = Vec.with_capacity<T>(a.data.len() + b.data.len())
+    indptr.push(0)
+    for i in 0..a.rows {
+        let p = a.indptr[i]
+        let q = b.indptr[i]
+        while p < a.indptr[i + 1] || q < b.indptr[i + 1] {
+            let left = if p < a.indptr[i + 1] { a.indices[p] } else { a.cols }
+            let right = if q < b.indptr[i + 1] { b.indices[q] } else { a.cols }
+            let s = zero<T>()
+            if left <= right {
+                s = s.plus(a.data[p].by(ca))
+                p += 1
+            }
+            if right <= left {
+                s = s.plus(b.data[q].by(cb))
+                q += 1
+            }
+            indices.push(std.num.min(left, right))
+            data.push(s)
+        }
+        indptr.push(data.len())
+    }
+    sparse.Csr { rows: a.rows, cols: a.cols, indptr, indices, data }
+}
+/// a @ b by Gustavson's algorithm.
+@overflow(wrap)
+pub fn product_of<T: Number + Copy>(a: sparse.Csr<T>, b: sparse.Csr<T>) -> sparse.Csr<T> {
+    assert a.cols == b.rows
+    let indptr = Vec.with_capacity<u64>(a.rows + 1)
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    let row = zeros_of<T>(b.cols)
+    let seen = std.Vec.filled(b.cols, 0u64)
+    indptr.push(0)
+    for i in 0..a.rows {
+        let from = indices.len()
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            let x = a.data[p]
+            let k = a.indices[p]
+            for q in b.indptr[k]..b.indptr[k + 1] {
+                let j = b.indices[q]
+                if seen[j] != i + 1 {
+                    seen[j] = i + 1
+                    row[j] = zero<T>()
+                    indices.push(j)
+                }
+                row[j] = row[j].plus(x.by(b.data[q]))
+            }
+        }
+        let here = indices[from..indices.len()].to_vec()
+        here.sort_unstable()
+        for k in 0..here.len() {
+            indices[from + k] = here[k]
+            data.push(row[here[k]].own())
+        }
+        indptr.push(data.len())
+    }
+    sparse.Csr { rows: a.rows, cols: b.cols, indptr, indices, data }
+}
+pub fn scaled<T: Number + Copy>(a: sparse.Csr<T>, by: T) -> sparse.Csr<T> {
+    let out = a.clone()
+    for k in 0..out.data.len() { out.data[k] = out.data[k].by(by) }
+    out
+}
+/// The matrix with all its zeros, row after row.
+pub fn full<T: Number + Copy>(a: sparse.Csr<T>) -> Vec<T> {
+    let out = zeros_of<T>(a.rows * a.cols)
+    for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { out[i * a.cols + a.indices[k]] = out[i * a.cols + a.indices[k]].plus(a.data[k]) } }
+    out
+}
+/// From a matrix with all its zeros, row after row.
+pub fn from_full<T: Number + Copy>(a: [T], rows: u64, cols: u64) -> sparse.Csr<T> {
+    assert a.len() == rows * cols
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    for i in 0..rows {
+        for j in 0..cols {
+            let x = a[i * cols + j]
+            if !is_zero(x) {
+                indices.push(j)
+                data.push(x)
+            }
+        }
+        indptr.push(data.len())
+    }
+    sparse.Csr { rows, cols, indptr, indices, data }
+}
+pub fn to_complex(a: sparse.Csr<f64>) -> sparse.Csr<fourier.Complex> {
+    let data = Vec.with_capacity<fourier.Complex>(a.data.len())
+    for x in a.data { data.push(fourier.complex(x, 0.0)) }
+    sparse.Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data }
+}
+test "products" {
+    let a = from_full([1.0f64, 0.0, 2.0, 0.0, 0.0, 3.0], 2, 3)
+    assert times(a, [1.0f64, 1.0, 1.0]) == [3.0, 3.0]
+    assert times_t(a, [1.0f64, 1.0]) == times(turned(a), [1.0f64, 1.0])
+    assert full(product_of(a, turned(a))) == [5.0, 6.0, 6.0, 9.0]
+    assert full(sum_of(a, 1.0, a, 2.0)) == [3.0, 0.0, 6.0, 0.0, 0.0, 9.0]
+    let i = fourier.complex(0.0, 1.0)
+    let h = times_h(from_full([i], 1, 1), [i])
+    assert h[0].re == 1.0 && h[0].im == 0.0
+}

@@ -1,0 +1,251 @@
+namespace sparselinalg
+
+// What is known of the factors before any number is looked at: the order of the columns, the tree of which column needs which, and
+// runs of columns at the leaves of that tree that are taken as one block. After get_perm_c.c, sp_preorder.c, sp_coletree.c and
+// relax_snode.c of SuperLU 7.
+
+@derive(Copy)
+pub enum Order {
+    /// for the least fill whatever the pivots are
+    Colamd
+    /// the least degree in A^T A
+    MmdAta
+    /// the least degree in A^T + A, for matrices with an almost symmetric pattern
+    MmdAtPlusA
+    /// as they stand
+    Natural
+}
+priv const NONE: u64 = 18446744073709551615
+
+/// Column j of A stands at begin[j]..end[j] of `rowind` and `data` once the columns are in order. `place[j]` is where column j goes,
+/// `tree[j]` the parent of column j, or n.
+priv struct Ordered { begin: Vec<u64>, end: Vec<u64>, place: Vec<u64>, tree: Vec<u64> }
+
+/// `colptr` and `rowind` are the columns of a matrix of n by n.
+@overflow(wrap)
+priv fn ordered(n: u64, colptr: [u64], rowind: [u64], how: Order, symmetric: bool) -> Ordered {
+    let place = match how {
+        .Natural => std.Vec.from_fn(n, { j => j }),
+        .Colamd => colamd(n, n, colptr, rowind),
+        .MmdAta => {
+            let (start, near) = graph_ata(n, colptr, rowind)
+            least_degree(n, start, near)
+        }
+        .MmdAtPlusA => {
+            let (start, near) = graph_sum(n, colptr, rowind)
+            least_degree(n, start, near)
+        }
+    }
+    let begin = std.Vec.filled(n, 0u64)
+    let end = std.Vec.filled(n, 0u64)
+    for j in 0..n {
+        begin[place[j]] = colptr[j]
+        end[place[j]] = colptr[j + 1]
+    }
+    let tree = column_tree(n, begin, end, rowind)
+    if symmetric { return Ordered { begin, end, place, tree } }
+    // the columns once more, so that those of a branch stand together
+    let post = postorder(tree)
+    let begin2 = begin.clone()
+    let end2 = end.clone()
+    let tree2 = tree.clone()
+    for j in 0..n {
+        tree2[post[j]] = post[tree[j]]
+        begin2[post[j]] = begin[j]
+        end2[post[j]] = end[j]
+    }
+    for j in 0..n { place[j] = post[place[j]] }
+    Ordered { begin: begin2, end: end2, place, tree: tree2 }
+}
+/// The rows of a matrix given by columns, as lists of columns.
+@overflow(wrap)
+priv fn rows_of(n: u64, colptr: [u64], rowind: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let start = std.Vec.filled(n + 1, 0u64)
+    for r in rowind { start[r + 1] += 1 }
+    for i in 0..n { start[i + 1] += start[i] }
+    let next = start.clone()
+    let cols = std.Vec.filled(rowind.len(), 0u64)
+    for j in 0..n {
+        for k in colptr[j]..colptr[j + 1] {
+            cols[next[rowind[k]]] = j
+            next[rowind[k]] += 1
+        }
+    }
+    (start, cols)
+}
+/// Which columns share a row, without each column itself.
+@overflow(wrap)
+priv fn graph_ata(n: u64, colptr: [u64], rowind: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let (rstart, cols) = rows_of(n, colptr, rowind)
+    let seen = std.Vec.filled(n, NONE)
+    let start = Vec.with_capacity<u64>(n + 1)
+    let near = Vec.new<u64>()
+    for j in 0..n {
+        start.push(near.len())
+        seen[j] = j
+        for k in colptr[j]..colptr[j + 1] {
+            for q in rstart[rowind[k]]..rstart[rowind[k] + 1] {
+                let c = cols[q]
+                if seen[c] != j {
+                    seen[c] = j
+                    near.push(c)
+                }
+            }
+        }
+    }
+    start.push(near.len())
+    (start, near)
+}
+/// The pattern of A + A^T without the diagonal.
+@overflow(wrap)
+priv fn graph_sum(n: u64, colptr: [u64], rowind: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let (rstart, cols) = rows_of(n, colptr, rowind)
+    let seen = std.Vec.filled(n, NONE)
+    let start = Vec.with_capacity<u64>(n + 1)
+    let near = Vec.new<u64>()
+    for j in 0..n {
+        start.push(near.len())
+        seen[j] = j
+        for r in rowind[colptr[j]..colptr[j + 1]] {
+            if seen[r] != j {
+                seen[r] = j
+                near.push(r)
+            }
+        }
+        for c in cols[rstart[j]..rstart[j + 1]] {
+            if seen[c] != j {
+                seen[c] = j
+                near.push(c)
+            }
+        }
+    }
+    start.push(near.len())
+    (start, near)
+}
+/// The name of the set that i is in; halves the way for the next time.
+@overflow(wrap)
+priv fn find_set(mut up: [u64], from: u64) -> u64 {
+    let i = from
+    let p = up[i]
+    let gp = up[p]
+    while gp != p {
+        up[i] = gp
+        i = gp
+        p = up[i]
+        gp = up[p]
+    }
+    p
+}
+/// The elimination tree of A^T A, from A: J. R. Gilbert and E. Ng, "Predicting structure in nonsymmetric sparse matrix factorizations".
+@overflow(wrap)
+priv fn column_tree(n: u64, begin: [u64], end: [u64], rowind: [u64]) -> Vec<u64> {
+    let first = std.Vec.filled(n, n)
+    for j in 0..n { for k in begin[j]..end[j] { first[rowind[k]] = std.num.min(first[rowind[k]], j) } }
+    let root = std.Vec.filled(n, 0u64)
+    let up = std.Vec.filled(n, 0u64)
+    let tree = std.Vec.filled(n, n)
+    for j in 0..n {
+        up[j] = j
+        root[j] = j
+        let own = j
+        for k in begin[j]..end[j] {
+            let c = first[rowind[k]]
+            if c >= j { continue }
+            let set = find_set(mut up, c)
+            if root[set] != j {
+                tree[root[set]] = j
+                up[own] = set
+                own = set
+                root[own] = j
+            }
+        }
+    }
+    tree
+}
+/// The place of each node of a tree when children come before their parent; place n is that of the root of all.
+@overflow(wrap)
+priv fn postorder(tree: [u64]) -> Vec<u64> {
+    let n = tree.len()
+    let kid = std.Vec.filled(n + 1, NONE)
+    let next = std.Vec.filled(n + 1, NONE)
+    for back in 0..n {
+        let v = n - 1 - back
+        next[v] = kid[tree[v]]
+        kid[tree[v]] = v
+    }
+    let post = std.Vec.filled(n + 1, 0u64)
+    let num: u64 = 0
+    let at = n
+    loop {
+        while kid[at] != NONE { at = kid[at] }
+        loop {
+            post[at] = num
+            num += 1
+            if at == n { return post }
+            if next[at] != NONE {
+                at = next[at]
+                break
+            }
+            at = tree[at]
+        }
+    }
+}
+/// How many nodes are below each.
+priv fn below(tree: [u64]) -> Vec<u64> {
+    let n = tree.len()
+    let out = std.Vec.filled(n, 0u64)
+    for j in 0..n { if tree[j] != n { out[tree[j]] += out[j] + 1 } }
+    out
+}
+/// last[j] is the last column of the block that starts at j, for branches of fewer than `most` columns, and NONE elsewhere.
+/// Also gives the first columns of these blocks, in the order of the original, on which the incomplete factors depend.
+priv fn leaf_blocks(tree: [u64], most: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = tree.len()
+    let last = std.Vec.filled(n, NONE)
+    let firsts = Vec.new<u64>()
+    let many = below(tree)
+    let j: u64 = 0
+    while j < n {
+        let from = j
+        while tree[j] != n && many[tree[j]] < most { j = tree[j] }
+        last[from] = j
+        firsts.push(from)
+        j += 1
+        while j < n && many[j] != 0 { j += 1 }
+    }
+    (last, firsts)
+}
+/// The same for columns whose tree is in no particular order. A branch whose columns do not stand together gives only its leaves.
+priv fn leaf_blocks_of_heap(tree: [u64], most: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = tree.len()
+    let post = postorder(tree)
+    let back = std.Vec.filled(n + 1, 0u64)
+    for i in 0..n + 1 { back[post[i]] = i }
+    let own = std.Vec.filled(n, 0u64)
+    for i in 0..n { own[post[i]] = post[tree[i]] }
+    let last = std.Vec.filled(n, NONE)
+    let firsts = Vec.new<u64>()
+    let many = below(own)
+    let j: u64 = 0
+    while j < n {
+        let from = j
+        while own[j] != n && many[own[j]] < most { j = own[j] }
+        let low = n
+        for i in from..j + 1 { low = std.num.min(low, back[i]) }
+        let high = back[j]
+        if high >= low && high - low == j - from {
+            last[low] = high
+            firsts.push(low)
+        } else {
+            for i in from..j + 1 {
+                if many[i] == 0 {
+                    last[back[i]] = back[i]
+                    firsts.push(back[i])
+                }
+            }
+        }
+        j += 1
+        while j < n && many[j] != 0 { j += 1 }
+    }
+    (last, firsts)
+}

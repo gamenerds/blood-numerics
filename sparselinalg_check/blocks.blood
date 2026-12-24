@@ -1,0 +1,79 @@
+namespace sparselinalg_check
+
+/// A list of rows, of which one of length 1 is written as a number.
+fn rows_from(v: replay.Val) -> Vec<f64> fails { replay.Skip } {
+    let out = Vec.new<f64>()
+    if v is .List(l) { for one in l { for x in list<f64>(one)? { out.push(x) } } }
+    out
+}
+fn blocks_once<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, turn: u64) -> Option<sparselinalg.LobpcgAnswer<T>> fails { replay.Skip } {
+    let given = csr<T>(c.get("A")?)?
+    let a = if turn == 0 { given } else { sparse.Csr { rows: given.rows, cols: given.cols, indptr: given.indptr.clone(), indices: given.indices.clone(), data: shaken<T>(given.data, turn) } }
+    let x = array<T>(c.get("X")?)?
+    if turn > 0 { x = nd.of(x.shape, shaken<T>(x.data, turn + 100)) }
+    let b: Option<sparse.Csr<T>> = if c.has("B") { .Some(csr<T>(c.get("B")?)?) } else { .None }
+    let m: Option<sparse.Csr<T>> = if c.has("M") { .Some(csr<T>(c.get("M")?)?) } else { .None }
+    let y: Option<nd.Array<T>> = if c.has("Y") { .Some(array<T>(c.get("Y")?)?) } else { .None }
+    let tol: Option<f64> = if c.has("tol") { .Some(c.num("tol", 0.0)?) } else { .None }
+    let o = sparselinalg.Lobpcg { b, m, y, tol, maxiter: c.int("maxiter", 20)?.to_u64(), largest: c.flag("largest", true)?, restart_control: c.num("restartControl", 20.0)? }
+    let e: Option<sparselinalg.LobpcgAnswer<T>> = try sparselinalg.lobpcg(a, x, o)
+    e
+}
+/// Judged as `eigen` does, with the last digits of X moved too: whether two equal columns count as two hangs on them. The histories have as many rounds as one of the calls and numbers
+/// within a millionth, for the residuals near the end are the difference of numbers that agree in most digits.
+fn blocks<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    c.only(["A", "X", "B", "M", "Y", "tol", "maxiter", "largest", "verbosityLevel", "retLambdaHistory", "retResidualNormsHistory", "restartControl"])?
+    let a = csr<T>(c.get("A")?)?
+    let mass = if c.has("B") { csr<T>(c.get("B")?)? } else { sparselinalg.eye<T>(a.rows) }
+    let (ac, mc) = (all_complex(a), all_complex(mass))
+    let least = 1e-11 * sparselinalg.norm(a) / (if c.has("B") { std.f64.min(1.0, sparselinalg.norm(mass) / std.f64.sqrt(a.rows.to_f64())) } else { 1.0 })
+    let rank = Rank { which: if c.flag("largest", true)? { .LA } else { .SA }, near: false, sigma: fourier.complex(0.0, 0.0) }
+    let tried = blocks_once<T>(c, 0)?
+    let want = if c.want is .List(w) { w.clone() } else { fail .Skip }
+    let pairs = replay.Val.List([want[0].clone(), want[1].clone()].to_vec())
+    let tol = c.num("tol", 0.0)?
+    if tol <= 0.0 { tol = 1.5e-8 * a.rows.to_f64() }
+    let sides = Vec.new<Vec<f64>>()
+    if c.flag("retLambdaHistory", false)? { sides.push(rows_from(want[2])?) }
+    if c.flag("retResidualNormsHistory", false)? { sides.push(rows_from(want[want.len() - 1])?) }
+    let first: replay.Verdict = .Differs("failed", "")
+    let w = Vec.new<f64>()
+    if tried is .Some(e) {
+        first = near_blocks(e, sides, c, pairs, ac, mc, rank, l.rel, least)?
+        w = e.w.clone()
+    }
+    if first is .Agrees { return first }
+    let (theirs, _) = values_and_vectors(pairs)?
+    let (wide, met): (f64, bool) = (0.0, false)
+    for turn in 1u64..41 {
+        if blocks_once<T>(c, turn)? is .Some(e) {
+            if w.len() > 0 { wide = std.f64.max(wide, strayed(real_values(e.w), real_values(w))) }
+            if !met { met = near_blocks(e, sides, c, pairs, ac, mc, rank, l.rel, least)? is .Agrees }
+        }
+    }
+    let size = 0.0
+    for x in theirs { size = std.f64.max(size, far(x)) }
+    let near = sides.len() == 0 && theirs.len() == w.len() && strayed(theirs, real_values(w)) <= 10.0 * wide
+    if !met && !near { return first }
+    if wide > 1e-3 * size { .Theirs("rounding decides") } else { .Agrees }
+}
+fn real_values(w: [f64]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(w.len())
+    for x in w { out.push(fourier.complex(x, 0.0)) }
+    out
+}
+fn near_blocks<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(e: sparselinalg.LobpcgAnswer<T>, sides: [Vec<f64>], c: replay.Case, pairs: replay.Val, a: sparse.Csr<fourier.Complex>, m: sparse.Csr<fourier.Complex>, rank: Rank, share: f64, least: f64) -> replay.Verdict fails { replay.Skip } {
+    let first = same_pairs(real_values(e.w), nd.of(e.v.shape, full_complex(e.v.data)), pairs, a, m, rank, share, least)?
+    if !(first is .Agrees) { return first }
+    let ours = Vec.new<Vec<f64>>()
+    if c.flag("retLambdaHistory", false)? { ours.push(e.lambda_history.data.clone()) }
+    if c.flag("retResidualNormsHistory", false)? { ours.push(e.residual_history.data.clone()) }
+    for i in 0..sides.len() {
+        if ours[i].len() != sides[i].len() { return .Differs("$(ours[i].len()) numbers in a history, not $(sides[i].len())", "") }
+        for j in 0..sides[i].len() {
+            let gap = std.f64.abs(ours[i][j] - sides[i][j])
+            if !(gap <= 1e-6 * std.f64.abs(sides[i][j]) + least) { return .Differs("history $i, number $j is $gap away", "") }
+        }
+    }
+    .Agrees
+}

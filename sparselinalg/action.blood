@@ -1,0 +1,337 @@
+namespace sparselinalg
+
+// A. H. Al-Mohy and N. J. Higham, "Computing the action of the matrix exponential, with an application to exponential integrators",
+// SIAM J. Sci. Comput. 33 (2011).
+
+priv const ROUNDING: f64 = 1.1102230246251565e-16
+
+/// Points in time from `start` to `stop`, `num` of them, the last one `stop` itself when `endpoint`.
+pub struct Times { pub start: f64, pub stop: f64, pub num: u64 = 50, pub endpoint: bool = true }
+
+/// exp(A) b without the exponential itself.
+pub fn expm_multiply<T: Number + Copy>(a: sparse.Csr<T>, b: [T]) -> Vec<T> { expm_multiply_all(a, nd.of([b.len()], owned(b))).data }
+/// exp(A) B for the columns of B.
+pub fn expm_multiply_all<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let (s, mu) = centred(a)
+    action<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b)
+}
+/// exp(t A) B for each t; the first dimension of the answer is that of the times.
+pub fn expm_multiply_times<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>, at: Times) -> nd.Array<T> {
+    let (s, mu) = centred(a)
+    actions<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b, at)
+}
+/// exp(A) B for an n by n matrix that is known by its products `a` and those of its transposed conjugate, `a_h`. `trace` is the sum of its
+/// diagonal; a wrong one costs time but not digits. `trace_of` estimates it.
+pub fn expm_multiply_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T) -> nd.Array<T> {
+    let n = b.shape[0]
+    let mu = trace.grow(1.0 / n.to_f64())
+    let size = onenormest_with<T>(n, { x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }).est
+    action<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b)
+}
+pub fn expm_multiply_times_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T, at: Times) -> nd.Array<T> {
+    let n = b.shape[0]
+    let mu = trace.grow(1.0 / n.to_f64())
+    let size = onenormest_with<T>(n, { x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }).est
+    actions<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b, at)
+}
+/// An estimate of the trace of an n by n matrix from 3 m products (Hutch++, R. A. Meyer, C. Musco, C. Musco and D. P. Woodruff, 2021).
+pub fn trace_of<T: Number + nd.Field + nd.Num + Copy>(n: u64, a: [T] -> Vec<T> from { a }, m: u64, seed: u64) -> T {
+    let signs = Signs { state: seed }
+    let s = zeros_of<T>(n * m)
+    let x = zeros_of<T>(n)
+    for j in 0..m {
+        resample(mut x, mut signs)
+        let y = a(x)
+        for i in 0..n { s[i * m + j] = y[i].own() }
+    }
+    let (q, _) = nd.qr(nd.of([n, m], s))
+    let k = q.shape[1]
+    let basis = Vec.with_capacity<Vec<T>>(k)
+    for j in 0..k {
+        let v = Vec.with_capacity<T>(n)
+        for i in 0..n { v.push(q.data[i * k + j].own()) }
+        basis.push(v)
+    }
+    let sum = zero<T>()
+    for v in basis { sum = Number.plus(sum, Number.inner(v, a(v))) }
+    let rest = zero<T>()
+    for _ in 0..m {
+        resample(mut x, mut signs)
+        for v in basis {
+            let part = Number.inner(v, x)
+            Number.add_scaled(mut x, Number.minus(zero<T>(), part), v)
+        }
+        rest = Number.plus(rest, Number.inner(x, a(x)))
+    }
+    Number.plus(sum, Number.grow(rest, 1.0 / m.to_f64()))
+}
+/// y - mu x
+@overflow(wrap)
+priv fn less<T: Number + Copy>(y: [T], mu: T, x: [T]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(y.len())
+    for i in 0..y.len() { out.push(y[i].minus(mu.by(x[i]))) }
+    out
+}
+/// The matrix less the mean of its diagonal, and this mean.
+priv fn centred<T: Number + Copy>(a: sparse.Csr<T>) -> (sparse.Csr<T>, T) {
+    assert a.rows == a.cols && a.rows > 0
+    let a = tidy(a)
+    let sum = zero<T>()
+    for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { if a.indices[k] == i { sum = sum.plus(a.data[k]) } } }
+    let mu = sum.grow(1.0 / a.rows.to_f64())
+    (sum_of(a, Number.of(1.0), eye<T>(a.rows), zero<T>().minus(mu)), mu)
+}
+/// Columns of n numbers, one after the other, and the shape they came in.
+priv struct Block<T> { x: Vec<T>, n: u64, cols: u64 }
+priv fn block_of<T: Number + Copy>(b: nd.Array<T>, n: u64) -> Block<T> {
+    assert (b.shape.len() == 1 || b.shape.len() == 2) && b.shape[0] == n
+    let cols = if b.shape.len() == 2 { b.shape[1] } else { 1 }
+    let x = Vec.with_capacity<T>(n * cols)
+    for j in 0..cols { for i in 0..n { x.push(b.data[i * cols + j].own()) } }
+    Block { x, n, cols }
+}
+fn Block.duplicate<T: Number + Copy>(b: Block<T>) -> Block<T> { Block { x: owned(b.x), n: b.n, cols: b.cols } }
+/// The largest sum of a row.
+@overflow(wrap)
+fn Block.size<T: Number + Copy>(b: Block<T>) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..b.n {
+        let s: f64 = 0.0
+        for j in 0..b.cols { s += b.x[j * b.n + i].size() }
+        if s > most || std.f64.is_nan(s) { most = s }
+    }
+    most
+}
+/// by * A b
+priv fn step<T: Number + Copy>(a: [T] -> Vec<T> from { a }, b: Block<T>, by: f64) -> Block<T> {
+    let x = Vec.with_capacity<T>(b.x.len())
+    for j in 0..b.cols { for v in a(b.x[j * b.n..(j + 1) * b.n]) { x.push(v.grow(by)) } }
+    Block { x, n: b.n, cols: b.cols }
+}
+/// The degrees with the largest t |A| for which the Taylor series of that degree is exact to rounding (table 3.1).
+priv fn degrees() -> Vec<(u64, f64)> {
+    [(1, 2.29e-16), (2, 2.58e-8), (3, 1.39e-5), (4, 3.4e-4), (5, 2.4e-3), (6, 9.07e-3), (7, 2.38e-2), (8, 5e-2), (9, 8.96e-2), (10, 0.144), (11, 0.214), (12, 0.3), (13, 0.4), (14, 0.514), (15, 0.641), (16, 0.781), (17, 0.931), (18, 1.09), (19, 1.26), (20, 1.44), (21, 1.62), (22, 1.82), (23, 2.01), (24, 2.22), (25, 2.43), (26, 2.64), (27, 2.86), (28, 3.08), (29, 3.31), (30, 3.54), (35, 4.7), (40, 6.0), (45, 7.2), (50, 8.5), (55, 9.9)]
+}
+/// |t^p A^p| ^ (1/p) for p from 0 on, estimated when asked for; `known` holds them, or -1.
+priv struct Growth { size: f64, t: f64, known: Vec<f64> }
+/// The degree and the number of steps that need the fewest products for `cols` columns (code fragment 3.1). `share` is the part of t that counts.
+priv fn plan<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mut g: Growth, share: f64, cols: u64) -> (u64, u64) {
+    let table = degrees()
+    let size = share * g.size
+    let most: u64 = 55
+    let p_max: u64 = 8
+    let best: (u64, f64) = (0, 0.0)
+    let few = size <= (2 * 2 * p_max * (p_max + 3)).to_f64() * (9.9 / (cols * most).to_f64())
+    if few {
+        for (m, theta) in table {
+            let s = std.f64.ceil(size / theta)
+            if best.0 == 0 || m.to_f64() * s < best.0.to_f64() * best.1 { best = (m, s) }
+        }
+        return (best.0, best.1.to_u64())
+    }
+    for p in 2..p_max + 1 {
+        for q in p..p + 2 {
+            if g.known[q] < 0.0 {
+                let t = g.t
+                let est = onenormest_with<T>(n, { x => again<T>({ y => a(y) }, x, q, t) }, { x => again<T>({ y => a_h(y) }, x, q, t) }).est
+                g.known[q] = std.f64.pow(est, 1.0 / q.to_f64())
+            }
+        }
+        let alpha = share * std.f64.max(g.known[p], g.known[p + 1])
+        for (m, theta) in table {
+            if m + 1 < p * (p - 1) { continue }
+            let s = std.f64.ceil(alpha / theta)
+            if best.0 == 0 || m.to_f64() * s < best.0.to_f64() * best.1 { best = (m, s) }
+        }
+    }
+    (best.0, std.f64.max(best.1, 1.0).to_u64())
+}
+priv fn again<T: Number + Copy>(a: [T] -> Vec<T> from { a }, x: [T], times: u64, by: f64) -> Vec<T> {
+    let out = owned(x)
+    for _ in 0..times {
+        out = owned(a(out))
+        grow_all(mut out, by)
+    }
+    out
+}
+/// exp(t (A + mu I)) b by s steps of the Taylor series up to degree m.
+@overflow(wrap)
+priv fn taylor<T: Number + Copy>(a: [T] -> Vec<T> from { a }, b: Block<T>, t: f64, mu: T, m: u64, s: u64) -> Block<T> {
+    let f = b.duplicate()
+    let eta = mu.grow(t / s.to_f64()).exp()
+    for _ in 0..s {
+        let term = f.duplicate()
+        let before = term.size()
+        for j in 0..m {
+            term = step<T>({ x => a(x) }, term, t / (s * (j + 1)).to_f64())
+            let now = term.size()
+            Number.add_scaled(mut f.x, Number.of(1.0), term.x)
+            if before + now <= ROUNDING * f.size() { break }
+            before = now
+        }
+        scale_all(mut f.x, eta)
+    }
+    f
+}
+priv fn action<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>) -> nd.Array<T> {
+    let f = block_of(b, n)
+    let (m, s): (u64, u64) = (0, 1)
+    if size != 0.0 {
+        let g = Growth { size, t: 1.0, known: std.Vec.filled(10, -1.0f64) }
+        let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0, f.cols)
+        m = m2
+        s = s2
+    }
+    let out = zeros_of<T>(b.data.len())
+    write_at(mut out, 0, taylor<T>({ x => a(x) }, f, 1.0, mu, m, s))
+    nd.of(b.shape, out)
+}
+/// Writes columns as rows of `out` from `at` on.
+@overflow(wrap)
+priv fn write_at<T: Number + Copy>(mut out: [T], at: u64, b: Block<T>) { for j in 0..b.cols { for i in 0..b.n { out[at + i * b.cols + j] = b.x[j * b.n + i].own() } } }
+
+@overflow(wrap)
+priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>, at: Times) -> nd.Array<T> {
+    assert at.num >= 2 && at.stop >= at.start
+    let q = at.num - 1
+    let h = (at.stop - at.start) / (if at.endpoint { q } else { at.num }).to_f64()
+    let end = if at.endpoint { at.stop } else { at.start + q.to_f64() * h }
+    let t = end - at.start
+    let f = block_of(b, n)
+    let g = Growth { size: t * size, t, known: std.Vec.filled(10, -1.0f64) }
+    let (m, s): (u64, u64) = (0, 1)
+    if t * size != 0.0 {
+        let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0, f.cols)
+        m = m2
+        s = s2
+    }
+    let each = b.data.len()
+    let out = zeros_of<T>(at.num * each)
+    let x = taylor<T>({ v => a(v) }, f, at.start, mu, m, s)
+    write_at(mut out, 0, x)
+    if q <= s {
+        // more steps than times: each time is a problem of its own
+        if t * size == 0.0 {
+            m = 0
+            s = 1
+        } else {
+            let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0 / q.to_f64(), f.cols)
+            m = m2
+            s = s2
+        }
+        for k in 1..q + 1 {
+            x = taylor<T>({ v => a(v) }, x, h, mu, m, s)
+            write_at(mut out, k * each, x)
+        }
+        return nd.of(shape_of(at.num, b.shape), out)
+    }
+    // d times share the terms of one series
+    let d = q / s
+    let done: u64 = 0
+    while done < q {
+        let few = std.num.min(d, q - done)
+        let terms: Vec<Block<T>> = [x.duplicate()]
+        let last = x.duplicate()
+        for k in 1..few + 1 {
+            let f = terms[0].duplicate()
+            let before = f.size()
+            for p in 1..m + 1 {
+                if p == terms.len() { terms.push(step<T>({ v => a(v) }, terms[p - 1], h / p.to_f64())) }
+                let by = std.f64.pow(k.to_f64(), p.to_f64())
+                Number.add_scaled(mut f.x, Number.of(by), terms[p].x)
+                let now = by * terms[p].size()
+                if before + now <= ROUNDING * f.size() { break }
+                before = now
+            }
+            scale_all(mut f.x, mu.grow(k.to_f64() * h).exp())
+            write_at(mut out, (done + k) * each, f)
+            last = f
+        }
+        x = last.duplicate()
+        done += few
+    }
+    nd.of(shape_of(at.num, b.shape), out)
+}
+priv fn shape_of(first: u64, rest: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [first]
+    out.append_copy(rest.to_vec())
+    out
+}
+
+@derive(Copy)
+pub struct Funm { pub hermitian: bool = false, pub t: f64 = 1.0, pub atol: f64 = 0.0, pub rtol: f64 = 1e-6, pub restart_every_m: Option<u64> = .None, pub max_restarts: u64 = 20 }
+/// f(t A) b for a function `f` of a small dense matrix, by a Krylov space that starts again after `restart_every_m` products (20, or n when that is less): M. Afanasjew,
+/// M. Eiermann, O. G. Ernst and S. Guettel, "Implementation of a restarted Krylov subspace method for the evaluation of matrix functions",
+/// Linear Algebra Appl. 429 (2008). `hermitian` promises that A is its own transposed conjugate, which saves most of the inner products.
+pub fn funm_multiply_krylov<T: Number + Copy>(f: nd.Array<T> -> nd.Array<T> from { f }, a: sparse.Csr<T>, b: [T], o: Funm = Funm {}) -> Vec<T> {
+    funm_multiply_krylov_with<T>({ h => f(h) }, { x => times(a, x) }, b, o)
+}
+pub fn funm_multiply_krylov_with<T: Number + Copy>(f: nd.Array<T> -> nd.Array<T> from { f }, a: [T] -> Vec<T> from { a }, b: [T], o: Funm = Funm {}) -> Vec<T> {
+    let n = b.len()
+    let m = o.restart_every_m ?? std.num.min(20, n)
+    assert m > 0 && o.max_restarts > 0
+    let size = length(b)
+    let y = zeros_of<T>(n)
+    if size == 0.0 { return y }
+    let atol = std.f64.max(o.atol, o.rtol * size)
+    let rounds = std.num.min(o.max_restarts, n / m + 1)
+    let most = m * rounds
+    let h = zeros_of<T>((most + 1) * most)
+    let start = owned(b)
+    grow_all(mut start, 1.0 / size)
+    for round in 0..rounds {
+        let begin = round * m
+        let (basis, full) = grow_space<T>({ x => a(x) }, start, mut h, most, begin, m, o.hermitian)
+        let end = begin + (if full { m } else { basis.len() })
+        let part = zeros_of<T>(end * end)
+        for i in 0..end { for j in 0..end { part[i * end + j] = h[i * most + j].grow(o.t) } }
+        let image = f(nd.of([end, end], part))
+        let change = Vec.with_capacity<T>(end - begin)
+        for i in begin..end { change.push(image.data[i * end].grow(size)) }
+        for i in 0..end - begin { Number.add_scaled(mut y, change[i], basis[i]) }
+        if !full || length(change) <= atol { break }
+        start = owned(basis[m])
+    }
+    y
+}
+/// Adds up to m vectors to a space that begins with v, orthogonal to each other; `h`, `down` numbers a row, takes A in this basis from row and
+/// column `begin` on. Gives the vectors and whether there were m more; without that the space holds all its images.
+@overflow(wrap)
+priv fn grow_space<T: Number + Copy>(a: [T] -> Vec<T> from { a }, v: [T], mut h: [T], down: u64, begin: u64, m: u64, hermitian: bool) -> (Vec<Vec<T>>, bool) {
+    let basis: Vec<Vec<T>> = [owned(v)]
+    for k in 0..m {
+        let w = owned(a(basis[k]))
+        let col = begin + k
+        if hermitian {
+            if k > 0 { Number.add_scaled(mut w, zero<T>().minus(h[col * down + col - 1]), basis[k - 1]) }
+            let c = Number.inner(w, basis[k])
+            h[col * down + col] = c
+            Number.add_scaled(mut w, zero<T>().minus(c), basis[k])
+        } else {
+            for i in 0..k + 1 {
+                let c = Number.inner(basis[i], w)
+                h[(begin + i) * down + col] = c
+                Number.add_scaled(mut w, zero<T>().minus(c), basis[i])
+            }
+        }
+        let size = length(w)
+        h[(col + 1) * down + col] = Number.of(size)
+        if size < std.f64.EPSILON * std.f64.EPSILON { return (basis, false) }
+        if hermitian && k + 1 < m { h[col * down + col + 1] = Number.of(size) }
+        grow_all(mut w, 1.0 / size)
+        basis.push(w)
+    }
+    (basis, true)
+}
+test "exponential times vector" {
+    let a = from_full([1.0f64, 2.0, 0.0, 0.5, -1.0, 1.0, 0.0, 3.0, 0.25], 3, 3)
+    let b = [1.0f64, -1.0, 2.0]
+    let want = times(expm(a)?, b)
+    assert length(minus_all(expm_multiply(a, b), want)) < 1e-13
+    let all = expm_multiply_times(a, nd.list(b), Times { start: 0.0, stop: 1.0, num: 11 })
+    assert length(minus_all(all.data[30..33], want)) < 1e-13
+    let by_f = expm_multiply_with<f64>({ x => times(a, x) }, { x => times_t(a, x) }, nd.list(b), 0.25)
+    assert length(minus_all(by_f.data, want)) < 1e-13
+    let y = funm_multiply_krylov<f64>({ h => nd.of(h.shape, full(expm(from_full(h.data, h.shape[0], h.shape[0])) ?? eye(h.shape[0]))) }, a, b)
+    assert length(minus_all(y, want)) < 1e-13
+}

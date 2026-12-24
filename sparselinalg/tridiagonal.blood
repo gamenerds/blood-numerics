@@ -1,0 +1,225 @@
+namespace sparselinalg
+
+// Eigenvalues of small symmetric matrices with one diagonal beside the main one, as LAPACK's dsteqr finds them.
+
+/// Makes `d` the eigenvalues, the smallest first. The columns of `z`, `rows` numbers each, one after the other, are turned as those of the
+/// identity would have to be to become the eigenvectors. False when it takes more than 30 rounds a value. `e` is used up.
+@overflow(wrap)
+fn turn_diagonal(mut d: [f64], mut e: [f64], mut z: [f64], rows: u64) -> bool {
+    let n = d.len()
+    if n < 2 { return true }
+    let most: f64 = 0.0
+    for x in d { most = std.f64.max(most, std.f64.abs(x)) }
+    for x in e { most = std.f64.max(most, std.f64.abs(x)) }
+    if !std.f64.is_finite(most) { return false }
+    let by: f64 = if most > 1e100 || most < 1e-100 && most > 0.0 { most } else { 1.0 }
+    if by != 1.0 {
+        for i in 0..n { d[i] /= by }
+        for i in 0..n - 1 { e[i] /= by }
+    }
+    let eps = std.f64.EPSILON
+    let left = 30 * n
+    let from: u64 = 0
+    while from < n {
+        // a block that hangs together: from..=last
+        let last = from
+        while last + 1 < n {
+            if std.f64.abs(e[last]) <= std.f64.sqrt(std.f64.abs(d[last])) * std.f64.sqrt(std.f64.abs(d[last + 1])) * eps {
+                e[last] = 0.0
+                break
+            }
+            last += 1
+        }
+        let next = last + 1
+        if last > from {
+            // the end with the larger number is worked on last
+            let down = std.f64.abs(d[last]) >= std.f64.abs(d[from])
+            let fine = if down { sweep_down(mut d, mut e, mut z, rows, from, last, mut left) } else { sweep_up(mut d, mut e, mut z, rows, from, last, mut left) }
+            if !fine { return false }
+            // a block that fell apart is looked at once more
+            let whole = true
+            for i in from..last { if e[i] != 0.0 { whole = false } }
+            if !whole { continue }
+        }
+        from = next
+    }
+    for i in 0..n - 1 {
+        let k = i
+        for j in i + 1..n { if d[j] < d[k] { k = j } }
+        if k != i {
+            let x = d[k]
+            d[k] = d[i]
+            d[i] = x
+            for r in 0..rows {
+                let y = z[k * rows + r]
+                z[k * rows + r] = z[i * rows + r]
+                z[i * rows + r] = y
+            }
+        }
+    }
+    for i in 0..n { d[i] *= by }
+    true
+}
+/// (x, y) becomes (c x - s y, s x + c y), where x is column i + 1 and y is column i.
+@overflow(wrap)
+@inline fn turn_columns(mut z: [f64], rows: u64, i: u64, c: f64, s: f64) {
+    for r in 0..rows {
+        let x = z[(i + 1) * rows + r]
+        let y = z[i * rows + r]
+        z[(i + 1) * rows + r] = c * x - s * y
+        z[i * rows + r] = s * x + c * y
+    }
+}
+/// QL: the value at the low end comes out first.
+@overflow(wrap)
+fn sweep_down(mut d: [f64], mut e: [f64], mut z: [f64], rows: u64, from: u64, last: u64, mut left: u64) -> bool {
+    let tiny = std.f64.EPSILON * std.f64.EPSILON
+    let l = from
+    while l <= last {
+        let m = l
+        while m < last && e[m] * e[m] > tiny * std.f64.abs(d[m]) * std.f64.abs(d[m + 1]) + std.f64.MIN_POSITIVE { m += 1 }
+        if m < last { e[m] = 0.0 }
+        if m == l {
+            l += 1
+            continue
+        }
+        if m == l + 1 {
+            let (r1, r2, c, s) = two_by_two(d[l], e[l], d[l + 1])
+            turn_columns(mut z, rows, l, c, s)
+            d[l] = r1
+            d[l + 1] = r2
+            e[l] = 0.0
+            l += 2
+            continue
+        }
+        if left == 0 { return false }
+        left -= 1
+        let p = d[l]
+        let g = (d[l + 1] - p) / (2.0 * e[l])
+        let r = std.f64.hypot(g, 1.0)
+        g = d[m] - p + e[l] / (g + (if g >= 0.0 { r } else { -r }))
+        let (s, c): (f64, f64) = (1.0, 1.0)
+        p = 0.0
+        let turns = Vec.with_capacity<(f64, f64)>(m - l)
+        let i = m
+        while i > l {
+            i -= 1
+            let f = s * e[i]
+            let b = c * e[i]
+            let (c1, s1, r1) = givens(g, f)
+            c = c1
+            s = s1
+            if i + 1 != m { e[i + 1] = r1 }
+            g = d[i + 1] - p
+            let q = (d[i] - g) * s + 2.0 * c * b
+            p = s * q
+            d[i + 1] = g + p
+            g = c * q - b
+            turns.push((c, s))
+        }
+        for k in 0..turns.len() {
+            let (c, s) = turns[k]
+            turn_columns(mut z, rows, m - 1 - k, c, -s)
+        }
+        d[l] -= p
+        e[l] = g
+    }
+    true
+}
+/// QR: the value at the high end comes out first.
+@overflow(wrap)
+fn sweep_up(mut d: [f64], mut e: [f64], mut z: [f64], rows: u64, from: u64, last: u64, mut left: u64) -> bool {
+    let tiny = std.f64.EPSILON * std.f64.EPSILON
+    // one past the value looked for
+    let end = last + 1
+    while end > from {
+        let l = end - 1
+        let m = l
+        while m > from && e[m - 1] * e[m - 1] > tiny * std.f64.abs(d[m]) * std.f64.abs(d[m - 1]) + std.f64.MIN_POSITIVE { m -= 1 }
+        if m > from { e[m - 1] = 0.0 }
+        if m == l {
+            end -= 1
+            continue
+        }
+        if m + 1 == l {
+            let (r1, r2, c, s) = two_by_two(d[l - 1], e[l - 1], d[l])
+            turn_columns(mut z, rows, l - 1, c, s)
+            d[l - 1] = r1
+            d[l] = r2
+            e[l - 1] = 0.0
+            end -= 2
+            continue
+        }
+        if left == 0 { return false }
+        left -= 1
+        let p = d[l]
+        let g = (d[l - 1] - p) / (2.0 * e[l - 1])
+        let r = std.f64.hypot(g, 1.0)
+        g = d[m] - p + e[l - 1] / (g + (if g >= 0.0 { r } else { -r }))
+        let (s, c): (f64, f64) = (1.0, 1.0)
+        p = 0.0
+        for i in m..l {
+            let f = s * e[i]
+            let b = c * e[i]
+            let (c1, s1, r1) = givens(g, f)
+            c = c1
+            s = s1
+            if i != m { e[i - 1] = r1 }
+            g = d[i] - p
+            let q = (d[i + 1] - g) * s + 2.0 * c * b
+            p = s * q
+            d[i] = g + p
+            g = c * q - b
+            turn_columns(mut z, rows, i, c, s)
+        }
+        d[l] -= p
+        e[l - 1] = g
+    }
+    true
+}
+/// The eigenvalues of ((a, b), (b, c)), the one larger in size first, and its vector.
+fn two_by_two(a: f64, b: f64, c: f64) -> (f64, f64, f64, f64) {
+    let sum = a + c
+    let gap = a - c
+    let twice = b + b
+    let (most, least) = if std.f64.abs(a) > std.f64.abs(c) { (a, c) } else { (c, a) }
+    let root = std.f64.hypot(gap, twice)
+    let (r1, r2, low): (f64, f64, bool) = if sum < 0.0 {
+        let r = 0.5 * (sum - root)
+        (r, most / r * least - b / r * b, true)
+    } else if sum > 0.0 {
+        let r = 0.5 * (sum + root)
+        (r, most / r * least - b / r * b, false)
+    } else { (0.5 * root, -0.5 * root, false) }
+    let cs = if gap >= 0.0 { gap + root } else { gap - root }
+    let (c1, s1): (f64, f64) = if std.f64.abs(cs) > std.f64.abs(twice) {
+        let t = -twice / cs
+        let s = 1.0 / std.f64.sqrt(1.0 + t * t)
+        (t * s, s)
+    } else if twice == 0.0 { (1.0, 0.0) } else {
+        let t = -cs / twice
+        let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+        (c, t * c)
+    }
+    if low == (gap < 0.0) { (r1, r2, -s1, c1) } else { (r1, r2, c1, s1) }
+}
+test "tridiagonal" {
+    // -u'' on a line has known eigenvalues
+    for n in [1u64, 2, 3, 9, 40] {
+        for sign in [1.0f64, -1.0] {
+            let d = std.Vec.filled(n, 2.0 * sign)
+            let e = std.Vec.filled(n - 1, -1.0f64)
+            d[0] += 0.0
+            let z = linalg.identity(n)
+            assert turn_diagonal(mut d, mut e, mut z, n)
+            for k in 0..n {
+                let want = 2.0 - 2.0 * std.f64.cos(3.141592653589793 * (if sign > 0.0 { k + 1 } else { n - k }).to_f64() / (n + 1).to_f64())
+                assert std.f64.abs(d[k] - sign * want) < 1e-13
+                for i in 0..n {
+                    let s = 2.0 * sign * z[k * n + i] - (if i > 0 { z[k * n + i - 1] } else { 0.0 }) - (if i + 1 < n { z[k * n + i + 1] } else { 0.0 })
+                    assert std.f64.abs(s - d[k] * z[k * n + i]) < 1e-13
+                }
+            }
+        }
+    }
+}
