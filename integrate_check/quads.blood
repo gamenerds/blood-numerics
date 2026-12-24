@@ -39,11 +39,17 @@ fn quad_parts(r: integrate.QuadResult) -> replay.Val {
             errors.push(c.error)
             states.push(.Text(name_of(c.status)))
         }
-        return .List([.Num(r.value), .Num(r.error), .Text(name_of(r.status)), .Int(r.neval.to_i64()), .Int(r.cycles.len().to_i64()), vals(values), vals(errors), .List(states)])
+        return .List([.Num(r.value), .Num(r.error), .Text(name_of(r.status)), .Int(r.neval.to_i64()), vals(values), vals(errors), .List(states)])
     }
-    let sorted = Vec.new<f64>()
-    for i in r.order { sorted.push(r.elist[i]) }
-    .List([.Num(r.value), .Num(r.error), .Text(name_of(r.status)), .Int(r.neval.to_i64()), vals(r.alist), vals(r.blist), vals(r.rlist), vals(r.elist), vals(sorted)])
+    // pieces with equal errors stand in the list as rounding decides, so both sides sort them by place
+    let at = nd.list(r.alist).argsort(-1).data
+    .List([.Num(r.value), .Num(r.error), .Text(name_of(r.status)), .Int(r.neval.to_i64()), by(r.alist, at), by(r.blist, at), by(r.rlist, at), by(r.elist, at), .Int(falling(r))])
+}
+fn by(x: [f64], at: [i64]) -> replay.Val { vals(nd.list(x).take(at, 0).data) }
+/// How many errors the order lists, or -1 when they do not fall.
+fn falling(r: integrate.QuadResult) -> i64 {
+    for i in 1..std.num.max(r.order.len(), 1) { if r.elist[r.order[i]] > r.elist[r.order[i - 1]] { return -1 } }
+    r.order.len().to_i64()
 }
 fn quads(c: replay.Case) -> replay.Val fails { replay.Skip } {
     match c.name {
@@ -56,7 +62,9 @@ fn quads(c: replay.Case) -> replay.Val fails { replay.Skip } {
         "quad_complex" => {
             let name = c.text("fn", "")?
             let r = integrate.quad_complex({ x => of_one_complex(name, x) }, c.num("a", 0.0)?, c.num("b", 0.0)?, quad_options(c)?)
-            .List([replay.vc(nd.scalar(r.value)), replay.vc(nd.scalar(r.error))])
+            r.real.value = r.value.re
+            r.imag.value = r.value.im
+            .List([quad_parts(r.real), quad_parts(r.imag)])
         }
         "quad_again" => {
             let o = quad_options(c)?
@@ -117,3 +125,127 @@ fn quads(c: replay.Case) -> replay.Val fails { replay.Skip } {
     }
 }
 fn pair(r: integrate.NquadResult) -> replay.Val { .List([.Num(r.value), .Num(r.error)]) }
+
+/// Whether an error estimate is the recorded one, with `size` the integral of |f| and `pieces` how many there are. QUADPACK takes it as
+/// s (200 d / s)^1.5 from the difference d of two sums of size s, so what rounding does to d, some units in the last place of s, comes out as
+/// about 300 units times (e / s)^(1/3) s. The sums of the package are not those of a C compiler to the last bit, and the integrands come from
+/// another library of sines and powers. The errors of the pieces are added and taken off as they are halved, which leaves some units more.
+fn same_error(got: f64, want: f64, size: f64, pieces: u64) -> bool {
+    if got == want || (std.f64.is_nan(got) && std.f64.is_nan(want)) { return true }
+    let e = std.f64.max(got, want)
+    let s = std.f64.max(size, e)
+    abs(got - want) <= 1e-9 * e + (1e-12 * std.f64.cbrt(e / s) + 4e-15 + 2e-16 * pieces.to_f64()) * s
+}
+/// An integral that is zero has nothing but rounding in it: within its own error, and that very small.
+fn same_value(got: f64, want: f64, error: f64) -> bool { replay.matches(.Num(got), .Num(want), replay.Loose { abs: std.f64.min(1e-14, abs(error)) }) }
+fn floats(v: replay.Val) -> Vec<f64> {
+    let a = v.f() ?? return []
+    a.data.clone()
+}
+fn sum_of(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { if std.f64.is_finite(v) { s += abs(v) } }
+    s
+}
+/// The lengths of the pieces and their errors, both by size. Where the integrand is symmetric two pieces have the same error, and rounding
+/// tells which one is halved.
+fn same_pieces(g: [replay.Val], w: [replay.Val], size: f64) -> bool {
+    let widths = [spans(g), spans(w)]
+    if !replay.matches(vals(widths[0]), vals(widths[1]), replay.Loose { scale: 1e-11 }) { return false }
+    let errors = [nd.list(floats(g[7])).sort(-1), nd.list(floats(w[7])).sort(-1)]
+    for i in 0..errors[0].data.len() { if !same_error(errors[0].data[i], errors[1].data[i], size, 1) { return false } }
+    true
+}
+fn spans(v: [replay.Val]) -> Vec<f64> { nd.list(floats(v[5])).sub(nd.list(floats(v[4]))).sort(-1).data.clone() }
+/// Value, error, status, neval, then the cycles as values, errors and states, or the pieces as ends, integrals, errors and the count in order.
+/// Results of `nquad` have only the first two and neval. `least` is about the integral of |f|.
+fn quad_verdict(g: [replay.Val], w: [replay.Val], least: f64) -> replay.Verdict {
+    if g.len() != w.len() { return .Differs("${g.len()} parts", "${w.len()}") }
+    let pieces = if w.len() == 9 { floats(w[6]) } else if w.len() == 7 { floats(w[4]) } else { [] }
+    let errors = if w.len() == 9 { floats(w[7]) } else if w.len() == 7 { floats(w[5]) } else { [] }
+    let size = std.f64.max(least, std.f64.max(sum_of(floats(w[0])), sum_of(pieces)))
+    let value = floats(g[0])[0]
+    let error = floats(g[1])[0]
+    let want = floats(w[1])[0]
+    let known = floats(w[0])[0]
+    // an integrand that is infinite where it is asked gives infinities of either sign and their differences, in an order that is by chance
+    if std.f64.is_nan(known) && !std.f64.is_finite(want) { return if std.f64.is_nan(value) && replay.matches(g[2], w[2]) { .Agrees } else { .Differs("$value ${g[2].brief()}", "$known ${w[2].brief()}") } }
+    // at an error of some units in the last place rounding tells whether the table of sums has settled, one step sooner or later
+    let settled = w.len() > 4 && replay.matches(g[2], w[2]) && error <= 1e-14 * size && want <= 1e-14 * size
+    if settled && abs(value - known) <= 2e-14 * size { return .Agrees }
+    // cycles that do not settle at all: the extrapolation magnifies rounding, and the answer is only as good as its error says
+    if w.len() == 7 && replay.matches(g[2], w[2]) && replay.matches(w[2], .Text("TooManyPieces")) && abs(value - known) <= want { return .Agrees }
+    if !same_value(value, known, want) { return .Differs("value $value", "$known") }
+    // an extrapolated error is the difference of quotients of differences, which keep about three digits less
+    let extrapolated = w.len() == 7 || (pieces.len() > 1 && !same_error(want, sum_of(errors), size, pieces.len()))
+    if !same_error(error, want, size, pieces.len()) && !(extrapolated && abs(error - want) <= 1e-12 * size) { return .Differs("error $error", "$want") }
+    for i in 2..std.num.min(g.len(), 4) { if !replay.matches(g[i], w[i]) { return .Differs(g[i].brief(), w[i].brief()) } }
+    if w.len() == 7 {
+        let own = floats(g[4])
+        let own_errors = floats(g[5])
+        if own.len() != pieces.len() || !replay.matches(g[6], w[6]) { return .Differs(g[6].brief(), w[6].brief()) }
+        for i in 0..own.len() {
+            if !replay.matches(.Num(own[i]), .Num(pieces[i]), replay.Loose { abs: 1e-14 * size }) { return .Differs("cycle $i: ${own[i]}", "${pieces[i]}") }
+            if !same_error(own_errors[i], errors[i], size, 1) { return .Differs("error of cycle $i: ${own_errors[i]}", "${errors[i]}") }
+        }
+    }
+    if w.len() == 9 {
+        if !replay.matches(g[8], w[8]) { return .Differs("${g[8].brief()} in order", w[8].brief()) }
+        if !replay.matches(g[4], w[4]) || !replay.matches(g[5], w[5]) { return if same_pieces(g, w, size) { .Agrees } else { .Differs("pieces ${g[4].brief()}", w[4].brief()) } }
+        if !replay.matches(g[6], w[6], replay.Loose { scale: 1e-12, abs: 1e-15 * size }) { return .Differs(replay.difference(g[6], w[6]), "") }
+        let own = floats(g[7])
+        for i in 0..own.len() { if !same_error(own[i], errors[i], size, 1) { return .Differs("error of piece $i: ${own[i]}", "${errors[i]}") } }
+    }
+    .Agrees
+}
+/// How much larger the numbers are that a weight's moments are made of than their sum: 1 / (alpha + 1) for a power, and for a pole the
+/// logarithm of a difference that is mostly lost when a piece ends near it.
+fn magnified(c: replay.Case) -> f64 {
+    let w = c.text("weight", "") ?? ""
+    let v = c.f("wvar") ?? return 1.0
+    if w == "cauchy" { return 30.0 }
+    if w.starts_with("alg") { return 1.0 / std.f64.min(1.0, std.f64.min(v.data[0], v.data[1]) + 1.0) }
+    1.0
+}
+fn judge_quad(c: replay.Case) -> replay.Verdict {
+    let got = quads(c) ?? return .NotOffered
+    if got is .List(g) { if c.want is .List(w) { 
+        let v = quad_verdict(g, w, (c.num("size", 0.0) ?? 0.0) * magnified(c))
+        if v is .Agrees { return v }
+        if w.len() == 7 && (c.f("wvar") ?? nd.zeros([1])).data[0] == 0.0 {
+            // the same integral, with the start put to 0
+            let zero = c.clone()
+            for i in 0..zero.args.len() { if (zero.args[i].name == "a" || zero.args[i].name == "b") && std.f64.is_finite(floats(zero.args[i].val)[0]) { zero.args[i].val = .Num(0.0) } }
+            if (quads(zero) ?? return v) is .List(z) { if quad_verdict(z, w, 1.0) is .Agrees { return .Theirs("starts at 0 instead of a when the frequency is 0") } }
+        }
+        if !c.has("maxp1") { return v }
+        // with moments for the depth of every piece the value is mine, not scipy's
+        let more = c.without(["maxp1"], "")
+        let sure = quads(more) ?? return v
+        if sure is .List(s) { if same_value(floats(g[0])[0], floats(s[0])[0], 1e-14) && !same_value(floats(w[0])[0], floats(s[0])[0], floats(w[1])[0]) { return .Theirs("wrong moments for deep pieces when maxp1 is small") } }
+        return v
+    } }
+    .Differs(got.brief(), c.want.brief())
+}
+fn judge_complex(c: replay.Case) -> replay.Verdict {
+    let back = (c.num("b", 0.0) ?? 0.0) < (c.num("a", 0.0) ?? 0.0)
+    let got = quads(c) ?? return .NotOffered
+    let lost = false
+    let size = c.num("size", 0.0) ?? 0.0
+    if got is .List(g) {
+        if c.want is .List(w) {
+            for i in 0..2u64 {
+                if g[i] is .List(p) {
+                    if w[i] is .List(q) {
+                        let v = quad_verdict(p, q, size)
+                        if v is .Agrees { continue }
+                        let turned = q.clone()
+                        turned[0] = .Num(-floats(q[0])[0])
+                        if back { if quad_verdict(p, turned, size) is .Agrees { lost = true } else { return v } } else { return v }
+                    }
+                }
+            }
+        }
+    }
+    if lost { .Theirs("the sign is lost when b < a") } else { .Agrees }
+}
