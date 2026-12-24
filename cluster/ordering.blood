@@ -1,0 +1,129 @@
+namespace cluster
+
+// The best order of the leaves (Bar-Joseph, Gifford and Jaakkola 2001). The way through it is that of Polo by Adrian Veres, which scipy has as well; the notice is in LICENSE.
+//
+//          V
+//       /     \
+//     L         R
+//    / \       / \
+//   u   m     k   w
+//
+// `cost[u, w]` is the least sum of the distances of neighbours when u and w are the outer leaves of V. It is the least of cost[u, m] + D[m, k] + cost[k, w] over the inner leaves m and k. The sums are kept in single precision, as scipy keeps them, so that ties fall the same way.
+
+/// A number whose order is that of `x`, with a place in the lower half.
+@inline
+priv fn ranked(x: f32, at: u64) -> u64 {
+    let b = std.f32.to_bits(x)
+    let up = if b >= 0x80000000 { ~b } else { b | 0x80000000 }
+    (up.to_u64() << 32) | at
+}
+/// For each outer leaf the inner ones, cheapest first.
+@overflow(wrap)
+priv fn sorted_inner(cost: [f32], n: u64, outer: (u64, u64), inner: (u64, u64)) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>((outer.1 - outer.0) * (inner.1 - inner.0))
+    let keys = Vec.with_capacity<u64>(inner.1 - inner.0)
+    for u in outer.0..outer.1 {
+        keys.clear()
+        for m in inner.0..inner.1 { keys.push(ranked(cost[u * n + m], m)) }
+        keys.sort()
+        for key in keys { out.push((key & 0xffffffff).to_u32()) }
+    }
+    out
+}
+/// The two children of a cluster as ranges of leaves; a leaf is both.
+priv fn halves(z: nd.Array<f64>, first: [u64], count: [u64], c: u64) -> Vec<(u64, u64)> {
+    let n = z.shape[0] + 1
+    if c < n { return [(first[c], first[c] + 1)] }
+    let a = child(z, c - n, 0)
+    let b = child(z, c - n, 1)
+    [(first[a], first[a] + count[a]), (first[b], first[b] + count[b])]
+}
+/// Turns branches so that the sum of the distances of neighbouring leaves is the least there is. `y` has the distances of all pairs, or the points as rows.
+pub fn optimal_leaf_ordering(z: nd.Array<f64>, y: nd.Array<f64>, metric: spatial.Metric = spatial.Metric.Euclidean) -> nd.Array<f64> fails { Error } {
+    assert is_valid_linkage(z)
+    turned(z, distances(y, metric)?)
+}
+@overflow(wrap)
+fn turned(z: nd.Array<f64>, y: nd.Array<f64>) -> nd.Array<f64> {
+    assert spatial.num_obs_y(y) == z.shape[0] + 1
+    let n = z.shape[0] + 1
+    let (order, first) = footing(z)
+    let count = counts_of(z)
+    let d = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { for j in 0..n { if i != j { d[i * n + j] = y.data[pair_at(n, order[i], order[j])] } } }
+    let cost = Vec.filled(n * n, 0.0f32)
+    // For the outer leaves of a cluster: whether each half has to be turned.
+    let turns = Vec.filled(n * n, 0u8)
+    let turn = Vec.filled(n - 1, 0u64)
+    let far: f32 = 1073741824.0
+    for i in 0..n - 1 {
+        let l = child(z, i, 0)
+        let r = child(z, i, 1)
+        let ls = halves(z, first, count, l)
+        let rs = halves(z, first, count, r)
+        for a in 0..ls.len() {
+            let us = ls[a]
+            let ms = ls[ls.len() - 1 - a]
+            let wide = ms.1 - ms.0
+            let by_u = sorted_inner(cost, n, us, ms)
+            for b in 0..rs.len() {
+                // Without a turn the outer leaf is in the right half.
+                let ws = rs[rs.len() - 1 - b]
+                let ks = rs[b]
+                let deep = ks.1 - ks.0
+                let by_w = sorted_inner(cost, n, ws, ks)
+                let gap = far
+                for m in ms.0..ms.1 { for k in ks.0..ks.1 { if d[m * n + k] < gap.to_f64() { gap = d[m * n + k].to_f32() } } }
+                for u in us.0..us.1 {
+                    for w in ws.0..ws.1 {
+                        let least = far
+                        let row = (w - ws.0) * deep
+                        let cheapest = cost[w * n + by_w[row].to_u64()]
+                        for s in 0..wide {
+                            let m = by_u[(u - us.0) * wide + s].to_u64()
+                            let left = cost[u * n + m]
+                            if left + cheapest + gap >= least { break }
+                            for t in 0..deep {
+                                let k = by_w[row + t].to_u64()
+                                let both = left + cost[w * n + k]
+                                if both + gap >= least { break }
+                                let now = (both.to_f64() + d[m * n + k]).to_f32()
+                                if now < least { least = now }
+                            }
+                        }
+                        cost[u * n + w] = least
+                        cost[w * n + u] = least
+                        turns[u * n + w] = (a * 2 + b).to_u8()
+                    }
+                }
+            }
+        }
+        let least = far
+        let best: u64 = 0
+        for u in first[l]..first[l] + count[l] {
+            for w in first[r]..first[r] + count[r] {
+                if cost[u * n + w] < least {
+                    least = cost[u * n + w]
+                    best = turns[u * n + w].to_u64()
+                }
+            }
+        }
+        if l >= n { turn[l - n] = best / 2 }
+        if r >= n { turn[r - n] = best % 2 }
+    }
+    // A turn of a cluster turns all clusters below it too.
+    let out = z.data.clone()
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let a = child(z, i, 0)
+        let b = child(z, i, 1)
+        if turn[i] % 2 == 1 {
+            out[4 * i] = b.to_f64()
+            out[4 * i + 1] = a.to_f64()
+        }
+        if a >= n { turn[a - n] += turn[i] }
+        if b >= n { turn[b - n] += turn[i] }
+    }
+    nd.of([n - 1, 4], out)
+}
