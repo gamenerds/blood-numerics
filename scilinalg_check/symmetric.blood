@@ -1,0 +1,74 @@
+namespace scilinalg_check
+
+fn pick_of(c: replay.Case, how: str, name: str) -> scilinalg.Pick fails { replay.Skip } {
+    let kind = if how == "" { "i" } else { c.text(how, "a")? }
+    if !c.has(name) || c.get(name)? is .None { return .All }
+    let r = c.get(name)?.f()?.data
+    match kind {
+        "a" | "all" | "0" => .All,
+        "i" | "index" | "2" => .Index(r[0].to_u64(), r[1].to_u64()),
+        "v" | "value" | "1" => .Between(r[0], r[1]),
+        _ => fail .Skip,
+    }
+}
+/// The matrix with d on its diagonal and e beside it.
+fn tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>) -> nd.Array<f64> {
+    let n = d.data.len()
+    let out = nd.zeros([n, n])
+    for i in 0..n {
+        out.data[i * n + i] = d.data[i]
+        if i + 1 < n {
+            out.data[i * n + i + 1] = e.data[i]
+            out.data[(i + 1) * n + i] = e.data[i]
+        }
+    }
+    out
+}
+/// Values and vectors of a (and b): the values as scipy has them, A V = B V diag(w) and V^H B V = 1.
+fn vectors_verdict<T: Kind + scilinalg.Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, w: nd.Array<f64>, v: nd.Array<T>, want: nd.Array<f64>, l: replay.Loose = replay.Loose {}) -> replay.Verdict {
+    if !alike(replay.vf(w), replay.vf(want), l) { return no("values: ${replay.difference(replay.vf(w), replay.vf(want))}") }
+    let bv = mul(b, v)
+    if !(off(mul(turn(v), bv), one<T>(v.shape[1])) <= std.f64.max(NEAR, l.scale)) { return no("vectors are not orthogonal") }
+    let k = w.data.len()
+    let right = Vec.with_capacity<T>(bv.data.len())
+    for i in 0..bv.data.len() { right.push(scilinalg.Scalar.scaled(bv.data[i], w.data[i % k])) }
+    let left = mul(a, v)
+    // against the size of A, since values may be 0
+    let far: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..right.len() { far = std.f64.max(far, scilinalg.Scalar.size(scilinalg.Scalar.minus(left.data[i], right[i]))) }
+    let grown: f64 = 0.0
+    for x in v.data { grown = std.f64.max(grown, scilinalg.Scalar.size(x)) }
+    for x in a.data { most = std.f64.max(most, scilinalg.Scalar.size(x)) }
+    if !(far <= std.f64.max(NEAR, l.scale) * most * grown) { return no("A V is not V w, off by $far") }
+    .Agrees
+}
+fn symmetric<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "eigh_tridiagonal" | "eigvalsh_tridiagonal" => {
+            c.only(["d", "e", "select", "select_range", "check_finite", "tol", "lapack_driver", "eigvals_only"])?
+            let d = c.f("d")?
+            let e = c.f("e")?
+            let pick = pick_of(c, "select", "select_range")?
+            if c.name == "eigvalsh_tridiagonal" || c.flag("eigvals_only", false)? { return verdict(c, replay.vf(scilinalg.eigvalsh_tridiagonal(d, e, pick)?)) }
+            let f = scilinalg.eigh_tridiagonal(d, e, pick)?
+            let want = part(c.want, 0)?.f()?
+            if d.shape.len() == 1 { return vectors_verdict(tridiagonal(d, e), one<f64>(d.data.len()), f.w, f.v, want) }
+            if f.w.shape != want.shape { return no("shape") }
+            let n = d.shape[d.shape.len() - 1]
+            let k = want.shape[want.shape.len() - 1]
+            let vs = each(f.v)
+            for i in 0..vs.len() {
+                let got = vectors_verdict(tridiagonal(row(d, n, i), row(e, n - 1, i)), one<f64>(n), row(f.w, k, i), vs[i], row(want, k, i))
+                if !(got is .Agrees) { return got }
+            }
+            .Agrees
+        }
+        _ => fail .Skip,
+    }
+}
+fn row<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, n: u64, i: u64) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(n)
+    for x in a.data[i * n..(i + 1) * n] { out.push(scilinalg.Scalar.own(x)) }
+    nd.of([n], out)
+}
