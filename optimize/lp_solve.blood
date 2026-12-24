@@ -1,0 +1,163 @@
+namespace optimize
+
+/// Limits of a solve. Times are those of std.perf.now_ns.
+@derive(Copy)
+struct LpRules {
+    tol: f64 = 1e-7
+    tol_dual: f64 = 1e-7
+    iterations: u64 = LP_NONE
+    deadline: u64 = LP_NONE
+    presolve: bool = true
+}
+/// `y` are the multipliers of the rows, `d` the reduced costs of the columns. Without an end of Optimal there is no point.
+struct LpAnswer {
+    end: LpEnd
+    x: Vec<f64> = []
+    y: Vec<f64> = []
+    d: Vec<f64> = []
+    iterations: u64 = 0
+}
+/// Factors for rows and columns, all powers of two, that bring the entries near one.
+priv struct Scales { row: Vec<f64>, col: Vec<f64> }
+
+priv fn power_of_two(x: f64) -> f64 { std.f64.exp2(std.f64.round(std.f64.log2(std.f64.clamp(x, 1e-9, 1e9)))) }
+
+/// Geometric means of the smallest and the largest entry, in turn for rows and columns.
+priv fn scales_of(a: LpMatrix) -> Scales {
+    let out = Scales { row: std.Vec.filled(a.rows, 1.0f64), col: std.Vec.filled(a.cols, 1.0f64) }
+    let least = std.f64.INFINITY
+    let most: f64 = 0.0
+    for x in a.value {
+        least = std.f64.min(least, std.f64.abs(x))
+        most = std.f64.max(most, std.f64.abs(x))
+    }
+    if a.value.len() == 0 || (least >= 0.2 && most <= 5.0) { return out }
+    let low = std.Vec.filled(a.rows, 0.0f64)
+    let high = std.Vec.filled(a.rows, 0.0f64)
+    for _ in 0..6 {
+        for i in 0..a.rows {
+            low[i] = std.f64.INFINITY
+            high[i] = 0.0
+        }
+        for j in 0..a.cols {
+            for q in a.start[j]..a.start[j + 1] {
+                let x = std.f64.abs(a.value[q]) * out.col[j]
+                let i = a.index[q]
+                low[i] = std.f64.min(low[i], x)
+                high[i] = std.f64.max(high[i], x)
+            }
+        }
+        for i in 0..a.rows { if high[i] > 0.0 { out.row[i] = 1.0 / std.f64.sqrt(low[i] * high[i]) } }
+        for j in 0..a.cols {
+            let (l, h) = (std.f64.INFINITY, 0.0f64)
+            for q in a.start[j]..a.start[j + 1] {
+                let x = std.f64.abs(a.value[q]) * out.row[a.index[q]]
+                l = std.f64.min(l, x)
+                h = std.f64.max(h, x)
+            }
+            if h > 0.0 { out.col[j] = 1.0 / std.f64.sqrt(l * h) }
+        }
+    }
+    for i in 0..a.rows { out.row[i] = power_of_two(out.row[i]) }
+    for j in 0..a.cols {
+        let h: f64 = 0.0
+        for q in a.start[j]..a.start[j + 1] { h = std.f64.max(h, std.f64.abs(a.value[q]) * out.row[a.index[q]]) }
+        if h > 0.0 { out.col[j] = power_of_two(1.0 / h) }
+    }
+    out
+}
+priv fn LpModel.scaled(p: LpModel, by: Scales) -> LpModel {
+    let q = p.clone()
+    for j in 0..p.a.cols {
+        let c = by.col[j]
+        q.cost[j] *= c
+        q.low[j] /= c
+        q.high[j] /= c
+        for k in p.a.start[j]..p.a.start[j + 1] { q.a.value[k] *= c * by.row[p.a.index[k]] }
+    }
+    for i in 0..p.a.rows {
+        q.row_low[i] *= by.row[i]
+        q.row_high[i] *= by.row[i]
+    }
+    q
+}
+/// The largest distances of values and of reduced costs from where they have to be.
+priv fn LpModel.lacks(p: LpModel, x: [f64], y: [f64], d: [f64]) -> (f64, f64) {
+    let primal: f64 = 0.0
+    let dual: f64 = 0.0
+    let sums = p.a.times(x)
+    for i in 0..p.a.rows {
+        primal = std.f64.max(primal, lp_outside(sums[i], p.row_low[i], p.row_high[i]))
+        dual = std.f64.max(dual, wrong_side(y[i], sums[i], p.row_low[i], p.row_high[i]))
+    }
+    for j in 0..p.a.cols {
+        primal = std.f64.max(primal, lp_outside(x[j], p.low[j], p.high[j]))
+        dual = std.f64.max(dual, wrong_side(d[j], x[j], p.low[j], p.high[j]))
+    }
+    (primal, dual)
+}
+/// A reduced cost may be positive at a lower bound and negative at an upper one.
+priv fn wrong_side(d: f64, x: f64, low: f64, high: f64) -> f64 {
+    let tol = 1e-6 * std.f64.max(1.0, std.f64.abs(x))
+    if d > 0.0 && x <= low + tol { 0.0 } else if d < 0.0 && x >= high - tol { 0.0 } else { std.f64.abs(d) }
+}
+
+fn lp_solve(p: LpModel, rules: LpRules) -> LpAnswer {
+    for j in 0..p.a.cols { if p.low[j] > p.high[j] { return LpAnswer { end: .Infeasible } } }
+    for i in 0..p.a.rows { if p.row_low[i] > p.row_high[i] { return LpAnswer { end: .Infeasible } } }
+    lp_simplex(p, rules)
+}
+/// Solves without presolve, in scaled numbers, and makes sure that the answer holds in the program's own.
+fn lp_simplex(p: LpModel, rules: LpRules) -> LpAnswer {
+    let by = scales_of(p.a)
+    let s = LpSimplex.new(p.scaled(by))
+    s.most_iterations = rules.iterations
+    s.deadline = rules.deadline
+    s.tol = rules.tol
+    s.tol_dual = rules.tol_dual
+    let best = LpAnswer { end: .Trouble }
+    let best_lack = std.f64.INFINITY
+    for round in 0u64..4 {
+        let end = s.run()
+        if end != .Optimal { return if best_lack < std.f64.INFINITY && end == .Trouble { best } else { LpAnswer { end, iterations: s.iterations } } }
+        let got = s.answer(p, by)
+        let (primal, dual) = p.lacks(got.x, got.y, got.d)
+        let lack = std.f64.max(primal / rules.tol, dual / rules.tol_dual)
+        if lack < best_lack {
+            best_lack = lack
+            best = got
+        }
+        if lack <= 1.0 { break }
+        // tighter where the scaled numbers were too coarse
+        s.tol = std.f64.max(1e-10, s.tol * std.f64.clamp(0.5 * rules.tol / std.f64.max(primal, 1e-300), 1e-3, 1.0))
+        s.tol_dual = std.f64.max(1e-10, s.tol_dual * std.f64.clamp(0.5 * rules.tol_dual / std.f64.max(dual, 1e-300), 1e-3, 1.0))
+        if round == 2 {
+            // the last try is in the program's own numbers, from the same basis
+            let t = LpSimplex.new(p.clone())
+            t.take_basis(s)
+            t.iterations = s.iterations
+            t.most_iterations = s.most_iterations
+            t.deadline = s.deadline
+            t.tol = rules.tol
+            t.tol_dual = rules.tol_dual
+            s = t
+            by = Scales { row: std.Vec.filled(p.a.rows, 1.0f64), col: std.Vec.filled(p.a.cols, 1.0f64) }
+        }
+    }
+    best
+}
+fn LpSimplex.take_basis(mut t: LpSimplex, s: LpSimplex) {
+    t.base = s.base.clone()
+    t.at = s.at.clone()
+    t.way = s.way.clone()
+}
+priv fn LpSimplex.answer(mut s: LpSimplex, p: LpModel, by: Scales) -> LpAnswer {
+    let y = s.multipliers(s.cost0)
+    for i in 0..s.m {
+        // a slack in the basis has no price, whatever rounding says
+        y[i] = if s.at[s.n + i] != LP_NONE { 0.0 } else { y[i] * by.row[i] }
+    }
+    let x = Vec.from_fn(s.n, { j => s.x_of(j) * by.col[j] })
+    let d = Vec.from_fn(s.n, { j => if s.at[j] != LP_NONE { 0.0 } else { p.cost[j] - p.a.col_dot(j, y) } })
+    LpAnswer { end: .Optimal, x, y, d, iterations: s.iterations }
+}

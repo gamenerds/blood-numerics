@@ -1,0 +1,405 @@
+namespace optimize
+
+// The dual simplex method for variables with bounds on both sides: steepest edge pricing (Forrest and Goldfarb, 1992), a ratio
+// test that flips variables from bound to bound (Maros, 2003) with Harris' tolerance, and perturbed costs against degeneracy.
+
+/// A nonbasic variable that may limit the step: its entry in the row and reduced cost, both turned to be positive, and its range.
+@derive(Copy)
+struct Pick { j: u64, alpha: f64, dual: f64, range: f64 }
+
+/// Whether an inner loop goes on, or why it stopped.
+@derive(Copy, Eq)
+enum Pause { Go, Rebuild, NoRow, NoColumn, Failed }
+
+/// Adds a little to each cost, away from zero reduced cost.
+priv fn LpSimplex.perturb_costs(mut s: LpSimplex) {
+    let most: f64 = 0.0
+    for j in 0..s.n { most = std.f64.max(most, std.f64.abs(s.cost0[j])) }
+    if most > 100.0 { most = std.f64.sqrt(std.f64.sqrt(most)) }
+    let boxed: u64 = 0
+    for j in 0..s.n + s.m { if s.high0[j] - s.low0[j] < 1e30 { boxed += 1 } }
+    if boxed * 100 < s.n + s.m { most = std.f64.min(most, 1.0) }
+    let unit = 5e-7 * most
+    for j in 0..s.n {
+        let (l, h) = (s.low0[j], s.high0[j])
+        let more = (1.0 + s.random()) * (std.f64.abs(s.cost0[j]) + 1.0) * unit
+        if l == h || (l == -std.f64.INFINITY && h == std.f64.INFINITY) { continue }
+        let up = if h == std.f64.INFINITY { true } else if l == -std.f64.INFINITY { false } else { s.cost0[j] >= 0.0 }
+        s.cost[j] = s.cost0[j] + if up { more } else { -more }
+    }
+    for j in s.n..s.n + s.m { s.cost[j] = (0.5 - s.random()) * 1e-12 }
+    s.perturbed = true
+}
+/// Bounds with which every basis can be made dual feasible: the best value is zero if the program itself has a dual feasible basis.
+priv fn LpSimplex.box_bounds(mut s: LpSimplex) {
+    for j in 0..s.n + s.m {
+        let no_low = s.low0[j] == -std.f64.INFINITY
+        let no_high = s.high0[j] == std.f64.INFINITY
+        let (l, h) = if no_low && no_high { (-1000.0f64, 1000.0f64) } else if no_low { (-1.0f64, 0.0f64) } else if no_high { (0.0f64, 1.0f64) } else { (0.0f64, 0.0f64) }
+        s.low[j] = l
+        s.high[j] = h
+    }
+}
+/// Reduced costs on the side where the program has no bound.
+priv fn LpSimplex.open_lacks(s: LpSimplex) -> u64 {
+    let count: u64 = 0
+    for j in 0..s.n + s.m {
+        if s.at[j] != LP_NONE { continue }
+        if (s.d[j] > s.tol_dual && s.low0[j] == -std.f64.INFINITY) || (s.d[j] < -s.tol_dual && s.high0[j] == std.f64.INFINITY) { count += 1 }
+    }
+    count
+}
+
+fn LpSimplex.dual(mut s: LpSimplex, perturb: bool) -> LpEnd {
+    s.true_bounds()
+    s.true_costs()
+    s.compute_d()
+    s.compute_x()
+    let open = s.open_lacks()
+    let (count, most) = s.primal_lacks()
+    let near = open == 0 && count < 1000 && most < 1e-3
+    if perturb && !near {
+        s.perturb_costs()
+        s.compute_d()
+        open = s.open_lacks()
+    }
+    let turns: u64 = 0
+    loop {
+        turns += 1
+        if turns > 10 { return .Trouble }
+        if open > 0 {
+            s.box_bounds()
+            s.settle_all()
+            let end = s.dual_loop(true)
+            if end == .Trouble || end == .Iterations || end == .Time { return end }
+            if s.open_lacks() > 0 {
+                if !s.perturbed {
+                    s.true_bounds()
+                    return .NoDual
+                }
+                s.true_costs()
+                s.compute_d()
+                open = s.open_lacks()
+                if open > 0 { continue }
+            }
+            s.true_bounds()
+        }
+        let end = s.dual_loop(false)
+        if end == .NoDual {
+            // a free variable has a reduced cost
+            open = 1
+            continue
+        }
+        if end != .Optimal { return end }
+        if s.perturbed || s.fixed_costs() {
+            s.true_costs()
+            s.compute_d()
+            if s.dual_lacks().0 > 0 { return .DualLeft }
+        }
+        return .Optimal
+    }
+}
+/// Whether costs were shifted on the way.
+priv fn LpSimplex.fixed_costs(s: LpSimplex) -> bool {
+    for j in 0..s.n + s.m { if s.cost[j] != s.cost0[j] || s.shifted[j] != 0.0 { return true } }
+    false
+}
+/// Flips variables, or shifts costs where a side is open, until no reduced cost is wrong; counts those of free variables.
+priv fn LpSimplex.correct(mut s: LpSimplex) -> u64 {
+    let free: u64 = 0
+    for j in 0..s.n + s.m {
+        if s.at[j] != LP_NONE { continue }
+        let way = s.way[j]
+        if way == LP_FREE {
+            if std.f64.abs(s.d[j]) >= s.tol_dual { free += 1 }
+            continue
+        }
+        if -way * s.d[j] < s.tol_dual { continue }
+        if s.low[j] > -std.f64.INFINITY && s.high[j] < std.f64.INFINITY { s.flip(j) } else {
+            let d = way * (1.0 + s.random()) * s.tol_dual
+            s.cost[j] += d - s.d[j]
+            s.d[j] = d
+        }
+    }
+    free
+}
+@inline
+fn LpSimplex.flip(mut s: LpSimplex, j: u64) {
+    let way = -s.way[j]
+    s.way[j] = way
+    s.x[j] = if way == LP_UP { s.low[j] } else { s.high[j] }
+}
+priv fn LpSimplex.set_lacks(mut s: LpSimplex) { for i in 0..s.m { s.set_lack(i) } }
+@inline
+priv fn LpSimplex.set_lack(mut s: LpSimplex, i: u64) {
+    let x = lp_outside(s.bx[i], s.bl[i], s.bh[i])
+    s.lack[i] = if x > s.tol { x * x } else { 0.0 }
+}
+/// Pivots until the basic variables are within their bounds.
+priv fn LpSimplex.dual_loop(mut s: LpSimplex, boxed: bool) -> LpEnd {
+    let failures: u64 = 0
+    let banned: Vec<u64> = []
+    loop {
+        if !s.fresh || s.lu.updates > 0 { if s.refactor() { failures += 1 } }
+        s.compute_d()
+        if s.correct() > 0 && !boxed { return .NoDual }
+        s.compute_x()
+        s.set_lacks()
+        for j in banned { if s.at[j] != LP_NONE { s.lack[s.at[j]] = 0.0 } }
+        if !boxed && s.cutoff < std.f64.INFINITY && s.beyond_cutoff() { return .Cutoff }
+        let was_fresh = true
+        let pause: Pause = .Go
+        while pause == .Go {
+            if s.over_limit() is .Some(end) { return end }
+            pause = s.dual_step()
+            if pause == .Go { was_fresh = false }
+        }
+        match pause {
+            .NoRow => if was_fresh { if banned.len() == 0 { return .Optimal } else { return .Trouble } }
+            .NoColumn => if was_fresh {
+                if boxed { return .Trouble }
+                if s.no_point() { return .Infeasible }
+                if s.perturbed {
+                    s.true_costs()
+                    s.compute_d()
+                    if s.open_lacks() > 0 { return .NoDual }
+                    continue
+                }
+                banned.push(s.base[s.row])
+                failures += 1
+            }
+            .Failed => failures += 1,
+            _ => {}
+        }
+        if failures > 20 { return .Trouble }
+    }
+}
+priv fn LpSimplex.best_row(s: LpSimplex) -> u64 {
+    let best = LP_NONE
+    let most: f64 = 0.0
+    let lack = s.lack.view_of()
+    let weight = s.weight.view_of()
+    for i in 0..lack.len() {
+        let x = lack[i]
+        if x > most * weight[i] {
+            most = x / weight[i]
+            best = i
+        }
+    }
+    best
+}
+/// One change of the basis.
+priv fn LpSimplex.dual_step(mut s: LpSimplex) -> Pause {
+    let row: u64 = 0
+    loop {
+        row = s.best_row()
+        if row == LP_NONE { return .NoRow }
+        s.row = row
+        s.solve_line(row)
+        let old = s.weight[row]
+        s.weight[row] = s.row_ep.square()
+        if old >= 0.25 * s.weight[row] { break }
+    }
+    let below = s.bx[row] < s.bl[row]
+    let gap = if below { s.bl[row] - s.bx[row] } else { s.bx[row] - s.bh[row] }
+    let out: f64 = if below { -1.0 } else { 1.0 }
+    s.price(s.row_ep)
+    s.pack_row()
+    let .Some(pick) = s.choose_column(out, gap) else { return .NoColumn }
+    let enter = pick.j
+    let alpha_row = pick.alpha
+    // flips of the variables that the step passes
+    s.solve_col(enter)
+    let alpha = s.col.array[row]
+    let trouble = std.f64.abs(std.f64.abs(alpha) - std.f64.abs(alpha_row)) / std.f64.max(1e-300, std.f64.min(std.f64.abs(alpha), std.f64.abs(alpha_row)))
+    if trouble > 1e-7 && s.lu.updates > 0 {
+        if s.lu.updates < 10 { s.lu.threshold = std.f64.min(0.5, s.lu.threshold * 5.0) }
+        return .Failed
+    }
+    if alpha == 0.0 { return .Failed }
+    let theta = pick.dual
+    if s.picks.len() > 0 && theta != 0.0 { s.flip_picks() }
+    // the square lengths need the solved line once more
+    s.tau.clear()
+    for i in s.row_ep.index { s.tau.put(i, s.row_ep.array[i]) }
+    s.lu.ftran(mut s.tau, s.seen_tau)
+    s.seen_tau = 0.95 * s.seen_tau + 0.05 * s.tau.density()
+    if theta == 0.0 {
+        s.shifted[enter] = -s.d[enter]
+        s.cost[enter] -= s.d[enter]
+    } else {
+        let d = s.d.view_of_mut()
+        for w in 0..s.pack_index.len() { d[s.pack_index[w]] -= theta * s.pack_value[w] }
+    }
+    let leave = s.base[row]
+    s.d[enter] = 0.0
+    s.d[leave] = -theta
+    let step = (s.bx[row] - if below { s.bl[row] } else { s.bh[row] }) / alpha
+    let new_weight = s.weight[row] / (alpha * alpha)
+    let huge = false
+    for w in 0..s.col.index.len() {
+        let i = s.col.index[w]
+        let a = s.col.array[i]
+        s.bx[i] -= step * a
+        s.set_lack(i)
+        let share = a / alpha
+        s.weight[i] = std.f64.max(s.weight[i] + share * (share * s.weight[row] - 2.0 * s.tau.array[i]), std.f64.max(1e-4, share * share))
+        if std.f64.abs(s.bx[i]) > 1e25 { huge = true }
+    }
+    s.weight[row] = std.f64.max(new_weight, 1e-8)
+    s.swap(enter, row, s.x[enter] + step, below)
+    s.set_lack(row)
+    if huge { return .Failed }
+    if s.stale() { return .Rebuild }
+    .Go
+}
+/// Moves the picked variables to their other bounds, and the basic ones with them.
+priv fn LpSimplex.flip_picks(mut s: LpSimplex) {
+    s.spare.clear()
+    for p in s.picks {
+        let by = s.way[p.j] * p.range
+        let j = p.j
+        s.way[j] = -s.way[j]
+        s.x[j] = if s.way[j] == LP_UP { s.low[j] } else { s.high[j] }
+        if j >= s.n { s.spare.add(j - s.n, by) } else { for q in s.a.start[j]..s.a.start[j + 1] { s.spare.add(s.a.index[q], by * s.a.value[q]) } }
+    }
+    s.lu.ftran(mut s.spare, s.seen_spare)
+    s.seen_spare = 0.95 * s.seen_spare + 0.05 * s.spare.density()
+    for w in 0..s.spare.index.len() {
+        let i = s.spare.index[w]
+        s.bx[i] -= s.spare.array[i]
+        s.set_lack(i)
+    }
+}
+/// The entering variable, with its entry of the row and the step of the reduced costs, both signed. `picks` then holds those that flip.
+/// `out` tells where the leaving variable is too large, `gap` by how much.
+priv fn LpSimplex.choose_column(mut s: LpSimplex, out: f64, gap: f64) -> Option<Pick> {
+    let least: f64 = if s.lu.updates < 10 { 1e-9 } else if s.lu.updates < 20 { 3e-8 } else { 1e-6 }
+    let tol = s.tol_dual
+    let size: f64 = 0.0
+    for x in s.pack_value { size = std.f64.max(size, std.f64.abs(x)) }
+    // a pivot tiny beside the rest of its row is noise
+    let floor = std.f64.max(least, 1e-9 * size)
+    s.picks.clear()
+    let theta = std.f64.INFINITY
+    for w in 0..s.pack_index.len() {
+        let j = s.pack_index[w]
+        let way = s.way[j]
+        if way == LP_STUCK { continue }
+        let alpha = s.pack_value[w] * out * way
+        if way == LP_FREE {
+            alpha = std.f64.abs(s.pack_value[w])
+            if alpha > floor {
+                s.picks.push(Pick { j, alpha, dual: 0.0, range: std.f64.INFINITY })
+                theta = std.f64.min(theta, tol / alpha)
+            }
+            continue
+        }
+        if alpha <= floor { continue }
+        let dual = s.d[j] * way
+        s.picks.push(Pick { j, alpha, dual, range: s.high[j] - s.low[j] })
+        if theta * alpha > dual + tol { theta = (dual + tol) / alpha }
+    }
+    if s.picks.len() == 0 || theta < 0.0 { return .None }
+    let count = s.picks.len()
+    // cut down by large steps
+    let near: u64 = 0
+    let bound = 10.0 * theta + 1e-7
+    let change: f64 = 0.0
+    loop {
+        for w in near..count {
+            let p = s.picks[w]
+            if p.alpha * bound >= p.dual {
+                s.picks.swap(near, w)
+                near += 1
+                change += p.range * p.alpha
+            }
+        }
+        bound *= 10.0
+        if change >= gap || near == count { break }
+    }
+    // groups of the same step within the tolerance
+    let groups: Vec<u64> = [0]
+    let total = near
+    near = 0
+    change = 1e-12
+    bound = theta
+    loop {
+        let next: f64 = 1e100
+        let before = near
+        for w in before..total {
+            let p = s.picks[w]
+            if p.dual <= bound * p.alpha {
+                s.picks.swap(near, w)
+                near += 1
+                change += p.range * p.alpha
+            } else if p.dual + tol < next * p.alpha {
+                next = (p.dual + tol) / p.alpha
+            }
+        }
+        groups.push(near)
+        if near == before && next >= bound && next <= bound { return .None }
+        bound = next
+        if change >= gap || near == total || bound >= 1e18 { break }
+    }
+    // the last group with an entry that is large enough
+    let most: f64 = 0.0
+    for w in 0..near { most = std.f64.max(most, s.picks[w].alpha) }
+    let enough = std.f64.min(0.1 * most, 1.0)
+    let g = groups.len() - 1
+    while g > 0 {
+        g -= 1
+        let best = LP_NONE
+        for w in groups[g]..groups[g + 1] { if best == LP_NONE || s.picks[w].alpha > s.picks[best].alpha { best = w } }
+        if best == LP_NONE || (s.picks[best].alpha < enough) { continue }
+        let p = s.picks[best]
+        let way: f64 = if s.way[p.j] == LP_FREE { if s.pack_sign(p.j) * out > 0.0 { 1.0 } else { -1.0 } } else { s.way[p.j] }
+        let alpha = p.alpha * out * way
+        let step = if s.way[p.j] == LP_FREE { s.d[p.j] / alpha } else if p.dual > 0.0 { s.d[p.j] / alpha } else { 0.0 }
+        s.picks.truncate(groups[g])
+        return .Some(Pick { j: p.j, alpha, dual: step, range: p.range })
+    }
+    .None
+}
+priv fn LpSimplex.pack_sign(s: LpSimplex, j: u64) -> f64 { if j >= s.n { s.row_ep.array[j - s.n] } else { s.row_ap.array[j] } }
+
+/// Whether the last row shows that no point satisfies all bounds: the row times the constraints cannot reach what it has to.
+priv fn LpSimplex.no_point(s: LpSimplex) -> bool {
+    // with y the row, y (A x + s) = 0; the least and the most it can be
+    let y = s.row_ep.array.view_of()
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    let size: f64 = 0.0
+    for j in 0..s.n + s.m {
+        let c = if j < s.n { s.a.col_dot(j, y) } else { y[j - s.n] }
+        if c == 0.0 { continue }
+        let (l, h) = if c > 0.0 { (c * s.low0[j], c * s.high0[j]) } else { (c * s.high0[j], c * s.low0[j]) }
+        // coefficients that are only rounding do not open the row
+        if std.f64.abs(c) < 1e-9 && !(std.f64.is_finite(l) && std.f64.is_finite(h)) { continue }
+        least += l
+        most += h
+        if std.f64.is_finite(l) { size = std.f64.max(size, std.f64.abs(l)) }
+        if std.f64.is_finite(h) { size = std.f64.max(size, std.f64.abs(h)) }
+    }
+    let slack = s.tol + 1e-14 * size
+    least > slack || most < -slack
+}
+/// Whether the reduced costs prove that the best value is no better than the cutoff.
+priv fn LpSimplex.beyond_cutoff(mut s: LpSimplex) -> bool {
+    let sum: f64 = 0.0
+    for j in 0..s.n + s.m { if s.at[j] == LP_NONE && s.x[j] != 0.0 { sum += s.d[j] * s.x[j] } }
+    if sum < s.cutoff { return false }
+    // the costs worked with are not those of the program
+    let y = s.multipliers(s.cost0)
+    s.bound_of(y) >= s.cutoff
+}
+/// The least value of the program that these multipliers of the rows prove.
+fn LpSimplex.bound_of(s: LpSimplex, y: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..s.n + s.m {
+        let d = if j < s.n { s.cost0[j] - s.a.col_dot(j, y) } else { -y[j - s.n] }
+        let b = if d > 0.0 { s.low0[j] } else { s.high0[j] }
+        if std.f64.is_finite(b) { sum += d * b } else if std.f64.abs(d) > 1e-9 { return -std.f64.INFINITY }
+    }
+    sum
+}

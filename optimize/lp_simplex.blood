@@ -1,0 +1,458 @@
+namespace optimize
+
+// What the dual and the primal simplex method share: the program with a slack for each row, A x + s = 0, a basis with its
+// factors, values, reduced costs and prices of rows and columns. The ways of HiGHS are followed (Huangfu and Hall,
+// "Parallelizing the dual revised simplex method", 2018), in one thread and with fewer strategies.
+
+/// Least cost * x with row_low <= a x <= row_high and low <= x <= high.
+struct LpModel {
+    a: LpMatrix
+    cost: Vec<f64>
+    low: Vec<f64>
+    high: Vec<f64>
+    row_low: Vec<f64>
+    row_high: Vec<f64>
+}
+@derive(Copy, Eq)
+enum LpEnd {
+    Optimal
+    Infeasible
+    Unbounded
+    /// No reduced costs of the right signs exist: no optimum, but whether there is a point at all is not known.
+    NoDual
+    /// The perturbation is gone and left reduced costs, or values, out of their bounds.
+    DualLeft
+    PrimalLeft
+    Iterations
+    Time
+    /// The value will be worse than the one asked for.
+    Cutoff
+    Trouble
+}
+/// The matrix by rows, with the entries of basic columns behind `split`.
+priv struct Rows {
+    start: Vec<u64>
+    split: Vec<u64>
+    index: Vec<u64>
+    value: Vec<f64>
+}
+/// Where a nonbasic variable may go: up, down, nowhere, or both ways.
+const LP_UP: f64 = 1.0
+const LP_DOWN: f64 = -1.0
+const LP_STUCK: f64 = 0.0
+const LP_FREE: f64 = 2.0
+
+struct LpSimplex {
+    m: u64
+    n: u64
+    a: LpMatrix
+    rows: Rows
+    /// Of the n columns, then of the m slacks: the program's own and the ones worked with.
+    cost0: Vec<f64>
+    low0: Vec<f64>
+    high0: Vec<f64>
+    cost: Vec<f64>
+    low: Vec<f64>
+    high: Vec<f64>
+    x: Vec<f64>
+    d: Vec<f64>
+    way: Vec<f64>
+    /// The row of a basic variable, or none.
+    at: Vec<u64>
+    base: Vec<u64>
+    bx: Vec<f64>
+    bl: Vec<f64>
+    bh: Vec<f64>
+    /// Squared lengths of the rows of the inverse of the basis.
+    weight: Vec<f64>
+    /// Squared distances of basic variables from their bounds.
+    lack: Vec<f64>
+    lu: LpLu
+    perturbed: bool = false
+    shifted: Vec<f64>
+    /// Bounds moved by the primal method.
+    moved: bool = false
+    fresh: bool = false
+    tol: f64 = 1e-7
+    tol_dual: f64 = 1e-7
+    iterations: u64 = 0
+    most_iterations: u64 = LP_NONE
+    deadline: u64 = LP_NONE
+    cutoff: f64 = std.f64.INFINITY
+    /// Work of solves since the last factorization beyond that of fresh factors.
+    extra: u64 = 0
+    row_ep: LpVec
+    row_ap: LpVec
+    col: LpVec
+    spare: LpVec
+    tau: LpVec
+    /// Shares of entries that solves gave before.
+    seen_ep: f64 = 0.0
+    seen_ap: f64 = 0.0
+    seen_col: f64 = 0.0
+    seen_spare: f64 = 0.0
+    seen_tau: f64 = 0.0
+    seed: u64 = 88172645463325252
+    /// Entries of the row in hand: column and value.
+    pack_index: Vec<u64>
+    pack_value: Vec<f64>
+    picks: Vec<Pick>
+    /// The row in hand.
+    row: u64 = 0
+    /// Prices of the nonbasic variables in the primal method.
+    price_weight: Vec<f64>
+}
+
+fn LpSimplex.new(move p: LpModel) -> LpSimplex {
+    let m = p.a.rows
+    let n = p.a.cols
+    let cost0 = p.cost.clone()
+    let low0 = p.low.clone()
+    let high0 = p.high.clone()
+    for i in 0..m {
+        cost0.push(0.0)
+        low0.push(-p.row_high[i])
+        high0.push(-p.row_low[i])
+    }
+    let all = n + m
+    let base = Vec.from_fn(m, { i => n + i })
+    let at = std.Vec.filled(all, LP_NONE)
+    for i in 0..m { at[n + i] = i }
+    let turned = p.a.turned()
+    let s = LpSimplex {
+        m, n, a: p.a, rows: Rows { start: turned.start.clone(), split: turned.start[1..m + 1].to_vec(), index: turned.index, value: turned.value },
+        cost: cost0.clone(), low: low0.clone(), high: high0.clone(), cost0, low0, high0,
+        x: std.Vec.filled(all, 0.0f64), d: std.Vec.filled(all, 0.0f64), way: std.Vec.filled(all, 0.0f64), at, base,
+        bx: std.Vec.filled(m, 0.0f64), bl: std.Vec.filled(m, 0.0f64), bh: std.Vec.filled(m, 0.0f64),
+        weight: std.Vec.filled(m, 1.0f64), lack: std.Vec.filled(m, 0.0f64), lu: LpLu.new(m), shifted: std.Vec.filled(all, 0.0f64),
+        row_ep: LpVec.new(m), row_ap: LpVec.new(n), col: LpVec.new(m), spare: LpVec.new(m), tau: LpVec.new(m),
+        pack_index: [], pack_value: [], picks: [], price_weight: [],
+    }
+    for j in 0..n { s.settle(j, true) }
+    s
+}
+fn LpSimplex.random(mut s: LpSimplex) -> f64 {
+    let x = s.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s.seed = x
+    (x >> 11).to_f64() / 9007199254740992.0
+}
+/// Puts a nonbasic variable on a bound: where it was, if that still is one, or the nearer to zero.
+fn LpSimplex.settle(mut s: LpSimplex, j: u64, anew: bool) {
+    let (l, h) = (s.low[j], s.high[j])
+    if l == h {
+        s.x[j] = l
+        s.way[j] = LP_STUCK
+    } else if l == -std.f64.INFINITY && h == std.f64.INFINITY {
+        s.x[j] = 0.0
+        s.way[j] = LP_FREE
+    } else if h == std.f64.INFINITY || (l > -std.f64.INFINITY && if anew || (s.way[j] != LP_UP && s.way[j] != LP_DOWN) { std.f64.abs(l) <= std.f64.abs(h) } else { s.way[j] == LP_UP }) {
+        s.x[j] = l
+        s.way[j] = LP_UP
+    } else {
+        s.x[j] = h
+        s.way[j] = LP_DOWN
+    }
+}
+fn LpSimplex.settle_all(mut s: LpSimplex) { for j in 0..s.n + s.m { if s.at[j] == LP_NONE { s.settle(j, false) } } }
+fn LpSimplex.set_bounds(mut s: LpSimplex, j: u64, low: f64, high: f64) {
+    s.low0[j] = low
+    s.high0[j] = high
+    s.low[j] = low
+    s.high[j] = high
+    if s.at[j] == LP_NONE { s.settle(j, false) }
+}
+
+/// Factors the basis. Columns that depend on others leave it; the answer tells whether that was needed.
+fn LpSimplex.refactor(mut s: LpSimplex) -> bool {
+    let weight = std.Vec.filled(s.n + s.m, 1.0f64)
+    for i in 0..s.m { weight[s.base[i]] = s.weight[i] }
+    let lost = s.lu.build(s.a, mut s.base)
+    for j in lost { s.at[j] = LP_NONE }
+    for i in 0..s.m {
+        s.at[s.base[i]] = i
+        s.weight[i] = weight[s.base[i]]
+    }
+    for j in lost {
+        s.way[j] = LP_STUCK
+        s.settle(j, true)
+    }
+    if lost.len() > 0 { s.split_rows() }
+    s.extra = 0
+    s.fresh = true
+    lost.len() > 0
+}
+/// Sorts each row into the entries of nonbasic columns and the others.
+fn LpSimplex.split_rows(mut s: LpSimplex) {
+    for i in 0..s.m {
+        let to = s.rows.start[i + 1]
+        let q = s.rows.start[i]
+        while q < to {
+            if s.at[s.rows.index[q]] == LP_NONE { q += 1 } else {
+                to -= 1
+                s.rows.index.swap(q, to)
+                s.rows.value.swap(q, to)
+            }
+        }
+        s.rows.split[i] = to
+    }
+}
+/// Column `enter` is basic from now on and `leave` no more.
+priv fn LpSimplex.move_split(mut s: LpSimplex, enter: u64, leave: u64) {
+    if enter < s.n {
+        for q in s.a.start[enter]..s.a.start[enter + 1] {
+            let i = s.a.index[q]
+            let p = s.rows.start[i]
+            while s.rows.index[p] != enter { p += 1 }
+            let last = s.rows.split[i] - 1
+            s.rows.index.swap(p, last)
+            s.rows.value.swap(p, last)
+            s.rows.split[i] = last
+        }
+    }
+    if leave < s.n {
+        for q in s.a.start[leave]..s.a.start[leave + 1] {
+            let i = s.a.index[q]
+            let first = s.rows.split[i]
+            let p = first
+            while s.rows.index[p] != leave { p += 1 }
+            s.rows.index.swap(p, first)
+            s.rows.value.swap(p, first)
+            s.rows.split[i] = first + 1
+        }
+    }
+}
+/// Values of the basic variables from those of the others.
+fn LpSimplex.compute_x(mut s: LpSimplex) {
+    let (m, n) = (s.m, s.n)
+    s.spare.clear()
+    s.spare.known = false
+    for j in 0..n {
+        let by = s.x[j]
+        if s.at[j] != LP_NONE || by == 0.0 { continue }
+        for q in s.a.start[j]..s.a.start[j + 1] { s.spare.array[s.a.index[q]] -= by * s.a.value[q] }
+    }
+    for i in 0..m { if s.at[n + i] == LP_NONE { s.spare.array[i] -= s.x[n + i] } }
+    s.lu.ftran(mut s.spare, 1.0)
+    for i in 0..m {
+        let j = s.base[i]
+        s.bx[i] = s.spare.array[i]
+        s.bl[i] = s.low[j]
+        s.bh[i] = s.high[j]
+    }
+    s.spare.clear()
+}
+/// Multipliers of the rows for these costs of the basic variables.
+fn LpSimplex.multipliers(mut s: LpSimplex, cost: [f64]) -> Vec<f64> {
+    s.spare.clear()
+    s.spare.known = false
+    for i in 0..s.m { s.spare.array[i] = cost[s.base[i]] }
+    s.lu.btran(mut s.spare, 1.0)
+    let y = s.spare.array.clone()
+    s.spare.clear()
+    y
+}
+/// Reduced costs of all, from the costs worked with.
+fn LpSimplex.compute_d(mut s: LpSimplex) {
+    for j in 0..s.shifted.len() { s.shifted[j] = 0.0 }
+    let y = s.multipliers(s.cost)
+    for j in 0..s.n { s.d[j] = if s.at[j] == LP_NONE { s.cost[j] - s.a.col_dot(j, y) } else { 0.0 } }
+    for i in 0..s.m { s.d[s.n + i] = if s.at[s.n + i] == LP_NONE { s.cost[s.n + i] - y[i] } else { 0.0 } }
+}
+/// How far a reduced cost is on the wrong side.
+@inline
+fn LpSimplex.dual_lack(s: LpSimplex, j: u64) -> f64 {
+    let way = s.way[j]
+    if way == LP_FREE { std.f64.abs(s.d[j]) } else { -way * s.d[j] }
+}
+/// Number and largest of the reduced costs on the wrong side.
+fn LpSimplex.dual_lacks(s: LpSimplex) -> (u64, f64) {
+    let count: u64 = 0
+    let most: f64 = 0.0
+    for j in 0..s.n + s.m {
+        if s.at[j] != LP_NONE { continue }
+        let x = s.dual_lack(j)
+        if x > s.tol_dual { count += 1 }
+        most = std.f64.max(most, x)
+    }
+    (count, most)
+}
+@inline
+fn lp_outside(x: f64, low: f64, high: f64) -> f64 { if x < low { low - x } else if x > high { x - high } else { 0.0 } }
+fn LpSimplex.primal_lacks(s: LpSimplex) -> (u64, f64) {
+    let count: u64 = 0
+    let most: f64 = 0.0
+    for i in 0..s.m {
+        let x = lp_outside(s.bx[i], s.bl[i], s.bh[i])
+        if x > s.tol { count += 1 }
+        most = std.f64.max(most, x)
+    }
+    (count, most)
+}
+fn LpSimplex.value(s: LpSimplex) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..s.n { sum += s.cost0[j] * s.x_of(j) }
+    sum
+}
+@inline
+fn LpSimplex.x_of(s: LpSimplex, j: u64) -> f64 { if s.at[j] == LP_NONE { s.x[j] } else { s.bx[s.at[j]] } }
+
+/// The unit vector of row i, solved with the transpose, in `row_ep`.
+fn LpSimplex.solve_line(mut s: LpSimplex, i: u64) {
+    s.row_ep.clear()
+    s.row_ep.put(i, 1.0)
+    s.row_ep.keep = true
+    s.lu.btran(mut s.row_ep, s.seen_ep)
+    s.seen_ep = 0.95 * s.seen_ep + 0.05 * s.row_ep.density()
+}
+/// Column j solved with the basis, in `col`.
+fn LpSimplex.solve_col(mut s: LpSimplex, j: u64) {
+    s.col.clear()
+    s.add_col(j, 1.0)
+    s.col.keep = true
+    s.lu.ftran(mut s.col, s.seen_col)
+    s.seen_col = 0.95 * s.seen_col + 0.05 * s.col.density()
+    s.extra += (s.lu.weight() - s.lu.size).to_f64().to_u64()
+}
+priv fn LpSimplex.add_col(mut s: LpSimplex, j: u64, by: f64) {
+    if j >= s.n { s.col.add(j - s.n, by) } else { for q in s.a.start[j]..s.a.start[j + 1] { s.col.add(s.a.index[q], by * s.a.value[q]) } }
+}
+/// v^T A for the nonbasic columns, into `row_ap`.
+fn LpSimplex.price(mut s: LpSimplex, v: LpVec) {
+    s.row_ap.clear()
+    if v.density() > 0.4 {
+        s.row_ap.known = true
+        for j in 0..s.n {
+            if s.at[j] != LP_NONE { continue }
+            let x = s.a.col_dot(j, v.array)
+            if std.f64.abs(x) > LP_TINY { s.row_ap.put(j, x) }
+        }
+        return
+    }
+    // with few entries the list grows on the way, with many it is made at the end
+    let sparse = s.seen_ap < 0.1
+    let done = v.index.len()
+    if sparse {
+        for w in 0..v.index.len() {
+            let i = v.index[w]
+            let by = v.array[i]
+            for q in s.rows.start[i]..s.rows.split[i] { s.row_ap.add(s.rows.index[q], by * s.rows.value[q]) }
+            if s.row_ap.index.len() * 10 > s.n {
+                done = w + 1
+                break
+            }
+        }
+    } else {
+        done = 0
+    }
+    if done < v.index.len() || !sparse {
+        let out = s.row_ap.array.view_of_mut()
+        for w in done..v.index.len() {
+            let i = v.index[w]
+            let by = v.array[i]
+            let at = s.rows.index[s.rows.start[i]..s.rows.split[i]]
+            let x = s.rows.value[s.rows.start[i]..s.rows.split[i]]
+            for q in 0..at.len() { out[at[q]] += by * x[q] }
+        }
+        s.row_ap.index.clear()
+        for j in 0..s.n { if std.f64.abs(s.row_ap.array[j]) > LP_TINY { s.row_ap.index.push(j) } else { s.row_ap.array[j] = 0.0 } }
+    } else {
+        s.row_ap.tidy()
+    }
+    s.seen_ap = 0.95 * s.seen_ap + 0.05 * s.row_ap.density()
+}
+/// The row of the tableau for `row_ep`: columns, then slacks.
+fn LpSimplex.pack_row(mut s: LpSimplex) {
+    s.pack_index.clear()
+    s.pack_value.clear()
+    for j in s.row_ap.index {
+        s.pack_index.push(j)
+        s.pack_value.push(s.row_ap.array[j])
+    }
+    for i in s.row_ep.index {
+        if s.at[s.n + i] != LP_NONE { continue }
+        s.pack_index.push(s.n + i)
+        s.pack_value.push(s.row_ep.array[i])
+    }
+}
+/// Changes the basis: `enter` comes in at row i with value x, what was there goes to its lower or its upper bound.
+fn LpSimplex.swap(mut s: LpSimplex, enter: u64, i: u64, x: f64, to_low: bool) {
+    let leave = s.base[i]
+    s.base[i] = enter
+    s.at[enter] = i
+    s.at[leave] = LP_NONE
+    s.way[enter] = LP_STUCK
+    s.bx[i] = x
+    s.bl[i] = s.low[enter]
+    s.bh[i] = s.high[enter]
+    s.x[leave] = if to_low { s.low[leave] } else { s.high[leave] }
+    s.way[leave] = if s.low[leave] == s.high[leave] { LP_STUCK } else if to_low { LP_UP } else { LP_DOWN }
+    s.lu.update(s.col, s.row_ep, i)
+    s.move_split(enter, leave)
+    s.fresh = false
+    s.iterations += 1
+}
+/// Whether solves with the updated factors cost more than new ones would.
+fn LpSimplex.stale(s: LpSimplex) -> bool {
+    let k = s.lu.updates
+    k >= 1000 || (k >= 20 && s.extra > 12 * s.lu.size + 20 * s.m) || k >= 100 + s.m / 20
+}
+fn LpSimplex.over_limit(s: LpSimplex) -> Option<LpEnd> {
+    if s.iterations >= s.most_iterations { return .Some(.Iterations) }
+    if s.deadline != LP_NONE && s.iterations % 16 == 0 && std.perf.now_ns() > s.deadline { return .Some(.Time) }
+    .None
+}
+/// Makes the costs worked with those of the program, and the bounds too.
+fn LpSimplex.true_costs(mut s: LpSimplex) {
+    s.cost = s.cost0.clone()
+    s.perturbed = false
+}
+fn LpSimplex.true_bounds(mut s: LpSimplex) {
+    s.low = s.low0.clone()
+    s.high = s.high0.clone()
+    s.moved = false
+    s.settle_all()
+}
+
+/// Solves from the basis at hand: the dual method first, then whichever can clean up what is left.
+fn LpSimplex.run(mut s: LpSimplex) -> LpEnd {
+    for j in 0..s.n + s.m { if s.low0[j] > s.high0[j] { return .Infeasible } }
+    s.true_bounds()
+    s.true_costs()
+    s.split_rows()
+    let _ = s.refactor()
+    let end = s.dual(true)
+    let trouble: u64 = 0
+    for round in 0u64..30 {
+        end = match end {
+            .DualLeft => s.primal(round > 6),
+            .NoDual => s.primal(true),
+            .PrimalLeft => s.dual(round > 6),
+            .Trouble => {
+                trouble += 1
+                if trouble > 6 { return .Trouble }
+                s.lu.threshold = std.f64.min(0.5, s.lu.threshold * 2.0)
+                if trouble == 3 || trouble == 5 { s.restart() }
+                s.true_bounds()
+                s.true_costs()
+                let _ = s.refactor()
+                if trouble % 2 == 1 { s.primal(trouble > 1) } else { s.dual(true) }
+            }
+            _ => return end,
+        }
+    }
+    end
+}
+/// Back to the basis of the slacks.
+fn LpSimplex.restart(mut s: LpSimplex) {
+    for j in 0..s.n + s.m { s.at[j] = LP_NONE }
+    for i in 0..s.m {
+        s.base[i] = s.n + i
+        s.at[s.n + i] = i
+        s.weight[i] = 1.0
+    }
+    for j in 0..s.n { s.settle(j, true) }
+    s.split_rows()
+}
