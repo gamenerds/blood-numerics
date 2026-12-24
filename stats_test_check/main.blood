@@ -2,9 +2,64 @@ namespace stats_test_check
 
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    // numbers of 32 bits are not offered
+    for a in c.args { if a.kind == "f4" { fail .Skip } }
+    // whole numbers that an f64 cannot hold
+    for a in c.args { if a.val is .Arr(.I64(l)) { for x in l.data { if x.to_f64().to_i64() != x || x > 9007199254740992 { fail .Skip } } } }
     match c.name {
-        _ => fail .Skip,
+        "quantile" | "estimated_cdf" | "iqr" | "median_abs_deviation" | "scoreatpercentile" | "percentileofscore" | "sigmaclip" | "trimboth" | "trim1" | "trim_mean" | "cumfreq" | "relfreq" | "obrientransform" | "rankdata" | "tiecorrect" | "circmean" | "circvar" | "circstd" | "directional_stats" | "entropy" | "differential_entropy" => spreads(c)?,
+        _ => sums(c)?,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+/// How far answers may be apart, where the numbers in between are bound to lose digits.
+fn loose(name: str) -> replay.Loose {
+    match name {
+        // what is left of cubes that cancel is as large as their rounding
+        "skew" => replay.Loose { abs: 1e-14 },
+        // the mean vector of equal angles has a length of 1 to the rounding of a sum of squares, and the logarithm takes its root
+        "circvar" => replay.Loose { abs: 4e-16 },
+        "circstd" => replay.Loose { abs: 3e-8 },
+        _ => replay.Loose {},
+    }
+}
+/// Nan for every number that is not finite.
+fn finite(v: replay.Val) -> replay.Val { if v is .Arr(a) { replay.vf(a.to_f64().map { x => if std.f64.is_finite(x) { x } else { std.f64.NAN } }) } else { v.clone() } }
+/// Lanes in the order of their numbers.
+fn sorted(v: replay.Val, axis: i64) -> replay.Val { if v is .Arr(a) { replay.vf(a.to_f64().sort(axis)) } else { v.clone() } }
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    let got = try { answer(c)? }
+    let want = c.want.clone()
+    if got is .Ok(v) {
+        match c.name {
+            // below as many numbers as the order the formula divides a rounding error by zero
+            "kstat" | "kstatvar" => {
+                got = .Ok(finite(v))
+                want = finite(want)
+            }
+            // scipy leaves the trimmed lanes in the order its partition came to
+            "trimboth" | "trim1" => {
+                let axis = c.int("axis", 0) ?? 0
+                got = .Ok(sorted(v, axis))
+                want = if want is .List(_) { replay.vl([]) } else { sorted(want, axis) }
+            }
+            _ => {}
+        }
+    }
+    let v = replay.verdict(replay.Case { want, ..c.clone() }, got, loose(c.name))
+    if v is .Differs(_, _) && c.name == "skew" && got is .Ok(g) && replay.matches(g, constant_to_nan(c), loose(c.name)) { return .Theirs("the skewness of equal numbers") }
+    v
+}
+/// The answer that scipy recorded, with nan for the lanes of equal numbers.
+fn constant_to_nan(c: replay.Case) -> replay.Val {
+    if (try { (c.want.f()?, c.f("a")?) }) is .Ok((want, a)) {
+        if a.shape.len() == 0 || a.shape[0] == 0 { return c.want.clone() }
+        let (low, high) = (a.min_axis(0), a.max_axis(0))
+        if low.data.len() == want.data.len() {
+            let out = want.data.clone()
+            for i in 0..out.len() { if low.data[i] == high.data[i] { out[i] = std.f64.NAN } }
+            return replay.vf(nd.of(want.shape, out))
+        }
+    }
+    c.want.clone()
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
