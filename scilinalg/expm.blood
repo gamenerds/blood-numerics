@@ -42,7 +42,19 @@ priv fn more_halvings(power: f64, norm: f64, coefficient: f64, m: u64) -> u64 {
     let x = std.f64.ceil(std.f64.log2(power / norm / coefficient) / (2 * m).to_f64())
     if x > 0.0 { std.f64.min(x, 2000.0).to_u64() } else { 0 }
 }
-priv fn expm_of<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> {
+/// log2 of the same, for powers that may leave the range.
+priv fn spin_far(size: [f64], n: u64, times: u64) -> f64 {
+    let v = std.Vec.filled(n, 1.0f64)
+    let k = 0.0
+    for _ in 0..times {
+        let _ = spin(size, n, mut v, 1)
+        k += bring(mut v)
+    }
+    std.f64.log2(largest_part(v)) + k
+}
+/// Scaling keeps the powers near 1, so any finite matrix is done in some 1100 squarings.
+priv fn expm_of<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> { expm_scaled(a, n, true) }
+priv fn expm_scaled<T: Scalar + Copy>(a: [T], n: u64, uneven: bool) -> Vec<T> {
     let (low, high) = widths(a, n, n)
     let out = std.Vec.filled(n * n, zero<T>())
     if low == 0 && high == 0 {
@@ -53,22 +65,42 @@ priv fn expm_of<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> {
         for i in 0..n * n { out[i] = real(std.f64.NAN) }
         return out
     }
+    let triangle = low == 0 || high == 0
+    let most = largest_part(a)
+    if most > 1e3 && uneven && !triangle {
+        // each halving costs digits of the small eigenvalues, and rows and columns of the same length may need fewer
+        let even = copied(a)
+        let (d, _) = balance(mut even, n, Balance { permute: false })
+        if largest_part(even) < most / 16.0 {
+            let x = expm_scaled(even, n, false)
+            for i in 0..n { for j in 0..n { lift(mut x[i * n + j..i * n + j + 1], std.f64.log2(d[i]) - std.f64.log2(d[j])) } }
+            return x
+        }
+    }
+    // from here on A stands for 2^k `near`, and its powers for 2^shifts `powers`
+    let near = copied(a)
+    let small = most <= 1e6
+    let k = if !small { std.f64.floor(std.f64.log2(most)) } else { 0.0 }
+    lift(mut near, -k)
     let size = Vec.with_capacity<f64>(n * n)
-    for x in a { size.push(Scalar.size(x)) }
+    for x in near { size.push(Scalar.size(x)) }
     let v = std.Vec.filled(n, 1.0f64)
     let norm = spin(size, n, mut v, 1)
     let powers = Vec.new<Vec<T>>()
-    powers.push(mul(a, a, n, n, n))
+    powers.push(mul(near, near, n, n, n))
+    let k2 = if small { 0.0 } else { bring(mut powers[0]) }
     powers.push(mul(powers[0], powers[0], n, n, n))
+    let k4 = 2.0 * k2 + (if small { 0.0 } else { bring(mut powers[1]) })
     powers.push(mul(powers[1], powers[0], n, n, n))
-    let d4 = std.f64.pow(norm1(powers[1], n, n), 0.25)
-    let d6 = std.f64.pow(norm1(powers[2], n, n), 1.0 / 6.0)
+    let k6 = k4 + k2 + (if small { 0.0 } else { bring(mut powers[2]) })
+    let d4 = std.f64.pow(norm1(powers[1], n, n), 0.25) * std.f64.exp2(k4 / 4.0)
+    let d6 = std.f64.pow(norm1(powers[2], n, n), 1.0 / 6.0) * std.f64.exp2(k6 / 6.0)
     let eta = std.f64.max(d4, d6)
     let halvings: u64 = 0
     let power = spin(size, n, mut v, 6)
-    if eta < 0.01495585217958292 && more_halvings(power, norm, 1.1191048088221578e-11, 3) == 0 { return fraction(a, powers[0..1], PADE3, n) }
+    if small && eta < 0.01495585217958292 && more_halvings(power, norm, 1.1191048088221578e-11, 3) == 0 { return fraction(a, powers[0..1], PADE3, n) }
     power = spin(size, n, mut v, 4)
-    if eta < 0.2539398330063230 && more_halvings(power, norm, 1.1167770708198077e-06, 5) == 0 { return fraction(a, powers[0..2], PADE5, n) }
+    if small && eta < 0.2539398330063230 && more_halvings(power, norm, 1.1167770708198077e-06, 5) == 0 { return fraction(a, powers[0..2], PADE5, n) }
     // the norm of A^8 is guessed for large matrices, where the product costs more
     let large = n >= 200
     let d8: f64 = 0.0
@@ -76,36 +108,63 @@ priv fn expm_of<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> {
         powers.push(mul(powers[1], powers[1], n, n, n))
         d8 = std.f64.pow(norm1(powers[3], n, n), 0.125)
     }
+    d8 *= std.f64.exp2(k4 / 4.0)
     eta = std.f64.max(d6, d8)
     power = spin(size, n, mut v, 4)
-    if eta < 0.9504178996162932 && more_halvings(power, norm, 0.49826124310493469, 7) == 0 { return fraction(a, powers[0..3], PADE7, n) }
+    if small && eta < 0.9504178996162932 && more_halvings(power, norm, 0.49826124310493469, 7) == 0 { return fraction(a, powers[0..3], PADE7, n) }
     power = spin(size, n, mut v, 4)
-    if eta < 2.097847961257068 && more_halvings(power, norm, 6.5662862500000000e+05, 9) == 0 {
+    if small && eta < 2.097847961257068 && more_halvings(power, norm, 6.5662862500000000e+05, 9) == 0 {
         if large { powers.push(mul(powers[1], powers[1], n, n, n)) }
         return fraction(a, powers, PADE9, n)
     }
-    let d10 = std.f64.pow(if large { power_norm_two(powers[2], powers[1], n) } else { norm1(mul(powers[2], powers[1], n, n, n), n, n) }, 0.1)
+    let d10 = std.f64.pow(if large { power_norm_two(powers[2], powers[1], n) } else { norm1(mul(powers[2], powers[1], n, n, n), n, n) }, 0.1) * std.f64.exp2((k6 + k4) / 10.0)
     let least = std.f64.min(eta, std.f64.max(d8, d10))
-    let s = std.f64.ceil(std.f64.log2(least / 4.25))
-    if s > 0.0 { halvings = s.to_u64() }
-    if halvings > 0 {
-        let half = std.f64.exp2(-s)
-        for i in 0..n * n { size[i] *= half }
-        for i in 0..n { v[i] *= std.f64.exp2(-19.0 * s) }
-        norm *= half
+    let s = std.f64.max(0.0, std.f64.ceil(std.f64.log2(least / 4.25) + k))
+    halvings = s.to_u64()
+    if s > 50.0 && !triangle {
+        // no digit of an eigenvalue near 0 is left
+        let end = far_end(near, n, k)
+        if !(end is .Infinite) { return std.Vec.filled(n * n, real(if end is .Zero { 0.0 } else { std.f64.NAN })) }
     }
-    power = spin(size, n, mut v, 8)
-    halvings += more_halvings(power, norm, 1.2573361865339437e+19, 13)
+    if small {
+        if halvings > 0 {
+            let half = std.f64.exp2(-s)
+            for i in 0..n * n { size[i] *= half }
+            for i in 0..n { v[i] *= std.f64.exp2(-19.0 * s) }
+            norm *= half
+        }
+        power = spin(size, n, mut v, 8)
+        halvings += more_halvings(power, norm, 1.2573361865339437e+19, 13)
+    } else {
+        let more = std.f64.ceil((spin_far(size, n, 27) - std.f64.log2(norm) - 63.44700425198024) / 26.0 + k - s)
+        if more > 0.0 { halvings += more.to_u64() }
+    }
     let h = halvings.to_f64()
-    let small = copied(a)
-    Scalar.scale_run(mut small, real(std.f64.exp2(-h)), 0, n * n)
-    for k in 0u64..3 { Scalar.scale_run(mut powers[k], real(std.f64.exp2(-2.0 * (k + 1).to_f64() * h)), 0, n * n) }
-    let x = fraction(small, powers[0..3], PADE13, n)
+    lift(mut near, k - h)
+    for i in 0u64..3 { lift(mut powers[i], 2.0 * (i + 1).to_f64() * (k - h) + [k2, k4, k6][i]) }
+    let x = fraction(near, powers[0..3], PADE13, n)
     for step in 0..halvings {
         x = mul(x, x, n, n, n)
-        if low == 0 || high == 0 { exact_diagonals(a, n, std.f64.exp2((step + 1).to_f64() - h), low == 0, mut x) }
+        if triangle { exact_diagonals(a, n, std.f64.exp2((step + 1).to_f64() - h), low == 0, mut x) }
     }
+    if s > 50.0 && !triangle { for i in 0..n * n { if !std.f64.is_infinite(Scalar.re(x[i])) { x[i] = real(std.f64.NAN) } } }
     x
+}
+/// What is sure of exp(2^k A) when |2^k A| is above 2^52.
+@derive(Copy, Eq)
+priv enum End { Zero, Infinite, Unknown }
+priv fn far_end<T: Scalar + Copy>(a: [T], n: u64, k: f64) -> End {
+    let h = copied(a)
+    let _ = to_hessenberg(mut h, n)
+    let none = Vec.new<T>()
+    if try { schur_of(mut h, n, mut none, false)? } is .Err(_) { return .Unknown }
+    let most = -std.f64.INFINITY
+    for v in values_of(h, n) { most = std.f64.max(most, v.re) }
+    // eigenvalues that lie close together move by the n-th root of the rounding
+    let norm = norm1(a, n, n)
+    let error = norm * std.f64.pow(EPS, 1.0 / n.to_f64())
+    let growth = n.to_f64() * (std.f64.ln(norm * n.to_f64()) + k * std.f64.ln(2.0))
+    if lifted(most + error, k) + growth < -750.0 { .Zero } else if lifted(most - error, k) > 750.0 { .Infinite } else { .Unknown }
 }
 priv fn power_norm<T: Scalar + Copy>(a: [T], n: u64, times: u64) -> f64 {
     norm1_estimate<T>(n) { v, turned => for _ in 0..times { v = if turned { mul_h(a, v, n, n, 1) } else { mul(a, v, n, n, 1) } } }
