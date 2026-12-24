@@ -1,0 +1,302 @@
+namespace stats_more_check
+
+// The distributions of SciPy's tests that are classes of their own, each with a formula or two.
+struct Own { name: str, p: Vec<f64> }
+impl stats.Distribution for Own {
+    fn support(d: Self) -> (f64, f64) {
+        if !d.valid() { return (std.f64.NAN, std.f64.NAN) }
+        match d.name {
+            "Gamma" => (0.0, std.f64.INFINITY),
+            "MyBeta" => (0.0, 1.0),
+            "MyGenExtreme" => {
+                let end = d.p[1] + d.p[2] / d.p[0]
+                (if d.p[0] < 0.0 { end } else { -std.f64.INFINITY }, if d.p[0] > 0.0 { end } else { std.f64.INFINITY })
+            }
+            _ => (d.p[0], d.p[1]),
+        }
+    }
+    fn closed(d: Self) -> (bool, bool) { if d.name == "LogUniform" { (true, true) } else { (false, false) } }
+    fn valid(d: Self) -> bool {
+        for x in d.p { if std.f64.is_nan(x) { return false } }
+        match d.name {
+            "Gamma" => d.p[0] > 0.0 && std.f64.is_finite(d.p[0]),
+            "MyGenExtreme" => std.f64.is_finite(d.p[0]) && d.p[2] > 0.0,
+            "MyBeta" => d.p[0] > 0.0 && d.p[1] > 0.0,
+            _ => d.p[0] > 0.0 && d.p[0] < d.p[1] && std.f64.is_finite(d.p[1]),
+        }
+    }
+    fn formula(d: Self, q: stats.Quantity, x: f64) -> Option<f64> {
+        let a = d.p[0]
+        if d.name == "Gamma" { return if q is .Pdf { .Some(std.f64.pow(x, a - 1.0) * std.f64.exp(-x) / special.gamma(a)) } else { .None } }
+        let b = d.p[1]
+        if d.name == "MyBeta" {
+            return match q {
+                .Pdf => .Some((stats.continuous("beta", [a, b]) ?? stats.norm()).pdf(x)),
+                .Cdf => .Some(special.betainc(a, b, x)),
+                _ => .None,
+            }
+        }
+        if d.name == "MyGenExtreme" {
+            let z = (x - b) / d.p[2]
+            let t = if a == 0.0 { std.f64.exp(-z) } else { std.f64.pow(1.0 - a * z, 1.0 / a) }
+            return match q {
+                .Pdf => .Some(1.0 / d.p[2] * std.f64.pow(t, 1.0 - a) * std.f64.exp(-t)),
+                .Cdf => .Some(std.f64.exp(-t)),
+                _ => .None,
+            }
+        }
+        let s = std.f64.ln(b) - std.f64.ln(a)
+        if q is .Pdf { return .Some(1.0 / (x * s)) }
+        if d.name == "LogUniform" {
+            return match q {
+                .RawMoment(0) => .Some(1.0),
+                .RawMoment(n) => .Some((std.f64.pow(b, n.to_f64()) - std.f64.pow(a, n.to_f64())) / (s * n.to_f64())),
+                _ => .None,
+            }
+        }
+        match q {
+            .RawMoment(1) => .Some((b - a) / s + 1e-10),
+            .Lmoment(1) => .Some((b - a) / s),
+            .Lmoment(2) => .Some(((s - 2.0) * b + (s + 2.0) * a) / (s * s)),
+            .Lmoment(3) => .Some(((s * s - 6.0 * s + 12.0) * b - (s * s + 6.0 * s + 12.0) * a) / (s * s * s)),
+            .Lmoment(4) => .Some(((s * s * s - 12.0 * s * s + 60.0 * s - 120.0) * b + (s * s * s + 12.0 * s * s + 60.0 * s + 120.0) * a) / (s * s * s * s)),
+            _ => .None,
+        }
+    }
+}
+
+/// How the case says that the distribution is made: a name, arrays of numbers, and what it is made of.
+struct Recipe { name: str, numbers: Vec<nd.Array<f64>>, of: Vec<Recipe> }
+fn recipe(v: replay.Val) -> Recipe fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    let .Text(name) = l[0] else { fail .Skip }
+    let r = Recipe { name: name.clone(), numbers: [], of: [] }
+    for i in 1..l.len() { if l[i] is .List(_) { r.of.push(recipe(l[i])?) } else { r.numbers.push(l[i].f()?) } }
+    r
+}
+fn Recipe.shapes(r: Recipe, mut out: Vec<Vec<u64>>) {
+    if r.name != "Mixture" { for a in r.numbers { out.push(a.shape.clone()) } }
+    for x in r.of { x.shapes(mut out) }
+}
+/// The shape of all arrays together.
+fn common(shapes: [Vec<u64>]) -> Vec<u64> fails { replay.Skip } {
+    let out: Vec<u64> = []
+    for s in shapes { while out.len() < s.len() { out.push(1) } }
+    for s in shapes {
+        let skip = out.len() - s.len()
+        for i in 0..s.len() { if out[skip + i] == 1 { out[skip + i] = s[i] } else if s[i] != 1 && s[i] != out[skip + i] { fail .Skip } }
+    }
+    out
+}
+/// The number that an array has at a place of the common shape.
+fn at_place(a: nd.Array<f64>, shape: [u64], place: u64) -> f64 {
+    let rest = place
+    let (at, step): (u64, u64) = (0, 1)
+    let skip = shape.len() - a.shape.len()
+    let i = shape.len()
+    while i > skip {
+        i -= 1
+        let n = a.shape[i - skip]
+        if n != 1 { at += (rest % shape[i]) * step }
+        step *= n
+        rest /= shape[i]
+    }
+    a.data[at]
+}
+fn Recipe.make(r: Recipe, shape: [u64], place: u64) -> stats.RandomVariable fails { replay.Skip } {
+    let p = Vec.new<f64>()
+    if r.name != "Mixture" { for a in r.numbers { p.push(at_place(a, shape, place)) } }
+    if r.name.starts_with("dist:") {
+        let name = r.name[5..std.text.len(r.name)]
+        if stats.continuous(name, p) is .Some(d) { return stats.make_distribution(d) }
+        return stats.make_discrete_distribution(stats.discrete(name, p) ?? fail .Skip)
+    }
+    if r.of.len() == 0 {
+        return match r.name {
+            "Normal" => stats.Normal(p[0], p[1]),
+            "Logistic" => stats.Logistic(),
+            "Uniform" => stats.Uniform(p[0], p[1]),
+            "Binomial" => stats.Binomial(p[0], p[1]),
+            _ => fail .Skip,
+        }
+    }
+    let of = Vec.new<stats.RandomVariable>()
+    for x in r.of { of.push(x.make(shape, place)?) }
+    let x = of[0].clone()
+    match r.name {
+        "Mixture" => stats.Mixture(of, .Some(r.numbers[0].data.clone())),
+        "Shifted" => x.times(p[1]).plus(p[0]),
+        "Truncated" => stats.truncate(x, p[0], p[1]),
+        "Order" => stats.order_statistic(x, p[0], p[1]),
+        "Folded" => stats.abs(x),
+        "Exp" => stats.exp(x),
+        "Log" => stats.log(x),
+        "Power" => (if p[0].to_u64() % 2 == 0 && r.of[0].name == "Folded" { r.of[0].of[0].make(shape, place)? } else { x }).power(p[0].to_u64()),
+        "Reciprocal" => x.under(1.0),
+        "Raised" => x.raised(p[0]),
+        _ => fail .Skip,
+    }
+}
+fn method_in(c: replay.Case) -> Option<stats.DistMethod> fails { replay.Skip } {
+    if !c.has("method") { return .None }
+    .Some(match c.text("method", "")? {
+        "formula" => .Formula,
+        "log/exp" | "logexp" => .LogExp,
+        "complement" => .Complement,
+        "subtraction" => .Subtraction,
+        "addition" => .Addition,
+        "quadrature" => .Quadrature,
+        "inversion" => .Inversion,
+        "icdf" => .Icdf,
+        "optimization" => .Optimization,
+        "transform" => .Transform,
+        "normalize" => .Normalize,
+        "general" => .General,
+        "order_statistics" => .OrderStatistics,
+        "quadrature_icdf" => .QuadratureIcdf,
+        "inverse_transform" => .InverseTransform,
+        _ => fail .Skip,
+    })
+}
+fn one_answer<D: stats.Distribution>(c: replay.Case, d: D, name: str, x: Option<f64>, y: Option<f64>) -> fourier.Complex fails { replay.Skip } {
+    let way = method_in(c)?
+    let order = c.num("order", 1.0)?.to_u64()
+    if y is .Some(to) {
+        let from = x ?? 0.0
+        return match name {
+            "cdf" => fourier.complex(d.cdf2(from, to, way), 0.0),
+            "ccdf" => fourier.complex(d.ccdf2(from, to, way), 0.0),
+            "logcdf" => d.logcdf2(from, to, way),
+            _ => fourier.complex(d.logccdf2(from, to, way), 0.0),
+        }
+    }
+    if name == "logentropy" { return d.logentropy(way) }
+    let at = x ?? 0.0
+    fourier.complex(match name {
+        "pdf" => d.pdf(at, way),
+        "logpdf" => d.logpdf(at, way),
+        "pmf" => d.pmf(at, way),
+        "logpmf" => d.logpmf(at, way),
+        "cdf" => d.cdf(at, way),
+        "logcdf" => d.logcdf(at, way),
+        "ccdf" => d.ccdf(at, way),
+        "logccdf" => d.logccdf(at, way),
+        "icdf" => d.icdf(at, way),
+        "ilogcdf" => d.ilogcdf(at, way),
+        "iccdf" => d.iccdf(at, way),
+        "ilogccdf" => d.ilogccdf(at, way),
+        "entropy" => d.entropy(way),
+        "median" => d.median(way),
+        "mode" => d.mode(way),
+        "mean" => d.mean(way),
+        "variance" => d.variance(way),
+        "standard_deviation" => d.standard_deviation(way),
+        "skewness" => d.skewness(way),
+        "kurtosis" => d.kurtosis(way) - (if c.text("convention", "non-excess")? == "excess" { 3.0 } else { 0.0 }),
+        "moment" => d.moment(order, match c.text("kind", "raw")? {
+            "central" => .Central,
+            "standardized" => .Standardized,
+            _ => .Raw,
+        }, way),
+        "lmoment" => d.lmoment(order, c.flag("standardize", true)?, way),
+        _ => fail .Skip,
+    }, 0.0)
+}
+fn on_random(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.name.split(".")[1].clone()
+    let r = recipe(c.get("self")?)?
+    let shapes: Vec<Vec<u64>> = []
+    r.shapes(mut shapes)
+    let own = common(shapes)?
+    let own_size: u64 = 1
+    for n in own { own_size *= n }
+    let custom = r.name.starts_with("custom:")
+    if name == "sample" {
+        let g = new_source(c, "rng")?
+        let first = c.get("shape")?.shape()?
+        let times: u64 = 1
+        for n in first { times *= n }
+        let way = method_in(c)?
+        let out = Vec.new<f64>()
+        if r.name == "Mixture" { return replay.vf(nd.of(first, r.make(own, 0)?.sample(times, mut g, way))) }
+        let made = Vec.new<stats.RandomVariable>()
+        for i in 0..own_size { if !custom { made.push(r.make(own, i)?) } }
+        for _ in 0..times { for i in 0..own_size { out.push(if custom { r.own_class(own, i)?.sample(1, mut g, way)[0] } else { made[i].sample(1, mut g, way)[0] }) } }
+        for n in own { first.push(n) }
+        return replay.vf(nd.of(first, out))
+    }
+    let xs: Option<nd.Array<f64>> = if c.has("x") { .Some(c.f("x")?) } else { .None }
+    let ys: Option<nd.Array<f64>> = if c.has("y") { .Some(c.f("y")?) } else { .None }
+    if xs is .Some(a) { shapes.push(a.shape.clone()) }
+    if ys is .Some(a) { shapes.push(a.shape.clone()) }
+    let shape = common(shapes)?
+    let size: u64 = 1
+    for n in shape { size *= n }
+    let (left, right) = (Vec.new<f64>(), Vec.new<f64>())
+    let out = Vec.new<fourier.Complex>()
+    for i in 0..size {
+        let x: Option<f64> = if xs is .Some(a) { .Some(at_place(a, shape, i)) } else { .None }
+        let y: Option<f64> = if ys is .Some(a) { .Some(at_place(a, shape, i)) } else { .None }
+        if custom {
+            let d = r.own_class(shape, i)?
+            if name == "support" {
+                left.push(d.support().0)
+                right.push(d.support().1)
+            } else { out.push(one_answer(c, d, name, x, y)?) }
+        } else {
+            let d = r.make(shape, i)?
+            if c.has("self.tol") { if c.get("self.tol")? is .None { } else { d.tol = .Some(c.num("self.tol", 0.0)?) } }
+            if name == "support" {
+                left.push(d.support().0)
+                right.push(d.support().1)
+            } else { out.push(one_answer(c, d, name, x, y)?) }
+        }
+    }
+    if name == "support" { return .List([replay.vf(nd.of(shape, left)), replay.vf(nd.of(shape, right))]) }
+    if name == "logentropy" || (name == "logcdf" && c.has("y")) { return replay.vc(nd.of(shape, out)) }
+    replay.vf(nd.of(shape, out.map { z => z.re }))
+}
+fn Recipe.own_class(r: Recipe, shape: [u64], place: u64) -> Own fails { replay.Skip } {
+    let p = Vec.new<f64>()
+    for a in r.numbers { p.push(at_place(a, shape, place)) }
+    let name = r.name[7..std.text.len(r.name)]
+    match name {
+        "LogLogUniform" => Own { name: "LogUniform", p: [std.f64.exp(p[0]), std.f64.exp(p[1])] },
+        "MyBeta:a,b" => Own { name: "MyBeta", p },
+        "MyBeta:mu,nu" => Own { name: "MyBeta", p: [p[0] * p[1], p[1] - p[0] * p[1]] },
+        "Gamma" | "LogUniform" | "MyLogUniform" | "MyGenExtreme" => Own { name: name.clone(), p },
+        _ => fail .Skip,
+    }
+}
+/// How large the numbers are that a moment of the order is the sum of.
+fn moment_size(c: replay.Case, order: u64, standardized: bool) -> f64 fails { replay.Skip } {
+    let r = recipe(c.get("self")?)?
+    if r.name.starts_with("custom:") { return 0.0 }
+    let shapes: Vec<Vec<u64>> = []
+    r.shapes(mut shapes)
+    let shape = common(shapes)?
+    let size: u64 = 1
+    for n in shape { size *= n }
+    let most: f64 = 0.0
+    let even = order + order % 2
+    for i in 0..size {
+        let d = r.make(shape, i)?
+        let m = std.f64.pow(d.moment(even, .Raw, .None), order.to_f64() / even.to_f64())
+        if standardized { m /= std.f64.pow(d.variance(.None), order.to_f64() / 2.0) }
+        if m > most && std.f64.is_finite(m) { most = m }
+    }
+    most
+}
+/// Moments that are 0 by symmetry come out as what is left of numbers of that size.
+fn judge_random(c: replay.Case, got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
+    let method = c.name.split(".")[1].clone()
+    let order: u64 = match method {
+        "moment" => (c.num("order", 1.0) ?? 1.0).to_u64(),
+        "skewness" => 3,
+        "mean" | "lmoment" => 1,
+        _ => 0,
+    }
+    if order == 0 || c.name.starts_with("Mixture") { return replay.verdict(c, got) }
+    let size = moment_size(c, order, method == "skewness" || (c.text("kind", "") ?? "") == "standardized") ?? 0.0
+    replay.verdict(c, got, replay.Loose { abs: 1e-13 * (1.0 + size) })
+}

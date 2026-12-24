@@ -1,0 +1,75 @@
+namespace stats
+
+/// The moment about b from the moments of the orders 0 to n about a.
+fn m_recentred(moments: [f64], a: f64, b: f64) -> f64 {
+    let n = moments.len() - 1
+    let sum: f64 = 0.0
+    for i in 0..=n { sum += choose(n, i) * moments[i] * std.f64.pow(a - b, (n - i).to_f64()) }
+    sum
+}
+priv fn m_moment_integral<D: Distribution + ?Discard>(d: D, order: u64, center: f64) -> f64 {
+    let (a, b) = d.support()
+    m_gather(d, a, b, false, { x => d.ask(.Pdf, x, .None) * std.f64.pow(x - center, order.to_f64()) })
+}
+priv fn m_quantile_integral<D: Distribution + ?Discard>(d: D, order: u64, center: f64) -> f64 {
+    assert !d.discrete()
+    m_gather(d, 0.0, 1.0, false, { p => std.f64.pow(d.ask(.Icdf, p, .None) - center, order.to_f64()) })
+}
+priv fn m_mean<D: Distribution + ?Discard>(d: D) -> f64 { d.raw_moment(1, MomentWays { formula: true, transform: true, normalize: true, general: true, quadrature: true }) ?? std.f64.NAN }
+priv fn m_variance<D: Distribution + ?Discard>(d: D) -> f64 { d.central_moment(2, MomentWays { formula: true, transform: true, normalize: true, general: true, quadrature: true }) ?? std.f64.NAN }
+
+fn m_raw<D: Distribution + ?Discard>(d: D, order: u64, m: MomentWays) -> Option<f64> {
+    if m.formula { if d.formula(.RawMoment(order), 0.0) is .Some(y) { return .Some(y) } }
+    if m.transform && order > 1 {
+        let central = Vec.with_capacity<f64>(order + 1)
+        for i in 0..=order { if d.central_moment(i, MomentWays { formula: true, normalize: true, general: true, quadrature: m.alone }) is .Some(y) { central.push(y) } else { break } }
+        if central.len() == order + 1 { if d.raw_moment(1, MomentWays { formula: true, quadrature: true }) is .Some(mean) { return .Some(m_recentred(central, mean, 0.0)) } }
+    }
+    if m.general && order == 0 { return .Some(1.0) }
+    if m.quadrature { return .Some(m_moment_integral(d, order, 0.0)) }
+    if m.quadrature_icdf { return .Some(m_quantile_integral(d, order, 0.0)) }
+    .None
+}
+fn m_central<D: Distribution + ?Discard>(d: D, order: u64, m: MomentWays) -> Option<f64> {
+    if m.formula { if d.formula(.CentralMoment(order), 0.0) is .Some(y) { return .Some(y) } }
+    if m.transform {
+        let raw = Vec.with_capacity<f64>(order + 1)
+        for i in 0..=order { if d.raw_moment(i, MomentWays { formula: true, general: true, quadrature: m.alone }) is .Some(y) { raw.push(y) } else { break } }
+        if raw.len() == order + 1 { return .Some(m_recentred(raw, 0.0, m_mean(d))) }
+    }
+    if m.normalize && order > 2 {
+        if d.standardized_moment(order, MomentWays { formula: true, general: true, normalize: m.alone }) is .Some(y) { return .Some(y * std.f64.pow(m_variance(d), order.to_f64() / 2.0)) }
+    }
+    if m.general && order < 2 { return .Some(if order == 0 { 1.0 } else { 0.0 }) }
+    if m.quadrature { return .Some(m_moment_integral(d, order, m_mean(d))) }
+    if m.quadrature_icdf { return .Some(m_quantile_integral(d, order, m_mean(d))) }
+    .None
+}
+fn m_standardized<D: Distribution + ?Discard>(d: D, order: u64, m: MomentWays) -> Option<f64> {
+    if m.formula { if d.formula(.StandardizedMoment(order), 0.0) is .Some(y) { return .Some(y) } }
+    let half = order.to_f64() / 2.0
+    if m.normalize { if d.central_moment(order, MomentWays { formula: true, transform: true }) is .Some(y) { return .Some(y / std.f64.pow(m_variance(d), half)) } }
+    if m.general && order < 3 { return .Some(if order == 1 { 0.0 } else { 1.0 }) }
+    if m.normalize { if d.central_moment(order, MomentWays { quadrature: true }) is .Some(y) { return .Some(y / std.f64.pow(m_variance(d), half)) } }
+    .None
+}
+fn m_lmoment<D: Distribution + ?Discard>(d: D, order: u64, m: MomentWays) -> Option<f64> {
+    if m.formula { if d.formula(.Lmoment(order), 0.0) is .Some(y) { return .Some(y) } }
+    if m.general && order == 1 { return .Some(m_mean(d)) }
+    if m.quadrature_icdf && (!m.order_statistics || d.has(.Icdf) || d.has(.Iccdf)) {
+        return .Some(m_gather(d, 0.0, 1.0, false, { p => d.ask(.Icdf, p, .None) * special.eval_sh_legendre((order - 1).to_f64(), p) }))
+    }
+    if !m.order_statistics { return .None }
+    // J. R. M. Hosking, Journal of the Royal Statistical Society B 52 (1990), 105-124
+    let (a, b) = d.support()
+    let sum: f64 = 0.0
+    for k in 0..order {
+        let mean = m_gather(d, a, b, false, { x => m_order_pdf(d, x, (order - k).to_f64(), order.to_f64()) * x })
+        sum += (if k % 2 == 0 { 1.0 } else { -1.0 }) * choose(order - 1, k) * mean
+    }
+    .Some(sum / order.to_f64())
+}
+/// The density of the r-th smallest of n draws.
+fn m_order_pdf<D: Distribution + ?Discard>(d: D, x: f64, r: f64, n: f64) -> f64 {
+    d.ask(.Pdf, x, .None) * std.f64.pow(d.ask(.Cdf, x, .None), r - 1.0) * std.f64.pow(d.ask(.Ccdf, x, .None), n - r) / special.beta(r, n - r + 1.0)
+}

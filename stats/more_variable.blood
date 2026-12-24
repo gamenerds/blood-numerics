@@ -1,0 +1,454 @@
+namespace stats
+
+/// How an answer is found, where there is more than one way. A way that a distribution does not have is a mistake of the caller.
+@derive(Copy, Eq)
+pub enum DistMethod {
+    /// its own formula
+    Formula
+    /// through the logarithm, or through its power
+    LogExp
+    /// one minus the other tail
+    Complement
+    /// of two points: the difference of the cdf, or the sum of both tails
+    Subtraction
+    Addition
+    Quadrature
+    /// a root of the cdf or its kin
+    Inversion
+    /// the median as a quantile
+    Icdf
+    /// the mode as the top of the density
+    Optimization
+    /// a moment about one center from those about another
+    Transform
+    /// a moment from the standardized one, or the other way round
+    Normalize
+    /// what holds for every distribution
+    General
+    /// the L-moment from the means of order statistics
+    OrderStatistics
+    /// a moment as an integral over the quantiles
+    QuadratureIcdf
+    /// draws as quantiles of uniform numbers
+    InverseTransform
+}
+/// What a distribution may have a formula for. The logarithms are natural, `Ccdf` is 1 - cdf, a leading I is the inverse.
+@derive(Copy, Eq)
+pub enum Quantity {
+    /// The density, or the chance of a whole number.
+    Pdf
+    Logpdf
+    Cdf
+    Logcdf
+    Ccdf
+    Logccdf
+    Icdf
+    Ilogcdf
+    Iccdf
+    Ilogccdf
+    Entropy
+    Median
+    Mode
+    /// About 0, about the mean, and that over a power of the deviation.
+    RawMoment(u64)
+    CentralMoment(u64)
+    StandardizedMoment(u64)
+    Lmoment(u64)
+}
+@derive(Copy, Eq)
+pub enum MomentKind { Raw, Central, Standardized }
+/// Which ways a moment may be looked for.
+@derive(Copy)
+pub struct MomentWays {
+    formula: bool = false
+    transform: bool = false
+    normalize: bool = false
+    general: bool = false
+    quadrature: bool = false
+    quadrature_icdf: bool = false
+    order_statistics: bool = false
+    /// The one way was asked for, so what it starts from may come from a quadrature.
+    alone: bool = false
+}
+const ALL_WAYS: MomentWays = MomentWays { formula: true, transform: true, normalize: true, general: true, quadrature: true }
+priv fn m_ways(way: Option<DistMethod>, all: MomentWays) -> MomentWays {
+    let .Some(w) = way else { return all }
+    let m = MomentWays { alone: true }
+    match w {
+        .Formula => m.formula = true,
+        .Transform => m.transform = true,
+        .Normalize => m.normalize = true,
+        .General => m.general = true,
+        .Quadrature => m.quadrature = true,
+        .QuadratureIcdf => m.quadrature_icdf = true,
+        .OrderStatistics => m.order_statistics = true,
+        _ => assert false,
+    }
+    m
+}
+
+/// A distribution with everything that can be asked of it. A type of one's own needs `support` and a `formula` for the density, its logarithm or
+/// the cdf; the rest follows from these by quadrature, roots and differences, and every further formula makes something faster.
+pub trait Distribution {
+    /// The least and the largest value.
+    fn support(d: Self) -> (f64, f64)
+    /// The answer of a formula at x (a place, a probability or its logarithm), or None where there is no formula.
+    fn formula(d: Self, q: Quantity, x: f64) -> Option<f64>
+    /// Whether the density at the ends of the support is asked for, and not 0.
+    fn closed(d: Self) -> (bool, bool) { (false, false) }
+    fn discrete(d: Self) -> bool { false }
+    /// Parameters that are not allowed make every answer a nan.
+    fn valid(d: Self) -> bool { true }
+    /// The relative accuracy of quadratures and roots, if not the best.
+    fn accuracy(d: Self) -> Option<f64> { .None }
+
+    fn pdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { if d.discrete() { m_point(d, x) } else { m_answer(d, .Pdf, x, way) } }
+    fn logpdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { if d.discrete() { std.f64.ln(m_point(d, x)) } else { m_answer(d, .Logpdf, x, way) } }
+    /// The chance of the very number x, which is 0 for a continuous distribution.
+    fn pmf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { if d.discrete() { m_answer(d, .Pdf, x, way) } else if std.f64.is_nan(x) || !d.valid() { std.f64.NAN } else { 0.0 } }
+    fn logpmf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { if d.discrete() { m_answer(d, .Logpdf, x, way) } else { std.f64.ln(d.pmf(x, .None)) } }
+    fn cdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Cdf, x, way) }
+    fn logcdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Logcdf, x, way) }
+    fn ccdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Ccdf, x, way) }
+    fn logccdf(d: Self, x: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Logccdf, x, way) }
+    /// The chance to be between x and y, negative when y < x.
+    fn cdf2(d: Self, x: f64, y: f64, way: Option<DistMethod>) -> f64 { (if y < x { -1.0 } else { 1.0 }) * m_between(d, .Cdf, x, y, way) }
+    /// With an imaginary part of pi when y < x.
+    fn logcdf2(d: Self, x: f64, y: f64, way: Option<DistMethod>) -> fourier.Complex { fourier.complex(m_between(d, .Logcdf, x, y, way), if y < x { std.f64.PI } else { 0.0 }) }
+    /// One minus `cdf2`.
+    fn ccdf2(d: Self, x: f64, y: f64, way: Option<DistMethod>) -> f64 {
+        let c = m_between(d, .Ccdf, x, y, way)
+        if y < x { 2.0 - c } else { c }
+    }
+    fn logccdf2(d: Self, x: f64, y: f64, way: Option<DistMethod>) -> f64 {
+        let c = m_between(d, .Logccdf, x, y, way)
+        if y < x { m_log_less(std.f64.ln(2.0), c) } else { c }
+    }
+    /// The quantile of a probability; nan outside [0, 1].
+    fn icdf(d: Self, p: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Icdf, p, way) }
+    fn ilogcdf(d: Self, logp: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Ilogcdf, logp, way) }
+    fn iccdf(d: Self, p: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Iccdf, p, way) }
+    fn ilogccdf(d: Self, logp: f64, way: Option<DistMethod>) -> f64 { m_answer(d, .Ilogccdf, logp, way) }
+    fn entropy(d: Self, way: Option<DistMethod>) -> f64 { if d.valid() { d.ask(.Entropy, 0.0, way) } else { std.f64.NAN } }
+    /// The logarithm of the entropy, with an imaginary part of pi when the entropy is negative.
+    fn logentropy(d: Self, way: Option<DistMethod>) -> fourier.Complex { if d.valid() { d.ask_logentropy(way) } else { fourier.complex(std.f64.NAN, 0.0) } }
+    fn median(d: Self, way: Option<DistMethod>) -> f64 { if d.valid() { d.ask(.Median, 0.0, way) } else { std.f64.NAN } }
+    fn mode(d: Self, way: Option<DistMethod>) -> f64 { if d.valid() { d.ask(.Mode, 0.0, way) } else { std.f64.NAN } }
+    fn mean(d: Self, way: Option<DistMethod>) -> f64 { d.moment(1, .Raw, way) }
+    fn variance(d: Self, way: Option<DistMethod>) -> f64 { d.moment(2, .Central, way) }
+    fn standard_deviation(d: Self, way: Option<DistMethod>) -> f64 { std.f64.sqrt(d.variance(way)) }
+    fn skewness(d: Self, way: Option<DistMethod>) -> f64 { d.moment(3, .Standardized, way) }
+    /// 3 for a normal distribution.
+    fn kurtosis(d: Self, way: Option<DistMethod>) -> f64 { d.moment(4, .Standardized, way) }
+    fn moment(d: Self, order: u64, kind: MomentKind, way: Option<DistMethod>) -> f64 {
+        if !d.valid() { return std.f64.NAN }
+        let m = m_ways(way, ALL_WAYS)
+        let found = match kind {
+            .Raw => d.raw_moment(order, m),
+            .Central => d.central_moment(order, m),
+            .Standardized => d.standardized_moment(order, m),
+        }
+        m_given(found)
+    }
+    /// The L-moment of an order from 1 on; from 3 on over the second one if `standardize`.
+    fn lmoment(d: Self, order: u64, standardize: bool, way: Option<DistMethod>) -> f64 {
+        assert order >= 1 && !d.discrete()
+        if !d.valid() { return std.f64.NAN }
+        let m = m_ways(way, MomentWays { formula: true, general: true, order_statistics: true, quadrature_icdf: true })
+        let l = m_given(d.l_moment(order, m))
+        if standardize && order >= 3 { l / m_given(d.l_moment(2, m)) } else { l }
+    }
+    fn sample(d: Self, n: u64, mut g: nprand.Generator, way: Option<DistMethod>) -> Vec<f64> {
+        assert way is .None || way == .Some(.InverseTransform)
+        let out = Vec.with_capacity<f64>(n)
+        for _ in 0..n { out.push(d.ask(.Icdf, g.random(), .None)) }
+        out
+    }
+
+    /// From here on what a distribution made of others answers in its own way: x lies inside the support, x <= y.
+    fn has(d: Self, q: Quantity) -> bool { d.formula(q, 0.5) is .Some(_) }
+    fn ask(d: Self, q: Quantity, x: f64, way: Option<DistMethod>) -> f64 { m_ask(d, q, x, way) }
+    fn ask2(d: Self, q: Quantity, x: f64, y: f64, way: Option<DistMethod>) -> f64 { m_ask2(d, q, x, y, way) }
+    fn ask_logentropy(d: Self, way: Option<DistMethod>) -> fourier.Complex { m_logentropy(d, way) }
+    fn raw_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> { m_raw(d, order, m) }
+    fn central_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> { m_central(d, order, m) }
+    fn standardized_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> { m_standardized(d, order, m) }
+    fn l_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> { m_lmoment(d, order, m) }
+}
+
+/// The value of a way that the distribution must have.
+fn m_given(x: Option<f64>) -> f64 {
+    assert x is .Some(_)
+    x ?? std.f64.NAN
+}
+/// ln(e^x - e^y), or of the difference the other way round when y > x.
+fn m_log_less(x: f64, y: f64) -> f64 { if x == y { -std.f64.INFINITY } else if x > y { x + std.f64.log1p(-std.f64.exp(y - x)) } else { y + std.f64.log1p(-std.f64.exp(x - y)) } }
+fn m_log_add(x: f64, y: f64) -> f64 {
+    if x == y { return x + std.f64.ln(2.0) }
+    let (small, large) = if x < y { (x, y) } else { (y, x) }
+    large + std.f64.log1p(std.f64.exp(small - large))
+}
+/// The distance to the next number.
+priv fn m_spacing(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(std.f64.abs(x)) + 1) - std.f64.abs(x) }
+fn m_root_accuracy<D: Distribution + ?Discard>(d: D) -> f64 { d.accuracy() ?? std.f64.sqrt(std.f64.EPSILON) }
+/// The density of a discrete distribution is infinite at whole numbers and 0 between them.
+priv fn m_point<D: Distribution + ?Discard>(d: D, x: f64) -> f64 {
+    let (a, b) = d.support()
+    if std.f64.is_nan(x) || !d.valid() { std.f64.NAN } else if x < a || x > b || x != std.f64.floor(x) { 0.0 } else { std.f64.INFINITY }
+}
+/// The answer at any x: what lies outside the support, or outside [0, 1], is told apart here.
+fn m_answer<D: Distribution + ?Discard>(d: D, q: Quantity, x: f64, way: Option<DistMethod>) -> f64 {
+    if std.f64.is_nan(x) || !d.valid() { return std.f64.NAN }
+    let (a, b) = d.support()
+    let whole = d.discrete()
+    match q {
+        .Icdf | .Iccdf | .Ilogcdf | .Ilogccdf => {
+            let logs = q == .Ilogcdf || q == .Ilogccdf
+            let (low, high): (f64, f64) = if logs { (-std.f64.INFINITY, 0.0) } else { (0.0, 1.0) }
+            if x < low || x > high { return std.f64.NAN }
+            let rising = q == .Icdf || q == .Ilogcdf
+            if x == low { return if rising { a } else { b } }
+            if x == high { return if rising { b } else { a } }
+            return d.ask(q, x, way)
+        }
+        .Pdf | .Logpdf => {
+            let (left, right) = d.closed()
+            if x < a || x > b || (x == a && !left) || (x == b && !right) || (whole && x != std.f64.floor(x)) { return if q == .Pdf { 0.0 } else { -std.f64.INFINITY } }
+            return d.ask(q, x, way)
+        }
+        _ => {}
+    }
+    let before = if whole { x < a } else { x <= a }
+    let logs = q == .Logcdf || q == .Logccdf
+    if before || x >= b {
+        let full = before == (q == .Ccdf || q == .Logccdf)
+        return if logs { if full { 0.0 } else { -std.f64.INFINITY } } else { truth(full) }
+    }
+    let y = d.ask(q, x, way)
+    if logs { m_most(y, 0.0) } else { m_most(if y < 0.0 { 0.0 } else { y }, 1.0) }
+}
+priv fn m_most(y: f64, most: f64) -> f64 { if y > most { most } else { y } }
+/// The answer between two places in any order.
+priv fn m_between<D: Distribution + ?Discard>(d: D, q: Quantity, x: f64, y: f64, way: Option<DistMethod>) -> f64 {
+    assert !d.discrete()
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || !d.valid() { return std.f64.NAN }
+    let (a, b) = d.support()
+    let (from, to) = if y < x { (y, x) } else { (x, y) }
+    let r = d.ask2(q, std.f64.clamp(from, a, b), std.f64.clamp(to, a, b), way)
+    if q == .Logcdf || q == .Logccdf { m_most(r, 0.0) } else { m_most(if r < 0.0 { 0.0 } else { r }, 1.0) }
+}
+
+/// The integral, or the sum over the whole numbers, from a to b.
+fn m_gather<D: Distribution + ?Discard>(d: D, a: f64, b: f64, log: bool, f: f64 -> f64 from {}) -> f64 {
+    let rtol: Option<f64> = if d.accuracy() is .Some(t) { .Some(if log { std.f64.ln(t) } else { t }) } else { .None }
+    if d.discrete() { integrate.nsum({ x => f(x) }, a, b, integrate.Nsum { log, rtol }).sum } else { integrate.tanhsinh({ x => f(x) }, a, b, integrate.TanhSinh { log, rtol }).integral }
+}
+/// The best way without a formula.
+priv fn m_best<D: Distribution + ?Discard>(d: D, q: Quantity) -> DistMethod {
+    match q {
+        .Pdf | .Logpdf => .LogExp,
+        .Cdf => if d.has(.Logcdf) { .LogExp } else if d.has(.Ccdf) { .Complement } else { .Quadrature },
+        .Ccdf => if d.has(.Logccdf) { .LogExp } else if d.has(.Cdf) { .Complement } else { .Quadrature },
+        .Logcdf => if d.has(.Logccdf) { .Complement } else if d.has(.Cdf) { .LogExp } else { .Quadrature },
+        .Logccdf => if d.has(.Logcdf) { .Complement } else if d.has(.Ccdf) { .LogExp } else { .Quadrature },
+        .Icdf => if d.has(.Iccdf) { .Complement } else { .Inversion },
+        .Iccdf => if d.has(.Icdf) { .Complement } else { .Inversion },
+        .Ilogcdf => if d.has(.Ilogccdf) { .Complement } else { .Inversion },
+        .Ilogccdf => if d.has(.Ilogcdf) { .Complement } else { .Inversion },
+        .Median => .Icdf,
+        .Mode => .Optimization,
+        _ => .Quadrature,
+    }
+}
+/// The other tail.
+fn Quantity.other(q: Quantity) -> Quantity {
+    match q {
+        .Cdf => .Ccdf,
+        .Ccdf => .Cdf,
+        .Logcdf => .Logccdf,
+        .Logccdf => .Logcdf,
+        .Icdf => .Iccdf,
+        .Iccdf => .Icdf,
+        .Ilogcdf => .Ilogccdf,
+        _ => .Ilogcdf,
+    }
+}
+fn m_ask<D: Distribution + ?Discard>(d: D, q: Quantity, x: f64, way: Option<DistMethod>) -> f64 {
+    if way is .None { if d.formula(q, x) is .Some(y) { return y } }
+    let w = way ?? m_best(d, q)
+    let y = match w {
+        .Formula => m_given(d.formula(q, x)),
+        .LogExp => match q {
+            .Pdf => std.f64.exp(d.ask(.Logpdf, x, .None)),
+            .Logpdf => std.f64.ln(d.ask(.Pdf, x, .None)),
+            .Cdf => std.f64.exp(d.ask(.Logcdf, x, .None)),
+            .Ccdf => std.f64.exp(d.ask(.Logccdf, x, .None)),
+            .Logcdf => std.f64.ln(d.ask(.Cdf, x, .None)),
+            .Logccdf => std.f64.ln(d.ask(.Ccdf, x, .None)),
+            .Entropy => {
+                let l = d.ask_logentropy(.None)
+                std.f64.exp(l.re) * std.f64.cos(l.im)
+            }
+            _ => m_given(.None),
+        },
+        .Complement => match q {
+            .Cdf | .Ccdf => 1.0 - d.ask(q.other(), x, .None),
+            .Logcdf | .Logccdf => special.log1mexp(d.ask(q.other(), x, .None)),
+            .Icdf | .Iccdf => d.ask(q.other(), 1.0 - x, .None),
+            .Ilogcdf | .Ilogccdf => d.ask(q.other(), special.log1mexp(x), .None),
+            _ => m_given(.None),
+        },
+        .Quadrature => m_by_quadrature(d, q, x),
+        .Inversion => m_inverse(d, q, x),
+        .Icdf => if q == .Median { d.ask(.Icdf, 0.5, .None) } else { m_given(.None) },
+        .Optimization => if q == .Mode { m_top(d) } else { m_given(.None) },
+        _ => m_given(.None),
+    }
+    // a way chosen here is left where it loses too many digits
+    if way is .Some(_) { return y }
+    let few = m_root_accuracy(d)
+    match q {
+        .Logcdf | .Logccdf => if w == .LogExp && std.f64.is_infinite(y) { return m_by_quadrature(d, q, x) },
+        .Cdf | .Ccdf => if w == .Complement && few * y < m_spacing(1.0 - y) { return m_by_quadrature(d, q, x) },
+        .Icdf | .Iccdf => if w == .Complement && few * x < m_spacing(1.0 - x) { return m_inverse(d, q, x) },
+        _ => {}
+    }
+    y
+}
+priv fn m_by_quadrature<D: Distribution + ?Discard>(d: D, q: Quantity, x: f64) -> f64 {
+    let (a, b) = d.support()
+    let whole = d.discrete()
+    let to = if whole { std.f64.floor(x) } else { x }
+    let from = if whole { std.f64.floor(x + 1.0) } else { x }
+    match q {
+        .Cdf => m_gather(d, a, to, false, { t => d.ask(.Pdf, t, .None) }),
+        .Ccdf => m_gather(d, from, b, false, { t => d.ask(.Pdf, t, .None) }),
+        .Logcdf => m_gather(d, a, to, true, { t => d.ask(.Logpdf, t, .None) }),
+        .Logccdf => m_gather(d, from, b, true, { t => d.ask(.Logpdf, t, .None) }),
+        .Entropy => m_gather(d, a, b, false, { t =>
+            let p = d.ask(.Pdf, t, .None)
+            if p == 0.0 { 0.0 } else { -p * d.ask(.Logpdf, t, .None) }
+        }),
+        _ => m_given(.None),
+    }
+}
+/// Where to begin to look for a root.
+priv fn m_guess(low: f64, high: f64) -> (f64, f64) {
+    if std.f64.is_finite(low) { (low, if std.f64.is_finite(high) { high } else { low + 1.0 }) } else if std.f64.is_finite(high) { (high - 1.0, high) } else { (-1.0, 1.0) }
+}
+fn m_solve(low: f64, high: f64, xrtol: Option<f64>, xatol: Option<f64>, f: f64 -> f64 from {}) -> optimize.RootFound {
+    let (left, right) = m_guess(low, high)
+    let r = optimize.bracket_root(left, .Some(right), f, optimize.Spread { xmin: low, xmax: high })
+    optimize.find_root(r.bracket.0, r.bracket.1, f, optimize.Tolerances { xrtol, xatol, fatol: .Some(0.0), frtol: .Some(0.0) })
+}
+priv fn m_inverse<D: Distribution + ?Discard>(d: D, q: Quantity, p: f64) -> f64 {
+    let of: Quantity = match q {
+        .Icdf => .Cdf,
+        .Iccdf => .Ccdf,
+        .Ilogcdf => .Logcdf,
+        .Ilogccdf => .Logccdf,
+        _ => {
+            assert false
+            q
+        }
+    }
+    let (a, b) = d.support()
+    if !d.discrete() { return m_solve(a, b, d.accuracy(), .None, { x => d.ask(of, x, .None) - p }).x }
+    let rising = q == .Icdf || q == .Ilogcdf
+    // the first whole number whose cdf reaches p, or whose upper tail falls to it
+    let first = d.ask(of, a, .None)
+    if (if rising { first >= p } else { first <= p }) { return a }
+    let r = m_solve(a, b, d.accuracy(), .Some(0.9), { x => d.ask(of, x, .None) - p })
+    let x = std.f64.floor(if r.f_x == 0.0 { r.x } else { r.bracket.1 })
+    let y = d.ask(of, x, .None)
+    if std.f64.is_nan(y) { y } else if (if rising { y >= p } else { y <= p }) { x } else { x + 1.0 }
+}
+/// The top of the density, uphill from the median.
+priv fn m_top<D: Distribution + ?Discard>(d: D) -> f64 {
+    let (a, b) = d.support()
+    let whole = d.discrete()
+    let xatol: Option<f64> = if whole { .Some(0.5) } else { .None }
+    let r = optimize.bracket_minimum(d.ask(.Median, 0.0, .None), .None, .None, { x => -d.ask(.Pdf, x, .None) }, optimize.Spread { xmin: a, xmax: b })
+    let low = optimize.find_minimum(r.bracket.0, r.bracket.1, r.bracket.2, { x => -d.ask(.Pdf, x, .None) }, optimize.Tolerances { xatol })
+    let x = low.x
+    if low.status == .BadValues {
+        if r.f_bracket.0 <= r.f_bracket.1 { x = a }
+        if r.f_bracket.2 < r.f_bracket.1 { x = b }
+    }
+    if !whole { return x }
+    let near = std.f64.round_ties_even(x)
+    let best = std.f64.floor(x)
+    for k in [std.f64.clamp(near + std.f64.copysign(1.0, near - x), a, b), std.f64.ceil(x)] { if d.ask(.Pdf, k, .None) > d.ask(.Pdf, best, .None) { best = k } }
+    best
+}
+
+fn m_ask2<D: Distribution + ?Discard>(d: D, q: Quantity, x: f64, y: f64, way: Option<DistMethod>) -> f64 {
+    let logs = d.has(.Logcdf) || d.has(.Logccdf)
+    let plain = d.has(.Cdf) || d.has(.Ccdf)
+    let few = m_root_accuracy(d)
+    match q {
+        .Cdf => match way ?? (if logs { DistMethod.LogExp } else if plain { .Subtraction } else { .Quadrature }) {
+            .LogExp => std.f64.exp(d.ask2(.Logcdf, x, y, .None)),
+            .Subtraction => {
+                let (left, right) = (d.ask(.Cdf, x, .None), d.ask(.Cdf, y, .None))
+                let (above, beyond) = (d.ask(.Ccdf, x, .None), d.ask(.Ccdf, y, .None))
+                let upper = above < 0.5 && beyond < 0.5
+                let p = if upper { above - beyond } else { right - left }
+                if way is .None && std.f64.abs(few * p) < m_spacing(if upper { above } else { right }) { return m_gather(d, x, y, false, { t => d.ask(.Pdf, t, .None) }) }
+                p
+            }
+            .Quadrature => m_gather(d, x, y, false, { t => d.ask(.Pdf, t, .None) }),
+            _ => m_given(.None),
+        },
+        .Logcdf => match way ?? (if logs { DistMethod.Subtraction } else if plain { .LogExp } else { .Quadrature }) {
+            .Subtraction => {
+                let (left, right) = (d.ask(.Logcdf, x, .None), d.ask(.Logcdf, y, .None))
+                let (above, beyond) = (d.ask(.Logccdf, x, .None), d.ask(.Logccdf, y, .None))
+                if above < -1.0 && beyond < -1.0 { m_log_less(above, beyond) } else if left < -1.0 && right < -1.0 { m_log_less(right, left) } else { special.log1mexp(m_log_add(left, beyond)) }
+            }
+            .LogExp => {
+                let l = std.f64.ln(d.ask2(.Cdf, x, y, .None))
+                if way is .None && std.f64.is_infinite(l) { m_gather(d, x, y, true, { t => d.ask(.Logpdf, t, .None) }) } else { l }
+            }
+            .Quadrature => m_gather(d, x, y, true, { t => d.ask(.Logpdf, t, .None) }),
+            _ => m_given(.None),
+        },
+        .Ccdf => {
+            assert (way ?? .Addition) == .Addition
+            d.ask(.Cdf, x, .None) + d.ask(.Ccdf, y, .None)
+        }
+        _ => {
+            assert (way ?? .Addition) == .Addition
+            m_log_add(d.ask(.Logcdf, x, .None), d.ask(.Logccdf, y, .None))
+        }
+    }
+}
+/// ln of a number that may be negative.
+fn m_log_signed(x: f64) -> fourier.Complex { fourier.complex(std.f64.ln(std.f64.abs(x)), if x < 0.0 { std.f64.PI } else { 0.0 }) }
+fn m_logentropy<D: Distribution + ?Discard>(d: D, way: Option<DistMethod>) -> fourier.Complex {
+    let w = way ?? (if d.has(.Entropy) { DistMethod.LogExp } else { .Quadrature })
+    if w == .LogExp || w == .Formula {
+        assert w == .LogExp || d.has(.Entropy)
+        let l = m_log_signed(d.ask(.Entropy, 0.0, .None))
+        if way is .Some(_) || !std.f64.is_infinite(l.re) { return l }
+    } else { assert w == .Quadrature }
+    let (a, b) = d.support()
+    if d.discrete() {
+        return fourier.complex(m_gather(d, a, b, true, { k =>
+            let l = d.ask(.Logpdf, k, .None)
+            if std.f64.is_finite(l) { l + std.f64.ln(-l) } else { -std.f64.INFINITY }
+        }), 0.0)
+    }
+    m_log_integral(d.accuracy(), a, b, { x => d.ask(.Logpdf, x, .None) })
+}
+/// ln of the integral of -e^l l, where l is a function of x.
+fn m_log_integral(accuracy: Option<f64>, a: f64, b: f64, l: f64 -> f64 from {}) -> fourier.Complex {
+    let rtol: Option<f64> = if accuracy is .Some(t) { .Some(std.f64.ln(t)) } else { .None }
+    let r = integrate.tanhsinh_complex({ x =>
+        let y = l(x)
+        let z = m_log_signed(y)
+        fourier.complex(y + z.re, z.im)
+    }, a, b, integrate.TanhSinh { log: true, rtol }).integral
+    // the sign turns, and what is left of the phase is rounding
+    fourier.complex(r.re, if std.f64.cos(r.im + std.f64.PI) < 0.0 { std.f64.PI } else { 0.0 })
+}
