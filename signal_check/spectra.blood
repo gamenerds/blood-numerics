@@ -1,0 +1,199 @@
+namespace signal_check
+
+// Spectra and the short-time Fourier transform.
+
+fn trend_of(c: replay.Case, name: str, usual: Option<signal.Trend>) -> Option<signal.Trend> fails { replay.Skip } {
+    let v = c.get(name) ?? return usual
+    match v {
+        .None => .None,
+        .Flag(b) => if b { fail .Skip } else { .None },
+        .Text(t) => match t {
+            "linear" => .Some(.Linear),
+            "constant" => .Some(.Constant),
+            _ => fail .Skip,
+        },
+        _ => fail .Skip,
+    }
+}
+fn window_or(c: replay.Case, usual: signal.Window) -> signal.Window fails { replay.Skip } { if c.has("window") { window_of(c.get("window")?)? } else { usual } }
+fn measure(c: replay.Case, usual: str) -> signal.PowerPer fails { replay.Skip } { if c.text("scaling", usual)? == "spectrum" { .Spectrum } else { .Density } }
+fn beyond_of(t: str) -> signal.Beyond fails { replay.Skip } {
+    match t {
+        "zeros" => .Zeros,
+        "constant" | "edge" => .Edge,
+        "even" => .Even,
+        "odd" => .Odd,
+        _ => fail .Skip,
+    }
+}
+fn welch_of(c: replay.Case) -> signal.Welch fails { replay.Skip } {
+    signal.Welch {
+        fs: c.num("fs", 1.0)?
+        window: window_or(c, .Hann)?
+        nperseg: maybe(c, "nperseg")?
+        noverlap: maybe(c, "noverlap")?
+        nfft: maybe(c, "nfft")?
+        detrend: trend_of(c, "detrend", .Some(.Constant))?
+        return_onesided: c.flag("return_onesided", true)?
+        scaling: measure(c, "density")?
+        axis: axis_or(c, -1)?
+        average: if c.text("average", "mean")? == "median" { .Median } else { .Mean }
+    }
+}
+fn powers_of<T: signal.Sample + Copy>(c: replay.Case, x: nd.Array<T>) -> replay.Val fails { replay.Skip } {
+    if c.name == "welch" {
+        let r = signal.welch(x, welch_of(c)?)
+        return .List([replay.vf(r.f), replay.vf(r.pxx)])
+    }
+    let r = signal.periodogram(x, fs: c.num("fs", 1.0)?, window: window_or(c, .Boxcar)?, nfft: maybe(c, "nfft")?, detrend: trend_of(c, "detrend", .Some(.Constant))?, return_onesided: c.flag("return_onesided", true)?, scaling: measure(c, "density")?, axis: axis_or(c, -1)?)
+    .List([replay.vf(r.f), replay.vf(r.pxx)])
+}
+fn pair_powers<T: signal.Sample + Copy>(c: replay.Case, x: nd.Array<T>, y: nd.Array<T>) -> replay.Val fails { replay.Skip } {
+    if c.name == "coherence" {
+        let r = signal.coherence(x, y, welch_of(c)?)
+        return .List([replay.vf(r.f), replay.vf(r.cxy)])
+    }
+    let r = signal.csd(x, y, welch_of(c)?)
+    .List([replay.vf(r.f), replay.vc(r.pxy)])
+}
+fn by_time<T: signal.Sample + Copy>(c: replay.Case, x: nd.Array<T>) -> replay.Val fails { replay.Skip } {
+    let n = x.shape[nd.axis_of(axis_or(c, -1)?, x.shape.len())]
+    if c.name == "stft" {
+        let boundary: Option<signal.Beyond> = .Some(.Zeros)
+        for a in c.args { if a.name == "boundary" { boundary = if a.val is .None { .None } else { .Some(beyond_of(c.text("boundary", "")?)?) } } }
+        let r = signal.stft(x, fs: c.num("fs", 1.0)?, window: window_or(c, .Hann)?, nperseg: maybe(c, "nperseg")?, noverlap: maybe(c, "noverlap")?, nfft: maybe(c, "nfft")?, detrend: trend_of(c, "detrend", .None)?, return_onesided: c.flag("return_onesided", true)?, boundary: boundary, padded: c.flag("padded", true)?, axis: axis_or(c, -1)?, scaling: measure(c, "spectrum")?)
+        return .List([replay.vf(r.f), replay.vf(r.t), replay.vc(r.s)])
+    }
+    let o = signal.Spectrogram { fs: c.num("fs", 1.0)?, window: window_or(c, .Tukey(0.25))?, nperseg: maybe(c, "nperseg")?, noverlap: maybe(c, "noverlap")?, nfft: maybe(c, "nfft")?, detrend: trend_of(c, "detrend", .Some(.Constant))?, return_onesided: c.flag("return_onesided", true)?, scaling: measure(c, "density")?, axis: axis_or(c, -1)? }
+    let mode: signal.Shown = match c.text("mode", "psd")? {
+        "complex" => {
+            let r = signal.spectrogram_complex(x, o)
+            return .List([replay.vf(r.f), replay.vf(r.t), replay.vc(r.s)])
+        }
+        "magnitude" => .Magnitude,
+        "angle" => .Angle,
+        "phase" => .Phase,
+        _ => .Psd,
+    }
+    let r = signal.spectrogram(x, mode, o)
+    .List([replay.vf(r.f), replay.vf(r.t), replay.vf(r.s)])
+}
+fn restored(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let o = signal.Inverse { fs: c.num("fs", 1.0)?, window: window_or(c, .Hann)?, nperseg: maybe(c, "nperseg")?, noverlap: maybe(c, "noverlap")?, nfft: maybe(c, "nfft")?, boundary: c.flag("boundary", true)?, time_axis: c.int("time_axis", -1)?, freq_axis: c.int("freq_axis", -2)?, scaling: measure(c, "spectrum")? }
+    let z = c.get("Zxx")?.c()?
+    if c.flag("input_onesided", true)? {
+        let r = signal.istft(z, o)
+        return .List([replay.vf(r.t), replay.vf(r.x)])
+    }
+    let r = signal.istft_complex(z, o)
+    .List([replay.vf(r.t), replay.vc(r.x)])
+}
+fn lomb(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let y = row_f(c, "y")?
+    if c.flag("precenter", false)? {
+        let mean = nd.mean_of(y)
+        for i in 0..y.len() { y[i] -= mean }
+    }
+    let form = c.get("normalize") ?? replay.Val.Flag(false)
+    let o = signal.LombScargle { weights: weights_of(c, "weights")?, floating_mean: c.flag("floating_mean", false)?, normalize: match form {
+        .Flag(b) => if b { .Normalize } else { .Power },
+        .Text(t) => if t == "amplitude" { return replay.vc(signal.lombscargle_amplitude(row_f(c, "x")?, y, row_f(c, "freqs")?, weights: weights_of(c, "weights")?, floating_mean: c.flag("floating_mean", false)?)) } else if t == "normalize" { .Normalize } else { .Power },
+        _ => .Power,
+    } }
+    replay.vf(signal.lombscargle(row_f(c, "x")?, y, row_f(c, "freqs")?, o))
+}
+fn scaling_of(t: str) -> signal.Scaling {
+    match t {
+        "magnitude" => .Magnitude,
+        "psd" => .Psd,
+        "unitary" => .Unitary,
+        _ => .None,
+    }
+}
+fn fft_mode_of(c: replay.Case, name: str) -> signal.FftMode fails { replay.Skip } {
+    match c.text(name, "onesided")? {
+        "onesided" => .Onesided,
+        "onesided2X" => .Onesided2X,
+        "twosided" => .Twosided,
+        "centered" => .Centered,
+        _ => fail .Skip,
+    }
+}
+/// The arguments of the constructor stand under self.
+fn made<T: signal.Sample + Copy>(c: replay.Case, win: [T], move dual: Option<Vec<T>>) -> signal.ShortTimeFFT<T> fails { replay.Skip } {
+    let shift: Option<i64> = .Some(0)
+    for a in c.args { if a.name == "self.phase_shift" { shift = if a.val is .None { .None } else { .Some(a.val.int()?) } } }
+    let o = signal.ShortTime<T> { fft_mode: fft_mode_of(c, "self.fft_mode")?, mfft: maybe(c, "self.mfft")?, dual_win: dual, scale_to: scaling_of(c.text("self.scale_to", "")?), phase_shift: shift }
+    signal.ShortTimeFFT.new(win, count(c, "self.hop")?, c.num("self.fs", 1.0)?, o)
+}
+fn some_int(c: replay.Case, name: str) -> Option<i64> fails { replay.Skip } { if c.has(name) { .Some(c.get(name)?.int()?) } else { .None } }
+fn slices_of(c: replay.Case) -> signal.Slices fails { replay.Skip } { signal.Slices { p0: some_int(c, "p0")?, p1: some_int(c, "p1")?, k_offset: c.int("k_offset", 0)?, padding: beyond_of(c.text("padding", "zeros")?)?, axis: axis_or(c, -1)? } }
+fn whole_pair(a: (i64, i64)) -> replay.Val { .List([.Int(a.0), .Int(a.1)]) }
+fn transformed<T: signal.Sample + Copy, X: signal.Sample + Copy>(c: replay.Case, s: signal.ShortTimeFFT<T>, x: nd.Array<X>) -> replay.Val fails { replay.Skip } {
+    let o = slices_of(c)?
+    let detr = trend_of(c, "detr", .None)?
+    if c.name == "ShortTimeFFT.stft" { return replay.vc(s.stft(x, o)) }
+    replay.vc(s.stft_detrend(x, detr, o))
+}
+fn asked<T: signal.Sample + Copy>(c: replay.Case, move s: signal.ShortTimeFFT<T>) -> replay.Val fails { replay.Skip, linalg.Error } {
+    match c.name {
+        "ShortTimeFFT.stft" | "ShortTimeFFT.stft_detrend" => if any_complex(c, ["x"]) { transformed(c, s, c.get("x")?.c()?)? } else { transformed(c, s, c.f("x")?)? },
+        "ShortTimeFFT.spectrogram" => {
+            let detr = trend_of(c, "detr", .None)?
+            let o = slices_of(c)?
+            if c.has("y") { return if any_complex(c, ["x", "y"]) { replay.vc(s.cross_spectrogram(c.get("x")?.c()?, c.get("y")?.c()?, detr, o)) } else { replay.vc(s.cross_spectrogram(c.f("x")?, c.f("y")?, detr, o)) } }
+            replay.vf(if any_complex(c, ["x"]) { s.spectrogram(c.get("x")?.c()?, detr, o) } else { s.spectrogram(c.f("x")?, detr, o) })
+        }
+        "ShortTimeFFT.scale_to" => {
+            s.scale_to(scaling_of(c.text("scaling", "")?))
+            if c.want is .None { .None } else { fail replay.Skip.Skip }
+        }
+        "ShortTimeFFT.p_max" => .Int(s.p_max(count(c, "n")?)),
+        "ShortTimeFFT.k_max" => .Int(s.k_max(count(c, "n")?)),
+        "ShortTimeFFT.p_num" => .Int(s.p_num(count(c, "n")?).to_i64()),
+        "ShortTimeFFT.p_range" => whole_pair(s.p_range(count(c, "n")?, some_int(c, "p0")?, some_int(c, "p1")?)),
+        "ShortTimeFFT.upper_border_begin" => whole_pair(s.upper_border_begin(count(c, "n")?)),
+        "ShortTimeFFT.nearest_k_p" => .Int(s.nearest_k_p(c.int("k", 0)?, c.flag("left", true)?)),
+        "ShortTimeFFT.t" => replay.vf(s.t(count(c, "n")?, some_int(c, "p0")?, some_int(c, "p1")?, c.int("k_offset", 0)?)),
+        "ShortTimeFFT.extent" => {
+            let e = s.extent(count(c, "n")?, if c.text("axes_seq", "tf")? == "ft" { .Ft } else { .Tf }, c.flag("center_bins", false)?)
+            .List([.Num(e.0), .Num(e.1), .Num(e.2), .Num(e.3)])
+        }
+        "ShortTimeFFT.istft" => {
+            if s.onesided_fft() { fail replay.Skip.Skip }
+            replay.vc(s.istft_complex(c.get("S")?.c()?, back_of(c)?)?)
+        }
+        _ => fail replay.Skip.Skip,
+    }
+}
+fn back_of(c: replay.Case) -> signal.Istft fails { replay.Skip } { signal.Istft { k0: c.int("k0", 0)?, k1: some_int(c, "k1")?, f_axis: c.int("f_axis", -2)?, t_axis: c.int("t_axis", -1)? } }
+fn short_time(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    if any_complex(c, ["self.win", "self.dual_win"]) { return asked(c, made(c, row_c(c, "self.win")?, if c.has("self.dual_win") { .Some(row_c(c, "self.dual_win")?) } else { .None })?)? }
+    let s = made(c, row_f(c, "self.win")?, if c.has("self.dual_win") { .Some(row_f(c, "self.dual_win")?) } else { .None })?
+    if c.name == "ShortTimeFFT.istft" && s.onesided_fft() { return replay.vf(s.istft(c.get("S")?.c()?, back_of(c)?)?) }
+    asked(c, s)?
+}
+fn spectra(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    if c.name.starts_with("ShortTimeFFT.") { return short_time(c)? }
+    match c.name {
+        "welch" | "periodogram" => if any_complex(c, ["x"]) { powers_of(c, c.get("x")?.c()?)? } else { powers_of(c, c.f("x")?)? },
+        "csd" | "coherence" => if any_complex(c, ["x", "y"]) { pair_powers(c, c.get("x")?.c()?, c.get("y")?.c()?)? } else { pair_powers(c, c.f("x")?, c.f("y")?)? },
+        "stft" | "spectrogram" => if any_complex(c, ["x"]) { by_time(c, c.get("x")?.c()?)? } else { by_time(c, c.f("x")?)? },
+        "istft" => restored(c)?,
+        "lombscargle" => lomb(c)?,
+        "check_COLA" => .Flag(signal.check_COLA(window_of(c.get("window")?)?, count(c, "nperseg")?, count(c, "noverlap")?, c.num("tol", 1e-10)?)),
+        "check_NOLA" => .Flag(signal.check_NOLA(window_of(c.get("window")?)?, count(c, "nperseg")?, count(c, "noverlap")?, c.num("tol", 1e-10)?)),
+        "closest_STFT_dual_window" => {
+            let hop = count(c, "hop")?
+            let scaled = c.flag("scaled", true)?
+            if any_complex(c, ["win", "desired_dual"]) {
+                let d = signal.closest_STFT_dual_window(row_c(c, "win")?, hop, if c.has("desired_dual") { .Some(row_c(c, "desired_dual")?) } else { .None }, scaled)?
+                return .List([vec_c(d.win), replay.vc(nd.scalar(d.alpha))])
+            }
+            let d = signal.closest_STFT_dual_window(row_f(c, "win")?, hop, if c.has("desired_dual") { .Some(row_f(c, "desired_dual")?) } else { .None }, scaled)?
+            .List([vec_f(d.win), .Num(d.alpha)])
+        }
+        "CZT.points" => replay.vc(signal.CZT.new(count(c, "self.n")?, m: maybe(c, "self.m")?, w: if c.has("self.w") { .Some(row_c(c, "self.w")?[0]) } else { .None }, a: if c.has("self.a") { row_c(c, "self.a")?[0] } else { fourier.complex(1.0, 0.0) }).points()),
+        _ => systems(c)?,
+    }
+}
