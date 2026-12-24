@@ -1,0 +1,243 @@
+namespace sparse_check
+
+// The functions that make arrays, or put them together.
+
+/// Any array, full or sparse, or a number, as coordinates.
+fn any_coo<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> sparse.Coo<T> fails { replay.Skip } {
+    if is_sparse(v) { return coo_of<T>(v)? }
+    let a: nd.Array<T> = full(v)?
+    if a.shape.len() == 0 { a = a.reshape([1, 1]) }
+    sparse.coo_from_dense(a)
+}
+/// The parts of a list, or the layers of a full array.
+fn items(v: replay.Val) -> Vec<replay.Val> fails { replay.Skip } {
+    match v {
+        .List(l) => l.clone(),
+        .Arr(.F64(a)) => layers(a),
+        .Arr(.I64(a)) => layers(a),
+        .Arr(.Bool(a)) => layers(a),
+        .Arr(.Complex(a)) => layers(a),
+        _ => fail .Skip,
+    }
+}
+fn layers<T: Kind + Copy>(a: nd.Array<T>) -> Vec<replay.Val> {
+    let out = Vec.new<replay.Val>()
+    if a.shape.len() > 0 { for i in 0..a.shape[0] { out.push(Kind.given(a.slice([.At(i.to_i64())]))) } }
+    out
+}
+fn building(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "load_npz" => return loaded(c)?,
+        "save_npz" => return saved(c)?,
+        "random_array" | "random" | "rand" => return drawn(c)?,
+        _ => {}
+    }
+    let l: u64 = 0
+    for a in c.args { if !(a.name == "k" || a.name == "offsets" || a.name == "axes" || a.name == "axis" || a.name == "shape" || a.name == "m" || a.name == "n" || a.name == "diags") { l = std.num.max(l, level(a.val)) } }
+    if c.name == "eye" || c.name == "eye_array" || c.name == "identity" { l = 2 }
+    if c.has("dtype") { l = level_of_type(c.text("dtype", "")?)? }
+    match l {
+        0 => built<bool>(c)?,
+        1 => built<i64>(c)?,
+        2 => built<f64>(c)?,
+        _ => built<fourier.Complex>(c)?,
+    }
+}
+fn built<T: sparse.Entry + Copy + Kind>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "eye" | "eye_array" | "identity" => {
+            let m = c.int(if c.name == "identity" { "n" } else { "m" }, 0)?.to_u64()
+            let n = if c.name == "identity" { m } else { c.int("n", m.to_i64())?.to_u64() }
+            let k = c.int("k", 0)?
+            let a: sparse.Dia<T> = sparse.eye_array(m, n, k)
+            if m == n && k == 0 {
+                let b: sparse.Csr<T> = sparse.eye_csr(n)
+                if !replay.matches(sr(b), sp(a.to_coo())) { return .Text("two answers") }
+            }
+            sp(a.to_coo())
+        }
+        "diags" | "diags_array" => {
+            let d = Vec.new<Vec<T>>()
+            let given = c.get("diagonals")?
+            let offsets: Vec<i64> = if c.has("offsets") { c.get("offsets")?.list()? } else { [0] }
+            let alone = if c.has("offsets") { one_number(c.get("offsets")?) } else { true }
+            if alone && given is .List(l) { if l.len() == 0 { d.push(Vec.new<T>()) } }
+            if alone && !(given is .List(_)) {
+                let a: nd.Array<T> = full(given)?
+                if a.shape.len() == 1 { d.push(a.data) }
+            }
+            if d.len() == 0 {
+                for x in items(given)? {
+                    let a: nd.Array<T> = full(x)?
+                    d.push(a.data)
+                }
+            }
+            if !c.has("shape") { return sp(sparse.diags_array(d, offsets).to_coo()) }
+            let shape = sizes(c.get("shape")?)?
+            sp(sparse.diags_in(d, offsets, shape[0], shape[1]).to_coo())
+        }
+        "spdiags" => {
+            let a: nd.Array<T> = full(c.get("data")?)?
+            let m = c.get("m")?.list()?
+            if m.len() == 1 { m.push(c.int("n", 0)?) }
+            sp(sparse.dia(m[0].to_u64(), m[1].to_u64(), c.get("diags")?.list()?, a).to_coo())
+        }
+        "kron" => sp(sparse.kron(any_coo<T>(c.get("A")?)?, any_coo<T>(c.get("B")?)?)),
+        "kronsum" => sp(sparse.kronsum(square<T>(c.get("A")?)?, square<T>(c.get("B")?)?)),
+        "block_array" | "bmat" => {
+            let blocks = Vec.new<Vec<Option<sparse.Coo<T>>>>()
+            for r in items(c.get("blocks")?)? {
+                let line = Vec.new<Option<sparse.Coo<T>>>()
+                for b in items(r)? { line.push(if b is .None { .None } else { .Some(any_coo<T>(b)?) }) }
+                blocks.push(line)
+            }
+            sp(sparse.block_array(move blocks))
+        }
+        "hstack" | "vstack" | "block_diag" => {
+            let mats = Vec.new<sparse.Coo<T>>()
+            let rows = Vec.new<sparse.Csr<T>>()
+            for m in items(c.get(if c.name == "block_diag" { "mats" } else { "blocks" })?)? {
+                mats.push(any_coo<T>(m)?)
+                rows.push(mats[mats.len() - 1].to_csr())
+            }
+            if c.name == "block_diag" { return sp(sparse.block_diag(mats)) }
+            let a = if c.name == "hstack" { sparse.hstack(mats) } else { sparse.vstack(mats) }
+            let b = if c.name == "hstack" { sparse.hstack_csr(rows) } else { sparse.vstack_csr(rows) }
+            if replay.matches(sp(a), sr(b)) { sp(a) } else { .Text("two answers") }
+        }
+        "tril" => sp(sparse.tril(any_coo<T>(c.get("A")?)?, c.int("k", 0)?)),
+        "triu" => sp(sparse.triu(any_coo<T>(c.get("A")?)?, c.int("k", 0)?)),
+        "find" => {
+            let f = sparse.find(any_coo<T>(c.get("A")?)?)
+            .List([replay.vi(nd.list(as_i64(f.row))), replay.vi(nd.list(as_i64(f.col))), row(f.data)])
+        }
+        "expand_dims" => sp(any_coo<T>(c.get("A")?)?.expand_dims(c.int("axis", 0)?)),
+        "swapaxes" => sp(any_coo<T>(c.get("A")?)?.swapaxes(c.int("axis1", 0)?, c.int("axis2", 0)?)),
+        "permute_dims" => {
+            let a = any_coo<T>(c.get("A")?)?
+            sp(if c.has("axes") { a.transpose(c.get("axes")?.list()?) } else { a.t() })
+        }
+        "matrix_transpose" => sp(any_coo<T>(c.get("A")?)?.mt()),
+        "count_blocks" => {
+            let b = c.get("blocksize")?.list()?
+            .Int(any_coo<T>(c.get("A")?)?.to_csr().count_blocks(b[0].to_u64(), b[1].to_u64()).to_i64())
+        }
+        "estimate_blocksize" => {
+            let (r, k) = any_coo<T>(c.get("A")?)?.to_csr().estimate_blocksize(c.num("efficiency", 0.7)?)
+            .List([.Int(r.to_i64()), .Int(k.to_i64())])
+        }
+        _ => fail .Skip,
+    }
+}
+fn one_number(v: replay.Val) -> bool {
+    match v {
+        .Int(_) => true,
+        .Arr(.I64(a)) => a.shape.len() == 0,
+        _ => false,
+    }
+}
+fn as_i64(a: [u64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(a.len())
+    for i in a { out.push(i.to_i64()) }
+    out
+}
+/// A list of one number is a matrix of one, too.
+fn square<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> sparse.Coo<T> fails { replay.Skip } {
+    let a = any_coo<T>(v)?
+    if a.shape.len() == 1 { a.expand_dims(0) } else { a }
+}
+
+/// What a file has that was written here.
+fn saved(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match level(c.get("matrix")?) {
+        0 => written<bool>(c)?,
+        1 => written<i64>(c)?,
+        2 => written<f64>(c)?,
+        _ => written<fourier.Complex>(c)?,
+    }
+}
+fn written<T: sparse.Entry + Copy + Kind + sparse.Stored>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let packed = c.flag("compressed", true)?
+    let m: Mat<T> = mat(c.get("matrix")?)?
+    let bytes = try {
+        match m {
+            .Csr(a) => a.save_npz(packed)?,
+            .Csc(a) => a.save_npz(packed)?,
+            .Bsr(a) => a.save_npz(packed)?,
+            .Dia(a) => a.save_npz(packed)?,
+            _ => m.coo().save_npz(packed)?,
+        }
+    }
+    let back: replay.Val = match bytes {
+        .Ok(b) => opened<T>(b)?,
+        .Err(_) => .Text("cannot be written"),
+    }
+    // the call of the original gives nothing back, so the matrix itself is what has to be in the file
+    if c.want is .None && replay.matches(back, sp(m.coo())) { .None } else { back }
+}
+fn loaded(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if !c.has("bytes") { fail .Skip }
+    let bytes = Vec.new<u8>()
+    for b in c.get("bytes")?.list()? { bytes.push(b.to_u8()) }
+    match level(c.want) {
+        0 => opened<bool>(bytes)?,
+        1 => opened<i64>(bytes)?,
+        2 => opened<f64>(bytes)?,
+        _ => opened<fourier.Complex>(bytes)?,
+    }
+}
+fn opened<T: sparse.Entry + Copy + Kind + sparse.Stored>(bytes: [u8]) -> replay.Val fails { replay.Skip } {
+    match try { sparse.load_npz<T>(bytes)? } {
+        .Ok(.Csr(a)) => sr(a),
+        .Ok(.Csc(a)) => sc(a),
+        .Ok(.Bsr(a)) => sp(a.to_coo()),
+        .Ok(.Dia(a)) => sp(a.to_coo()),
+        .Ok(.Coo(a)) => sp(a),
+        .Err(_) => .Text("cannot be read"),
+    }
+}
+
+/// A number of up to 128 bits as its upper and lower half.
+priv fn halves(digits: str) -> (u64, u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..std.text.len(digits) {
+        let w = std.u64.mul_wide(lo, 10)
+        let (sum, over) = std.u64.carrying_add(w.lo, (std.text.byte(digits, i) - 48).to_u64(), false)
+        hi = hi * 10 + w.hi + (if over { 1 } else { 0 })
+        lo = sum
+    }
+    (hi, lo)
+}
+/// The generator of a recorded call, `pcg64:state:increment:has a spare:spare`.
+fn generator(c: replay.Case) -> nprand.Generator fails { replay.Skip } {
+    if c.has("rng") { if c.get("rng")? is .Int(seed) { return nprand.default_rng(seed.to_u64()) } }
+    let p = c.text(if c.has("random_state") { "random_state" } else { "rng" }, "")?.split(":")
+    if p.len() != 5 { fail .Skip }
+    let (hi, lo) = halves(p[1])
+    let (ihi, ilo) = halves(p[2])
+    let (_, spare) = halves(p[4])
+    nprand.Generator.from_state(hi, lo, ihi, ilo, if p[3] == "1" { .Some(spare.to_u32()) } else { .None })
+}
+fn drawn(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let l = level_of_type(c.text("dtype", "float64")?)?
+    if l != 1 && l != 2 { fail .Skip }
+    let shape: Vec<u64> = if c.has("shape") { sizes(c.get("shape")?)? } else { [c.int("m", 0)?.to_u64(), c.int("n", 0)?.to_u64()] }
+    let density = c.num("density", 0.01)?
+    let rng = generator(c)?
+    let by = if c.has("data_sampler") { c.text("data_sampler", "")? } else { c.text("data_rvs", "")? }
+    if l == 1 {
+        // the original fills whole numbers from their whole range
+        if by != "" { fail .Skip }
+        let at = sparse.random_places(shape, density, mut rng)
+        let whole = Vec.new<i64>()
+        for _ in 0..at[0].len() { whole.push(rng.integers(std.i64.MIN, std.i64.MAX)) }
+        return sp(sparse.coo(shape, at, whole))
+    }
+    if by == "" { return sp(sparse.random_array(shape, density, mut rng)) }
+    if by != "fn:standard_normal" { fail .Skip }
+    let places = sparse.random_places(shape, density, mut rng)
+    let data = Vec.new<f64>()
+    for _ in 0..places[0].len() { data.push(rng.standard_normal()) }
+    sp(sparse.coo(shape, places, data))
+}

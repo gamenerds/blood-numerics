@@ -1,0 +1,148 @@
+namespace signal
+
+// Linear systems in time.
+
+/// `y` has a row for each time and a column for each output, `x` a column for each state.
+pub struct Simulated<T> { pub t: nd.Array<f64>, pub y: nd.Array<T>, pub x: nd.Array<T> }
+/// `x0` are the states at time 0, all 0 if not given. With `interp` the input goes on straight lines between the times, else it stays until the next one.
+pub struct Lsim<T> { pub x0: Option<Vec<T>> = .None, pub interp: bool = true }
+priv fn no_start<T>() -> Lsim<T> { Lsim {} }
+/// What a system without steps does with the input u: a row for each time in t, which goes in equal steps, and a column for each input; .None is no input.
+pub fn lsim<T: Sample + nd.Num + scilinalg.Scalar + Copy>(system: StateSpace<T>, u: Option<nd.Array<T>>, t: [f64], o: Lsim<T> = no_start()) -> Simulated<T> requires system.dt is .None && t.len() > 0 && t[0] >= 0.0 {
+    let n = system.a.shape[0]
+    let m = system.b.shape[1]
+    let steps = t.len()
+    let outs = system.c.shape[0]
+    let start = if o.x0 is .Some(x) { x.clone() } else { std.Vec.filled(n, Sample.nil<T>()) }
+    assert start.len() == n
+    let x = Vec.with_capacity<T>(steps * n)
+    x.append_move(if t[0] == 0.0 { start } else { nd.matmul(scilinalg.expm(system.a.with(.Mul, Sample.real<T>(t[0]))), nd.list(start)).data.clone() })
+    let input = nd.full([steps, m], Sample.nil<T>())
+    if u is .Some(v) {
+        assert v.data.len() == steps * m && v.shape.len() <= 2 && v.shape[0] == steps
+        input = nd.of([steps, m], v.data.clone())
+    }
+    if steps > 1 {
+        let dt = t[1] - t[0]
+        for i in 1..steps { assert std.f64.abs(t[i] - t[i - 1] - dt) <= 1e-8 + 1e-5 * std.f64.abs(dt) }
+        let e = scilinalg.expm(with_ramp(system, Sample.real<T>(dt)))
+        let all = n + 2 * m
+        for i in 1..steps {
+            for r in 0..n {
+                let sum: T = Sample.nil()
+                for k in 0..n { sum = Sample.plus(sum, Sample.times(e.data[r * all + k], x[(i - 1) * n + k])) }
+                for k in 0..m {
+                    let before = input.data[(i - 1) * m + k]
+                    sum = Sample.plus(sum, Sample.times(e.data[r * all + n + k], before))
+                    if o.interp { sum = Sample.plus(sum, Sample.times(e.data[r * all + n + m + k], Sample.minus(input.data[i * m + k], before))) }
+                }
+                x.push(Sample.same(sum))
+            }
+        }
+    }
+    let states = nd.of([steps, n], x)
+    let y = nd.matmul(states, system.c.t()).add(nd.matmul(input, system.d.t()))
+    assert y.shape == [steps, outs]
+    Simulated { t: nd.list(t), y, x: states }
+}
+/// The times to look at: `t`, or `n` of them as far as the slowest part of the system takes.
+pub struct Times<T> { pub x0: Option<Vec<T>> = .None, pub t: Option<Vec<f64>> = .None, pub n: u64 = 100 }
+priv fn no_times<T>() -> Times<T> { Times {} }
+/// Seven times the slowest time constant.
+priv fn usual_times<T: Sample + Copy>(a: nd.Array<T>, n: u64) -> Vec<f64> fails { linalg.Error } {
+    let least = std.f64.INFINITY
+    for z in Sample.eigenvalues(a)? { least = std.f64.min(least, std.f64.abs(z.re)) }
+    if least == 0.0 { least = 1.0 }
+    nd.linspace(0.0, 7.0 / least, n).data.clone()
+}
+/// The answer to an impulse at time 0 at the one input.
+pub fn impulse<T: Sample + nd.Num + scilinalg.Scalar + Copy>(system: StateSpace<T>, o: Times<T> = no_times()) -> Simulated<T> fails { linalg.Error } requires system.b.shape[1] == 1 {
+    let t = if o.t is .Some(x) { x.clone() } else { usual_times(system.a, o.n)? }
+    let start = system.b.data.clone()
+    if o.x0 is .Some(x) { for i in 0..start.len() { start[i] = Sample.plus(system.b.data[i], x[i]) } }
+    lsim(system, .None, t, x0: .Some(start), interp: false)
+}
+/// The answer to an input that is 1 from time 0 on.
+pub fn step<T: Sample + nd.Num + scilinalg.Scalar + Copy>(system: StateSpace<T>, o: Times<T> = no_times()) -> Simulated<T> fails { linalg.Error } requires system.b.shape[1] == 1 {
+    let t = if o.t is .Some(x) { x.clone() } else { usual_times(system.a, o.n)? }
+    lsim(system, .Some(nd.full([t.len(), 1], Sample.real<T>(1.0))), t, x0: o.x0.clone(), interp: false)
+}
+
+/// `t` are the times of the rows of u, between which it goes on straight lines; without them there is one row for each step.
+pub struct Dlsim { pub t: Option<Vec<f64>> = .None, pub x0: Option<Vec<f64>> = .None }
+/// What a system with steps does with the input u, a row for each time and a column for each input.
+pub fn dlsim(system: StateSpace<f64>, u: nd.Array<f64>, o: Dlsim = Dlsim {}) -> Simulated<f64> requires u.shape.len() > 0 && u.shape[0] > 0 {
+    let dt = system.dt ?? 1.0
+    assert system.dt is .Some(_)
+    let n = system.a.shape[0]
+    let m = system.b.shape[1]
+    assert u.data.len() == u.shape[0] * m
+    let steps = u.shape[0]
+    let stop = (steps - 1).to_f64() * dt
+    if o.t is .Some(t) {
+        assert t.len() == u.shape[0]
+        stop = t[t.len() - 1]
+        steps = std.f64.floor(stop / dt).to_u64() + 1
+    }
+    let times = nd.linspace(0.0, stop, steps)
+    let input = u.data.clone()
+    if o.t is .Some(t) {
+        let cols = Vec.with_capacity<nd.Array<f64>>(m)
+        for k in 0..m {
+            let row = Vec.with_capacity<f64>(t.len())
+            for i in 0..t.len() { row.push(u.data[i * m + k]) }
+            cols.push(nd.list(on_lines(t, row, times.data)))
+        }
+        input = nd.stack(cols, 1).data.clone()
+    }
+    let x = std.Vec.filled(steps * n, 0.0f64)
+    if o.x0 is .Some(s) {
+        assert s.len() == n
+        for i in 0..n { x[i] = s[i] }
+    }
+    for i in 0..steps - 1 {
+        for r in 0..n {
+            let sum: f64 = 0.0
+            for k in 0..n { sum += system.a.data[r * n + k] * x[i * n + k] }
+            let own: f64 = 0.0
+            for k in 0..m { own += system.b.data[r * m + k] * input[i * m + k] }
+            x[(i + 1) * n + r] = sum + own
+        }
+    }
+    let states = nd.of([steps, n], x)
+    Simulated { t: times, y: nd.matmul(states, system.c.t()).add(nd.matmul(nd.of([steps, m], input), system.d.t())), x: states }
+}
+/// The values at x of the line through the points (t, y), which goes on beyond its ends.
+priv fn on_lines(t: [f64], y: [f64], x: [f64]) -> Vec<f64> {
+    if t.len() == 1 { return std.Vec.filled(x.len(), y[0]) }
+    let out = Vec.with_capacity<f64>(x.len())
+    let i: u64 = 0
+    for v in x {
+        while i + 2 < t.len() && v >= t[i + 1] { i += 1 }
+        let part = (v - t[i]) / (t[i + 1] - t[i])
+        out.push(y[i] * (1.0 - part) + y[i + 1] * part)
+    }
+    out
+}
+/// The answers of a system with steps, one array of `y` for each input.
+pub struct Answers { pub t: nd.Array<f64>, pub y: Vec<nd.Array<f64>> }
+priv fn each_input(system: StateSpace<f64>, o: Times<f64>, always: bool) -> Answers {
+    let t = if o.t is .Some(x) { x.clone() } else {
+        let dt = system.dt ?? 1.0
+        nd.linspace(0.0, o.n.to_f64() * dt, o.n, endpoint: false).data.clone()
+    }
+    let m = system.b.shape[1]
+    let out = Answers { t: nd.list(t), y: Vec.new<nd.Array<f64>>() }
+    for k in 0..m {
+        let u = nd.zeros([t.len(), m])
+        for i in 0..t.len() { if always || i == 0 { u.data[i * m + k] = 1.0 } }
+        let r = dlsim(system, u, t: .Some(t.clone()), x0: o.x0.clone())
+        out.t = r.t.clone()
+        out.y.push(r.y.clone())
+    }
+    out
+}
+/// The answers to an impulse at each input.
+pub fn dimpulse(system: StateSpace<f64>, o: Times<f64> = no_times()) -> Answers { each_input(system, o, false) }
+/// The answers to a 1 that stays at each input.
+pub fn dstep(system: StateSpace<f64>, o: Times<f64> = no_times()) -> Answers { each_input(system, o, true) }

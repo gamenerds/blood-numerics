@@ -1,0 +1,691 @@
+namespace spatial
+
+// Quickhull with merged facets, after Qhull 2020.2 of C. B. Barber and The Geometry Center (Barber, Dobkin and Huhdanpaa 1996).
+// Facets, ridges and vertices point at each other, so they live in lists and hold places in these lists; place 0 stands for none.
+
+/// Why there is no hull.
+@derive(Copy, Eq, Show)
+pub enum QhullError {
+    /// An option that does not exist, or two that exclude each other.
+    Options
+    /// Fewer points than a simplex has corners.
+    TooFew
+    /// A coordinate is not a number.
+    Nan
+    /// All points lie in one plane, or for a Delaunay triangulation on one circle or sphere.
+    Flat
+    /// Points that cannot be scaled: a dimension without width, or a joggle that grew too large.
+    Scale
+    /// The point given is not strictly inside all halfspaces.
+    Outside
+    /// Rounding errors made a facet that is not convex.
+    Precision
+    /// Rounding errors made a surface that does not close.
+    Topology
+    /// Rounding errors made a facet much wider than they should; `Q12` lets it pass.
+    Wide
+    /// `add_points` after `close`, or after it failed.
+    Closed
+    /// The lists of facets do not agree with each other.
+    Broken
+}
+
+/// What the letters of Qhull's options mean; without a value they are switches.
+struct Options {
+    /// d, v and H
+    delaunay: bool = false
+    voronoi: bool = false
+    halfspaces: bool = false
+    /// Qt and Q11
+    split: bool = false
+    own_normals: bool = false
+    /// Qc and Qi
+    keep_coplanar: bool = false
+    keep_inside: bool = false
+    /// Qz, Qu and Qbb
+    infinity: bool = false
+    upper: bool = false
+    scale_last: bool = false
+    /// Qx, Q0, Q1, Q2, Q3, Q4, Q6 and Qv
+    exact: bool = false
+    no_premerge: bool = false
+    angle_merge: bool = false
+    independent: bool = true
+    merge_vertices: bool = true
+    avoid_old: bool = false
+    skip_convex: bool = false
+    test_neighbors: bool = false
+    /// Q14 and Q17
+    pinched: bool = false
+    duplicates: bool = false
+    /// Q5, Q8, Q9, Q10 and Q12
+    skip_check: bool = false
+    no_near_inside: bool = false
+    pick_furthest: bool = false
+    no_narrow: bool = false
+    allow_wide: bool = false
+    /// Q7, Qf, Qm and Qs
+    depth_first: bool = false
+    best_outside: bool = false
+    only_max: bool = false
+    all_points: bool = false
+    /// QJ and QJn; 0 is for a size that fits the points
+    joggled: bool = false
+    joggle: f64 = 0.0
+    /// QGn sees 1 + n, QG-n sees not -1 - n
+    good: i64 = 0
+    /// A-n, An, C-n, Cn, En, Un, Vn and Wn
+    premerge: bool = false
+    postmerge: bool = false
+    premerge_cos: f64 = std.f64.MAX
+    postmerge_cos: f64 = std.f64.MAX
+    premerge_centrum: f64 = 0.0
+    postmerge_centrum: f64 = 0.0
+    roundoff: f64 = -1.0
+    coplanar: f64 = std.f64.MAX
+    visible: f64 = std.f64.MAX
+    outside: f64 = -1.0
+}
+/// Reads options as Qhull writes them, such as "Qbb Qc Qz Q12".
+fn Options.read(mut o: Options, text: str) fails { QhullError } {
+    for word in std.text.split_views(text, " ") {
+        if word.len() == 0 { continue }
+        let w: [u8] = word
+        let head = w[0]
+        if head == 81 {
+            o.letters(w[1..w.len()])?
+            continue
+        }
+        // Pp only asks for silence
+        if word == "Pp" { continue }
+        let minus = w.len() > 1 && w[1] == 45
+        let x = number(word[if minus { 2 } else { 1 }..word.len()])?
+        match head {
+            65 => if minus {
+                o.premerge_cos = x
+                o.premerge = true
+            } else {
+                o.postmerge_cos = x
+                o.postmerge = true
+            },
+            67 => if minus {
+                o.premerge_centrum = x
+                o.premerge = true
+            } else {
+                o.postmerge_centrum = x
+                o.postmerge = true
+            },
+            69 if !minus => { o.roundoff = x },
+            85 => { o.coplanar = if minus { -x } else { x } },
+            86 => { o.visible = if minus { -x } else { x } },
+            87 if !minus => { o.outside = x },
+            _ => fail .Options,
+        }
+    }
+}
+priv fn number(s: str) -> f64 fails { QhullError } { std.num.parse_f64(s) catch { _ => fail .Options } }
+/// The letters behind a Q; several may share one.
+priv fn Options.letters(mut o: Options, w: [u8]) fails { QhullError } {
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w[i]
+        i += 1
+        match c {
+            99 => { o.keep_coplanar = true },
+            102 => { o.best_outside = true },
+            105 => { o.keep_inside = true },
+            109 => { o.only_max = true },
+            115 => { o.all_points = true },
+            116 => { o.split = true },
+            117 => { o.upper = true },
+            118 => { o.test_neighbors = true },
+            120 => { o.exact = true },
+            122 => { o.infinity = true },
+            98 if i < w.len() && w[i] == 98 => {
+                o.scale_last = true
+                i += 1
+            },
+            48 => { o.no_premerge = true },
+            50 => { o.independent = false },
+            51 => { o.merge_vertices = false },
+            52 => { o.avoid_old = true },
+            53 => { o.skip_check = true },
+            54 => { o.skip_convex = true },
+            55 => { o.depth_first = true },
+            56 => { o.no_near_inside = true },
+            57 => { o.pick_furthest = true },
+            49 => {
+                let next = if i < w.len() { w[i] } else { 0 }
+                if next < 48 || next > 57 {
+                    o.angle_merge = true
+                    continue
+                }
+                i += 1
+                match next {
+                    48 => { o.no_narrow = true },
+                    49 => {
+                        o.own_normals = true
+                        o.split = true
+                    },
+                    50 => { o.allow_wide = true },
+                    52 => { o.pinched = true },
+                    55 => { o.duplicates = true },
+                    _ => fail .Options,
+                }
+            },
+            71 | 74 => {
+                let from = i
+                while i < w.len() && (w[i] == 45 || w[i] == 46 || w[i] == 101 || (w[i] >= 48 && w[i] <= 57)) { i += 1 }
+                let digits = w[from..i].to_vec().to_str() catch { _ => fail .Options }
+                if c == 74 {
+                    o.joggled = true
+                    if digits.len() > 0 { o.joggle = number(digits)? }
+                } else {
+                    let n = number(digits)?.to_i64()
+                    o.good = if w[from] == 45 { n - 1 } else { n + 1 }
+                }
+            },
+            _ => fail .Options,
+        }
+    }
+}
+
+/// Places in `facets` that are no facets: a ridge that several facets claim, and one whose facets have to be merged.
+const DUPLICATE: u64 = 1
+const MERGE: u64 = 2
+/// No point.
+const NOWHERE: u64 = 18446744073709551615
+/// The point inside the hull that the first simplex gives.
+const FAR: f64 = 8.98846567431158e307
+
+struct Facet {
+    id: u64 = 0
+    next: u64 = 0
+    previous: u64 = 0
+    /// Corners, the newest first. In a simplicial facet neighbour i lies opposite to corner i.
+    vertices: Vec<u64> = []
+    neighbors: Vec<u64> = []
+    /// Only facets that are no simplex have all their ridges here.
+    ridges: Vec<u64> = []
+    /// The facet had a ridge at some time.
+    ridged: bool = false
+    /// Points above the facet, the farthest one last, and those nearly in it or below.
+    outside: Vec<u64> = []
+    coplanar: Vec<u64> = []
+    furthest: f64 = 0.0
+    maxoutside: f64 = 0.0
+    area: f64 = 0.0
+    /// Its place in `centers`: the centrum, or the centre of its Voronoi cell.
+    center: u64 = 0
+    /// The facet that replaces a visible one; the next one of a cycle that merges into the same horizon; the owner of the plane that
+    /// the simplices of one facet share.
+    link: u64 = 0
+    visit: u64 = 0
+    merges: u64 = 0
+    has_plane: bool = false
+    tricoplanar: bool = false
+    newfacet: bool = false
+    visible: bool = false
+    toporient: bool = false
+    simplicial: bool = false
+    seen: bool = false
+    seen2: bool = false
+    flipped: bool = false
+    upper: bool = false
+    notfurthest: bool = false
+    good: bool = false
+    has_area: bool = false
+    dupridge: bool = false
+    mergeridge: bool = false
+    mergeridge2: bool = false
+    coplanarhorizon: bool = false
+    mergehorizon: bool = false
+    cycledone: bool = false
+    tested: bool = false
+    keepcentrum: bool = false
+    newmerge: bool = false
+    degenerate: bool = false
+    redundant: bool = false
+}
+struct Ridge {
+    id: u64 = 0
+    vertices: Vec<u64> = []
+    top: u64 = 0
+    bottom: u64 = 0
+    tested: bool = false
+    nonconvex: bool = false
+    simplicialtop: bool = false
+    simplicialbot: bool = false
+}
+struct Vertex {
+    id: u64 = 0
+    next: u64 = 0
+    previous: u64 = 0
+    point: u64 = 0
+    neighbors: Vec<u64> = []
+    visit: u64 = 0
+    seen: bool = false
+    deleted: bool = false
+    delridge: bool = false
+    newfacet: bool = false
+    partitioned: bool = false
+}
+/// The order counts: the later kinds are merged first.
+@derive(Copy, Eq, Ord)
+enum Kind { Coplanar, AngleCoplanar, Concave, ConcaveCoplanar, Twisted, Flip, Dupridge, Subridge, Vertices, Degen, Redundant, Mirror, Horizon }
+@derive(Copy)
+struct Merge { kind: Kind, facet1: u64, facet2: u64, distance: f64, angle: f64, vertex1: u64 = 0, vertex2: u64 = 0, ridge1: u64 = 0, ridge2: u64 = 0 }
+
+struct Hull {
+    o: Options
+    dim: u64
+    /// The rows of `points` that were there from the start, and all of them.
+    numpoints: u64
+    total: u64
+    points: Vec<f64>
+    /// The points before they were joggled.
+    input: Vec<f64> = []
+    /// `dim` numbers of the normal and the offset for each facet.
+    planes: Vec<f64> = []
+    centers: Vec<f64> = []
+    free_centers: Vec<u64> = []
+    facets: Vec<Facet> = []
+    ridges: Vec<Ridge> = []
+    vertices: Vec<Vertex> = []
+    free_facets: Vec<u64> = []
+    free_ridges: Vec<u64> = []
+    free_vertices: Vec<u64> = []
+    /// The lists end in a facet and a vertex without a successor. New facets are at the end, behind those they replace.
+    facet_list: u64 = 0
+    facet_tail: u64 = 0
+    facet_next: u64 = 0
+    newfacet_list: u64 = 0
+    visible_list: u64 = 0
+    vertex_list: u64 = 0
+    vertex_tail: u64 = 0
+    newvertex_list: u64 = 0
+    num_facets: u64 = 0
+    num_vertices: u64 = 0
+    num_visible: u64 = 0
+    num_outside: u64 = 0
+    num_merges: u64 = 0
+    facet_id: u64 = 0
+    ridge_id: u64 = 0
+    vertex_id: u64 = 0
+    first_newfacet: u64 = 0
+    visit_id: u64 = 0
+    vertex_visit: u64 = 0
+    facet_mergeset: Vec<Merge> = []
+    degen_mergeset: Vec<Merge> = []
+    vertex_mergeset: Vec<Merge> = []
+    del_vertices: Vec<u64> = []
+    table: Vec<u64> = []
+    /// Rows for elimination, and where each starts.
+    gm: Vec<f64> = []
+    gm_row: Vec<u64> = []
+    interior: Vec<f64> = []
+    good_point: u64 = NOWHERE
+    coplanar_apex: u64 = NOWHERE
+    merging: bool = false
+    premerge: bool = false
+    exact: bool = false
+    zero_centrum: bool = false
+    zero_all_ok: bool = false
+    check_max: bool = false
+    keep_near_inside: bool = false
+    vertex_neighbors: bool = false
+    /// Centres are those of Voronoi cells, not centrums.
+    voronoi_centers: bool = false
+    narrow: bool = false
+    was_coplanar: bool = false
+    maxoutdone: bool = false
+    split_done: bool = false
+    post_merging: bool = false
+    new_facets: bool = false
+    new_tentative: bool = false
+    find_best_new: bool = false
+    not_sharp: bool = false
+    /// The joggled input failed and is joggled again.
+    restart: bool = false
+    may_restart: bool = false
+    /// The thresholds of `detroundoff`.
+    near_zero: Vec<f64> = []
+    max_abs: f64 = 0.0
+    max_sum: f64 = 0.0
+    max_width: f64 = 0.0
+    min_last: f64 = 0.0
+    max_last: f64 = 0.0
+    dist_round: f64 = 0.0
+    angle_round: f64 = 0.0
+    min_denom: f64 = 0.0
+    min_denom_12: f64 = 0.0
+    min_denom_2: f64 = 0.0
+    one_merge: f64 = 0.0
+    near_inside: f64 = 0.0
+    min_visible: f64 = 0.0
+    max_coplanar: f64 = 0.0
+    min_outside: f64 = 0.0
+    wide_facet: f64 = 0.0
+    premerge_cos: f64 = 0.0
+    postmerge_cos: f64 = 0.0
+    premerge_centrum: f64 = 0.0
+    postmerge_centrum: f64 = 0.0
+    centrum_radius: f64 = 0.0
+    cos_max: f64 = 0.0
+    max_outside: f64 = 0.0
+    max_vertex: f64 = 0.0
+    min_vertex: f64 = 0.0
+    outer: f64 = 0.0
+    new_vertex_max: f64 = 0.0
+    joggle: f64 = 0.0
+    seed: i64 = 1
+    repart: u64 = 0
+    retry: u64 = 0
+    /// How the last coordinate of a paraboloid was scaled.
+    scaled: bool = false
+    last_low: f64 = 0.0
+    last_high: f64 = 0.0
+    last_newhigh: f64 = 0.0
+    total_area: f64 = 0.0
+    total_volume: f64 = 0.0
+}
+
+// Sets are lists of places. Taking one out moves the last one into its place, unless the order counts.
+fn drop_at(mut s: Vec<u64>, i: u64) {
+    s[i] = s[s.len() - 1]
+    s.truncate(s.len() - 1)
+}
+fn place_in(s: [u64], x: u64) -> u64 {
+    for i in 0..s.len() { if s[i] == x { return i } }
+    NOWHERE
+}
+fn is_in(s: [u64], x: u64) -> bool { place_in(s, x) != NOWHERE }
+fn drop_one(mut s: Vec<u64>, x: u64) {
+    let i = place_in(s, x)
+    if i != NOWHERE { drop_at(mut s, i) }
+}
+fn cut_at(mut s: Vec<u64>, i: u64) {
+    for k in i..s.len() - 1 { s[k] = s[k + 1] }
+    s.truncate(s.len() - 1)
+}
+fn cut_one(mut s: Vec<u64>, x: u64) {
+    let i = place_in(s, x)
+    if i != NOWHERE { cut_at(mut s, i) }
+}
+fn put_at(mut s: Vec<u64>, i: u64, x: u64) {
+    s.push(x)
+    let k = s.len() - 1
+    while k > i {
+        s[k] = s[k - 1]
+        k -= 1
+    }
+    s[i] = x
+}
+fn put_before_last(mut s: Vec<u64>, x: u64) { if s.len() == 0 { s.push(x) } else { put_at(mut s, s.len() - 1, x) } }
+/// Adds x if it is missing, and says so.
+fn put_new(mut s: Vec<u64>, x: u64) -> bool {
+    if is_in(s, x) { return false }
+    s.push(x)
+    true
+}
+fn replace_one(mut s: Vec<u64>, old: u64, new: u64) fails { QhullError } {
+    let i = place_in(s, old)
+    if i == NOWHERE { fail .Broken }
+    s[i] = new
+}
+/// The set without the element at `i`, with room in front for another if asked for.
+fn without(s: [u64], i: u64, front: bool) -> Vec<u64> {
+    let r = Vec.with_capacity<u64>(s.len())
+    if front { r.push(0) }
+    for k in 0..s.len() { if k != i { r.push(s[k]) } }
+    r
+}
+/// Are two sorted sets equal but for one element each?
+fn same_without(a: [u64], i: u64, b: [u64], j: u64) -> bool {
+    if a.len() != b.len() { return false }
+    let q: u64 = 0
+    for p in 0..a.len() {
+        if p == i { continue }
+        if q == j { q += 1 }
+        if a[p] != b[q] { return false }
+        q += 1
+    }
+    true
+}
+
+/// A failure that joggling the input again may mend.
+fn Hull.imprecise(mut h: Hull, why: QhullError) fails { QhullError } {
+    if h.o.joggled && h.may_restart && !h.premerge && !h.exact {
+        h.restart = true
+        fail why
+    }
+}
+
+fn Hull.new_facet(mut h: Hull) -> u64 {
+    let f = h.facets.len()
+    if h.free_facets.len() > 0 {
+        f = h.free_facets[h.free_facets.len() - 1]
+        h.free_facets.truncate(h.free_facets.len() - 1)
+    } else {
+        h.facets.push(Facet {})
+        for _ in 0..h.dim + 1 { h.planes.push(0.0) }
+    }
+    h.facets[f].id = h.facet_id
+    h.facets[f].maxoutside = h.dist_round
+    h.facets[f].simplicial = true
+    h.facets[f].good = true
+    h.facets[f].newfacet = true
+    h.facet_id += 1
+    f
+}
+/// Empties a facet for the next one, which takes over the room of its lists.
+fn Hull.free_facet(mut h: Hull, f: u64) {
+    h.remove_facet(f)
+    let old = std.mem.replace(mut h.facets[f], Facet {})
+    if old.center != 0 && (!old.tricoplanar || old.keepcentrum) { h.free_centers.push(old.center) }
+    let Facet { vertices, neighbors, ridges, outside, coplanar, .. } = move old
+    vertices.clear()
+    neighbors.clear()
+    ridges.clear()
+    outside.clear()
+    coplanar.clear()
+    h.facets[f].vertices = move vertices
+    h.facets[f].neighbors = move neighbors
+    h.facets[f].ridges = move ridges
+    h.facets[f].outside = move outside
+    h.facets[f].coplanar = move coplanar
+    h.free_facets.push(f)
+}
+fn Hull.new_ridge(mut h: Hull) -> u64 {
+    let r = h.ridges.len()
+    if h.free_ridges.len() > 0 {
+        r = h.free_ridges[h.free_ridges.len() - 1]
+        h.free_ridges.truncate(h.free_ridges.len() - 1)
+        h.ridges[r] = Ridge {}
+    } else { h.ridges.push(Ridge {}) }
+    h.ridges[r].id = h.ridge_id
+    h.ridge_id += 1
+    r
+}
+fn Hull.give_ridge(mut h: Hull, f: u64, r: u64) {
+    h.facets[f].ridges.push(r)
+    h.facets[f].ridged = true
+}
+fn Hull.free_ridge(mut h: Hull, r: u64) { h.free_ridges.push(r) }
+fn Hull.new_vertex(mut h: Hull, point: u64) -> u64 {
+    let v = h.vertices.len()
+    if h.free_vertices.len() > 0 {
+        v = h.free_vertices[h.free_vertices.len() - 1]
+        h.free_vertices.truncate(h.free_vertices.len() - 1)
+        h.vertices[v] = Vertex {}
+    } else { h.vertices.push(Vertex {}) }
+    h.vertices[v].id = h.vertex_id
+    h.vertices[v].point = point
+    h.vertex_id += 1
+    v
+}
+fn Hull.free_vertex(mut h: Hull, v: u64) {
+    h.remove_vertex(v)
+    h.free_vertices.push(v)
+}
+fn Hull.new_center(mut h: Hull) -> u64 {
+    if h.free_centers.len() > 0 {
+        let c = h.free_centers[h.free_centers.len() - 1]
+        h.free_centers.truncate(h.free_centers.len() - 1)
+        return c
+    }
+    for _ in 0..h.dim { h.centers.push(0.0) }
+    h.centers.len() / h.dim - 1
+}
+fn Hull.forget_center(mut h: Hull, f: u64) {
+    if h.facets[f].center != 0 { h.free_centers.push(h.facets[f].center) }
+    h.facets[f].center = 0
+}
+
+fn Hull.append_facet(mut h: Hull, f: u64) {
+    let tail = h.facet_tail
+    if tail == h.newfacet_list {
+        h.newfacet_list = f
+        if tail == h.visible_list { h.visible_list = f }
+    }
+    if tail == h.facet_next { h.facet_next = f }
+    let before = h.facets[tail].previous
+    h.facets[f].previous = before
+    h.facets[f].next = tail
+    if before != 0 { h.facets[before].next = f } else { h.facet_list = f }
+    h.facets[tail].previous = f
+    h.num_facets += 1
+}
+fn Hull.remove_facet(mut h: Hull, f: u64) {
+    let next = h.facets[f].next
+    let previous = h.facets[f].previous
+    if f == h.newfacet_list { h.newfacet_list = next }
+    if f == h.facet_next { h.facet_next = next }
+    if f == h.visible_list { h.visible_list = next }
+    if previous != 0 { h.facets[previous].next = next } else { h.facet_list = next }
+    h.facets[next].previous = previous
+    h.num_facets -= 1
+}
+/// Puts a facet in front of another one.
+fn Hull.insert_facet(mut h: Hull, f: u64, at: u64) {
+    let before = h.facets[at].previous
+    h.facets[f].previous = before
+    h.facets[f].next = at
+    if before != 0 { h.facets[before].next = f }
+    h.facets[at].previous = f
+    if h.facet_list == at { h.facet_list = f }
+    if h.facet_next == at { h.facet_next = f }
+    h.num_facets += 1
+}
+fn Hull.facet_to_end(mut h: Hull, f: u64) {
+    h.remove_facet(f)
+    h.append_facet(f)
+}
+fn Hull.append_vertex(mut h: Hull, v: u64) {
+    let tail = h.vertex_tail
+    if tail == h.newvertex_list { h.newvertex_list = v }
+    let before = h.vertices[tail].previous
+    h.vertices[v].newfacet = true
+    h.vertices[v].previous = before
+    h.vertices[v].next = tail
+    if before != 0 { h.vertices[before].next = v } else { h.vertex_list = v }
+    h.vertices[tail].previous = v
+    h.num_vertices += 1
+}
+fn Hull.remove_vertex(mut h: Hull, v: u64) {
+    let next = h.vertices[v].next
+    let previous = h.vertices[v].previous
+    if v == h.newvertex_list { h.newvertex_list = next }
+    if previous != 0 { h.vertices[previous].next = next } else { h.vertex_list = next }
+    h.vertices[next].previous = previous
+    h.num_vertices -= 1
+}
+/// Moves the corners of a facet to the new vertices at the end of the list.
+fn Hull.renew_vertices(mut h: Hull, f: u64) {
+    for i in 0..h.facets[f].vertices.len() {
+        let v = h.facets[f].vertices[i]
+        if !h.vertices[v].newfacet {
+            h.remove_vertex(v)
+            h.append_vertex(v)
+        }
+    }
+}
+@inline
+fn Hull.other(h: Hull, r: u64, f: u64) -> u64 { if h.ridges[r].top == f { h.ridges[r].bottom } else { h.ridges[r].top } }
+/// The facet that took the place of a visible one.
+fn Hull.replacement(h: Hull, f: u64) -> u64 {
+    let r = f
+    while r != 0 && h.facets[r].visible { r = h.facets[r].link }
+    r
+}
+/// The facets of the list from `f` on.
+fn Hull.from_facet(h: Hull, f: u64) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let at = f
+    while h.facets[at].next != 0 {
+        r.push(at)
+        at = h.facets[at].next
+    }
+    r
+}
+/// The vertices of the list from `v` on.
+fn Hull.from_vertex(h: Hull, v: u64) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let at = v
+    while h.vertices[at].next != 0 {
+        r.push(at)
+        at = h.vertices[at].next
+    }
+    r
+}
+fn Hull.visible_facets(h: Hull) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let at = h.visible_list
+    while h.facets[at].visible {
+        r.push(at)
+        at = h.facets[at].next
+    }
+    r
+}
+/// Ends a step: nothing is new any more, and nothing visible if asked for.
+fn Hull.reset_lists(mut h: Hull, visible: bool) {
+    let v = h.newvertex_list
+    while h.vertices[v].next != 0 {
+        h.vertices[v].newfacet = false
+        v = h.vertices[v].next
+    }
+    h.newvertex_list = 0
+    h.first_newfacet = 0
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        h.facets[f].newfacet = false
+        h.facets[f].dupridge = false
+        f = h.facets[f].next
+    }
+    h.newfacet_list = 0
+    if visible {
+        f = h.visible_list
+        while h.facets[f].visible {
+            h.facets[f].link = 0
+            h.facets[f].visible = false
+            f = h.facets[f].next
+        }
+        h.num_visible = 0
+    }
+    h.visible_list = 0
+    h.new_facets = false
+    h.new_tentative = false
+}
+/// Moves a facet to the visible ones, which are deleted later.
+fn Hull.will_delete(mut h: Hull, f: u64, replace: u64) fails { QhullError } {
+    if h.visible_list == 0 && h.newfacet_list != 0 { fail .Broken }
+    h.remove_facet(f)
+    if h.visible_list == 0 { h.visible_list = h.facet_tail }
+    h.insert_facet(f, h.visible_list)
+    h.visible_list = f
+    h.num_visible += 1
+    h.facets[f].visible = true
+    h.facets[f].link = replace
+    h.facets[f].ridges.clear()
+    h.facets[f].neighbors.clear()
+}

@@ -1,0 +1,645 @@
+namespace spatial
+
+// The numbers of the hull: planes, distances, determinants, and how far rounding errors go. Products are added with `fma`.
+
+/// The smallest number whose inverse is finite.
+const TINY: f64 = std.f64.MIN_POSITIVE
+/// A coordinate of a centre that lies at infinity.
+const AT_INFINITY: f64 = -10.101
+
+@inline
+fn above(x: [f64], plane: [f64], dim: u64) -> f64 {
+    let s = plane[dim]
+    let n = plane[0..dim]
+    let p = x[0..dim]
+    for k in 0..dim { s = std.f64.fma(p[k], n[k], s) }
+    s
+}
+/// How far a point is above a facet, or below it if the number is negative.
+@inline
+fn Hull.distance(h: Hull, p: u64, f: u64) -> f64 {
+    let d = h.dim
+    above(h.points[p * d..(p + 1) * d], h.planes[f * (d + 1)..(f + 1) * (d + 1)], d)
+}
+fn Hull.interior_distance(h: Hull, f: u64) -> f64 { above(h.interior, h.planes[f * (h.dim + 1)..(f + 1) * (h.dim + 1)], h.dim) }
+fn Hull.center_distance(h: Hull, c: u64, f: u64) -> f64 { above(h.centers[c * h.dim..(c + 1) * h.dim], h.planes[f * (h.dim + 1)..(f + 1) * (h.dim + 1)], h.dim) }
+fn Hull.vertex_distance(h: Hull, v: u64, f: u64) -> f64 { h.distance(h.vertices[v].point, f) }
+/// The cosine of the angle between two normals.
+fn Hull.angle(h: Hull, f: u64, g: u64) -> f64 {
+    let a = f * (h.dim + 1)
+    let b = g * (h.dim + 1)
+    let s: f64 = 0.0
+    for k in 0..h.dim { s = std.f64.fma(h.planes[a + k], h.planes[b + k], s) }
+    s
+}
+/// The squared distance of two points over the first `dim` coordinates.
+fn Hull.square_apart(h: Hull, p: u64, q: u64, dim: u64) -> f64 {
+    let s: f64 = 0.0
+    for k in 0..dim {
+        let d = h.points[p * h.dim + k] - h.points[q * h.dim + k]
+        s = std.f64.fma(d, d, s)
+    }
+    s
+}
+fn Hull.apart(h: Hull, v: u64, w: u64) -> f64 { std.f64.sqrt(h.square_apart(h.vertices[v].point, h.vertices[w].point, h.dim)) }
+
+@inline
+fn det2(a1: f64, a2: f64, b1: f64, b2: f64) -> f64 { std.f64.fma(a1, b2, -(a2 * b1)) }
+@inline
+fn det3(a1: f64, a2: f64, a3: f64, b1: f64, b2: f64, b3: f64, c1: f64, c2: f64, c3: f64) -> f64 {
+    std.f64.fma(c1, det2(a2, a3, b2, b3), std.f64.fma(a1, det2(b2, b3, c2, c3), -(b1 * det2(a2, a3, c2, c3))))
+}
+/// The quotient, or .None where it would overflow.
+fn divide(numer: f64, denom: f64, least: f64) -> Option<f64> {
+    if numer < least && numer > -least { return if std.f64.abs(numer) < std.f64.abs(denom) { .Some(numer / denom) } else { .None } }
+    let t = denom / numer
+    if t > least || t < -least { .Some(numer / denom) } else { .None }
+}
+fn normalize(mut n: [f64], toporient: bool, least: f64) {
+    let dim = n.len()
+    let sum = std.f64.fma(n[0], n[0], n[1] * n[1])
+    for k in 2..dim { sum = std.f64.fma(n[k], n[k], sum) }
+    let norm = std.f64.sqrt(sum)
+    if norm > least {
+        if !toporient { norm = -norm }
+        for k in 0..dim { n[k] /= norm }
+        return
+    }
+    if norm == 0.0 {
+        for k in 0..dim { n[k] = std.f64.sqrt(1.0 / dim.to_f64()) }
+        return
+    }
+    if !toporient { norm = -norm }
+    for k in 0..dim {
+        if divide(n[k], norm, TINY) is .Some(q) {
+            n[k] = q
+            continue
+        }
+        // only the largest direction is left
+        let most: u64 = 0
+        for j in 1..dim { if std.f64.abs(n[j]) > std.f64.abs(n[most]) { most = j } }
+        let sign = if n[most] * norm >= 0.0 { 1.0 } else { -1.0 }
+        for j in 0..dim { n[j] = 0.0 }
+        n[most] = sign
+        return
+    }
+}
+
+/// Turns the first `rows` rows of `gm` into a triangle by partial pivoting. Says whether an odd number of rows was swapped and whether a pivot was
+/// nearly zero.
+fn Hull.eliminate(mut h: Hull, rows: u64, cols: u64) -> (bool, bool) fails { QhullError } {
+    let odd = false
+    let near = false
+    for k in 0..rows {
+        let most = std.f64.abs(h.gm[h.gm_row[k] + k])
+        let at = k
+        for i in k + 1..rows {
+            let t = std.f64.abs(h.gm[h.gm_row[i] + k])
+            if t > most {
+                most = t
+                at = i
+            }
+        }
+        if at != k {
+            h.gm_row.swap(at, k)
+            odd = !odd
+        }
+        if most <= h.near_zero[k] {
+            near = true
+            if most == 0.0 {
+                h.imprecise(.Precision)?
+                continue
+            }
+        }
+        let p = h.gm_row[k]
+        let pivot = h.gm[p + k]
+        for i in k + 1..rows {
+            let r = h.gm_row[i]
+            let n = h.gm[r + k] / pivot
+            for j in k + 1..cols { h.gm[r + j] = std.f64.fma(-n, h.gm[p + j], h.gm[r + j]) }
+        }
+    }
+    (odd, near)
+}
+/// The normal that the triangle in `gm` leaves open, as the plane of facet f. Says whether it is unsure.
+priv fn Hull.back_normal(mut h: Hull, f: u64, sign: bool) -> bool fails { QhullError } {
+    let cols = h.dim
+    let base = f * (cols + 1)
+    let zero = false
+    let last: f64 = if sign { -1.0 } else { 1.0 }
+    h.planes[base + cols - 1] = last
+    let i = cols - 1
+    while i > 0 {
+        i -= 1
+        let r = h.gm_row[i]
+        let s: f64 = 0.0
+        for j in i + 1..cols { s = std.f64.fma(-h.gm[r + j], h.planes[base + j], s) }
+        let d = h.gm[r + i]
+        if std.f64.abs(d) > h.min_denom_2 {
+            h.planes[base + i] = s / d
+            continue
+        }
+        if divide(s, d, h.min_denom_12) is .Some(q) { h.planes[base + i] = q } else {
+            zero = true
+            h.planes[base + i] = last
+            for j in i + 1..cols { h.planes[base + j] = 0.0 }
+        }
+    }
+    if zero { h.imprecise(.Precision)? }
+    zero
+}
+/// The determinant of the first `dim` rows of `gm`, and whether it is nearly zero.
+fn Hull.determinant(mut h: Hull, dim: u64) -> (f64, bool) fails { QhullError } {
+    if dim < 2 { fail .Broken }
+    let a = h.gm_row[0]
+    let b = h.gm_row[1]
+    if dim == 2 {
+        let d = det2(h.gm[a], h.gm[a + 1], h.gm[b], h.gm[b + 1])
+        return (d, std.f64.abs(d) < 10.0 * h.near_zero[1])
+    }
+    if dim == 3 {
+        let c = h.gm_row[2]
+        let d = det3(h.gm[a], h.gm[a + 1], h.gm[a + 2], h.gm[b], h.gm[b + 1], h.gm[b + 2], h.gm[c], h.gm[c + 1], h.gm[c + 2])
+        return (d, std.f64.abs(d) < 10.0 * h.near_zero[2])
+    }
+    let (odd, near) = h.eliminate(dim, dim)?
+    let d: f64 = 1.0
+    let i = dim
+    while i > 0 {
+        i -= 1
+        d *= h.gm[h.gm_row[i] + i]
+    }
+    (if odd { -d } else { d }, near)
+}
+/// The determinant of the simplex of `apex` and the first `dim` points over the first `dim` coordinates.
+fn Hull.simplex_det(mut h: Hull, apex: u64, points: [u64], dim: u64) -> (f64, bool) fails { QhullError } {
+    if points.len() < dim { fail .Broken }
+    for i in 0..dim {
+        h.gm_row[i] = i * dim
+        for k in 0..dim { h.gm[i * dim + k] = h.points[points[i] * h.dim + k] - h.points[apex * h.dim + k] }
+    }
+    h.determinant(dim)?
+}
+
+/// The plane through the corners of a facet, facing outwards.
+fn Hull.set_plane(mut h: Hull, f: u64) fails { QhullError } {
+    let d = h.dim
+    let first = h.vertices[h.facets[f].vertices[0]].point
+    let near = false
+    h.facets[f].has_plane = true
+    if d <= 4 { near = h.plane_by_det(f, first) }
+    if d > 4 || near { near = h.plane_by_elimination(f, first)? }
+    if h.o.delaunay {
+        let last = h.planes[f * (d + 1) + d - 1]
+        h.facets[f].upper = if h.o.upper { last >= h.angle_round * 2.0 } else { last > -h.angle_round * 2.0 }
+    }
+    if h.o.joggled {
+        for i in 0..h.facets[f].vertices.len() {
+            let p = h.vertices[h.facets[f].vertices[i]].point
+            if p == first { continue }
+            let x = std.f64.abs(h.distance(p, f))
+            if x > h.new_vertex_max {
+                h.new_vertex_max = x
+                if x > h.max_outside { h.max_outside = x }
+            }
+        }
+    }
+    let _ = h.check_flipped(f)?
+}
+priv fn Hull.plane_by_det(mut h: Hull, f: u64, first: u64) -> bool {
+    let d = h.dim
+    let top = h.facets[f].toporient
+    let r: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..std.num.min(4, h.facets[f].vertices.len()) { r[i] = h.vertices[h.facets[f].vertices[i]].point * d }
+    let x = h.points.view_of()
+    let base = f * (d + 1)
+    let n: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if d == 2 {
+        n[0] = x[r[1] + 1] - x[r[0] + 1]
+        n[1] = x[r[0]] - x[r[1]]
+    } else if d == 3 {
+        let (x1, y1, z1) = (x[r[1]] - x[r[0]], x[r[1] + 1] - x[r[0] + 1], x[r[1] + 2] - x[r[0] + 2])
+        let (x2, y2, z2) = (x[r[2]] - x[r[0]], x[r[2] + 1] - x[r[0] + 1], x[r[2] + 2] - x[r[0] + 2])
+        n[0] = det2(y2, z2, y1, z1)
+        n[1] = det2(x1, z1, x2, z2)
+        n[2] = det2(x2, y2, x1, y1)
+    } else {
+        let (x1, y1, z1, w1) = (x[r[1]] - x[r[0]], x[r[1] + 1] - x[r[0] + 1], x[r[1] + 2] - x[r[0] + 2], x[r[1] + 3] - x[r[0] + 3])
+        let (x2, y2, z2, w2) = (x[r[2]] - x[r[0]], x[r[2] + 1] - x[r[0] + 1], x[r[2] + 2] - x[r[0] + 2], x[r[2] + 3] - x[r[0] + 3])
+        let (x3, y3, z3, w3) = (x[r[3]] - x[r[0]], x[r[3] + 1] - x[r[0] + 1], x[r[3] + 2] - x[r[0] + 2], x[r[3] + 3] - x[r[0] + 3])
+        n[0] = -det3(y2, z2, w2, y1, z1, w1, y3, z3, w3)
+        n[1] = det3(x2, z2, w2, x1, z1, w1, x3, z3, w3)
+        n[2] = -det3(x2, y2, w2, x1, y1, w1, x3, y3, w3)
+        n[3] = det3(x2, y2, z2, x1, y1, z1, x3, y3, z3)
+    }
+    normalize(mut n[0..d], top, h.min_denom)
+    let offset = std.f64.fma(-x[r[0]], n[0], -(x[r[0] + 1] * n[1]))
+    for k in 2..d { offset = std.f64.fma(-x[r[0] + k], n[k], offset) }
+    let near = false
+    if d > 2 {
+        for i in 1..d {
+            if r[i] == first * d { continue }
+            let t = std.f64.fma(x[r[i]], n[0], x[r[i] + 1] * n[1])
+            for k in 2..d { t = std.f64.fma(x[r[i] + k], n[k], t) }
+            if std.f64.abs(offset + t) > h.dist_round { near = true }
+        }
+    }
+    for k in 0..d { h.planes[base + k] = n[k] }
+    h.planes[base + d] = offset
+    near
+}
+priv fn Hull.plane_by_elimination(mut h: Hull, f: u64, first: u64) -> bool fails { QhullError } {
+    let d = h.dim
+    let i: u64 = 0
+    for j in 0..h.facets[f].vertices.len() {
+        let p = h.vertices[h.facets[f].vertices[j]].point
+        if p == first { continue }
+        h.gm_row[i] = i * d
+        for k in 0..d { h.gm[i * d + k] = h.points[p * d + k] - h.points[first * d + k] }
+        i += 1
+    }
+    let (odd, near) = h.eliminate(d - 1, d)?
+    let sign = h.facets[f].toporient != odd
+    for k in 0..d - 1 { if h.gm[h.gm_row[k] + k] < 0.0 { sign = !sign } }
+    if h.back_normal(f, sign)? { near = true }
+    let base = f * (d + 1)
+    normalize(mut h.planes.slice_mut(base, base + d), true, h.min_denom)
+    let s = -(h.points[first * d] * h.planes[base])
+    for k in 1..d { s = std.f64.fma(-h.points[first * d + k], h.planes[base + k], s) }
+    h.planes[base + d] = s
+    if near { h.face_outside(f) }
+    near
+}
+/// Turns a plane that has the interior point above it.
+fn Hull.face_outside(mut h: Hull, f: u64) {
+    if h.interior_distance(f) > 0.0 { for k in f * (h.dim + 1)..(f + 1) * (h.dim + 1) { h.planes[k] = -h.planes[k] } }
+}
+/// Marks a facet that has the interior point above it; says whether it is right.
+fn Hull.check_flipped(mut h: Hull, f: u64) -> bool fails { QhullError } {
+    if h.facets[f].flipped { return false }
+    if h.interior_distance(f) >= -h.dist_round {
+        h.facets[f].flipped = true
+        if h.num_facets > h.dim + 1 { h.imprecise(.Precision)? }
+        return false
+    }
+    true
+}
+
+/// The mean of the corners, moved into the plane of the facet.
+fn Hull.centrum(mut h: Hull, f: u64) -> u64 {
+    let d = h.dim
+    let c = h.new_center()
+    let count = h.facets[f].vertices.len()
+    for k in 0..d {
+        let s: f64 = 0.0
+        for v in h.facets[f].vertices { s += h.points[h.vertices[v].point * d + k] }
+        h.centers[c * d + k] = s / count.to_f64()
+    }
+    let x = h.center_distance(c, f)
+    for k in 0..d { h.centers[c * d + k] = std.f64.fma(-x, h.planes[f * (d + 1) + k], h.centers[c * d + k]) }
+    c
+}
+fn Hull.need_centrum(mut h: Hull, f: u64) -> u64 {
+    if h.facets[f].center == 0 { h.facets[f].center = h.centrum(f) }
+    h.facets[f].center
+}
+/// The centre of the ball through the corners of a facet of a Delaunay triangulation.
+fn Hull.voronoi_center(mut h: Hull, vertices: [u64]) -> u64 fails { QhullError } {
+    let d = h.dim
+    let dim = d - 1
+    let points = Vec.with_capacity<u64>(vertices.len())
+    for v in vertices { points.push(h.vertices[v].point) }
+    if points.len() < d { fail .Broken }
+    if points.len() > d {
+        let simplex = Vec.new<u64>()
+        h.largest_simplex(dim, points, false, mut simplex)?
+        points = move simplex
+    }
+    let first = points[0]
+    let diff = Vec.with_capacity<f64>(dim * d)
+    for k in 0..dim { for p in points { if p != first { diff.push(h.points[p * d + k] - h.points[first * d + k]) } } }
+    for i in 0..dim {
+        let s: f64 = 0.0
+        for k in 0..dim { s = std.f64.fma(diff[k * dim + i], diff[k * dim + i], s) }
+        diff.push(s)
+    }
+    for k in 0..dim {
+        h.gm_row[k] = k * dim
+        for j in 0..dim { h.gm[k * dim + j] = diff[k * dim + j] }
+    }
+    let (det, _) = h.determinant(dim)?
+    let c = h.new_center()
+    let .Some(factor) = divide(0.5, det, h.min_denom) else {
+        for k in 0..dim { h.centers[c * d + k] = AT_INFINITY }
+        return c
+    }
+    for i in 0..dim {
+        for k in 0..dim {
+            h.gm_row[k] = k * dim
+            let from = if k == i { dim } else { k }
+            for j in 0..dim { h.gm[k * dim + j] = diff[from * dim + j] }
+        }
+        let (x, _) = h.determinant(dim)?
+        h.centers[c * d + i] = std.f64.fma(x, factor, h.points[first * d + i])
+    }
+    c
+}
+
+/// The largest and the smallest distance of the corners of f that g does not have; the larger of the two sizes comes first.
+fn Hull.spread(mut h: Hull, f: u64, g: u64) -> (f64, f64, f64) {
+    for i in 0..h.facets[f].vertices.len() { h.vertices[h.facets[f].vertices[i]].seen = false }
+    for i in 0..h.facets[g].vertices.len() { h.vertices[h.facets[g].vertices[i]].seen = true }
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    for v in h.facets[f].vertices {
+        if h.vertices[v].seen { continue }
+        let x = h.vertex_distance(v, g)
+        if x < least { least = x } else if x > most { most = x }
+    }
+    (if most > -least { most } else { -least }, least, most)
+}
+/// The two corners that are nearest to each other, and their distance.
+fn Hull.nearest_two(h: Hull, vertices: [u64]) -> (f64, u64, u64) {
+    let best = std.f64.MAX
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..vertices.len() {
+        for k in i + 1..vertices.len() {
+            let x = h.square_apart(h.vertices[vertices[i]].point, h.vertices[vertices[k]].point, h.dim)
+            if x < best {
+                best = x
+                a = vertices[i]
+                b = vertices[k]
+            }
+        }
+    }
+    (std.f64.sqrt(best), a, b)
+}
+/// The corner of f farthest above g among those that g lacks, 0 if there is none, with the largest and the smallest distance.
+fn Hull.farthest_vertex(mut h: Hull, f: u64, g: u64) -> (u64, f64, f64) {
+    h.vertex_visit += 1
+    let mark = h.vertex_visit
+    for i in 0..h.facets[g].vertices.len() { h.vertices[h.facets[g].vertices[i]].visit = mark }
+    let best: u64 = 0
+    let most: f64 = 0.0
+    let least: f64 = 0.0
+    for i in 0..h.facets[f].vertices.len() {
+        let v = h.facets[f].vertices[i]
+        if h.vertices[v].visit == mark { continue }
+        h.vertices[v].visit = mark
+        let x = h.vertex_distance(v, g)
+        if best == 0 {
+            most = x
+            least = x
+            best = v
+        } else if x > most {
+            most = x
+            best = v
+        } else if x < least { least = x }
+    }
+    (best, most, least)
+}
+/// Do the normals of the new facets lie in different octants?
+fn Hull.sharp(h: Hull) -> bool {
+    let d = h.dim
+    let first = h.newfacet_list * (d + 1)
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        for k in 0..d { if (h.planes[first + k] > 0.0) != (h.planes[f * (d + 1) + k] > 0.0) { return true } }
+        f = h.facets[f].next
+    }
+    false
+}
+
+fn round_error(dim: u64, most: f64, sum: f64) -> f64 {
+    let t = std.f64.min(std.f64.sqrt(dim.to_f64()) * most, sum)
+    std.f64.EPSILON * std.f64.fma(dim.to_f64() * t, 1.01, most)
+}
+/// The points with the smallest and the largest coordinate of each dimension; sets what depends on the size of the numbers.
+fn Hull.extremes(mut h: Hull) -> Vec<u64> {
+    let d = h.dim
+    h.max_outside = 0.0
+    h.max_abs = 0.0
+    h.max_width = -std.f64.MAX
+    h.max_sum = 0.0
+    h.min_vertex = 0.0
+    h.was_coplanar = false
+    if h.zero_centrum { h.zero_all_ok = true }
+    let r = Vec.with_capacity<u64>(2 * d)
+    for k in 0..d {
+        let low: u64 = if h.good_point == 0 { 1 } else { 0 }
+        let high = low
+        for p in 0..h.numpoints {
+            if p == h.good_point { continue }
+            let x = h.points[p * d + k]
+            if h.points[high * d + k] < x { high = p } else if h.points[low * d + k] > x { low = p }
+        }
+        let least = h.points[low * d + k]
+        let most = h.points[high * d + k]
+        if k == d - 1 {
+            h.min_last = least
+            h.max_last = most
+        }
+        let size = h.max_abs
+        if !(h.o.scale_last && k == d - 1) {
+            size = std.f64.max(most, -least)
+            if h.good_point != NOWHERE { size = std.f64.max(size, std.f64.abs(h.points[h.good_point * d + k])) }
+            h.max_width = std.f64.max(h.max_width, most - least)
+        }
+        h.max_abs = std.f64.max(h.max_abs, size)
+        h.max_sum += size
+        r.push(low)
+        r.push(high)
+        h.near_zero[k] = 80.0 * h.max_sum * std.f64.EPSILON
+    }
+    r
+}
+/// Scales the last coordinate so that it goes from 0 to `newhigh`.
+fn Hull.scale_last(mut h: Hull, from: u64, low: f64, high: f64, newhigh: f64) fails { QhullError } {
+    h.last_low = low
+    h.last_high = high
+    h.last_newhigh = newhigh
+    h.scaled = true
+    let .Some(scale) = divide(newhigh, high - low, TINY) else { fail .Scale }
+    let shift = std.f64.fma(-low, scale, 0.0)
+    for p in from..h.total {
+        let i = p * h.dim + h.dim - 1
+        h.points[i] = std.f64.fma(h.points[i], scale, shift)
+    }
+}
+/// How far rounding errors go, and all thresholds that follow from it.
+fn Hull.set_roundoff(mut h: Hull) fails { QhullError } {
+    let d = h.dim.to_f64()
+    h.dist_round = if h.o.roundoff >= 0.0 { h.o.roundoff } else { round_error(h.dim, h.max_abs, h.max_sum) }
+    h.min_denom = TINY * h.max_abs
+    h.min_denom_12 = std.f64.sqrt(TINY * d)
+    h.min_denom_2 = h.min_denom_12 * h.max_abs
+    h.angle_round = 1.01 * d * std.f64.EPSILON
+    if h.premerge_cos < FAR { h.premerge_cos -= h.angle_round }
+    if h.postmerge_cos < FAR { h.postmerge_cos -= h.angle_round }
+    h.premerge_centrum += 2.0 * h.dist_round
+    h.postmerge_centrum += 2.0 * h.dist_round
+    let widest = std.f64.min(1.0, std.f64.min(h.premerge_cos, h.postmerge_cos))
+    h.one_merge = std.f64.fma(std.f64.sqrt(d) * h.max_width, std.f64.sqrt(std.f64.fma(-widest, widest, 1.0)), h.dist_round)
+    h.one_merge = std.f64.max(h.one_merge, std.f64.fma(d, h.premerge_centrum, h.dist_round))
+    h.one_merge = std.f64.max(h.one_merge, std.f64.fma(d, h.postmerge_centrum, h.dist_round))
+    h.near_inside = h.one_merge * 5.0
+    if h.o.joggled {
+        if h.o.keep_coplanar || h.o.keep_inside {
+            h.keep_near_inside = true
+            h.near_inside = std.f64.max(h.near_inside, 2.0 * std.f64.fma(std.f64.sqrt(d), h.joggle, h.dist_round))
+        }
+        if h.joggle < h.dist_round { fail .Scale }
+    }
+    let approximate = h.o.outside >= 0.0
+    if approximate { h.min_outside = h.o.outside }
+    if h.min_visible > FAR {
+        h.min_visible = if !h.merging { h.dist_round } else if h.dim <= 3 { h.premerge_centrum } else { 3.0 * h.premerge_centrum }
+        if approximate { h.min_visible = std.f64.min(h.min_visible, h.min_outside) }
+    }
+    if h.max_coplanar > FAR { h.max_coplanar = h.min_visible }
+    if !approximate {
+        h.min_outside = 2.0 * h.min_visible
+        if h.premerge_cos < FAR { h.min_outside = std.f64.max(h.min_outside, (1.0 - h.premerge_cos) * h.max_abs) }
+    }
+    h.wide_facet = std.f64.max(h.min_outside, std.f64.max(6.0 * h.max_coplanar, 6.0 * h.min_visible))
+    h.max_vertex = h.dist_round
+    h.min_vertex = -h.dist_round
+    h.set_outer()
+}
+fn Hull.set_outer(mut h: Hull) { h.outer = std.f64.max(std.f64.max(h.max_outside, h.one_merge + h.dist_round), h.min_outside) }
+
+/// Adds points to `simplex` until it has `dim` + 1, each time the one that makes the largest simplex. If the points in `best` make a flat
+/// one, all points of the input are tried, if they may.
+fn Hull.largest_simplex(mut h: Hull, dim: u64, best: [u64], all: bool, mut simplex: Vec<u64>) fails { QhullError } {
+    if h.max_width <= 0.0 { fail .Flat }
+    let count = if all { h.numpoints } else { 0 }
+    let start = simplex.len()
+    let most: f64 = -1.0
+    if start >= 2 { most = std.f64.pow(h.max_width, start.to_f64() - 1.0) } else {
+        let low = NOWHERE
+        let high = NOWHERE
+        let least = std.f64.MAX
+        most = -std.f64.MAX
+        for i in 0..if best.len() >= 2 { best.len() } else { count } {
+            let p = if best.len() >= 2 { best[i] } else { i }
+            if p == h.good_point && best.len() < 2 { continue }
+            let x = h.points[p * h.dim]
+            if most < x {
+                most = x
+                high = p
+            }
+            if least > x {
+                least = x
+                low = p
+            }
+        }
+        most -= least
+        if low == NOWHERE || high == NOWHERE { fail .Flat }
+        put_new(mut simplex, low)
+        if simplex.len() < 2 { put_new(mut simplex, high) }
+        start = simplex.len()
+        if start < 2 {
+            h.imprecise(.Flat)?
+            fail .Flat
+        }
+    }
+    for i in start..dim + 1 {
+        let before = most
+        let choice = NOWHERE
+        let near = false
+        most = -1.0
+        for p in best {
+            if is_in(simplex, p) || p == choice { continue }
+            let (x, n) = h.simplex_det(p, simplex, i)?
+            if std.f64.abs(x) > most {
+                most = std.f64.abs(x)
+                choice = p
+                near = n
+            }
+        }
+        let target = before * h.max_width
+        let narrow = most > 0.0 && most / target < 1.0e-3
+        if choice == NOWHERE || near || narrow {
+            for p in 0..count {
+                if p == h.good_point || is_in(best, p) || is_in(simplex, p) { continue }
+                let (x, n) = h.simplex_det(p, simplex, i)?
+                if std.f64.abs(x) > most {
+                    most = std.f64.abs(x)
+                    choice = p
+                    near = n
+                    if !near && !h.o.all_points && most > 1.0e-2 * target { break }
+                }
+            }
+        }
+        if choice == NOWHERE { fail .Flat }
+        simplex.push(choice)
+    }
+}
+
+/// The volume of the simplex of a point and a ridge, seen from outside. `apex` is a corner of the facet or a centrum.
+priv fn Hull.simplex_area(mut h: Hull, f: u64, apex: [f64], vertices: [u64], corner: u64, toporient: bool) -> f64 fails { QhullError } {
+    let d = h.dim
+    let base = f * (d + 1)
+    let i: u64 = 0
+    for v in vertices {
+        if v == corner { continue }
+        let p = h.vertices[v].point
+        h.gm_row[i] = i * d
+        if corner != 0 { for k in 0..d { h.gm[i * d + k] = h.points[p * d + k] - apex[k] } } else {
+            let x = h.distance(p, f)
+            if x < -h.wide_facet { return 0.0 }
+            for k in 0..d { h.gm[i * d + k] = std.f64.fma(-x, h.planes[base + k], h.points[p * d + k]) - apex[k] }
+        }
+        i += 1
+    }
+    if i != d - 1 { fail .Broken }
+    h.gm_row[i] = i * d
+    if h.o.delaunay {
+        for j in 0..d - 1 { h.gm[j * d + d - 1] = 0.0 }
+        for k in 0..d { h.gm[i * d + k] = 0.0 }
+        h.gm[i * d + d - 1] = -1.0
+    } else { for k in 0..d { h.gm[i * d + k] = h.planes[base + k] } }
+    let (x, _) = h.determinant(d)?
+    let factor: f64 = 1.0
+    for k in 2..d { factor *= k.to_f64() }
+    (if toporient { -x } else { x }) * (1.0 / factor)
+}
+priv fn Hull.facet_area(mut h: Hull, f: u64) -> f64 fails { QhullError } {
+    let d = h.dim
+    let vertices = h.facets[f].vertices.clone()
+    let area: f64 = 0.0
+    if h.facets[f].simplicial {
+        let p = h.vertices[vertices[0]].point
+        area = h.simplex_area(f, h.points[p * d..(p + 1) * d].to_vec(), vertices, vertices[0], h.facets[f].toporient)?
+    } else {
+        let own = h.voronoi_centers || h.facets[f].center == 0
+        let c = if own { h.centrum(f) } else { h.facets[f].center }
+        let apex = h.centers[c * d..(c + 1) * d].to_vec()
+        if own { h.free_centers.push(c) }
+        for r in h.facets[f].ridges.clone() { area += h.simplex_area(f, apex, h.ridges[r].vertices.clone(), 0, h.ridges[r].top == f)? }
+    }
+    if h.facets[f].upper && h.o.delaunay { -area } else { area }
+}
+/// The area of all facets, and the volume below them.
+fn Hull.measure(mut h: Hull) fails { QhullError } {
+    h.total_area = 0.0
+    h.total_volume = 0.0
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        let at = f
+        f = h.facets[f].next
+        if !h.facets[at].has_plane || (h.facets[at].upper && h.o.infinity) { continue }
+        if !h.facets[at].has_area {
+            h.facets[at].area = h.facet_area(at)?
+            h.facets[at].has_area = true
+        }
+        let area = h.facets[at].area
+        if h.o.delaunay {
+            if h.facets[at].upper == h.o.upper { h.total_area += area }
+        } else {
+            h.total_area += area
+            h.total_volume += -h.interior_distance(at) * area / h.dim.to_f64()
+        }
+    }
+}

@@ -1,0 +1,300 @@
+namespace sparse
+
+/// Every number with its place; of any number of dimensions. `coords` has one list for each dimension. The numbers may come in any
+/// order, and those in the same place add up.
+@derive(Eq)
+pub struct Coo<T> { pub shape: Vec<u64>, pub coords: Vec<Vec<u64>>, pub data: Vec<T> }
+
+/// From the places and the numbers there.
+pub fn coo<T>(shape: [u64], move coords: Vec<Vec<u64>>, move data: Vec<T>) -> Coo<T> {
+    let out = Coo { shape: shape.to_vec(), coords, data }
+    assert out.is_valid()
+    out
+}
+/// Whether there is a place inside the shape for every number.
+pub fn Coo.is_valid<T>(a: Coo<T>) -> bool {
+    if a.coords.len() != a.shape.len() { return false }
+    for d in 0..a.shape.len() {
+        if a.coords[d].len() != a.data.len() { return false }
+        for i in a.coords[d] { if i >= a.shape[d] { return false } }
+    }
+    true
+}
+/// Without a number.
+pub fn empty_coo<T>(shape: [u64]) -> Coo<T> {
+    let coords = Vec.new<Vec<u64>>()
+    for _ in shape { coords.push(Vec.new<u64>()) }
+    Coo { shape: shape.to_vec(), coords, data: Vec.new<T>() }
+}
+/// From a full array of any number of dimensions, without its zeros.
+pub fn coo_from_dense<T: Entry + Copy>(a: nd.Array<T>) -> Coo<T> {
+    let keys = Vec.new<u64>()
+    let data = Vec.new<T>()
+    for i in 0..a.data.len() {
+        if !is_zero(a.data[i]) {
+            keys.push(i)
+            data.push(a.data[i].clone())
+        }
+    }
+    Coo { shape: a.shape.clone(), coords: unraveled(keys, a.shape), data }
+}
+/// 0, 1, 2 and so on: every dimension.
+priv fn upto(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for d in 0..n { out.push(d) }
+    out
+}
+/// The places in a list of all places.
+@overflow(wrap)
+priv fn raveled(coords: [Vec<u64>], shape: [u64], axes: [u64], n: u64) -> Vec<u64> {
+    let out = std.Vec.filled(n, 0u64)
+    for d in axes {
+        let size = shape[d]
+        let of = coords[d][0..n]
+        for i in 0..n { out[i] = out[i] * size + of[i] }
+    }
+    out
+}
+priv fn unraveled(keys: [u64], shape: [u64]) -> Vec<Vec<u64>> {
+    let steps = nd.strides(shape)
+    let out = Vec.with_capacity<Vec<u64>>(shape.len())
+    for d in 0..shape.len() {
+        let of = Vec.with_capacity<u64>(keys.len())
+        let (step, size) = (steps[d], shape[d])
+        for k in keys { of.push(k / step % size) }
+        out.push(of)
+    }
+    out
+}
+priv fn among(list: [u64], x: u64) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}
+/// Rows, columns and numbers in any order, as a matrix by rows. Numbers in the same place are added up.
+@overflow(wrap)
+priv fn gathered<T: Entry + Copy>(rows: u64, cols: u64, r: [u64], c: [u64], x: [T]) -> Csr<T> {
+    let n = x.len()
+    let indptr = std.Vec.filled(rows + 1, 0u64)
+    for i in r { indptr[i + 1] += 1 }
+    for i in 0..rows { indptr[i + 1] += indptr[i] }
+    let next = indptr.clone()
+    let indices = std.Vec.filled(n, 0u64)
+    let data: Vec<T> = zeros(n)
+    for k in 0..n {
+        let at = next[r[k]]
+        next[r[k]] = at + 1
+        indices[at] = c[k]
+        data[at] = x[k].clone()
+    }
+    let out = Csr { rows, cols, indptr, indices, data }
+    out.sum_duplicates()
+    out
+}
+
+pub fn Coo.nnz<T>(a: Coo<T>) -> u64 { a.data.len() }
+pub fn Coo.rank<T>(a: Coo<T>) -> u64 { a.shape.len() }
+/// As a matrix whose columns are the places along `over` and whose rows are the places along the other dimensions; and the shape of those.
+fn Coo.unfolded<T: Entry + Copy>(a: Coo<T>, over: [u64]) -> (Csr<T>, Vec<u64>) {
+    let rest = Vec.new<u64>()
+    let kept = Vec.new<u64>()
+    let cols: u64 = 1
+    for d in over { cols *= a.shape[d] }
+    for d in 0..a.shape.len() {
+        if !among(over, d) {
+            rest.push(d)
+            kept.push(a.shape[d])
+        }
+    }
+    let n = a.data.len()
+    (gathered(nd.count(kept), cols, raveled(a.coords, a.shape, rest, n), raveled(a.coords, a.shape, over, n), a.data), kept)
+}
+/// As a matrix of one row that goes through all places, in order and without a place twice.
+fn Coo.flat<T: Entry + Copy>(a: Coo<T>) -> Csr<T> {
+    let rank = a.shape.len()
+    let size = nd.count(a.shape)
+    if rank >= 2 && a.shape[0] <= 2 * a.data.len() + 64 {
+        let others = Vec.new<u64>()
+        for d in 1..rank { others.push(d) }
+        let (m, _) = a.unfolded(others)
+        for i in 0..m.rows { for k in m.indptr[i]..m.indptr[i + 1] { m.indices[k] += i * m.cols } }
+        return Csr { rows: 1, cols: size, indptr: [0, m.data.len()], indices: m.indices, data: m.data }
+    }
+    let all = upto(rank)
+    let out = Csr { rows: 1, cols: size, indptr: [0, a.data.len()], indices: raveled(a.coords, a.shape, all, a.data.len()), data: a.data.clone() }
+    out.sum_duplicates()
+    out
+}
+priv fn folded<T>(shape: [u64], move flat: Csr<T>) -> Coo<T> { Coo { shape: shape.to_vec(), coords: unraveled(flat.indices, shape), data: flat.data } }
+
+/// Puts the numbers in order, row after row, and adds up those in the same place.
+pub fn Coo.sum_duplicates<T: Entry + Copy>(mut a: Coo<T>) {
+    if !a.has_canonical_format() { a = folded(a.shape, a.flat()) }
+}
+/// Whether the numbers are in order, row after row, and none shares its place.
+pub fn Coo.has_canonical_format<T>(a: Coo<T>) -> bool {
+    for k in 1..a.data.len() {
+        let later = false
+        for of in a.coords {
+            if of[k - 1] != of[k] {
+                later = of[k - 1] < of[k]
+                break
+            }
+        }
+        if !later { return false }
+    }
+    true
+}
+/// Keeps the numbers whose mark is `true`.
+fn Coo.kept<T: Copy>(a: Coo<T>, marks: [bool]) -> Coo<T> {
+    let out = Coo { shape: a.shape.clone(), coords: Vec.new<Vec<u64>>(), data: Vec.new<T>() }
+    for of in a.coords {
+        let next = Vec.new<u64>()
+        for k in 0..marks.len() { if marks[k] { next.push(of[k]) } }
+        out.coords.push(next)
+    }
+    for k in 0..marks.len() { if marks[k] { out.data.push(a.data[k].clone()) } }
+    out
+}
+/// Drops the zeros that are stored.
+pub fn Coo.eliminate_zeros<T: Entry + Copy>(mut a: Coo<T>) {
+    let marks = Vec.with_capacity<bool>(a.data.len())
+    for x in a.data { marks.push(!is_zero(x)) }
+    a = a.kept(marks)
+}
+/// Numbers in the same place are added up.
+pub fn Coo.to_dense<T: Entry + Copy>(a: Coo<T>) -> nd.Array<T> {
+    let out: Vec<T> = zeros(nd.count(a.shape))
+    let all = upto(a.shape.len())
+    let keys = raveled(a.coords, a.shape, all, a.data.len())
+    for k in 0..keys.len() { out[keys[k]] = Entry.plus(out[keys[k]], a.data[k]) }
+    nd.of(a.shape.clone(), out)
+}
+/// An array of one dimension becomes a matrix of one row.
+pub fn Coo.to_csr<T: Entry + Copy>(a: Coo<T>) -> Csr<T> {
+    assert a.shape.len() == 1 || a.shape.len() == 2
+    if a.shape.len() == 1 { return gathered(1, a.shape[0], std.Vec.filled(a.data.len(), 0u64), a.coords[0], a.data) }
+    gathered(a.shape[0], a.shape[1], a.coords[0], a.coords[1], a.data)
+}
+pub fn Csr.to_coo<T: Copy>(a: Csr<T>) -> Coo<T> { Coo { shape: [a.rows, a.cols], coords: [a.row_of_each(), a.indices.clone()], data: a.data.clone() } }
+/// The row of every stored number.
+fn Csr.row_of_each<T>(a: Csr<T>) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.data.len())
+    for i in 0..a.rows { for _ in a.indptr[i]..a.indptr[i + 1] { out.push(i) } }
+    out
+}
+
+/// The same numbers in another shape, row after row. One size may be -1 and follows from the others.
+pub fn Coo.reshape<T: Entry + Copy>(a: Coo<T>, shape: [i64]) -> Coo<T> {
+    let size = nd.count(a.shape)
+    let known: u64 = 1
+    let open: u64 = 0
+    for s in shape { if s == -1 { open += 1 } else { known *= s.to_u64() } }
+    assert open <= 1
+    let to = Vec.with_capacity<u64>(shape.len())
+    for s in shape { to.push(if s == -1 { size / known } else { s.to_u64() }) }
+    assert nd.count(to) == size
+    let all = upto(a.shape.len())
+    Coo { coords: unraveled(raveled(a.coords, a.shape, all, a.data.len()), to), shape: to, data: a.data.clone() }
+}
+/// The same with both shapes read column after column.
+pub fn Coo.reshape_down<T: Entry + Copy>(a: Coo<T>, shape: [i64]) -> Coo<T> {
+    let back = Vec.with_capacity<i64>(shape.len())
+    for k in 0..shape.len() { back.push(shape[shape.len() - 1 - k]) }
+    a.t().reshape(back).t()
+}
+/// Dimension i of the answer is dimension axes[i].
+pub fn Coo.transpose<T: Copy>(a: Coo<T>, axes: [i64]) -> Coo<T> {
+    let rank = a.shape.len()
+    assert axes.len() == rank
+    let seen = std.Vec.filled(rank, false)
+    let shape = Vec.with_capacity<u64>(rank)
+    let coords = Vec.with_capacity<Vec<u64>>(rank)
+    for x in axes {
+        let d = nd.axis_of(x, rank)
+        assert !seen[d]
+        seen[d] = true
+        shape.push(a.shape[d])
+        coords.push(a.coords[d].clone())
+    }
+    Coo { shape, coords, data: a.data.clone() }
+}
+/// All dimensions the other way round.
+pub fn Coo.t<T: Copy>(a: Coo<T>) -> Coo<T> {
+    let axes = Vec.new<i64>()
+    for d in 0..a.shape.len() { axes.push((a.shape.len() - 1 - d).to_i64()) }
+    a.transpose(axes)
+}
+/// Rows become columns in every matrix of a stack.
+pub fn Coo.mt<T: Copy>(a: Coo<T>) -> Coo<T> { a.swapaxes(-1, -2) }
+pub fn Coo.swapaxes<T: Copy>(a: Coo<T>, x: i64, y: i64) -> Coo<T> {
+    let rank = a.shape.len()
+    let axes = Vec.new<i64>()
+    for d in 0..rank { axes.push(d.to_i64()) }
+    axes.swap(nd.axis_of(x, rank), nd.axis_of(y, rank))
+    a.transpose(axes)
+}
+/// With a dimension of size 1 that becomes number `axis`.
+pub fn Coo.expand_dims<T: Copy>(a: Coo<T>, axis: i64) -> Coo<T> {
+    let at = nd.axis_of(axis, a.shape.len() + 1)
+    let shape = Vec.new<u64>()
+    let coords = Vec.new<Vec<u64>>()
+    for d in 0..=a.shape.len() {
+        if d == at {
+            shape.push(1)
+            coords.push(std.Vec.filled(a.data.len(), 0u64))
+        }
+        if d < a.shape.len() {
+            shape.push(a.shape[d])
+            coords.push(a.coords[d].clone())
+        }
+    }
+    Coo { shape, coords, data: a.data.clone() }
+}
+/// Cuts off what lies outside the new shape, and adds empty places where it is larger. With fewer dimensions than before the last ones
+/// are joined first; with more, the numbers go on row after row.
+pub fn Coo.resize<T: Entry + Copy>(mut a: Coo<T>, shape: [u64]) {
+    let (old, new) = (a.shape.len(), shape.len())
+    if new > old {
+        let flat = a.reshape([-1])
+        flat.resize([nd.count(shape)])
+        a = Coo { coords: unraveled(flat.coords[0], shape), shape: shape.to_vec(), data: flat.data }
+        return
+    }
+    if new < old {
+        assert new > 0
+        let to = Vec.new<i64>()
+        for d in 0..new - 1 { to.push(a.shape[d].to_i64()) }
+        to.push(-1)
+        a = a.reshape(to)
+    }
+    let marks = std.Vec.filled(a.data.len(), true)
+    let cut = false
+    for d in 0..shape.len() {
+        if shape[d] >= a.shape[d] { continue }
+        cut = true
+        for k in 0..marks.len() { if a.coords[d][k] >= shape[d] { marks[k] = false } }
+    }
+    if cut { a = a.kept(marks) }
+    a.shape = shape.to_vec()
+}
+/// The array again and again along its dimensions of size 1, and along new ones in front, until it has this shape.
+pub fn Coo.broadcast_to<T: Copy>(a: Coo<T>, shape: [u64]) -> Coo<T> {
+    let out = a.clone()
+    assert shape.len() >= a.shape.len()
+    while out.shape.len() < shape.len() { out = out.expand_dims(0) }
+    for d in 0..shape.len() {
+        if out.shape[d] == shape[d] { continue }
+        assert out.shape[d] == 1
+        let n = out.data.len()
+        for e in 0..shape.len() {
+            let of = Vec.with_capacity<u64>(n * shape[d])
+            for i in 0..shape[d] { if e == d { for _ in 0..n { of.push(i) } } else { for x in out.coords[e] { of.push(x) } } }
+            out.coords[e] = of
+        }
+        let data = Vec.with_capacity<T>(n * shape[d])
+        for _ in 0..shape[d] { for x in out.data { data.push(x.clone()) } }
+        out.data = data
+        out.shape[d] = shape[d]
+    }
+    out
+}

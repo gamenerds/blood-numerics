@@ -1,0 +1,402 @@
+namespace sparse
+
+// Indexing and assignment, as numpy has them: cuts, lists of places, and masks.
+
+/// What to take along one dimension, or with a mask along as many as the mask has.
+pub enum Pick {
+    Cut(nd.Cut)
+    /// These places. Several lists go together place by place and spread over one shape.
+    Of(nd.Array<i64>)
+    /// The places where the mask is `true`.
+    Where(nd.Array<bool>)
+}
+/// Where a dimension of the answer comes from.
+@derive(Copy)
+priv enum Source { New, Cut(u64), List(u64) }
+priv struct Plan {
+    /// First place, step and count for every dimension that a cut goes through.
+    cuts: Vec<(i64, i64, u64)>
+    /// The dimensions with one place or a list of them, and those places, all lists of one length.
+    listed: Vec<u64>
+    lists: Vec<Vec<u64>>
+    /// The shape of the lists before they were laid flat.
+    spread: Vec<u64>
+    from: Vec<Source>
+    shape: Vec<u64>
+}
+priv fn plan(shape: [u64], keys: [Pick]) -> Plan {
+    let given: u64 = 0
+    for k in keys {
+        given += match k {
+            .Cut(.New) | .Cut(.Rest) => 0,
+            .Where(m) => m.shape.len(),
+            _ => 1,
+        }
+    }
+    assert given <= shape.len()
+    let cuts = std.Vec.filled(shape.len(), (0i64, 1i64, 0u64))
+    let listed = Vec.new<u64>()
+    let raw = Vec.new<nd.Array<i64>>()
+    let from = Vec.new<Source>()
+    // where the lists stand among the keys, and whether something stands between them
+    let first: Option<u64> = .None
+    let apart = false
+    let open = false
+    let lists = false
+    let d: u64 = 0
+    let rest = false
+    for n in 0..=keys.len() {
+        let k: Pick = if n < keys.len() { keys[n].clone() } else if rest { break } else { .Cut(.Rest) }
+        let listing = match k {
+            .Cut(.At(_)) | .Of(_) | .Where(_) => true,
+            _ => false,
+        }
+        if listing {
+            if first is .None { first = .Some(from.len()) } else if !open { apart = true }
+        }
+        // the end of the keys is no gap between lists
+        open = listing
+        match k {
+            .Cut(.New) => from.push(.New),
+            .Cut(.Rest) => {
+                assert !rest || n == keys.len()
+                rest = true
+                for _ in given..shape.len() {
+                    cuts[d] = (0, 1, shape[d])
+                    from.push(.Cut(d))
+                    d += 1
+                }
+            }
+            .Cut(.At(i)) => {
+                raw.push(nd.scalar(nd.axis_of(i, shape[d]).to_i64()))
+                listed.push(d)
+                d += 1
+            }
+            .Cut(c) => {
+                let (a, b, step) = ends_of(c, shape[d])
+                cuts[d] = (a, step, how_many(a, b, step))
+                from.push(.Cut(d))
+                d += 1
+            }
+            .Of(at) => {
+                lists = true
+                raw.push(at.clone())
+                listed.push(d)
+                d += 1
+            }
+            .Where(m) => {
+                lists = true
+                for e in 0..m.shape.len() { assert m.shape[e] == shape[d + e] }
+                let places = Vec.new<u64>()
+                for i in 0..m.data.len() { if m.data[i] { places.push(i) } }
+                for of in unraveled(places, m.shape) {
+                    let signed = Vec.with_capacity<i64>(of.len())
+                    for i in of { signed.push(i.to_i64()) }
+                    raw.push(nd.list(signed))
+                    listed.push(d)
+                    d += 1
+                }
+            }
+        }
+    }
+    let spread = Vec.new<u64>()
+    for r in raw { spread = nd.broadcast_shapes(spread, r.shape) }
+    let out = Vec.new<Vec<u64>>()
+    for k in 0..raw.len() {
+        let places = Vec.with_capacity<u64>(nd.count(spread))
+        for i in raw[k].broadcast_to(spread).data { places.push(nd.axis_of(i, shape[listed[k]])) }
+        out.push(places)
+    }
+    if lists {
+        let at = if apart { 0 } else { first ?? 0 }
+        let with = from[0..at].to_vec()
+        for e in 0..spread.len() { with.push(.List(e)) }
+        for s in from[at..from.len()] { with.push(s) }
+        from = with
+    }
+    let sizes = Vec.new<u64>()
+    for s in from {
+        sizes.push(match s {
+            .New => 1,
+            .Cut(e) => { let (_, _, n) = cuts[e]; n }
+            .List(e) => spread[e],
+        })
+    }
+    Plan { cuts, listed, lists: out, spread, from, shape: sizes }
+}
+/// Every stored number that the plan takes, with the number of its place in the lists; a number may be taken more than once.
+priv fn found<T>(a: Coo<T>, p: Plan) -> (Vec<u64>, Vec<u64>) {
+    let n = a.data.len()
+    let fits = std.Vec.filled(n, true)
+    for d in 0..a.shape.len() {
+        if among(p.listed, d) { continue }
+        let (from, step, count) = p.cuts[d]
+        if from == 0 && step == 1 && count == a.shape[d] { continue }
+        for k in 0..n {
+            let off = a.coords[d][k].to_i64() - from
+            if off % step != 0 || off / step < 0 || off / step >= count.to_i64() { fits[k] = false }
+        }
+    }
+    let which = Vec.new<u64>()
+    let place = Vec.new<u64>()
+    let points = nd.count(p.spread)
+    if points == 1 {
+        for k in 0..n {
+            let same = fits[k]
+            for e in 0..p.listed.len() { if a.coords[p.listed[e]][k] != p.lists[e][0] { same = false } }
+            if same {
+                which.push(k)
+                place.push(0)
+            }
+        }
+        return (which, place)
+    }
+    let sizes = Vec.new<u64>()
+    for d in p.listed { sizes.push(a.shape[d]) }
+    let sorted = Vec.with_capacity<(u64, u64)>(points)
+    let keys = raveled(p.lists, sizes, upto(sizes.len()), points)
+    for i in 0..points { sorted.push((keys[i], i)) }
+    std.Vec.sort_unstable(mut sorted)
+    let own = raveled(a.coords, a.shape, p.listed, n)
+    for k in 0..n {
+        if !fits[k] { continue }
+        let lo: u64 = 0
+        let hi = points
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let (key, _) = sorted[mid]
+            if key < own[k] { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < points {
+            let (key, i) = sorted[lo]
+            if key != own[k] { break }
+            which.push(k)
+            place.push(i)
+            lo += 1
+        }
+    }
+    (which, place)
+}
+/// The part that the keys name: `a.pick([.Of(rows), .Cut(.All)])`. A place that is stored more than once stays so.
+pub fn Coo.pick<T: Copy>(a: Coo<T>, keys: [Pick]) -> Coo<T> {
+    let p = plan(a.shape, keys)
+    let (which, place) = found(a, p)
+    let steps = nd.strides(p.spread)
+    let coords = Vec.with_capacity<Vec<u64>>(p.from.len())
+    for s in p.from {
+        let of = Vec.with_capacity<u64>(which.len())
+        match s {
+            .New => { for _ in which { of.push(0) } }
+            .Cut(d) => {
+                let (from, step, _) = p.cuts[d]
+                for k in which { of.push(((a.coords[d][k].to_i64() - from) / step).to_u64()) }
+            }
+            .List(e) => { for i in place { of.push(i / steps[e] % p.spread[e]) } }
+        }
+        coords.push(of)
+    }
+    let data = Vec.with_capacity<T>(which.len())
+    for k in which { data.push(a.data[k].clone()) }
+    Coo { shape: p.shape, coords, data }
+}
+priv fn as_picks(cuts: [nd.Cut]) -> Vec<Pick> {
+    let out = Vec.new<Pick>()
+    for c in cuts { out.push(.Cut(c)) }
+    out
+}
+/// One cut for each dimension; the last ones may be left out.
+pub fn Coo.slice<T: Copy>(a: Coo<T>, cuts: [nd.Cut]) -> Coo<T> { a.pick(as_picks(cuts)) }
+/// The number at one place, whose parts count from the end when below 0.
+pub fn Coo.at<T: Entry + Copy>(a: Coo<T>, place: [i64]) -> T {
+    assert place.len() == a.shape.len()
+    let at = Vec.new<u64>()
+    for d in 0..place.len() { at.push(nd.axis_of(place[d], a.shape[d])) }
+    let s: T = Entry.zero()
+    for k in 0..a.data.len() {
+        let same = true
+        for d in 0..at.len() { if a.coords[d][k] != at[d] { same = false } }
+        if same { s = Entry.plus(s, a.data[k]) }
+    }
+    s
+}
+
+/// Sets the part that the keys name; x spreads over it as in numpy, and its zeros empty their places. Where a list names a place twice,
+/// the last number stays.
+pub fn Coo.put<T: Entry + Copy>(mut a: Coo<T>, keys: [Pick], x: nd.Array<T>) {
+    let p = plan(a.shape, keys)
+    a.set(p, coo_from_dense(x.broadcast_to(p.shape)))
+}
+/// The same with sparse numbers.
+pub fn Coo.put_sparse<T: Entry + Copy>(mut a: Coo<T>, keys: [Pick], x: Coo<T>) {
+    let p = plan(a.shape, keys)
+    let y = x.trimmed(p.shape.len()).broadcast_to(p.shape)
+    y.sum_duplicates()
+    a.set(p, y)
+}
+/// Without dimensions of size 1 at the front, or else at the end, until there are no more than `rank`.
+priv fn Coo.trimmed<T: Copy>(a: Coo<T>, rank: u64) -> Coo<T> {
+    let from: u64 = 0
+    let to = a.shape.len()
+    while to - from > rank {
+        if a.shape[from] == 1 { from += 1 } else {
+            assert a.shape[to - 1] == 1
+            to -= 1
+        }
+    }
+    Coo { shape: a.shape[from..to].to_vec(), coords: a.coords[from..to].to_vec(), data: a.data.clone() }
+}
+priv fn Coo.set<T: Entry + Copy>(mut a: Coo<T>, p: Plan, x: Coo<T>) {
+    let (gone, _) = found(a, p)
+    let marks = std.Vec.filled(a.data.len(), true)
+    for k in gone { marks[k] = false }
+    if gone.len() > 0 { a = a.kept(marks) }
+    // the last of the listed places that are the same
+    let points = nd.count(p.spread)
+    let sizes = Vec.new<u64>()
+    for d in p.listed { sizes.push(a.shape[d]) }
+    let keys = raveled(p.lists, sizes, upto(sizes.len()), points)
+    let sorted = Vec.with_capacity<(u64, u64)>(points)
+    for i in 0..points { sorted.push((keys[i], i)) }
+    std.Vec.sort_unstable(mut sorted)
+    let last = std.Vec.filled(points, true)
+    for i in 1..points {
+        let (one, at) = sorted[i - 1]
+        let (two, _) = sorted[i]
+        if one == two { last[at] = false }
+    }
+    let place = std.Vec.filled(x.data.len(), 0u64)
+    let cut = std.Vec.filled(a.shape.len(), 0u64)
+    for s in 0..p.from.len() {
+        match p.from[s] {
+            .List(e) => { for k in 0..place.len() { place[k] = place[k] * p.spread[e] + x.coords[s][k] } }
+            .Cut(d) => { cut[d] = s }
+            .New => {}
+        }
+    }
+    for e in 0..p.listed.len() { for k in 0..place.len() { if last[place[k]] { a.coords[p.listed[e]].push(p.lists[e][place[k]]) } } }
+    for d in 0..a.shape.len() {
+        if among(p.listed, d) { continue }
+        let (from, step, _) = p.cuts[d]
+        for k in 0..place.len() { if last[place[k]] { a.coords[d].push((from + step * x.coords[cut[d]][k].to_i64()).to_u64()) } }
+    }
+    for k in 0..place.len() { if last[place[k]] { a.data.push(x.data[k].clone()) } }
+}
+
+/// The part of a matrix within two cuts, still a matrix: `.At(i)` keeps one row or column.
+pub fn Csr.slice<T: Copy>(a: Csr<T>, rows: nd.Cut, cols: nd.Cut) -> Csr<T> {
+    let (r, rend, rstep) = ends_of(rows, a.rows)
+    let (c, cend, cstep) = ends_of(cols, a.cols)
+    let (m, n) = (how_many(r, rend, rstep), how_many(c, cend, cstep))
+    let indptr = Vec.with_capacity<u64>(m + 1)
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    indptr.push(0)
+    for i in 0..m {
+        let row = (r + i.to_i64() * rstep).to_u64()
+        let (from, to) = (a.indptr[row], a.indptr[row + 1])
+        for q in 0..to - from {
+            let k = if cstep > 0 { from + q } else { to - 1 - q }
+            let off = a.indices[k].to_i64() - c
+            if off % cstep == 0 && off / cstep >= 0 && off / cstep < n.to_i64() {
+                indices.push((off / cstep).to_u64())
+                data.push(a.data[k].clone())
+            }
+        }
+        indptr.push(data.len())
+    }
+    Csr { rows: m, cols: n, indptr, indices, data }
+}
+/// These rows (axis 0) or columns (axis 1), in this order; each may come more than once.
+pub fn Csr.take<T: Copy>(a: Csr<T>, places: [i64], axis: i64) -> Csr<T> {
+    let rows = nd.axis_of(axis, 2) == 0
+    let at = Vec.with_capacity<u64>(places.len())
+    for i in places { at.push(nd.axis_of(i, if rows { a.rows } else { a.cols })) }
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    if rows {
+        for i in at {
+            for k in a.indptr[i]..a.indptr[i + 1] {
+                indices.push(a.indices[k])
+                data.push(a.data[k].clone())
+            }
+            indptr.push(data.len())
+        }
+        return Csr { rows: at.len(), cols: a.cols, indptr, indices, data }
+    }
+    // the new places of each column, one column after the other
+    let counts = std.Vec.filled(a.cols, 0u64)
+    for j in at { counts[j] += 1 }
+    let start = heaped(counts)
+    let next = start.clone()
+    let to = std.Vec.filled(at.len(), 0u64)
+    for n in 0..at.len() {
+        to[next[at[n]]] = n
+        next[at[n]] += 1
+    }
+    let line = Vec.new<(u64, u64)>()
+    for i in 0..a.rows {
+        line.clear()
+        for k in a.indptr[i]..a.indptr[i + 1] { for q in start[a.indices[k]]..start[a.indices[k] + 1] { line.push((to[q], k)) } }
+        std.Vec.sort_unstable(mut line)
+        for (j, k) in line {
+            indices.push(j)
+            data.push(a.data[k].clone())
+        }
+        indptr.push(data.len())
+    }
+    Csr { rows: a.rows, cols: at.len(), indptr, indices, data }
+}
+/// Row i as an array of one dimension.
+pub fn Csr.row<T: Copy>(a: Csr<T>, i: i64) -> Coo<T> {
+    let r = nd.axis_of(i, a.rows)
+    let (from, to) = (a.indptr[r], a.indptr[r + 1])
+    Coo { shape: [a.cols], coords: [a.indices[from..to].to_vec()], data: a.data[from..to].to_vec() }
+}
+/// Column j as an array of one dimension.
+pub fn Csr.col<T: Copy>(a: Csr<T>, j: i64) -> Coo<T> {
+    let m = a.slice(.All, .At(j))
+    Coo { shape: [a.rows], coords: [m.row_of_each()], data: m.data }
+}
+/// The numbers at rows[i] and cols[i].
+pub fn Csr.values_at<T: Entry + Copy>(a: Csr<T>, rows: [i64], cols: [i64]) -> Vec<T> {
+    assert rows.len() == cols.len()
+    let out = Vec.with_capacity<T>(rows.len())
+    for k in 0..rows.len() { out.push(a.at(rows[k], cols[k])) }
+    out
+}
+/// Everything that numpy's square brackets do: see `Coo.pick`. `slice`, `take`, `row` and `at` are faster where they suffice.
+pub fn Csr.pick<T: Copy>(a: Csr<T>, keys: [Pick]) -> Coo<T> { a.to_coo().pick(keys) }
+/// Sets one number, which stays stored also when it is 0. Moves all numbers after it when the place was empty: many numbers go faster
+/// through `put`, or a `Lil` or `Dok`.
+pub fn Csr.set<T: Entry + Copy>(mut a: Csr<T>, i: i64, j: i64, x: T) {
+    let r = nd.axis_of(i, a.rows)
+    let c = nd.axis_of(j, a.cols)
+    let k = a.indptr[r]
+    while k < a.indptr[r + 1] && a.indices[k] < c { k += 1 }
+    if k < a.indptr[r + 1] && a.indices[k] == c {
+        a.data[k] = x.clone()
+        return
+    }
+    // the new number goes to the end and then down to its place
+    a.indices.push(c)
+    a.data.push(x.clone())
+    let at = a.data.len() - 1
+    while at > k {
+        a.indices.swap(at, at - 1)
+        a.data.swap(at, at - 1)
+        at -= 1
+    }
+    for q in r + 1..=a.rows { a.indptr[q] += 1 }
+}
+/// Sets the part that the keys name, as `Coo.put`.
+pub fn Csr.put<T: Entry + Copy>(mut a: Csr<T>, keys: [Pick], x: nd.Array<T>) {
+    let c = a.to_coo()
+    c.put(keys, x)
+    a = c.to_csr()
+}
+pub fn Csr.put_sparse<T: Entry + Copy>(mut a: Csr<T>, keys: [Pick], x: Coo<T>) {
+    let c = a.to_coo()
+    c.put_sparse(keys, x)
+    a = c.to_csr()
+}

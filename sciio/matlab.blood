@@ -1,0 +1,221 @@
+namespace sciio
+
+// MAT files of Matlab, versions 4 and 5 (which lasted to 7.2). Those from 7.3 on are HDF5 files.
+
+/// Texts of one length in the file, which may end in spaces.
+pub struct MatChars { pub shape: Vec<u64>, pub texts: Vec<str> }
+/// Any values, the last axis fastest.
+pub struct MatCell { pub shape: Vec<u64>, pub items: Vec<Mat> }
+/// An array of structures; a single one has the shape `[1, 1]`.
+pub struct MatStruct {
+    pub shape: Vec<u64>
+    pub names: Vec<str>
+    /// For each structure the values of its fields.
+    pub rows: Vec<Vec<Mat>>
+}
+pub struct MatObject { pub class: str, pub fields: MatStruct }
+/// An object of a class that Matlab keeps to itself.
+pub struct MatOpaque { pub type_system: str, pub class: str, pub metadata: Box<Mat> }
+pub enum Mat {
+    /// In the kind that the file has, which may be smaller than that of the matrix in Matlab. Truth values have the kind U8.
+    Numbers(Numbers)
+    /// The entries column by column.
+    Sparse(Coo)
+    Chars(MatChars)
+    Cell(MatCell)
+    Struct(MatStruct)
+    Object(MatObject)
+    /// A handle of a function. It can be read, not written.
+    Function(Box<Mat>)
+    Opaque(MatOpaque)
+}
+pub struct MatVariable { pub name: str, pub value: Mat }
+pub struct MatFile {
+    /// The text at the beginning, and the version; empty for version 4.
+    pub header: str
+    pub version: str
+    /// Names of the variables that are global.
+    pub globals: Vec<str>
+    pub variables: Vec<MatVariable>
+}
+pub fn MatFile.get(f: MatFile, name: str) -> Option<Mat> {
+    for v in f.variables { if v.name == name { return .Some(v.value.clone()) } }
+    .None
+}
+pub fn MatStruct.field(s: MatStruct, row: u64, name: str) -> Option<Mat> {
+    for i in 0..s.names.len() { if s.names[i] == name { return .Some(s.rows[row][i].clone()) } }
+    .None
+}
+/// A text as a matrix of characters.
+pub fn text(t: str) -> Mat { .Chars(MatChars { shape: [], texts: [t.clone()] }) }
+
+/// How letters are written that the file keeps in 16 bits.
+pub enum Letters {
+    /// The low bytes together as UTF-8, which is what scipy does on most systems. Right for ASCII only.
+    Utf8
+    Utf16
+    Latin1
+}
+pub struct LoadMat {
+    /// The order of bytes, where the file does not tell it.
+    pub big: Option<bool> = .None
+    /// Numbers in the kind that they have in Matlab, and truth values as such.
+    pub mat_dtype: bool = false
+    /// Takes away axes of length 1.
+    pub squeeze_me: bool = false
+    /// Joins the last axis of characters to texts.
+    pub chars_as_strings: bool = true
+    /// Refuses a packed matrix with more in it than was read.
+    pub verify_compressed_data_integrity: bool = true
+    pub uint16_codec: Letters = Letters.Utf8
+    /// Reads only these.
+    pub variable_names: Option<Vec<str>> = .None
+}
+/// The version of a file: 0 for version 4, 1 for version 5, 2 for HDF5.
+pub fn matfile_version(b: [u8]) -> (u64, u64) fails { Error } {
+    if b.len() < 20 { fail .Short }
+    let any = false
+    for x in b[0..20] { if x != 0 { any = true } }
+    if !any { fail .Bad("a file of zeros") }
+    if b[0] == 0 || b[1] == 0 || b[2] == 0 || b[3] == 0 { return (0, 0) }
+    if b.len() < 128 { fail .Short }
+    let turned: u64 = if b[126] == 'I' { 1 } else { 0 }
+    let major = b[124 + turned].to_u64()
+    if major != 1 && major != 2 { fail .Bad("not a MAT file") }
+    (major, b[125 - turned].to_u64())
+}
+/// Reads the variables of a file. A name that comes twice has the later value.
+pub fn loadmat(b: [u8], o: LoadMat = LoadMat {}) -> MatFile fails { Error } {
+    let (major, _) = matfile_version(b)?
+    if major == 2 { fail .Unsupported("MAT files of version 7.3, which are HDF5") }
+    if major == 0 { load4(b, o)? } else { load5(b, o)? }
+}
+/// The name, the shape and the class of a variable.
+pub struct MatInfo { pub name: str, pub shape: Vec<u64>, pub class: str }
+/// The variables of a file without their values.
+pub fn whosmat(b: [u8], o: LoadMat = LoadMat {}) -> Vec<MatInfo> fails { Error } {
+    let (major, _) = matfile_version(b)?
+    if major == 2 { fail .Unsupported("MAT files of version 7.3, which are HDF5") }
+    if major == 0 { list4(b, o)? } else { list5(b, o)? }
+}
+
+pub enum MatFormat { V4, V5 }
+pub struct SaveMat {
+    pub format: MatFormat = MatFormat.V5
+    /// Names of fields with up to 63 letters in place of 31.
+    pub long_field_names: bool = false
+    pub do_compression: bool = false
+    /// Writes an array of one axis as a column and not as a row.
+    pub oned_as_column: bool = false
+    /// The text at the beginning of a file of version 5, up to 116 bytes.
+    pub header: str = "MATLAB 5.0 MAT-file"
+}
+/// The bytes of a file with these variables. One whose name begins with `_` is left out, for Matlab does not take it; only `__function_workspace__` is written.
+pub fn savemat(list: [MatVariable], o: SaveMat = SaveMat {}) -> Vec<u8> fails { Error } { if o.format is .V4 { save4(list, o)? } else { save5(list, o)? } }
+
+/// Places for a value that is in place `k` row by row, counted column by column.
+fn column_places(shape: [u64]) -> Vec<u64> {
+    let n = nd.count(shape)
+    let steps = Vec.with_capacity<u64>(shape.len())
+    let step: u64 = 1
+    for s in shape {
+        steps.push(step)
+        step *= s
+    }
+    let out = Vec.with_capacity<u64>(n)
+    let at = Vec.filled(shape.len(), 0u64)
+    let place: u64 = 0
+    for _ in 0..n {
+        out.push(place)
+        let i = shape.len()
+        while i > 0 {
+            i -= 1
+            at[i] += 1
+            place += steps[i]
+            if at[i] < shape[i] { break }
+            place -= steps[i] * shape[i]
+            at[i] = 0
+        }
+    }
+    out
+}
+/// Whether row by row and column by column are the same.
+priv fn is_line(shape: [u64]) -> bool {
+    let long: u64 = 0
+    for s in shape { if s > 1 { long += 1 } }
+    long <= 1
+}
+/// Values of a file, which come column by column, row by row.
+fn by_rows<T: std.Clone>(shape: [u64], move items: Vec<T>) -> Vec<T> {
+    if is_line(shape) { return items }
+    let out = Vec.with_capacity<T>(items.len())
+    for k in column_places(shape) { out.push(items[k].clone()) }
+    out
+}
+/// For each place column by column the one row by row.
+fn row_places(shape: [u64]) -> Vec<u64> {
+    let places = column_places(shape)
+    let out = Vec.filled(places.len(), 0u64)
+    for i in 0..places.len() { out[places[i]] = i }
+    out
+}
+/// The shape in Matlab, where nothing has less than two axes.
+fn matdims(shape: [u64], o: SaveMat) -> Vec<u64> {
+    if shape.len() == 0 { return [1, 1] }
+    if shape.len() > 1 { return shape.to_vec() }
+    if shape[0] == 0 { [0, 0] } else if o.oned_as_column { [shape[0], 1] } else { [1, shape[0]] }
+}
+/// The axes that are longer than 1.
+fn long_axes(shape: [u64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for s in shape { if s != 1 { out.push(s) } }
+    out
+}
+fn squeezed_shape(shape: [u64]) -> Vec<u64> { if nd.count(shape) == 0 { [0] } else { long_axes(shape) } }
+fn Numbers.squeezed(x: Numbers) -> Numbers { x.reshaped(squeezed_shape(x.shape())) }
+fn MatChars.squeezed(c: MatChars) -> MatChars { MatChars { shape: squeezed_shape(c.shape), texts: c.texts.clone() } }
+
+/// Letters with their places column by column, as texts along the last axis or one by one.
+fn chars_of(letters: [u32], shape: [u64], joined: bool) -> MatChars {
+    let places = column_places(shape)
+    let width: u64 = if joined { shape[shape.len() - 1] } else { 1 }
+    let texts = Vec.new<str>()
+    let out = shape.to_vec()
+    if joined {
+        out.truncate(shape.len() - 1)
+        if width == 0 {
+            // No letters at all: an axis without length in place of the last two.
+            out.truncate(if shape.len() > 1 { shape.len() - 2 } else { 0 })
+            out.push(0)
+        }
+    }
+    if width > 0 {
+        for i in 0..places.len() / width {
+            let end = width
+            while end > 0 && letters[places[i * width + end - 1]] == 0 { end -= 1 }
+            let t = ""
+            for j in 0..end { t.push_char(std.text.Char(letters[places[i * width + j]])) }
+            texts.push(t)
+        }
+    }
+    MatChars { shape: out, texts }
+}
+/// Whether there is no letter in any of the texts.
+fn MatChars.is_empty(c: MatChars) -> bool {
+    for t in c.texts { if std.text.len(t) > 0 { return false } }
+    true
+}
+/// The letters of texts row by row, each text filled with spaces to the longest, and that length.
+fn MatChars.letters(c: MatChars) -> (Vec<u32>, u64) {
+    let rows = Vec.new<Vec<u32>>()
+    let width: u64 = 1
+    for t in c.texts {
+        let row = Vec.new<u32>()
+        for x in t.chars() { row.push(if x == 0 { 32 } else { x }) }
+        if row.len() > width { width = row.len() }
+        rows.push(row)
+    }
+    let out = Vec.with_capacity<u32>(rows.len() * width)
+    for row in rows { for j in 0..width { out.push(if j < row.len() { row[j] } else { 32 }) } }
+    (out, width)
+}

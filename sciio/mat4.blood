@@ -1,0 +1,189 @@
+namespace sciio
+
+// MAT files of version 4: matrices with two axes of numbers, letters, or entries of a sparse matrix.
+
+priv struct Head4 { name: str, kind: Kind, class: u64, rows: u64, cols: u64, complex: bool, next: u64 }
+priv fn Reader.head4(mut r: Reader) -> Head4 fails { Error } {
+    let code = r.i32()?
+    let rows = r.i32()?
+    let cols = r.i32()?
+    let imaginary = r.i32()?
+    let length = r.i32()?
+    if code < 0 || code > 5000 || code / 100 % 10 != 0 { fail .Bad("the type of a matrix") }
+    if code >= 2000 { fail .Unsupported("numbers of a VAX or a Cray") }
+    if rows < 0 || cols < 0 || length < 0 { fail .Bad("a matrix with a negative size") }
+    let kind: Kind = match code / 10 % 10 {
+        0 => .F64,
+        1 => .F32,
+        2 => .I32,
+        3 => .I16,
+        4 => .U16,
+        5 => .U8,
+        _ => fail .Bad("the type of numbers"),
+    }
+    let (from, to) = r.some(length.to_u64())
+    while from < to && r.b[from] == 0 { from += 1 }
+    while to > from && r.b[to - 1] == 0 { to -= 1 }
+    let class = (code % 10).to_u64()
+    let complex = imaginary == 1
+    let size = rows.to_u64() * cols.to_u64()
+    let bytes = std.u64.saturating_mul(size, kind.size() * (if complex && class != 2 { 2 } else { 1 }))
+    Head4 { name: latin(r.b[from..to]), kind, class, rows: rows.to_u64(), cols: cols.to_u64(), complex, next: std.u64.saturating_add(r.at, bytes) }
+}
+priv fn Reader.columns4(mut r: Reader, h: Head4) -> Numbers fails { Error } { r.numbers(h.kind, h.rows * h.cols)?.from_columns([h.rows, h.cols]) }
+priv fn Reader.sparse4(mut r: Reader, h: Head4) -> Coo fails { Error } {
+    if h.rows == 0 || h.cols < 3 { fail .Bad("a sparse matrix without columns for its entries") }
+    let x = r.numbers(h.kind, h.rows * h.cols)?.a.to_f64().data
+    let n = h.rows - 1
+    let (rows, cols) = (x[n], x[2 * h.rows - 1])
+    if !(rows >= 0.0 && cols >= 0.0 && rows < 9e15 && cols < 9e15) { fail .Bad("a sparse matrix with a negative size") }
+    let row = Vec.with_capacity<i64>(n)
+    let col = Vec.with_capacity<i64>(n)
+    for k in 0..n {
+        let (i, j) = (std.f64.trunc(x[k]), std.f64.trunc(x[h.rows + k]))
+        if !(i >= 1.0 && j >= 1.0 && i <= std.f64.trunc(rows) && j <= std.f64.trunc(cols)) { fail .Bad("an entry outside the matrix") }
+        row.push(i.to_i64() - 1)
+        col.push(j.to_i64() - 1)
+    }
+    let real = x[2 * h.rows..2 * h.rows + n].to_vec()
+    let data = if h.cols == 3 { reals(nd.of([n], real)) } else {
+        let z = Vec.with_capacity<fourier.Complex>(n)
+        for k in 0..n { z.push(fourier.complex(real[k], x[3 * h.rows + k])) }
+        complexes(nd.of([n], z))
+    }
+    Coo { shape: (rows.to_u64(), cols.to_u64()), row, col, data }
+}
+priv fn Reader.value4(mut r: Reader, h: Head4, o: LoadMat) -> Mat fails { Error } {
+    match h.class {
+        0 => {
+            let x = r.columns4(h)?
+            if h.complex { x = joined(x, r.columns4(h)?) }
+            .Numbers(if o.squeeze_me { x.squeezed() } else { x })
+        }
+        1 => {
+            let letters = Vec.new<u32>()
+            for y in r.numbers(h.kind, h.rows * h.cols)?.recast(.U8).whole_ones() { letters.push(y.to_u32()) }
+            let c = chars_of(letters, [h.rows, h.cols], o.chars_as_strings)
+            .Chars(if o.squeeze_me { c.squeezed() } else { c })
+        }
+        2 => .Sparse(r.sparse4(h)?),
+        _ => fail .Bad("a class of matrix"),
+    }
+}
+/// Whether the first number makes sense only with the high byte first.
+priv fn is_big4(b: [u8]) -> bool {
+    let first = signed(bits(b, 0, 4, false), 4)
+    first < 0 || first > 5000
+}
+fn load4(b: [u8], o: LoadMat) -> MatFile fails { Error } {
+    let r = Reader { b, at: 0, big: o.big ?? is_big4(b) }
+    let out = MatFile { header: "", version: "", globals: [], variables: [] }
+    let wanted = o.variable_names.clone()
+    while r.at < b.len() {
+        let h = r.head4()?
+        if wanted_next(mut wanted, h.name) {
+            let value = r.value4(h, o)?
+            out.set(h.name, value)
+            if wanted is .Some(names) && names.len() == 0 { break }
+        }
+        r.at = h.next
+    }
+    out
+}
+fn list4(b: [u8], o: LoadMat) -> Vec<MatInfo> fails { Error } {
+    let r = Reader { b, at: 0, big: o.big ?? is_big4(b) }
+    let out = Vec.new<MatInfo>()
+    while r.at < b.len() {
+        let h = r.head4()?
+        let shape: Vec<u64> = [h.rows, h.cols]
+        if h.class == 1 && o.chars_as_strings { shape = [h.rows] }
+        if h.class == 2 {
+            // The size is the last entry.
+            if h.rows == 0 || h.cols == 0 { shape = [] } else {
+                let size = h.kind.size()
+                shape.clear()
+                for _ in 0..2 {
+                    let _ = r.skip((h.rows - 1) * size)?
+                    let n = r.numbers(h.kind, 1)?.a.to_f64().data[0]
+                    if !(n >= 0.0 && n < 9e15) { fail .Bad("a sparse matrix with a negative size") }
+                    shape.push(n.to_u64())
+                }
+            }
+        }
+        if h.class > 2 { fail .Bad("a class of matrix") }
+        out.push(MatInfo { name: h.name.clone(), shape: if o.squeeze_me { long_axes(shape) } else { shape }, class: match h.class {
+            0 => "double",
+            1 => "char",
+            _ => "sparse",
+        } })
+        r.at = h.next
+    }
+    out
+}
+
+priv fn put_head4(mut out: Vec<u8>, name: str, shape: [u64], code: u64, complex: bool) fails { Error } {
+    if shape.len() > 2 { fail .Unsupported("more than two axes in version 4") }
+    let b = latin_bytes(name)?
+    for x in [code, shape[0], shape[1], if complex { 1u64 } else { 0 }, b.len() + 1] {
+        if x > 2147483647 { fail .Unsupported("a matrix that is too large for version 4") }
+        put_bits(mut out, x, 4, false)
+    }
+    out.push_bytes(b)
+    out.push(0)
+}
+fn save4(list: [MatVariable], o: SaveMat) -> Vec<u8> fails { Error } {
+    if o.long_field_names { fail .Unsupported("long names of fields in version 4") }
+    let out = Vec.new<u8>()
+    for v in list {
+        match v.value {
+            .Numbers(given) => {
+                assert given.fits() || given.kind is .F16
+                let code: u64 = match given.kind {
+                    .F32 | .C64 => 1,
+                    .I32 => 2,
+                    .I16 => 3,
+                    .U16 => 4,
+                    .U8 => if given.a is .Bool(_) { 0 } else { 5 },
+                    _ => 0,
+                }
+                let shape = matdims(given.shape(), o)
+                let x = if code == 0 && !given.kind.is_complex() { given.recast(.F64) } else { given.reshaped(shape) }
+                put_head4(mut out, v.name, shape, code * 10, given.kind.is_complex())?
+                put_parts(mut out, x.reshaped(shape).t())
+            }
+            .Chars(c) => {
+                if c.is_empty() {
+                    put_head4(mut out, v.name, [0, 0], 51, false)?
+                    continue
+                }
+                let (letters, width) = c.letters()
+                let shape = c.shape.clone()
+                if width > 1 && shape.len() == 0 { shape.push(1) }
+                if width > 1 { shape.push(width) }
+                shape = matdims(shape, o)
+                put_head4(mut out, v.name, shape, 51, false)?
+                for k in row_places(shape) {
+                    if letters[k] > 255 { fail .Bad("letters that are not in Latin-1") }
+                    out.push(letters[k].to_u8())
+                }
+            }
+            .Sparse(c) => {
+                let n = c.row.len()
+                let complex = c.data.kind.is_complex()
+                put_head4(mut out, v.name, [n + 1, if complex { 4 } else { 3 }], 2, false)?
+                for i in c.row { put_real(mut out, i.to_f64() + 1.0, 8, false) }
+                put_real(mut out, c.shape.0.to_f64(), 8, false)
+                for j in c.col { put_real(mut out, j.to_f64() + 1.0, 8, false) }
+                put_real(mut out, c.shape.1.to_f64(), 8, false)
+                if c.data.a is .Complex(z) {
+                    for y in z.data { put_real(mut out, y.re, 8, false) }
+                    put_real(mut out, 0.0, 8, false)
+                    for y in z.data { put_real(mut out, y.im, 8, false) }
+                } else { for y in c.data.a.to_f64().data { put_real(mut out, y, 8, false) } }
+                put_real(mut out, 0.0, 8, false)
+            }
+            _ => fail .Unsupported("cells and structures in version 4"),
+        }
+    }
+    out
+}

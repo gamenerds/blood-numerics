@@ -1,0 +1,372 @@
+namespace sparse
+
+// What a matrix by rows does by itself: order, element by element arithmetic, comparisons, sums.
+
+/// Whether the columns rise in every row. The same column twice is allowed.
+pub fn Csr.has_sorted_indices<T>(a: Csr<T>) -> bool {
+    for i in 0..a.rows { for k in a.indptr[i] + 1..a.indptr[i + 1] { if a.indices[k - 1] > a.indices[k] { return false } } }
+    true
+}
+/// Whether the columns rise in every row and none comes twice.
+pub fn Csr.has_canonical_format<T>(a: Csr<T>) -> bool {
+    for i in 0..a.rows { for k in a.indptr[i] + 1..a.indptr[i + 1] { if a.indices[k - 1] >= a.indices[k] { return false } } }
+    true
+}
+/// Puts the columns of every row in order. What stands in one place twice keeps its order.
+pub fn Csr.sort_indices<T: Copy>(mut a: Csr<T>) {
+    let line = Vec.new<(u64, u64)>()
+    let kept = Vec.new<T>()
+    for i in 0..a.rows {
+        let (from, to) = (a.indptr[i], a.indptr[i + 1])
+        let rising = true
+        for k in from + 1..to { if a.indices[k - 1] > a.indices[k] { rising = false } }
+        if rising { continue }
+        line.clear()
+        kept.clear()
+        for k in from..to {
+            line.push((a.indices[k], k))
+            kept.push(a.data[k].clone())
+        }
+        std.Vec.sort_unstable(mut line)
+        for k in from..to {
+            let (j, at) = line[k - from]
+            a.indices[k] = j
+            a.data[k] = kept[at - from].clone()
+        }
+    }
+}
+/// Puts the columns in order and adds up the numbers in the same place.
+pub fn Csr.sum_duplicates<T: Entry + Copy>(mut a: Csr<T>) {
+    if a.has_canonical_format() { return }
+    a.sort_indices()
+    let n: u64 = 0
+    let from: u64 = 0
+    for i in 0..a.rows {
+        let to = a.indptr[i + 1]
+        let start = n
+        for k in from..to {
+            if n > start && a.indices[n - 1] == a.indices[k] {
+                a.data[n - 1] = Entry.plus(a.data[n - 1], a.data[k])
+            } else {
+                a.indices[n] = a.indices[k]
+                a.data[n] = a.data[k].clone()
+                n += 1
+            }
+        }
+        from = to
+        a.indptr[i + 1] = n
+    }
+    a.indices.truncate(n)
+    a.data.truncate(n)
+}
+/// Drops the columns from `cols` on, and the stored zeros unless `zeros`.
+fn Csr.keep<T: Entry + Copy>(mut a: Csr<T>, cols: u64, with_zeros: bool) {
+    let n: u64 = 0
+    let from: u64 = 0
+    for i in 0..a.rows {
+        let to = a.indptr[i + 1]
+        for k in from..to {
+            if a.indices[k] < cols && (with_zeros || !is_zero(a.data[k])) {
+                a.indices[n] = a.indices[k]
+                a.data[n] = a.data[k].clone()
+                n += 1
+            }
+        }
+        from = to
+        a.indptr[i + 1] = n
+    }
+    a.indices.truncate(n)
+    a.data.truncate(n)
+}
+/// Drops the zeros that are stored.
+pub fn Csr.eliminate_zeros<T: Entry + Copy>(mut a: Csr<T>) { a.keep(a.cols, false) }
+/// How many stored numbers are not 0.
+pub fn Csr.count_nonzero<T: Entry + Copy>(a: Csr<T>) -> u64 {
+    let n: u64 = 0
+    for x in a.data { if !is_zero(x) { n += 1 } }
+    n
+}
+/// The same for every column (axis 0) or every row (axis 1).
+pub fn Csr.count_nonzero_axis<T: Entry + Copy>(a: Csr<T>, axis: i64) -> Vec<i64> {
+    let down = nd.axis_of(axis, 2) == 0
+    let out = std.Vec.filled(if down { a.cols } else { a.rows }, 0i64)
+    for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { if !is_zero(a.data[k]) { out[if down { a.indices[k] } else { i }] += 1 } } }
+    out
+}
+
+/// Any function of every stored number. The places that are not stored stay empty, so it should give 0 for 0.
+@inline
+pub fn Csr.map<T: Copy, V>(a: Csr<T>, f: |T| -> V from { f }) -> Csr<V> {
+    let data = Vec.with_capacity<V>(a.data.len())
+    for x in a.data { data.push(f(x)) }
+    Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data }
+}
+/// Other numbers in the same places.
+fn Csr.with<T, V>(a: Csr<T>, move data: Vec<V>) -> Csr<V> { Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data } }
+pub fn Csr.to_f64<T: Entry + Copy>(a: Csr<T>) -> Csr<f64> { a.with(recast(a.data)) }
+pub fn Csr.to_i64<T: Entry + Copy>(a: Csr<T>) -> Csr<i64> { a.with(recast(a.data)) }
+/// `true` for every stored number but 0.
+pub fn Csr.to_bool<T: Entry + Copy>(a: Csr<T>) -> Csr<bool> { a.with(recast(a.data)) }
+pub fn Csr.to_complex<T: Entry + Copy>(a: Csr<T>) -> Csr<fourier.Complex> { a.with(recast(a.data)) }
+pub fn Csr.scale<T: Entry + Copy>(a: Csr<T>, by: T) -> Csr<T> { a.with(with_num(a.data, .Times, by)) }
+/// Every number divided by one.
+pub fn Csr.shrink<T: Entry + Copy>(a: Csr<T>, by: T) -> Csr<T> { a.with(with_num(a.data, .Over, by)) }
+pub fn Csr.neg<T: Entry + Copy>(a: Csr<T>) -> Csr<T> { a.with(each(a.data, .Negative)) }
+pub fn Csr.abs<T: Entry + Copy>(a: Csr<T>) -> Csr<T> { a.with(each(a.data, .Size)) }
+pub fn Csr.conj<T: Entry + Copy>(a: Csr<T>) -> Csr<T> { a.with(each(a.data, .Mirror)) }
+/// Every number to the power n. The power 0 is not allowed, for it would fill the matrix.
+pub fn Csr.power<T: Entry + Copy>(a: Csr<T>, n: f64) -> Csr<T> requires n != 0.0 { a.with(each(a.data, .Power(n))) }
+
+/// Goes through two matrices at once and keeps what comes of each place that is stored in either, except for zeros.
+@overflow(wrap)
+priv fn merge<T: Entry + Copy>(a: Csr<T>, b: Csr<T>, how: Pair) -> Csr<T> {
+    assert a.rows == b.rows && a.cols == b.cols
+    let most = a.data.len() + b.data.len()
+    let indptr = Vec.with_capacity<u64>(a.rows + 1)
+    let indices = Vec.with_capacity<u64>(most)
+    let data = Vec.with_capacity<T>(most)
+    indptr.push(0)
+    let ai = a.indices[0..a.data.len()]
+    let bi = b.indices[0..b.data.len()]
+    let ax = a.data[0..a.data.len()]
+    let bx = b.data[0..b.data.len()]
+    let p: u64 = 0
+    let q: u64 = 0
+    let none: T = Entry.zero()
+    for i in 0..a.rows {
+        let pe = a.indptr[i + 1]
+        let qe = b.indptr[i + 1]
+        while p < pe || q < qe {
+            let j = if p < pe { ai[p] } else { a.cols }
+            let k = if q < qe { bi[q] } else { a.cols }
+            let x = paired(how, if j <= k { ax[p] } else { none }, if k <= j { bx[q] } else { none })
+            if !is_zero(x) {
+                indices.push(if j < k { j } else { k })
+                data.push(x)
+            }
+            if j <= k { p += 1 }
+            if k <= j { q += 1 }
+        }
+        indptr.push(data.len())
+    }
+    Csr { rows: a.rows, cols: a.cols, indptr, indices, data }
+}
+pub fn Csr.add<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> Csr<T> { merge(a, b, .Plus) }
+pub fn Csr.sub<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> Csr<T> { merge(a, b, .Minus) }
+/// The larger of each two numbers; a place that is not stored counts as 0.
+pub fn Csr.maximum<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> Csr<T> { merge(a, b, .Larger) }
+pub fn Csr.minimum<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> Csr<T> { merge(a, b, .Smaller) }
+/// Compares every pair: `a.is(.Less, b)`. Where 0 and 0 make it true, the answer is nearly full.
+pub fn Csr.is<T: Entry + Copy>(a: Csr<T>, how: nd.Is, b: Csr<T>) -> Csr<bool> {
+    if how is .Less | .Greater | .NotEqual { merge(a, b, .Compare(how)).to_bool() } else { merge(a, b, .Unlike(how)).to_bool().others() }
+}
+/// Compares every number with x. Where 0 makes it true, the answer is nearly full.
+pub fn Csr.is_num<T: Entry + Copy>(a: Csr<T>, how: nd.Is, x: T) -> Csr<bool> {
+    let none: T = Entry.zero()
+    let full = holds(how, none, x)
+    let out = a.with(with_num(a.data, if full { .Unlike(how) } else { .Compare(how) }, x)).to_bool()
+    out.eliminate_zeros()
+    if full { out.others() } else { out }
+}
+/// `true` in every place that is not stored.
+fn Csr.others(a: Csr<bool>) -> Csr<bool> {
+    let n = a.rows * a.cols - a.data.len()
+    let indptr = Vec.with_capacity<u64>(a.rows + 1)
+    let indices = Vec.with_capacity<u64>(n)
+    indptr.push(0)
+    for i in 0..a.rows {
+        let k = a.indptr[i]
+        for j in 0..a.cols { if k < a.indptr[i + 1] && a.indices[k] == j { k += 1 } else { indices.push(j) } }
+        indptr.push(indices.len())
+    }
+    Csr { rows: a.rows, cols: a.cols, indptr, indices, data: std.Vec.filled(n, true) }
+}
+/// The larger of every number and x; a full matrix when x is above 0.
+pub fn Csr.maximum_num<T: Entry + Copy>(a: Csr<T>, x: T) -> Csr<T> { a.better_than(x, .Larger) }
+/// The smaller of every number and x; a full matrix when x is below 0.
+pub fn Csr.minimum_num<T: Entry + Copy>(a: Csr<T>, x: T) -> Csr<T> { a.better_than(x, .Smaller) }
+fn Csr.better_than<T: Entry + Copy>(a: Csr<T>, x: T, how: Pair) -> Csr<T> {
+    let none: T = Entry.zero()
+    if !is_zero(paired(how, none, x)) { return from_dense(nd.of([a.rows, a.cols], with_num(a.to_dense().data, how, x))) }
+    let out = a.with(with_num(a.data, how, x))
+    out.eliminate_zeros()
+    out
+}
+
+/// Element by element. A matrix of one row or one column spreads over the other.
+pub fn Csr.multiply<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> Csr<T> {
+    if a.rows == b.rows && a.cols == b.cols { return merge(a, b, .Times) }
+    let rows = if a.rows == 1 { b.rows } else { a.rows }
+    let cols = if a.cols == 1 { b.cols } else { a.cols }
+    merge(a.broadcast_to(rows, cols), b.broadcast_to(rows, cols), .Times)
+}
+/// A matrix of one row or one column, or both, again and again until it has this shape.
+pub fn Csr.broadcast_to<T: Entry + Copy>(a: Csr<T>, rows: u64, cols: u64) -> Csr<T> {
+    assert (a.rows == rows || a.rows == 1) && (a.cols == cols || a.cols == 1)
+    if a.rows == rows && a.cols == cols { return a.clone() }
+    let wide = a.cols != cols
+    let indptr = Vec.with_capacity<u64>(rows + 1)
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    indptr.push(0)
+    for r in 0..rows {
+        let i = if a.rows == rows { r } else { 0 }
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            for j in 0..if wide { cols } else { 1 } {
+                indices.push(if wide { j } else { a.indices[k] })
+                data.push(a.data[k].clone())
+            }
+        }
+        indptr.push(data.len())
+    }
+    Csr { rows, cols, indptr, indices, data }
+}
+/// Element by element with a full array of one or two dimensions, which spreads as in numpy.
+pub fn Csr.multiply_dense<T: Entry + Copy>(a: Csr<T>, b: nd.Array<T>) -> Csr<T> {
+    let (n, m) = seen_as_matrix(b)
+    let rows = if a.rows == 1 { n } else { a.rows }
+    let cols = if a.cols == 1 { m } else { a.cols }
+    assert (n == rows || n == 1) && (m == cols || m == 1)
+    let out = a.broadcast_to(rows, cols)
+    for i in 0..rows {
+        let line = if n == 1 { 0 } else { i * m }
+        for k in out.indptr[i]..out.indptr[i + 1] { out.data[k] = Entry.times(out.data[k], b.data[line + (if m == 1 { 0 } else { out.indices[k] })]) }
+    }
+    out
+}
+priv fn seen_as_matrix<T>(b: nd.Array<T>) -> (u64, u64) {
+    assert b.shape.len() <= 2
+    if b.shape.len() == 2 { (b.shape[0], b.shape[1]) } else if b.shape.len() == 1 { (1, b.shape[0]) } else { (1, 1) }
+}
+/// The sum with a full array, as a full one.
+pub fn Csr.add_dense<T: Entry + Copy>(a: Csr<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let out = b.broadcast_to([a.rows, a.cols])
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let at = i * a.cols + a.indices[k]
+            out.data[at] = Entry.plus(a.data[k], out.data[at])
+        }
+    }
+    out
+}
+/// a / b as a full array: where neither has a number, 0 / 0 is not one.
+pub fn Csr.divide<T: Entry + Copy>(a: Csr<T>, b: Csr<T>) -> nd.Array<T> {
+    assert a.rows == b.rows && a.cols == b.cols
+    let (x, y) = (a.to_dense().data, b.to_dense().data)
+    let out = Vec.with_capacity<T>(x.len())
+    for k in 0..x.len() { out.push(Entry.over(x[k], y[k])) }
+    nd.of([a.rows, a.cols], out)
+}
+/// Divides by a full array of one or two dimensions, which spreads as in numpy.
+pub fn Csr.divide_dense<T: Entry + Copy>(a: Csr<T>, b: nd.Array<T>) -> Csr<T> {
+    let out = Vec.with_capacity<T>(b.data.len())
+    let one: T = Entry.one()
+    for y in b.data { out.push(Entry.over(one, y)) }
+    a.multiply_dense(nd.of(b.shape.clone(), out))
+}
+
+pub fn Csr.sum<T: Entry + Copy>(a: Csr<T>) -> T { Entry.total(a.data) }
+/// The sums of the columns (axis 0) or of the rows (axis 1).
+@overflow(wrap)
+pub fn Csr.sum_axis<T: Entry + Copy>(a: Csr<T>, axis: i64) -> Vec<T> {
+    if nd.axis_of(axis, 2) == 0 {
+        let out: Vec<T> = zeros(a.cols)
+        for k in 0..a.data.len() { out[a.indices[k]] = Entry.plus(out[a.indices[k]], a.data[k]) }
+        return out
+    }
+    let out = Vec.with_capacity<T>(a.rows)
+    for i in 0..a.rows {
+        let s: T = Entry.zero()
+        for x in a.data[a.indptr[i]..a.indptr[i + 1]] { s = Entry.plus(s, x) }
+        out.push(s)
+    }
+    out
+}
+/// The mean of all numbers, with those that are not stored. Whole numbers go through `cast` first.
+pub fn Csr.mean<T: Entry + Copy>(a: Csr<T>) -> T { a.scale(Entry.from_parts(1.0 / (a.rows * a.cols).to_f64(), 0.0)).sum() }
+pub fn Csr.mean_axis<T: Entry + Copy>(a: Csr<T>, axis: i64) -> Vec<T> {
+    let n = if nd.axis_of(axis, 2) == 0 { a.rows } else { a.cols }
+    a.scale(Entry.from_parts(1.0 / n.to_f64(), 0.0)).sum_axis(axis)
+}
+
+/// The diagonal k places to the right of the main one, or to the left when k is below 0.
+pub fn Csr.diagonal<T: Entry + Copy>(a: Csr<T>, k: i64) -> Vec<T> {
+    let out = Vec.new<T>()
+    for i in 0..a.rows {
+        let j = i.to_i64() + k
+        if j >= 0 && j < a.cols.to_i64() { out.push(a.at(i.to_i64(), j)) }
+    }
+    out
+}
+pub fn Csr.trace<T: Entry + Copy>(a: Csr<T>, k: i64) -> T { Entry.total(a.diagonal(k)) }
+/// Sets the diagonal k to these numbers, as far as both go.
+pub fn Csr.setdiag<T: Entry + Copy>(mut a: Csr<T>, values: [T], k: i64) {
+    assert k < std.num.max(a.cols.to_i64(), 1) && -k < std.num.max(a.rows.to_i64(), 1)
+    if values.len() == 0 { return }
+    let first: u64 = if k < 0 { (-k).to_u64() } else { 0 }
+    let shift: u64 = if k > 0 { k.to_u64() } else { 0 }
+    let indptr = Vec.with_capacity<u64>(a.rows + 1)
+    let indices = Vec.with_capacity<u64>(a.data.len() + a.rows)
+    let data = Vec.with_capacity<T>(a.data.len() + a.rows)
+    indptr.push(0)
+    for i in 0..a.rows {
+        let n = if i >= first { i - first } else { 0 }
+        let j = n + shift
+        let open = i >= first && j < a.cols && n < values.len()
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            let c = a.indices[p]
+            if open && c >= j {
+                indices.push(j)
+                data.push(values[n].clone())
+                open = false
+                if c == j { continue }
+            }
+            indices.push(c)
+            data.push(a.data[p].clone())
+        }
+        if open {
+            indices.push(j)
+            data.push(values[n].clone())
+        }
+        indptr.push(data.len())
+    }
+    a.indptr = indptr
+    a.indices = indices
+    a.data = data
+}
+/// Sets all of the diagonal k to x.
+pub fn Csr.fill_diagonal<T: Entry + Copy>(mut a: Csr<T>, x: T, k: i64) { a.setdiag(std.Vec.filled(std.num.min(a.rows, a.cols), x.clone()), k) }
+/// Cuts off what lies outside the new shape, and adds empty rows and columns where it is larger.
+pub fn Csr.resize<T: Entry + Copy>(mut a: Csr<T>, rows: u64, cols: u64) {
+    if rows < a.rows {
+        let n = a.indptr[rows]
+        a.indptr.truncate(rows + 1)
+        a.indices.truncate(n)
+        a.data.truncate(n)
+    }
+    for _ in a.rows..rows { a.indptr.push(a.data.len()) }
+    a.rows = rows
+    if cols < a.cols { a.keep(cols, true) }
+    a.cols = cols
+}
+/// The number at row i and column j, which count from the end when below 0.
+pub fn Csr.at<T: Entry + Copy>(a: Csr<T>, i: i64, j: i64) -> T {
+    let r = nd.axis_of(i, a.rows)
+    let c = nd.axis_of(j, a.cols)
+    let s: T = Entry.zero()
+    let lo = a.indptr[r]
+    let hi = a.indptr[r + 1]
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.indices[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < a.indptr[r + 1] && a.indices[lo] == c { a.data[lo].clone() } else { s }
+}
+/// One of numpy's functions of every stored number: those that are 0 at 0.
+pub fn Csr.through<T: nd.Maths + Copy>(a: Csr<T>, f: nd.Fun) -> Csr<T> { a.with(nd.Maths.each_of(f, a.data)) }
+/// Rounds to this many places after the point, half to even; to tens and hundreds when below 0.
+pub fn Csr.round(a: Csr<f64>, decimals: i64) -> Csr<f64> { a.with(nd.list(a.data).round(decimals).data.clone()) }
+/// The real parts.
+pub fn Csr.re(a: Csr<fourier.Complex>) -> Csr<f64> { a.map { z => z.re } }
+/// The imaginary parts.
+pub fn Csr.im(a: Csr<fourier.Complex>) -> Csr<f64> { a.map { z => z.im } }

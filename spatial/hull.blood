@@ -1,0 +1,266 @@
+namespace spatial
+
+/// How to build a hull. Qhull's options are letters such as "Qt QJ" (qhull.org/html/qh-optq.htm); those about output, tracing, random
+/// input and scaling to a box do not exist here.
+pub struct HullOptions {
+    /// Keep what `add_points` needs.
+    pub incremental: bool = false
+    /// Without it "Qx" from five dimensions on.
+    pub qhull_options: Option<str> = .None
+}
+
+/// The convex hull of points, split into simplices.
+pub struct ConvexHull {
+    pub points: nd.Array<f64>
+    /// The points that are corners of the hull, counterclockwise in two dimensions and in rising order otherwise.
+    pub vertices: nd.Array<i64>
+    /// The corners of each simplex.
+    pub simplices: nd.Array<i64>
+    /// The simplex opposite to each corner.
+    pub neighbors: nd.Array<i64>
+    /// The normal, which points outwards, and the offset of each simplex.
+    pub equations: nd.Array<f64>
+    /// Points near a simplex that are no corners, with that simplex and its nearest corner; only with option "Qc".
+    pub coplanar: nd.Array<i64>
+    /// With option "QGn" the simplices that point n sees, with "QG-n" those that it does not see.
+    pub good: Option<nd.Array<bool>>
+    /// The area of the surface, or in two dimensions its length.
+    pub area: f64
+    pub volume: f64
+    pub min_bound: nd.Array<f64>
+    pub max_bound: nd.Array<f64>
+    pub ndim: u64
+    pub npoints: u64
+    pub nsimplex: u64
+    priv o: HullOptions
+    priv hull: Option<Hull>
+}
+pub fn ConvexHull.new(points: nd.Array<f64>, o: HullOptions = HullOptions {}) -> ConvexHull fails { QhullError } {
+    let h = Hull.build(points.data, fit_points(points)?, hull_options(points.shape[1], o)?)?
+    hull_of(points, move h, o)?
+}
+/// Adds points to a hull that was built with `incremental`; `restart` builds it anew from all points.
+pub fn ConvexHull.add_points(mut c: ConvexHull, points: nd.Array<f64>, restart: bool = false) fails { QhullError } requires points.shape.len() == 2 && points.shape[1] == c.ndim {
+    let all = nd.concat([c.points.clone(), points.clone()], 0)
+    if restart {
+        c = ConvexHull.new(all, c.o)?
+        return
+    }
+    if points.shape[0] == 0 { return }
+    assert c.o.incremental
+    let .Some(h) = std.mem.replace(mut c.hull, .None) else { fail .Closed }
+    h.add_points(points.data)?
+    c = hull_of(all, move h, c.o)?
+}
+/// Lets go of what `add_points` needs.
+pub fn ConvexHull.close(mut c: ConvexHull) { c.hull = .None }
+
+/// The number of coordinates of points that are fit for a hull.
+fn fit_points(points: nd.Array<f64>) -> u64 fails { QhullError } {
+    assert points.shape.len() == 2
+    assert points.shape[1] >= 2
+    if points.shape[0] == 0 { fail .TooFew }
+    for x in points.data { if std.f64.is_nan(x) { fail .Nan } }
+    points.shape[1]
+}
+/// Options that change with every point cannot be used when points are added later.
+fn fit_for_more(text: str) fails { QhullError } { for bad in ["Qbb", "Qbk", "QBk", "QbB", "Qz"] { if text.contains(bad) { fail .Options } } }
+priv fn hull_options(dim: u64, o: HullOptions) -> Options fails { QhullError } {
+    let text = o.qhull_options ?? if dim >= 5 { "Qx" } else { "" }
+    let r = Options {}
+    r.read(text)?
+    if o.incremental { fit_for_more(text)? }
+    if !has_word(text, "QJ") { r.split = true }
+    if o.incremental && r.split { r.own_normals = true }
+    r
+}
+fn has_word(text: str, word: str) -> bool {
+    for w in std.text.split_views(text, " ") { if w == word { return true } }
+    false
+}
+priv fn hull_of(points: nd.Array<f64>, move hull: Hull, o: HullOptions) -> ConvexHull fails { QhullError } {
+    let h = move hull
+    h.triangulate()?
+    let s = h.simplices()?
+    h.measure()?
+    let good: Option<nd.Array<bool>> = if h.o.good != 0 { .Some(s.good.clone()) } else { .None }
+    let vertices = if h.dim == 2 { nd.list(h.around()?) } else { nd.unique(s.corners) }
+    let n = s.corners.shape[0]
+    let (area, volume) = (h.total_area, h.total_volume)
+    ConvexHull {
+        points: points.clone(), vertices, simplices: s.corners, neighbors: s.neighbors, equations: s.planes, coplanar: s.coplanar, good, area, volume,
+        min_bound: points.min_axis(0), max_bound: points.max_axis(0), ndim: points.shape[1], npoints: points.shape[0], nsimplex: n,
+        o: o.clone(), hull: if o.incremental { .Some(move h) } else { .None },
+    }
+}
+
+/// The simplices of a hull as tables, in the order in which Qhull lists them.
+struct Simplices { corners: nd.Array<i64>, neighbors: nd.Array<i64>, planes: nd.Array<f64>, coplanar: nd.Array<i64>, good: nd.Array<bool> }
+fn Hull.simplices(h: Hull) -> Simplices fails { QhullError } {
+    let d = h.dim
+    let list = Vec.with_capacity<u64>(h.num_facets)
+    let place = std.Vec.filled(h.facets.len(), -1i64)
+    for f in h.from_facet(h.facet_list) {
+        // a triangulation is the lower half of the lifted hull, or for the farthest site the upper one
+        if h.o.delaunay && h.facets[f].upper != h.o.upper { continue }
+        if !h.facets[f].simplicial && (h.facets[f].vertices.len() != d || h.facets[f].neighbors.len() != d) { fail .Precision }
+        place[f] = list.len().to_i64()
+        list.push(f)
+    }
+    let n = list.len()
+    let corners = Vec.with_capacity<i64>(n * d)
+    let neighbors = Vec.with_capacity<i64>(n * d)
+    let planes = Vec.with_capacity<f64>(n * (d + 1))
+    let good = Vec.with_capacity<bool>(n)
+    let coplanar = Vec.new<i64>()
+    for f in list {
+        // counterclockwise in the plane
+        let turn = h.o.delaunay && d == 3 && !h.facets[f].toporient
+        for i in 0..d {
+            let k = if turn && i < 2 { 1 - i } else { i }
+            corners.push(h.vertices[h.facets[f].vertices[k]].point.to_i64())
+            neighbors.push(place[h.facets[f].neighbors[k]])
+        }
+        for k in f * (d + 1)..(f + 1) * (d + 1) { planes.push(h.planes[k]) }
+        for p in h.facets[f].coplanar {
+            coplanar.push(p.to_i64())
+            coplanar.push(place[f])
+            coplanar.push(h.vertices[h.near_vertex(f, p)].point.to_i64())
+        }
+        good.push(h.facets[f].good)
+    }
+    let rows = coplanar.len() / 3
+    Simplices { corners: nd.of([n, d], corners), neighbors: nd.of([n, d], neighbors), planes: nd.of([n, d + 1], planes), coplanar: nd.of([rows, 3], coplanar), good: nd.of([n], good) }
+}
+/// The corners of a hull in the plane, counterclockwise.
+fn Hull.around(mut h: Hull) -> Vec<i64> fails { QhullError } {
+    let r = Vec.new<i64>()
+    h.visit_id += 1
+    h.vertex_visit += 1
+    let f = h.facet_list
+    while h.facets[f].visit != h.visit_id {
+        h.facets[f].visit = h.visit_id
+        let first: u64 = if h.facets[f].toporient { 0 } else { 1 }
+        for i in [first, 1 - first] {
+            let v = h.facets[f].vertices[i]
+            if h.vertices[v].visit == h.vertex_visit { continue }
+            h.vertices[v].visit = h.vertex_visit
+            r.push(h.vertices[v].point.to_i64())
+        }
+        f = h.facets[f].neighbors[first]
+    }
+    if f != h.facet_list { fail .Broken }
+    r
+}
+/// Adds points, which have to be lifted for a triangulation.
+fn Hull.add_points(mut h: Hull, points: [f64]) fails { QhullError } {
+    let d = if h.o.delaunay { h.dim - 1 } else { h.dim }
+    let first = h.total
+    let count = points.len() / d
+    for i in 0..count {
+        for k in 0..d { h.points.push(points[i * d + k]) }
+        if h.o.delaunay { h.points.push(0.0) }
+    }
+    h.total += count
+    if h.o.delaunay { h.lift(first)? }
+    for p in first..h.total {
+        let r = h.find_facet(p)?
+        if r.outside { h.add_point(p, r.facet, false)? }
+    }
+    h.check_max_outside()?
+    h.split_done = false
+    h.find_good()
+}
+
+/// The corners of the region where `normal . x + offset <= 0` holds for all given half spaces.
+///
+/// They are found as the facets of the hull of the dual points `-normal / (normal . interior_point + offset)`.
+pub struct HalfspaceIntersection {
+    /// Rows of a normal and an offset.
+    pub halfspaces: nd.Array<f64>
+    pub interior_point: nd.Array<f64>
+    /// One corner for each facet of the dual hull; inf where the region is not bounded.
+    pub intersections: nd.Array<f64>
+    pub dual_points: nd.Array<f64>
+    /// The half spaces that meet in each corner.
+    pub dual_facets: Vec<Vec<i64>>
+    pub dual_equations: nd.Array<f64>
+    /// The half spaces that bound the region, in rising order.
+    pub dual_vertices: nd.Array<i64>
+    pub dual_area: f64
+    pub dual_volume: f64
+    pub ndim: u64
+    pub nineq: u64
+    priv o: HullOptions
+    priv hull: Option<Hull>
+}
+/// `interior_point` has to lie strictly inside all half spaces; `optimize.linprog` can find one.
+pub fn HalfspaceIntersection.new(halfspaces: nd.Array<f64>, interior_point: nd.Array<f64>, o: HullOptions = HullOptions {}) -> HalfspaceIntersection fails { QhullError } requires interior_point.shape.len() == 1 {
+    let dim = fit_points(halfspaces)? - 1
+    assert dim == interior_point.shape[0]
+    let text = o.qhull_options ?? if dim >= 5 { "Qx" } else { "" }
+    let r = Options {}
+    r.read(text)?
+    if o.incremental { fit_for_more(text)? }
+    if o.incremental && r.split { r.own_normals = true }
+    let dual = dual_points(halfspaces, interior_point)?
+    if dim < 2 { fail .Options }
+    halfspaces_of(halfspaces, interior_point, Hull.build(dual, dim, move r)?, o)?
+}
+/// Adds half spaces to an intersection that was built with `incremental`; `restart` builds it anew from all.
+pub fn HalfspaceIntersection.add_halfspaces(mut t: HalfspaceIntersection, halfspaces: nd.Array<f64>, restart: bool = false) fails { QhullError } requires halfspaces.shape.len() == 2 && halfspaces.shape[1] == t.ndim + 1 {
+    let dual = dual_points(halfspaces, t.interior_point)?
+    let all = nd.concat([t.halfspaces.clone(), halfspaces.clone()], 0)
+    if restart {
+        t = HalfspaceIntersection.new(all, t.interior_point, t.o)?
+        return
+    }
+    if halfspaces.shape[0] == 0 { return }
+    assert t.o.incremental
+    let .Some(h) = std.mem.replace(mut t.hull, .None) else { fail .Closed }
+    h.add_points(dual)?
+    t = halfspaces_of(all, t.interior_point, move h, t.o)?
+}
+/// Lets go of what `add_halfspaces` needs.
+pub fn HalfspaceIntersection.close(mut t: HalfspaceIntersection) { t.hull = .None }
+
+priv fn dual_points(halfspaces: nd.Array<f64>, inside: nd.Array<f64>) -> Vec<f64> fails { QhullError } {
+    let d = inside.shape[0]
+    let r = Vec.with_capacity<f64>(halfspaces.shape[0] * d)
+    for i in 0..halfspaces.shape[0] {
+        let row = halfspaces.data[i * (d + 1)..(i + 1) * (d + 1)]
+        // blocks of four are rounded twice and the rest once, as in Qhull built for arm64: the last bit decides between tied corners
+        let dist = row[d]
+        for k in 0..d { dist = if k < d / 4 * 4 { dist + row[k] * inside.data[k] } else { std.f64.fma(row[k], inside.data[k], dist) } }
+        if !(dist < 0.0) { fail .Outside }
+        for k in 0..d { r.push(row[k] / -dist) }
+    }
+    r
+}
+priv fn halfspaces_of(halfspaces: nd.Array<f64>, inside: nd.Array<f64>, move hull: Hull, o: HullOptions) -> HalfspaceIntersection fails { QhullError } {
+    let h = move hull
+    let d = h.dim
+    let facets = Vec.new<Vec<i64>>()
+    let used = Vec.new<i64>()
+    let planes = Vec.new<f64>()
+    let corners = Vec.new<f64>()
+    for f in h.from_facet(h.facet_list) {
+        let r = Vec.with_capacity<i64>(d)
+        for v in h.facets[f].vertices {
+            r.push(h.vertices[v].point.to_i64())
+            used.push(h.vertices[v].point.to_i64())
+        }
+        facets.push(r)
+        let plane = h.planes[f * (d + 1)..(f + 1) * (d + 1)]
+        for x in plane { planes.push(x) }
+        for k in 0..d { corners.push(plane[k] / -plane[d] + inside.data[k]) }
+    }
+    h.measure()?
+    let n = facets.len()
+    let (area, volume) = (h.total_area, h.total_volume)
+    HalfspaceIntersection {
+        halfspaces: halfspaces.clone(), interior_point: inside.clone(), intersections: nd.of([n, d], corners), dual_points: nd.of([h.total, d], h.points.clone()),
+        dual_facets: facets, dual_equations: nd.of([n, d + 1], planes), dual_vertices: nd.unique(nd.list(used)), dual_area: area, dual_volume: volume,
+        ndim: d, nineq: halfspaces.shape[0], o: o.clone(), hull: if o.incremental { .Some(move h) } else { .None },
+    }
+}

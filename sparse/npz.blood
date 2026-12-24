@@ -1,0 +1,181 @@
+namespace sparse
+
+// The .npz files of `scipy.sparse.save_npz`.
+
+pub enum NpzError {
+    /// Not a .npz file, or a list in it has a kind of number that is not known here.
+    File(nd.FileError)
+    /// There is no such list in it.
+    Missing { name: str }
+    /// The format is none of csr, csc, bsr, dia and coo.
+    Format { name: str }
+    /// The lists do not fit each other.
+    Broken
+}
+/// A matrix as it was in a file.
+pub enum Loaded<T> {
+    Csr(Csr<T>)
+    Csc(Csc<T>)
+    Bsr(Bsr<T>)
+    Dia(Dia<T>)
+    Coo(Coo<T>)
+}
+/// Numbers as `nd` keeps them when their kind is only known at run time.
+pub trait Stored {
+    fn wrapped(a: nd.Array<Self>) -> nd.Any from {};
+    /// Whole numbers and marks become fractions or complex numbers when asked for as such.
+    fn unwrapped(a: nd.Any) -> nd.Array<Self> from {};
+}
+impl Stored for f64 {
+    fn wrapped(a: nd.Array<Self>) -> nd.Any { .F64(a.clone()) }
+    fn unwrapped(a: nd.Any) -> nd.Array<Self> { a.to_f64() }
+}
+impl Stored for i64 {
+    fn wrapped(a: nd.Array<Self>) -> nd.Any { .I64(a.clone()) }
+    fn unwrapped(a: nd.Any) -> nd.Array<Self> { if a is .I64(x) { x.clone() } else { a.to_f64().map { x => x.to_i64() } } }
+}
+impl Stored for bool {
+    fn wrapped(a: nd.Array<Self>) -> nd.Any { .Bool(a.clone()) }
+    fn unwrapped(a: nd.Any) -> nd.Array<Self> { if a is .Bool(x) { x.clone() } else { a.to_f64().map { x => x != 0.0 } } }
+}
+impl Stored for fourier.Complex {
+    fn wrapped(a: nd.Array<Self>) -> nd.Any { .Complex(a.clone()) }
+    fn unwrapped(a: nd.Any) -> nd.Array<Self> { if a is .Complex(x) { x.clone() } else { a.to_f64().to_complex() } }
+}
+
+/// The start of a .npy file for a word of three letters, which is how a file names its format.
+priv fn word(text: str) -> Vec<u8> {
+    let head = "{'descr': '|S3', 'fortran_order': False, 'shape': (), }"
+    let out: Vec<u8> = [0x93, 78, 85, 77, 80, 89, 1, 0, 118, 0]
+    for i in 0..std.text.len(head) { out.push(std.text.byte(head, i)) }
+    while out.len() < 127 { out.push(32) }
+    out.push(10)
+    for i in 0..3 { out.push(std.text.byte(text, i)) }
+    out
+}
+priv fn whole(x: [u64]) -> nd.Any {
+    let out = Vec.with_capacity<i64>(x.len())
+    for i in x { out.push(i.to_i64()) }
+    .I64(nd.list(out))
+}
+priv fn saved(format: str, shape: [u64], lists: [nd.Named], packed: bool) -> Vec<u8> fails { NpzError } {
+    let z = zip.Archive.new()
+    let put = if packed { zip.Method.Deflated } else { zip.Method.Stored }
+    try {
+        for a in lists { z.put("${a.name}.npy", a.array.npy(), put)? }
+        z.put("format.npy", word(format), put)?
+        z.put("shape.npy", whole(shape).npy(), put)?
+        z.put("_is_array.npy", nd.Any.Bool(nd.scalar(true)).npy(), put)?
+    } catch { e => fail .File(.Zip(e)) }
+    z.to_bytes()
+}
+/// The bytes of a file; `packed` as SciPy does unless told otherwise.
+pub fn Csr.save_npz<T: Stored + Copy>(a: Csr<T>, packed: bool) -> Vec<u8> fails { NpzError } {
+    saved("csr", [a.rows, a.cols], [nd.Named { name: "indices", array: whole(a.indices) }, nd.Named { name: "indptr", array: whole(a.indptr) }, nd.Named { name: "data", array: Stored.wrapped(nd.list(a.data)) }], packed)?
+}
+pub fn Csc.save_npz<T: Stored + Copy>(a: Csc<T>, packed: bool) -> Vec<u8> fails { NpzError } {
+    saved("csc", [a.t.cols, a.t.rows], [nd.Named { name: "indices", array: whole(a.t.indices) }, nd.Named { name: "indptr", array: whole(a.t.indptr) }, nd.Named { name: "data", array: Stored.wrapped(nd.list(a.t.data)) }], packed)?
+}
+pub fn Bsr.save_npz<T: Stored + Copy>(a: Bsr<T>, packed: bool) -> Vec<u8> fails { NpzError } {
+    let (r, c) = a.block
+    let data = nd.of([a.indices.len(), r, c], a.data.clone())
+    saved("bsr", [a.rows, a.cols], [nd.Named { name: "indices", array: whole(a.indices) }, nd.Named { name: "indptr", array: whole(a.indptr) }, nd.Named { name: "data", array: Stored.wrapped(data) }], packed)?
+}
+pub fn Dia.save_npz<T: Stored + Copy>(a: Dia<T>, packed: bool) -> Vec<u8> fails { NpzError } {
+    saved("dia", [a.rows, a.cols], [nd.Named { name: "offsets", array: .I64(nd.list(a.offsets)) }, nd.Named { name: "data", array: Stored.wrapped(a.data) }], packed)?
+}
+pub fn Coo.save_npz<T: Stored + Copy>(a: Coo<T>, packed: bool) -> Vec<u8> fails { NpzError } {
+    let data = nd.Named { name: "data", array: Stored.wrapped(nd.list(a.data)) }
+    if a.shape.len() == 2 { return saved("coo", a.shape, [nd.Named { name: "row", array: whole(a.coords[0]) }, nd.Named { name: "col", array: whole(a.coords[1]) }, data], packed)? }
+    let all = Vec.new<i64>()
+    for of in a.coords { for i in of { all.push(i.to_i64()) } }
+    saved("coo", a.shape, [nd.Named { name: "coords", array: .I64(nd.of([a.shape.len(), a.data.len()], all)) }, data], packed)?
+}
+
+priv fn list_in(z: zip.Archive, name: str) -> nd.Any fails { NpzError } {
+    let bytes = bytes_in(z, name)?
+    try { nd.read_npy(bytes)? } catch { e => fail .File(e) }
+}
+priv fn bytes_in(z: zip.Archive, name: str) -> Vec<u8> fails { NpzError } {
+    for i in 0..z.entries().len() { if z.entries()[i].path == "$name.npy" { return try { z.bytes_at(i, zip.Options.default())? } catch { e => fail .File(.Zip(e)) } } }
+    fail .Missing { name: name.clone() }
+}
+priv fn places_in(z: zip.Archive, name: str) -> Vec<u64> fails { NpzError } {
+    let a = list_in(z, name)?
+    let out = Vec.new<u64>()
+    if a is .I64(x) {
+        for i in x.data {
+            if i < 0 { fail .Broken }
+            out.push(i.to_u64())
+        }
+        return out
+    }
+    fail .Broken
+}
+/// Reads what `save_npz` or SciPy wrote.
+pub fn load_npz<T: Entry + Stored + Copy>(bytes: [u8]) -> Loaded<T> fails { NpzError } {
+    let z = try { zip.Archive.from_bytes(bytes)? } catch { e => fail .File(.Zip(e)) }
+    // the last three letters; text of 4 bytes a letter has zeros between them
+    let name = std.text.from_utf8_lossy(bytes_in(z, "format")?).replace("\0", "")
+    let format = name[std.num.max(std.text.len(name), 3) - 3..std.text.len(name)].clone()
+    let shape = places_in(z, "shape")?
+    let data: nd.Array<T> = Stored.unwrapped(list_in(z, "data")?)
+    match format {
+        "csr" | "csc" => {
+            if shape.len() == 1 { return .Coo(sound(Coo { shape, coords: [places_in(z, "indices")?], data: data.data })?) }
+            if shape.len() != 2 { fail .Broken }
+            let (rows, cols) = if format == "csr" { (shape[0], shape[1]) } else { (shape[1], shape[0]) }
+            let a = Csr { rows, cols, indptr: places_in(z, "indptr")?, indices: places_in(z, "indices")?, data: data.data }
+            if !a.is_valid() { fail .Broken }
+            a.sum_duplicates()
+            if format == "csr" { .Csr(a) } else { .Csc(Csc { t: a }) }
+        }
+        "bsr" => {
+            if shape.len() != 2 || data.shape.len() != 3 { fail .Broken }
+            let block = (data.shape[1], data.shape[2])
+            if data.shape[1] == 0 || data.shape[2] == 0 || shape[0] % data.shape[1] != 0 || shape[1] % data.shape[2] != 0 { fail .Broken }
+            let a = Bsr { rows: shape[0], cols: shape[1], block, indptr: places_in(z, "indptr")?, indices: places_in(z, "indices")?, data: data.data }
+            if a.data.len() != a.indices.len() * data.shape[1] * data.shape[2] || !a.frame().is_valid() { fail .Broken }
+            a.sum_duplicates()
+            .Bsr(a)
+        }
+        "dia" => {
+            let offsets = list_in(z, "offsets")?
+            if shape.len() != 2 || data.shape.len() != 2 { fail .Broken }
+            if offsets is .I64(k) {
+                let sorted = k.data.clone()
+                std.Vec.sort_unstable(mut sorted)
+                for i in 1..sorted.len() { if sorted[i - 1] == sorted[i] { fail .Broken } }
+                if k.data.len() != data.shape[0] { fail .Broken }
+                return .Dia(dia(shape[0], shape[1], k.data.clone(), data))
+            }
+            fail .Broken
+        }
+        "coo" => {
+            if shape.len() == 2 { return .Coo(sound(Coo { shape, coords: [places_in(z, "row")?, places_in(z, "col")?], data: data.data })?) }
+            let all = places_in(z, "coords")?
+            let n = data.data.len()
+            if all.len() != n * shape.len() { fail .Broken }
+            let coords = Vec.new<Vec<u64>>()
+            for d in 0..shape.len() { coords.push(all[d * n..(d + 1) * n].to_vec()) }
+            .Coo(sound(Coo { shape, coords, data: data.data })?)
+        }
+        _ => fail .Format { name: format },
+    }
+}
+priv fn sound<T>(move a: Coo<T>) -> Coo<T> fails { NpzError } {
+    if !a.is_valid() { fail .Broken }
+    a
+}
+test "a file and back" {
+    let a = from_dense(nd.array([2, 3], [1.0f64, 0.0, 2.0, 0.0, 0.0, 3.0]))
+    for packed in [true, false] {
+        if load_npz<f64>(a.save_npz(packed)?)? is .Csr(b) { assert a == b } else { assert false }
+        if load_npz<f64>(a.to_csc().save_npz(packed)?)? is .Csc(b) { assert a.to_csc() == b } else { assert false }
+        if load_npz<f64>(a.to_bsr((2, 3)).save_npz(packed)?)? is .Bsr(b) { assert a.to_bsr((2, 3)) == b } else { assert false }
+        if load_npz<f64>(a.to_dia().save_npz(packed)?)? is .Dia(b) { assert a.to_dia() == b } else { assert false }
+        if load_npz<f64>(a.to_coo().save_npz(packed)?)? is .Coo(b) { assert a.to_coo() == b } else { assert false }
+        let deep = a.to_coo().expand_dims(1)
+        if load_npz<f64>(deep.save_npz(packed)?)? is .Coo(b) { assert deep == b } else { assert false }
+    }
+}

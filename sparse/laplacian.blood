@@ -1,0 +1,119 @@
+namespace sparse
+
+pub struct Laplace {
+    /// Every row and column is divided by the root of its sum, so that the diagonal is 1. For f64 and complex numbers.
+    pub normed: bool = false
+    /// The sums are those of the rows, that is of the edges that leave a node.
+    pub use_out_degree: bool = false
+    /// Of the graph and its conjugate transpose added up.
+    pub symmetrized: bool = false
+}
+pub struct Laplacian<T> {
+    pub lap: Csr<T>
+    /// The sum for every node; with `normed` its root, and 1 where the sum is 0.
+    pub diag: Vec<T>
+}
+/// The sums of the weights on the diagonal, less the weights. Edges from a node to itself play no part.
+pub fn laplacian<T: Entry + Copy>(csgraph: Csr<T>, o: Laplace = Laplace {}) -> Laplacian<T> {
+    let g = if o.symmetrized { csgraph.add(csgraph.t().conj()) } else { csgraph.clone() }
+    let n = nodes(g)
+    let w = sums_without_diagonal(g, o)
+    let diag = Vec.with_capacity<T>(n)
+    for x in w { diag.push(x.clone()) }
+    if o.normed {
+        let ones = roots(mut w)
+        for i in 0..n {
+            diag[i] = ones[i].clone()
+            for k in g.indptr[i]..g.indptr[i + 1] { g.data[k] = Entry.over(Entry.over(g.data[k], w[i]), w[g.indices[k]]) }
+        }
+    }
+    let lap = g.neg()
+    lap.setdiag(diag, 0)
+    Laplacian { lap, diag: w }
+}
+priv fn sums_without_diagonal<T: Entry + Copy>(g: Csr<T>, o: Laplace) -> Vec<T> {
+    let w = zeros<T>(g.rows)
+    for i in 0..g.rows {
+        for k in g.indptr[i]..g.indptr[i + 1] {
+            let j = g.indices[k]
+            let to = if o.use_out_degree { i } else { j }
+            if i != j { w[to] = Entry.plus(w[to], g.data[k]) }
+        }
+    }
+    w
+}
+/// Puts the roots in place of the sums, and 1 for 0. Gives 1 for every sum that is not 0.
+priv fn roots<T: Entry + Copy>(mut w: Vec<T>) -> Vec<T> {
+    let half: T = Entry.from_parts(0.5, 0.0)
+    assert !is_zero(half)
+    let ones = zeros<T>(w.len())
+    for i in 0..w.len() {
+        if is_zero(w[i]) { w[i] = Entry.one() } else {
+            w[i] = Entry.power(w[i], 0.5)
+            ones[i] = Entry.one()
+        }
+    }
+    ones
+}
+/// The Laplacian as something that multiplies, without a matrix of its own: `laplacian` with form "function" or "lo".
+///
+/// Edges from a node to itself do count here, on the diagonal and off it, so that they cancel.
+pub struct LaplacianOperator<T> {
+    graph: Csr<T>
+    sums: Vec<T>
+    scale: Vec<T>
+    o: Laplace
+    pub diag: Vec<T>
+}
+pub fn laplacian_operator<T: Entry + Copy>(csgraph: Csr<T>, o: Laplace = Laplace {}) -> LaplacianOperator<T> {
+    let n = nodes(csgraph)
+    let axis = if o.use_out_degree { 1 } else { 0 }
+    let sums = csgraph.sum_axis(axis)
+    let own = csgraph.diagonal(0)
+    if o.symmetrized {
+        let other = csgraph.sum_axis(1 - axis)
+        for i in 0..n {
+            sums[i] = Entry.plus(sums[i], other[i])
+            own[i] = Entry.plus(own[i], own[i])
+        }
+    }
+    let diag = Vec.with_capacity<T>(n)
+    let scale = Vec.with_capacity<T>(n)
+    for i in 0..n {
+        diag.push(Entry.minus(sums[i], own[i]))
+        scale.push(Entry.one())
+    }
+    if o.normed {
+        roots(mut diag)
+        for i in 0..n { scale[i] = Entry.over(scale[i], diag[i]) }
+    }
+    LaplacianOperator { graph: csgraph.clone(), sums, scale, o: o.clone(), diag }
+}
+/// Times a full matrix, or a vector.
+pub fn LaplacianOperator.dot<T: Entry + Copy>(l: LaplacianOperator<T>, v: nd.Array<T>) -> nd.Array<T> {
+    let n = l.graph.rows
+    assert v.shape[0] == n
+    let flat = v.shape.len() == 1
+    let x = if flat { v.reshape([n.to_i64(), 1]) } else { v.clone() }
+    let cols = x.shape[1]
+    for i in 0..n { for c in 0..cols { x.data[i * cols + c] = Entry.times(x.data[i * cols + c], l.scale[i]) } }
+    let y = l.graph.matmul_dense(x)
+    if l.o.symmetrized {
+        let back = l.graph.t().conj().matmul_dense(x)
+        for k in 0..n * cols { y.data[k] = Entry.plus(y.data[k], back.data[k]) }
+    }
+    for i in 0..n {
+        for c in 0..cols {
+            let k = i * cols + c
+            y.data[k] = Entry.times(l.scale[i], Entry.minus(Entry.times(x.data[k], l.sums[i]), y.data[k]))
+        }
+    }
+    if flat { y.reshape([n.to_i64()]) } else { y }
+}
+test "the Laplacian of a path, as a matrix and as an operator" {
+    let g = from_dense(nd.array([3, 3], [0.0f64, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 2.0, 0.0]))
+    let l = laplacian(g)
+    assert l.lap.to_dense().data == [1.0, -1.0, 0.0, -1.0, 3.0, -2.0, 0.0, -2.0, 2.0]
+    assert l.diag == [1.0, 3.0, 2.0]
+    assert laplacian_operator(g).dot(nd.list([1.0, 2.0, 0.0])).data == [-1.0, 5.0, -4.0]
+}

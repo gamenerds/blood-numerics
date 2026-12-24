@@ -1,0 +1,174 @@
+namespace fourier
+
+// The fast Hankel transform of numbers spaced evenly in the logarithm: Hamilton's FFTLog, "Uncorrelated modes of the non-linear power
+// spectrum" (2000). The logarithm of Gamma follows Hare, "Computing the principal branch of log-Gamma" (1997), as in xsf.
+
+/// `offset` is the logarithm of the product of the two middle points, `bias` the exponent of the power law that is taken out.
+@derive(Copy)
+pub struct Hankel { pub offset: f64 = 0.0, pub bias: f64 = 0.0 }
+
+priv const LN2: f64 = 0.693147180559945309417232121458176568
+priv fn c_abs(z: Complex) -> f64 { std.f64.hypot(z.re, z.im) }
+priv fn c_ln(z: Complex) -> Complex { Complex { re: std.f64.ln(c_abs(z)), im: std.f64.atan2(z.im, z.re) } }
+priv fn c_inv(z: Complex) -> Complex {
+    let d = z.re * z.re + z.im * z.im
+    Complex { re: z.re / d, im: -z.im / d }
+}
+priv fn series(c: [f64], z: Complex) -> Complex {
+    let out = Complex { re: 0.0, im: 0.0 }
+    for a in c {
+        out = out.mul(z)
+        out.re += a
+    }
+    out
+}
+priv fn stirling(z: Complex) -> Complex {
+    let c: [f64; 8] = [-2.955065359477124183e-2, 6.4102564102564102564e-3, -1.9175269175269175269e-3, 8.4175084175084175084e-4, -5.952380952380952381e-4, 7.9365079365079365079e-4, -2.7777777777777777778e-3, 8.3333333333333333333e-2]
+    let r = c_inv(z)
+    let out = Complex { re: z.re - 0.5, im: z.im }.mul(c_ln(z)).sub(z).add(r.mul(series(c, r.mul(r))))
+    Complex { re: out.re + 0.918938533204672742, im: out.im }
+}
+priv fn near_one(z: Complex) -> Complex {
+    let c: [f64; 23] = [-4.3478266053040259361e-2, 4.5454556293204669442e-2, -4.7619070330142227991e-2, 5.000004769810169364e-2, -5.2631679379616660734e-2, 5.5555767627403611102e-2, -5.8823978658684582339e-2, 6.2500955141213040742e-2, -6.6668705882420468033e-2, 7.1432946295361336059e-2, -7.6932516411352191473e-2, 8.3353840546109004025e-2, -9.0954017145829042233e-2, 1.0009945751278180853e-1, -1.1133426586956469049e-1, 1.2550966952474304242e-1, -1.4404989676884611812e-1, 1.6955717699740818995e-1, -2.0738555102867398527e-1, 2.7058080842778454788e-1, -4.0068563438653142847e-1, 8.2246703342411321824e-1, -5.7721566490153286061e-1]
+    let w = Complex { re: z.re - 1.0, im: z.im }
+    w.mul(series(c, w))
+}
+/// ln(1 + w) for small w.
+priv fn ln_near_one(w: Complex) -> Complex {
+    let out = Complex { re: 0.0, im: 0.0 }
+    let power = Complex { re: -1.0, im: 0.0 }
+    for n in 1u64..17 {
+        power = power.mul(w.scale(-1.0))
+        out = out.add(power.scale(1.0 / n.to_f64()))
+    }
+    out
+}
+/// ln Gamma(z) for a z whose imaginary part is not below 0; nan at the poles.
+priv fn ln_gamma(z: Complex) -> Complex {
+    if z.im == 0.0 && z.re <= 0.0 && z.re == std.f64.floor(z.re) { return Complex { re: std.f64.NAN, im: std.f64.NAN } }
+    if z.re > 7.0 || z.im > 7.0 { return stirling(z) }
+    let from_one = Complex { re: z.re - 1.0, im: z.im }
+    if c_abs(from_one) < 0.2 { return near_one(z) }
+    let from_two = Complex { re: z.re - 2.0, im: z.im }
+    if c_abs(from_two) < 0.2 { return (if c_abs(from_two) > 0.1 { c_ln(from_one) } else { ln_near_one(from_two) }).add(near_one(from_one)) }
+    if z.re < 0.1 {
+        let y = std.f64.PI * z.im
+        let whole = std.f64.round_ties_even(z.re)
+        let part = std.f64.PI * (z.re - whole)
+        let sign: f64 = if whole.to_i64() % 2 == 0 { 1.0 } else { -1.0 }
+        let sine = Complex { re: sign * std.f64.sin(part) * std.f64.cosh(y), im: sign * std.f64.cos(part) * std.f64.sinh(y) }
+        let other = ln_gamma(Complex { re: 1.0 - z.re, im: z.im })
+        let out = Complex { re: 1.1447298858494001741434262, im: std.f64.TAU * std.f64.floor(0.5 * z.re + 0.25) }.sub(c_ln(sine))
+        // the logarithm of the conjugate
+        return Complex { re: out.re - other.re, im: out.im + other.im }
+    }
+    let turns: i64 = 0
+    let below = false
+    let product = z
+    let at = Complex { re: z.re + 1.0, im: z.im }
+    while at.re <= 7.0 {
+        product = product.mul(at)
+        let now = product.im < 0.0
+        if now && !below { turns += 1 }
+        below = now
+        at.re += 1.0
+    }
+    let out = stirling(at).sub(c_ln(product))
+    Complex { re: out.re, im: out.im - turns.to_f64() * std.f64.TAU }
+}
+
+/// Gamma(a + m) / Gamma(a) where at least one of them is a pole.
+priv fn poles(a: f64, m: f64) -> f64 {
+    let m = m
+    let r: f64 = 1.0
+    while m >= 1.0 && a + m != 1.0 {
+        m -= 1.0
+        r *= a + m
+        if !std.f64.is_finite(r) || r == 0.0 { break }
+    }
+    while m <= -1.0 && a + m != 0.0 {
+        r /= a + m
+        m += 1.0
+        if !std.f64.is_finite(r) || r == 0.0 { break }
+    }
+    if m == 0.0 { return r }
+    let end = a + m
+    if end <= 0.0 && end == std.f64.ceil(end) { std.f64.INFINITY } else { 0.0 }
+}
+/// The factor of frequency 0.
+priv fn hankel_first(mu: f64, bias: f64) -> f64 {
+    let xp = (mu + 1.0 + bias) / 2.0
+    let xm = (mu + 1.0 - bias) / 2.0
+    let u = ln_gamma(Complex { re: xp, im: 0.0 }).sub(ln_gamma(Complex { re: xm, im: 0.0 }))
+    let size = std.f64.exp(u.re + LN2 * bias)
+    if std.f64.is_finite(size) { size * std.f64.cos(u.im) } else { std.f64.exp2(bias) * poles(xm, xp - xm) }
+}
+/// Whether the transform (or with `back` the way back) has no answer for this order and bias: then the mean is taken as 0, and another bias is better.
+pub fn hankel_singular(mu: f64, bias: f64, back: bool) -> bool {
+    let u = hankel_first(mu, bias)
+    if back { u == 0.0 } else { std.f64.is_infinite(u) }
+}
+priv fn hankel_factors(n: u64, dln: f64, mu: f64, o: Hankel, back: bool) -> Vec<Complex> {
+    let xp = (mu + 1.0 + o.bias) / 2.0
+    let xm = (mu + 1.0 - o.bias) / 2.0
+    let step = std.f64.PI / (n.to_f64() * dln)
+    let out = Vec.with_capacity<Complex>(n / 2 + 1)
+    for k in 0..n / 2 + 1 {
+        // a spacing below 0 mirrors the frequencies
+        let y = k.to_f64() * step
+        let size = std.f64.abs(y)
+        let above = ln_gamma(Complex { re: xp, im: size })
+        let below = ln_gamma(Complex { re: xm, im: size })
+        let turn = (if y < 0.0 { -1.0 } else { 1.0 }) * (above.im + below.im) + 2.0 * (LN2 - o.offset) * y
+        let r = std.f64.exp(above.re - below.re + LN2 * o.bias)
+        out.push(Complex { re: r * std.f64.cos(turn), im: r * std.f64.sin(turn) })
+    }
+    if n % 2 == 0 { out[n / 2].im = 0.0 }
+    let first = hankel_first(mu, o.bias)
+    if !back && std.f64.is_infinite(first) { first = 0.0 }
+    if back && first == 0.0 { first = std.f64.INFINITY }
+    out[0] = Complex { re: first, im: 0.0 }
+    out
+}
+priv fn hankel(a: [f64], n: u64, dln: f64, mu: f64, o: Hankel, back: bool) -> Vec<f64> {
+    assert n > 0 && a.len() % n == 0
+    let u = hankel_factors(n, dln, mu, o, back)
+    let middle = (n.to_f64() - 1.0) / 2.0
+    let ends = std.Vec.filled(n, (1.0f64, 1.0f64))
+    if o.bias != 0.0 {
+        let sign = if back { o.bias } else { -o.bias }
+        for j in 0..n {
+            let far = (j.to_f64() - middle) * dln
+            ends[j] = if back { (std.f64.exp(sign * (far + o.offset)), std.f64.exp(sign * far)) } else { (std.f64.exp(sign * far), std.f64.exp(sign * (far + o.offset))) }
+        }
+    }
+    let rows = a.len() / n
+    let cols = n / 2 + 1
+    let plan = real_plan(n)
+    let x = Vec.with_capacity<f64>(a.len())
+    for i in 0..a.len() { x.push(a[i] * ends[i % n].0) }
+    let z = std.Vec.filled(rows * cols, Complex { re: 0.0, im: 0.0 })
+    plan.there(x, mut z, rows)
+    for i in 0..z.len() {
+        let f = u[i % cols]
+        // back divides by the conjugate of the factor
+        z[i] = if back { z[i].mul(f).scale(1.0 / (f.re * f.re + f.im * f.im)) } else { z[i].mul(f) }
+        if back && std.f64.is_infinite(f.re) { z[i] = Complex { re: 0.0, im: 0.0 } }
+    }
+    plan.back(z, mut x, rows)
+    let out = Vec.with_capacity<f64>(a.len())
+    for i in 0..a.len() { out.push(x[i / n * n + n - 1 - i % n] * ends[i % n].1) }
+    out
+}
+/// The Hankel transform of order `mu` of numbers whose places grow by the factor exp(dln). `a` may hold many rows of `n` numbers.
+pub fn fht(a: [f64], n: u64, dln: f64, mu: f64, o: Hankel = Hankel {}) -> Vec<f64> { hankel(a, n, dln, mu, o, false) }
+pub fn ifht(a: [f64], n: u64, dln: f64, mu: f64, o: Hankel = Hankel {}) -> Vec<f64> { hankel(a, n, dln, mu, o, true) }
+/// The offset nearest to `initial` with little ringing.
+pub fn fhtoffset(dln: f64, mu: f64, initial: f64, bias: f64) -> f64 {
+    let y = std.f64.PI / (2.0 * dln)
+    let size = std.f64.abs(y)
+    let above = ln_gamma(Complex { re: (mu + 1.0 + bias) / 2.0, im: size })
+    let below = ln_gamma(Complex { re: (mu + 1.0 - bias) / 2.0, im: size })
+    let arg = (LN2 - initial) / dln + (if y < 0.0 { -1.0 } else { 1.0 }) * (above.im + below.im) / std.f64.PI
+    initial + (arg - std.f64.round_ties_even(arg)) * dln
+}

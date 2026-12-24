@@ -1,0 +1,327 @@
+namespace spatial
+
+/// Distances and rows of `data`, for each point asked for from the nearest on. Where there are fewer neighbours than asked for,
+/// the distance is infinite and the row is the number of points.
+pub struct Neighbours { pub d: nd.Array<f64>, pub i: nd.Array<i64> }
+pub struct Near {
+    /// How far a returned neighbour may be beyond the true one, as a share: at most (1 + eps) times as far.
+    pub eps: f64 = 0.0
+    /// The power of the Minkowski distance, from 1 to infinity.
+    pub p: f64 = 2.0
+    /// Only neighbours nearer than this.
+    pub distance_upper_bound: f64 = std.f64.INFINITY
+}
+/// The `k` nearest neighbours of the points along the last dimension of `x`. For more than one neighbour there is one more dimension.
+pub fn KDTree.query(t: KDTree, x: nd.Array<f64>, k: u64 = 1, o: Near = Near {}) -> Neighbours requires k > 0 {
+    let ranks = counted(k)
+    for i in 0..k { ranks[i] += 1 }
+    let r = t.query_ranks(x, ranks, o)
+    if k > 1 { return r }
+    Neighbours { d: r.d.squeeze_axis(-1), i: r.i.squeeze_axis(-1) }
+}
+/// Only the neighbours of these ranks, the nearest being 1.
+pub fn KDTree.query_ranks(t: KDTree, x: nd.Array<f64>, ranks: [u64], o: Near = Near {}) -> Neighbours {
+    let front = t.front(x)
+    let kmax: u64 = 0
+    for k in ranks {
+        assert k > 0
+        kmax = std.num.max(kmax, k)
+    }
+    let count = nd.count(front)
+    let d = Vec.with_capacity<f64>(count * ranks.len())
+    let i = Vec.with_capacity<i64>(count * ranks.len())
+    let r = t.ruler(o.p)
+    let s = Search { q: Heap.new(), near: Heap.new(), sides: [], at: [], lows: [], highs: [] }
+    let p = std.Vec.filled(t.m, 0.0f64)
+    let found = Vec.new<Item>()
+    for j in 0..count {
+        t.inside(x.data[j * t.m..(j + 1) * t.m], mut p)
+        t.search(r, p, kmax, o.eps, o.distance_upper_bound, mut s)
+        found.clear()
+        while s.near.n > 0 { found.push(s.near.pop()) }
+        for k in ranks {
+            if k > found.len() {
+                d.push(std.f64.INFINITY)
+                i.push(t.n.to_i64())
+            } else {
+                let f = found[found.len() - k]
+                d.push(r.down(-f.key))
+                i.push(f.at.to_i64())
+            }
+        }
+    }
+    let shape = front.clone()
+    shape.push(ranks.len())
+    Neighbours { d: nd.of(shape, d), i: nd.of(shape, i) }
+}
+/// The dimensions before the last, which has to be as long as a point.
+fn KDTree.front(t: KDTree, x: nd.Array<f64>) -> Vec<u64> {
+    assert x.shape.len() > 0 && x.shape[x.shape.len() - 1] == t.m
+    x.shape[0..x.shape.len() - 1].to_vec()
+}
+
+@derive(Copy)
+struct Item { key: f64, at: u64 }
+/// The item with the smallest key comes out first.
+struct Heap { items: Vec<Item>, n: u64 }
+fn Heap.new() -> Heap { Heap { items: [], n: 0 } }
+fn Heap.push(mut h: Heap, x: Item) {
+    if h.n < h.items.len() { h.items[h.n] = x } else { h.items.push(x) }
+    let i = h.n
+    h.n += 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !(x.key < h.items[up].key) { break }
+        h.items[i] = h.items[up]
+        i = up
+    }
+    h.items[i] = x
+}
+fn Heap.pop(mut h: Heap) -> Item {
+    let out = h.items[0]
+    h.n -= 1
+    let x = h.items[h.n]
+    let i: u64 = 0
+    while true {
+        let j = 2 * i + 1
+        if j >= h.n { break }
+        if j + 1 < h.n && h.items[j].key > h.items[j + 1].key { j += 1 }
+        if !(x.key > h.items[j].key) { break }
+        h.items[i] = h.items[j]
+        i = j
+    }
+    if h.n > 0 { h.items[i] = x }
+    out
+}
+/// The boxes that wait and the neighbours so far, the farthest first. Box b is node `at[b]`; its distance from the point along each
+/// dimension is in `sides`, and if the space repeats its edges are in `lows` and `highs`.
+struct Search { q: Heap, near: Heap, sides: Vec<f64>, at: Vec<u64>, lows: Vec<f64>, highs: Vec<f64> }
+
+fn KDTree.search(t: KDTree, r: Ruler, x: [f64], kmax: u64, eps: f64, most: f64, mut s: Search) {
+    let m = t.m
+    let nodes = t.nodes.view_of()
+    let points = t.points.view_of()
+    let wraps = t.boxsize.len() > 0
+    s.q.n = 0
+    s.near.n = 0
+    s.at.clear()
+    s.at.push(0)
+    s.sides.clear()
+    s.lows.clear()
+    s.highs.clear()
+    let least: f64 = 0.0
+    for k in 0..m {
+        let d = r.up(r.side(k, x[k], t.mins[k], t.maxes[k]))
+        s.sides.push(d)
+        least = r.join(least, d)
+        if wraps {
+            s.lows.push(t.mins[k])
+            s.highs.push(t.maxes[k])
+        }
+    }
+    let slack = r.slack(eps)
+    let bound = r.limit(most)
+    let b: u64 = 0
+    while true {
+        let node = nodes[s.at[b]]
+        if node.split_dim < 0 {
+            for i in node.start_idx..node.end_idx {
+                let d = r.apart(points[i * m..(i + 1) * m], x, bound)
+                if d < bound {
+                    if s.near.n == kmax { s.near.pop() }
+                    s.near.push(Item { key: -d, at: t.indices[i] })
+                    if s.near.n == kmax { bound = -s.near.items[0].key }
+                }
+            }
+            if s.q.n == 0 { return }
+            let next = s.q.pop()
+            least = next.key
+            b = next.at
+            continue
+        }
+        // the nearest box is too far, so all are
+        if least > bound * slack { return }
+        let k = node.split_dim.to_u64()
+        let c = s.at.len()
+        s.at.push(node.greater)
+        for e in b * m..(b + 1) * m { s.sides.push(s.sides[e]) }
+        let far = least
+        if !wraps {
+            let d = r.up(std.f64.abs(x[k] - node.split))
+            if x[k] < node.split { s.at[b] = node.less } else {
+                s.at[b] = node.greater
+                s.at[c] = node.less
+            }
+            far = if r.power == .Top { std.f64.max(least, d) } else { least + (d - s.sides[c * m + k]) }
+            s.sides[c * m + k] = d
+        } else {
+            for e in b * m..(b + 1) * m {
+                s.lows.push(s.lows[e])
+                s.highs.push(s.highs[e])
+            }
+            s.at[b] = node.less
+            s.highs[b * m + k] = node.split
+            s.lows[c * m + k] = node.split
+            let d = r.up(r.side(k, x[k], s.lows[b * m + k], node.split))
+            let e = r.up(r.side(k, x[k], node.split, s.highs[c * m + k]))
+            if r.power == .Top {
+                far = std.f64.max(least, e)
+                least = std.f64.max(least, d)
+            } else {
+                far = least + (e - s.sides[c * m + k])
+                least = least + (d - s.sides[b * m + k])
+            }
+            s.sides[b * m + k] = d
+            s.sides[c * m + k] = e
+        }
+        let wait = c
+        if least > far {
+            wait = b
+            b = c
+            let hold = least
+            least = far
+            far = hold
+        }
+        if far <= bound * slack { s.q.push(Item { key: far, at: wait }) }
+    }
+}
+
+pub struct Ball {
+    pub p: f64 = 2.0
+    /// Boxes that reach beyond r / (1 + eps) may be left out, and those within r (1 + eps) taken whole.
+    pub eps: f64 = 0.0
+    /// Rows in rising order.
+    pub sorted: bool = true
+}
+/// The points at most `r` from each of the points along the last dimension of `x`. `r` has one number for all, or one for each.
+pub fn KDTree.query_ball_point(t: KDTree, x: nd.Array<f64>, r: [f64], o: Ball = Ball {}) -> Vec<Vec<i64>> {
+    let out = Vec.new<Vec<i64>>()
+    let rule = t.ruler(o.p)
+    let front = nd.count(t.front(x))
+    assert r.len() == 1 || r.len() == front
+    let p = std.Vec.filled(t.m, 0.0f64)
+    for j in 0..front {
+        t.inside(x.data[j * t.m..(j + 1) * t.m], mut p)
+        let found = Vec.new<i64>()
+        t.ball(rule, p, if r.len() == 1 { r[0] } else { r[j] }, o.eps) { from, to => for i in from..to { found.push(t.indices[i].to_i64()) } }
+        if o.sorted { std.slice.sort_i64(mut found) }
+        out.push(found)
+    }
+    out
+}
+/// Only how many there are.
+pub fn KDTree.query_ball_count(t: KDTree, x: nd.Array<f64>, r: [f64], o: Ball = Ball {}) -> nd.Array<i64> {
+    let rule = t.ruler(o.p)
+    let front = t.front(x)
+    let n = nd.count(front)
+    assert r.len() == 1 || r.len() == n
+    let out = Vec.with_capacity<i64>(n)
+    let p = std.Vec.filled(t.m, 0.0f64)
+    for j in 0..n {
+        t.inside(x.data[j * t.m..(j + 1) * t.m], mut p)
+        let found: u64 = 0
+        t.ball(rule, p, if r.len() == 1 { r[0] } else { r[j] }, o.eps) { from, to => found += to - from }
+        out.push(found.to_i64())
+    }
+    nd.of(front, out)
+}
+/// Calls `take(from, to)` for runs of `indices` that are inside the ball.
+fn KDTree.ball(t: KDTree, r: Ruler, x: [f64], radius: f64, eps: f64, take: |u64, u64| -> () from {}) {
+    let slack = r.slack(eps)
+    let bound = r.limit(radius)
+    let m = t.m
+    let track = Track.new(r, x, x, t.mins, t.maxes)
+    let path: Vec<(u64, u64)> = [(0, 0)]
+    // depth first; the second number tells whether the node waits, or which of its halves has been left
+    while path.len() > 0 {
+        let last = path.len() - 1
+        let (at, step) = path[last]
+        let node = t.nodes[at]
+        if step == 0 {
+            if track.least > bound * slack {
+                path.truncate(last)
+                continue
+            }
+            if track.most < bound / slack {
+                take(node.start_idx, node.end_idx)
+                path.truncate(last)
+                continue
+            }
+            if node.split_dim < 0 {
+                for i in node.start_idx..node.end_idx { if r.apart(t.points[i * m..(i + 1) * m], x, bound) <= bound { take(i, i + 1) } }
+                path.truncate(last)
+                continue
+            }
+        } else { track.pop() }
+        if step == 2 {
+            path.truncate(last)
+            continue
+        }
+        path[last] = (at, step + 1)
+        track.push(r, true, step == 1, node)
+        path.push((if step == 0 { node.less } else { node.greater }, 0))
+    }
+}
+
+/// The smallest and the largest distance between two boxes, kept up to date while they are halved.
+struct Track { amin: Vec<f64>, amax: Vec<f64>, bmin: Vec<f64>, bmax: Vec<f64>, least: f64, most: f64, weak: f64, stack: Vec<Halved> }
+@derive(Copy)
+struct Halved { second: bool, k: u64, lo: f64, hi: f64, least: f64, most: f64 }
+
+fn Track.new(r: Ruler, amin: [f64], amax: [f64], bmin: [f64], bmax: [f64]) -> Track {
+    let t = Track { amin: amin.to_vec(), amax: amax.to_vec(), bmin: bmin.to_vec(), bmax: bmax.to_vec(), least: 0.0, most: 0.0, weak: 0.0, stack: [] }
+    t.measure(r)
+    // a power so large that the distances overflow; p = infinity does the same work
+    assert t.most < std.f64.INFINITY
+    t.weak = t.most
+    t
+}
+fn Track.measure(mut t: Track, r: Ruler) {
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    for k in 0..t.amin.len() {
+        let (a, b) = r.gap(k, t.amin[k], t.amax[k], t.bmin[k], t.bmax[k])
+        least = r.join(least, r.up(a))
+        most = r.join(most, r.up(b))
+    }
+    t.least = least
+    t.most = most
+}
+/// Halves the first or the second box at the split of `node`.
+fn Track.push(mut t: Track, r: Ruler, second: bool, greater: bool, node: KDNode) {
+    let k = node.split_dim.to_u64()
+    t.stack.push(Halved { second, k, lo: if second { t.bmin[k] } else { t.amin[k] }, hi: if second { t.bmax[k] } else { t.amax[k] }, least: t.least, most: t.most })
+    let (a, b) = r.gap(k, t.amin[k], t.amax[k], t.bmin[k], t.bmax[k])
+    match (second, greater) {
+        (false, false) => { t.amax[k] = node.split }
+        (false, true) => { t.amin[k] = node.split }
+        (true, false) => { t.bmax[k] = node.split }
+        (true, true) => { t.bmin[k] = node.split }
+    }
+    // The change is only added when no number is small against the first distance; otherwise rounding would pile up.
+    if r.power != .Top {
+        let (c, d) = r.gap(k, t.amin[k], t.amax[k], t.bmin[k], t.bmax[k])
+        let (a, b, c, d) = (r.up(a), r.up(b), r.up(c), r.up(d))
+        let w = t.weak
+        if !(t.least < w || t.most < w || (a != 0.0 && a < w) || b < w || (c != 0.0 && c < w) || d < w) {
+            t.least += c - a
+            t.most += d - b
+            return
+        }
+    }
+    t.measure(r)
+}
+fn Track.pop(mut t: Track) {
+    let i = t.stack.len() - 1
+    let h = t.stack[i]
+    t.stack.truncate(i)
+    if h.second {
+        t.bmin[h.k] = h.lo
+        t.bmax[h.k] = h.hi
+    } else {
+        t.amin[h.k] = h.lo
+        t.amax[h.k] = h.hi
+    }
+    t.least = h.least
+    t.most = h.most
+}

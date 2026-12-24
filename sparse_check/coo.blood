@@ -1,0 +1,238 @@
+namespace sparse_check
+
+// The methods of every format, each called where the format has one of its own, and through rows or coordinates where it has not.
+
+/// What stands on the other side of an operator.
+enum Other<T> {
+    Num(T)
+    Full(nd.Array<T>)
+    Sparse(replay.Val)
+}
+fn other_of<T: Kind + Copy>(c: replay.Case) -> Other<T> fails { replay.Skip } {
+    let v = c.get("other")?
+    if is_sparse(v) { return .Sparse(v) }
+    if v is .Text(_) | .None { fail .Skip }
+    let a: nd.Array<T> = full(v)?
+    if a.shape.len() == 0 { .Num(a.item()) } else { .Full(a) }
+}
+fn minus<T: sparse.Entry + Copy>(b: nd.Array<T>) -> nd.Array<T> { sparse.coo_from_dense(b).neg().to_dense() }
+fn how(op: str) -> nd.Is {
+    match op {
+        "eq" => .Equal,
+        "ne" => .NotEqual,
+        "lt" => .Less,
+        "gt" => .Greater,
+        "le" => .LessEqual,
+        _ => .GreaterEqual,
+    }
+}
+/// The axes of a call; none for all numbers.
+fn axes(c: replay.Case) -> Option<Vec<i64>> fails { replay.Skip } { if c.has("axis") { .Some(c.get("axis")?.list()?) } else { .None } }
+fn extreme(c: replay.Case) -> sparse.Extreme fails { replay.Skip } { sparse.Extreme { explicit: c.flag("explicit", false)? } }
+fn places(v: Vec<Vec<u64>>) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for of in v {
+        let x = Vec.new<i64>()
+        for i in of { x.push(i.to_i64()) }
+        out.push(replay.vi(nd.list(x)))
+    }
+    .List(out)
+}
+
+fn on_coo<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Coo<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "add" => match other_of<T>(c)? {
+            .Num(x) => {
+                let b = nd.scalar(x)
+                if sparse.coo_from_dense(b).nnz() == 0 { sp(a) } else { Kind.given(a.add_dense(b)) }
+            }
+            .Full(b) => Kind.given(a.add_dense(b)),
+            .Sparse(v) => sp(a.add(coo_of<T>(v)?)),
+        },
+        "sub" => match other_of<T>(c)? {
+            .Num(_) => sp(a),
+            .Full(b) => Kind.given(a.add_dense(minus(b))),
+            .Sparse(v) => sp(a.sub(coo_of<T>(v)?)),
+        },
+        "rsub" => match other_of<T>(c)? {
+            .Num(_) => sp(a.neg()),
+            .Full(b) => Kind.given(a.neg().add_dense(b)),
+            .Sparse(v) => sp(coo_of<T>(v)?.sub(a)),
+        },
+        "multiply" => match other_of<T>(c)? {
+            .Num(x) => sp(a.scale(x)),
+            .Full(b) => sp(a.multiply_dense(b)),
+            .Sparse(v) => sp(a.multiply(coo_of<T>(v)?)),
+        },
+        "imul" => match other_of<T>(c)? {
+            .Num(x) => sp(a.scale(x)),
+            _ => fail .Skip,
+        },
+        "itruediv" => match other_of<T>(c)? {
+            .Num(x) => sp(a.shrink(x)),
+            _ => fail .Skip,
+        },
+        "divide" => match other_of<T>(c)? {
+            .Num(x) => sp(a.shrink(x)),
+            .Full(b) => sp(a.divide_dense(b)),
+            .Sparse(v) => Kind.given(a.divide(coo_of<T>(v)?)),
+        },
+        "maximum" => match other_of<T>(c)? {
+            .Num(x) => sp(a.maximum_num(x)),
+            .Full(b) => Kind.given(a.maximum(sparse.coo_from_dense(b)).to_dense()),
+            .Sparse(v) => sp(a.maximum(coo_of<T>(v)?)),
+        },
+        "minimum" => match other_of<T>(c)? {
+            .Num(x) => sp(a.minimum_num(x)),
+            .Full(b) => Kind.given(a.minimum(sparse.coo_from_dense(b)).to_dense()),
+            .Sparse(v) => sp(a.minimum(coo_of<T>(v)?)),
+        },
+        "eq" | "ne" | "lt" | "gt" | "le" | "ge" => match other_of<T>(c)? {
+            .Num(x) => sp(a.is_num(how(op), x)),
+            .Full(b) => replay.vb(a.is(how(op), sparse.coo_from_dense(b)).to_dense()),
+            .Sparse(v) => {
+                let b = coo_of<T>(v)?
+                // two arrays that do not fit are unequal in the original, and a mistake of the caller here
+                if a.shape.len() == b.shape.len() { for d in 0..a.shape.len() { if a.shape[d] != b.shape[d] && a.shape[d] != 1 && b.shape[d] != 1 { fail .Skip } } }
+                sp(a.is(how(op), b))
+            }
+        },
+        "matmul" => match other_of<T>(c)? {
+            .Num(_) => fail .Skip,
+            .Full(b) => Kind.given(a.matmul_dense(b)),
+            .Sparse(v) => sp(a.matmul(coo_of<T>(v)?)),
+        },
+        "rmatmul" => match other_of<T>(c)? {
+            .Num(_) => fail .Skip,
+            .Full(b) => Kind.given(a.rmatmul_dense(b)),
+            .Sparse(v) => sp(coo_of<T>(v)?.matmul(a)),
+        },
+        "dot" => match other_of<T>(c)? {
+            .Num(x) => sp(a.scale(x)),
+            .Full(b) => Kind.given(a.tensordot_dense(b, [-1], [if b.shape.len() == 1 { 0 } else { -2 }])),
+            .Sparse(v) => {
+                let b = coo_of<T>(v)?
+                sp(a.tensordot(b, [-1], [if b.shape.len() == 1 { 0 } else { -2 }]))
+            }
+        },
+        "tensordot" => {
+            let (x, y) = pairs(c, a.shape.len())?
+            match other_of<T>(c)? {
+                .Num(_) => fail .Skip,
+                .Full(b) => Kind.given(a.tensordot_dense(b, x, y)),
+                .Sparse(v) => sp(a.tensordot(coo_of<T>(v)?, x, y)),
+            }
+        }
+        "neg" => sp(a.neg()),
+        "abs" => sp(a.abs()),
+        "conjugate" => sp(a.conj()),
+        "power" => sp(a.power(exponent(c)?)),
+        "sum" => if axes(c)? is .Some(x) { Kind.given(a.sum_axes(x)) } else { one(a.sum()) },
+        "mean" => if axes(c)? is .Some(x) { Kind.given(a.mean_axes(x)) } else { one(a.mean()) },
+        "max" => if axes(c)? is .Some(x) { sp(a.max_axes(x, extreme(c)?)) } else { one(a.max(extreme(c)?)) },
+        "min" => if axes(c)? is .Some(x) { sp(a.min_axes(x, extreme(c)?)) } else { one(a.min(extreme(c)?)) },
+        "nanmax" => if axes(c)? is .Some(x) { sp(a.nanmax_axes(x, extreme(c)?)) } else { one(a.nanmax(extreme(c)?)) },
+        "nanmin" => if axes(c)? is .Some(x) { sp(a.nanmin_axes(x, extreme(c)?)) } else { one(a.nanmin(extreme(c)?)) },
+        "argmax" => if axes(c)? is .Some(x) { replay.vi(a.argmax_axes(x, extreme(c)?)) } else { .Int(a.argmax(extreme(c)?).to_i64()) },
+        "argmin" => if axes(c)? is .Some(x) { replay.vi(a.argmin_axes(x, extreme(c)?)) } else { .Int(a.argmin(extreme(c)?).to_i64()) },
+        "count_nonzero" => if axes(c)? is .Some(x) { replay.vi(a.count_nonzero_axes(x)) } else { .Int(a.count_nonzero().to_i64()) },
+        "nnz" => .Int(a.nnz().to_i64()),
+        "nonzero" => places(a.nonzero()),
+        "T" => sp(a.t()),
+        "mT" => sp(a.mt()),
+        "transpose" => sp(if c.has("axes") { a.transpose(c.get("axes")?.list()?) } else { a.t() }),
+        "reshape" => {
+            let to = sizes_in(c.get("*")?)?
+            sp(if c.text("order", "C")? == "F" { a.reshape_down(to) } else { a.reshape(to) })
+        }
+        "resize" => {
+            let b = a.clone()
+            b.resize(as_u64(sizes_in(c.get("*")?)?))
+            sp(b)
+        }
+        "eliminate_zeros" => {
+            let b = a.clone()
+            b.eliminate_zeros()
+            sp(b)
+        }
+        "sum_duplicates" => {
+            let b = a.clone()
+            b.sum_duplicates()
+            sp(b)
+        }
+        "getitem" => {
+            let keys = keys_of(c.get("key")?)?
+            if all_places(keys, a.shape.len()) is .Some(at) { one(a.at(at)) } else { sp(a.pick(keys)) }
+        }
+        "setitem" => {
+            let b = a.clone()
+            let x = c.get("x")?
+            let keys = keys_of(c.get("key")?)?
+            if is_sparse(x) { b.put_sparse(keys, coo_of<T>(x)?) } else { b.put(keys, fitted(x, rank_of(keys, a.shape.len()))?) }
+            sp(b)
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        "diagonal" | "trace" | "setdiag" => on_csr(c, op, a.to_csr())?,
+        _ => fail .Skip,
+    }
+}
+/// What is to be set; dimensions of size 1 go when there are more than the part has, which numpy allows only at the front.
+fn fitted<T: Kind + Copy>(v: replay.Val, rank: u64) -> nd.Array<T> fails { replay.Skip } {
+    let a: nd.Array<T> = full(v)?
+    if a.shape.len() <= rank { return a }
+    let shape = Vec.new<u64>()
+    for s in a.shape { if s != 1 { shape.push(s) } }
+    nd.of(shape, a.data)
+}
+/// The sizes of a shape that was given as one tuple or as single numbers.
+fn sizes_in(v: replay.Val) -> Vec<i64> fails { replay.Skip } {
+    if v is .List(l) {
+        if l.len() == 1 { return l[0].list()? }
+        let out = Vec.new<i64>()
+        for x in l { out.push(x.int()?) }
+        return out
+    }
+    v.list()?
+}
+/// The place, when the keys are one whole number for each dimension.
+fn all_places(keys: [sparse.Pick], rank: u64) -> Option<Vec<i64>> {
+    let out = Vec.new<i64>()
+    for k in keys { if k is .Cut(.At(i)) { out.push(i) } else { return .None } }
+    if out.len() == rank { .Some(out) } else { .None }
+}
+/// The two lists of axes of `tensordot`, where a number n means the last n and the first n.
+fn pairs(c: replay.Case, rank: u64) -> (Vec<i64>, Vec<i64>) fails { replay.Skip } {
+    if c.has("axes") { if c.get("axes")? is .List(l) { return (l[0].list()?, l[1].list()?) } }
+    let v: Vec<i64> = if c.has("axes") { c.get("axes")?.list()? } else { [2] }
+    if c.has("axes") {
+        let a = c.get("axes")?.ints()?
+        if a.shape.len() == 2 { return (a.slice([.At(0)]).data, a.slice([.At(1)]).data) }
+    }
+    if v.len() == 2 { return ([v[0]], [v[1]]) }
+    let x = Vec.new<i64>()
+    let y = Vec.new<i64>()
+    for i in 0..v[0] {
+        x.push(rank.to_i64() - v[0] + i)
+        y.push(i)
+    }
+    (x, y)
+}
+fn exponent(c: replay.Case) -> f64 fails { replay.Skip } {
+    if c.has("n") { return c.num("n", 1.0)? }
+    if c.get("*")? is .List(l) { l[0].num()? } else { fail .Skip }
+}
+/// How many dimensions the part has that the keys name.
+fn rank_of(keys: [sparse.Pick], rank: u64) -> u64 {
+    let gone: u64 = 0
+    let more: u64 = 0
+    for k in keys {
+        match k {
+            .Cut(.At(_)) => { gone += 1 }
+            .Cut(.New) => { more += 1 }
+            .Of(at) => { more += std.num.max(at.shape.len(), 1) - 1 }
+            .Where(m) => { gone += m.shape.len() - 1 }
+            _ => {}
+        }
+    }
+    rank + more - gone
+}

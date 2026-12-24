@@ -1,0 +1,570 @@
+namespace scilinalg
+
+// Symmetric matrices with two different diagonals: d on the main one, e beside it. Vectors are kept as rows.
+
+/// Implicit QL steps with Wilkinson's shift, for numbers whose squares are finite; the `wide` numbers of each row are turned along. EISPACK's tql2.
+priv fn ql(mut d: [f64], mut e: Vec<f64>, n: u64, mut rows: [f64], wide: u64) fails { Error } {
+    e.push(0.0)
+    for l in 0..n {
+        let round: u64 = 0
+        while true {
+            let m = l
+            while m + 1 < n && std.f64.abs(e[m]) > EPS * std.f64.sqrt(std.f64.abs(d[m])) * std.f64.sqrt(std.f64.abs(d[m + 1])) + TINY { m += 1 }
+            if m == l { break }
+            round += 1
+            if round > 60 { fail .NotConverged }
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r = std.f64.hypot(g, 1.0)
+            g = d[m] - d[l] + e[l] / (g + std.f64.copysign(r, g))
+            let s = 1.0
+            let c = 1.0
+            let p = 0.0
+            let i = m
+            let early = false
+            while i > l {
+                i -= 1
+                let f = s * e[i]
+                let b = c * e[i]
+                r = std.f64.sqrt(f * f + g * g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    early = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                if wide > 0 { linalg.turn_runs(mut rows, (i + 1) * wide, i * wide, wide, c, s) }
+            }
+            if early { continue }
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+        }
+    }
+}
+/// The order that sorts the values.
+priv fn order_of(d: [f64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(d.len())
+    for i in 0..d.len() { out.push(i) }
+    out.sort_by({ a, b => if d[a] < d[b] { std.Ordering.Less } else if d[a] > d[b] { .Greater } else { .Equal } })
+    out
+}
+/// All eigenvalues, from the smallest, and with `vectors` the vectors as rows.
+priv fn tridiagonal_eigen(d: [f64], e: [f64], n: u64, vectors: bool) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let most: f64 = 0.0
+    for x in d { most = std.f64.max(most, std.f64.abs(x)) }
+    for i in 0..e.len() { most = std.f64.max(most, std.f64.abs(e[i])) }
+    let scale = if most > 1e140 || most < 1e-140 && most > 0.0 { 1.0 / most } else { 1.0 }
+    let x = Vec.with_capacity<f64>(n)
+    let y = Vec.with_capacity<f64>(n)
+    for v in d { x.push(v * scale) }
+    for v in e { y.push(v * scale) }
+    if !vectors {
+        let none = [0.0f64; 1]
+        ql(mut x, mut y, n, mut none, 0)?
+        x.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { .Greater } else { .Equal } })
+        for i in 0..n { x[i] /= scale }
+        return (x, Vec.new<f64>())
+    }
+    let (w, v) = halves_eigen(x, y, n)?
+    for i in 0..n { w[i] /= scale }
+    (w, v)
+}
+/// Cuppen's method: the matrix is torn into two halves, whose eigenvalues are joined again. LAPACK's stedc.
+priv fn halves_eigen(d: [f64], e: [f64], n: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    if n <= 32 {
+        let w = d.to_vec()
+        let v = eye<f64>(n)
+        ql(mut w, mut e[0..std.num.max(n, 1) - 1].to_vec(), n, mut v, n)?
+        let order = order_of(w)
+        let values = Vec.with_capacity<f64>(n)
+        let rows = Vec.with_capacity<f64>(n * n)
+        for i in order {
+            values.push(w[i])
+            for x in v[i * n..(i + 1) * n] { rows.push(x) }
+        }
+        return (values, rows)
+    }
+    let m = n / 2
+    let link = e[m - 1]
+    let rho = std.f64.abs(link)
+    let first = d[0..m].to_vec()
+    let second = d[m..n].to_vec()
+    first[m - 1] -= rho
+    second[0] -= rho
+    let (w1, v1) = halves_eigen(first, e[0..m - 1], m)?
+    let (w2, v2) = halves_eigen(second, e[m..n - 1], n - m)?
+    // the matrix is now diag(w1, w2) + rho z z^T in the basis of the vectors of both halves
+    let w = Vec.with_capacity<f64>(n)
+    let z = Vec.with_capacity<f64>(n)
+    let half = std.f64.sqrt(0.5)
+    for i in 0..m {
+        w.push(w1[i])
+        z.push(v1[i * m + m - 1] * half)
+    }
+    for i in 0..n - m {
+        w.push(w2[i])
+        z.push(v2[i * (n - m)] * half * (if link < 0.0 { -1.0 } else { 1.0 }))
+    }
+    rho *= 2.0
+    let v = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..m { for j in 0..m { v[i * n + j] = v1[i * m + j] } }
+    for i in m..n { for j in m..n { v[i * n + j] = v2[(i - m) * (n - m) + j - m] } }
+    join(mut w, mut v, mut z, rho, n, m)?
+    (w, v)
+}
+/// The eigenvalues and vectors of diag(w) + rho z z^T, where the first m rows of v end at column m and the others start there.
+priv fn join(mut w: Vec<f64>, mut v: Vec<f64>, mut z: [f64], rho: f64, n: u64, m: u64) fails { Error } {
+    let order = order_of(w)
+    let most: f64 = 0.0
+    for i in 0..n { most = std.f64.max(most, std.f64.max(std.f64.abs(w[i]), std.f64.abs(z[i]))) }
+    let tol = 8.0 * EPS * most
+    // 1: only the left part of the row is not 0, 2: only the right part, 3: both
+    let part = Vec.with_capacity<u64>(n)
+    for i in 0..n { part.push(if i < m { 1 } else { 2 }) }
+    // values whose vector is right already, and the others
+    let done = Vec.with_capacity<u64>(n)
+    let open = Vec.with_capacity<u64>(n)
+    for i in order {
+        if rho * std.f64.abs(z[i]) <= tol {
+            done.push(i)
+            continue
+        }
+        if open.len() > 0 {
+            // two equal values: a turn takes one of them out
+            let p = open[open.len() - 1]
+            let r = std.f64.hypot(z[i], z[p])
+            let c = z[i] / r
+            let s = -z[p] / r
+            let gap = w[i] - w[p]
+            if std.f64.abs(gap * c * s) <= tol {
+                z[i] = r
+                z[p] = 0.0
+                linalg.turn_runs(mut v, p * n, i * n, n, c, s)
+                part[i] |= part[p]
+                part[p] = part[i]
+                let low = w[p] * c * c + w[i] * s * s
+                w[i] = w[p] * s * s + w[i] * c * c
+                w[p] = low
+                done.push(p)
+                open[open.len() - 1] = i
+                continue
+            }
+        }
+        open.push(i)
+    }
+    let k = open.len()
+    if k > 0 {
+        let dk = Vec.with_capacity<f64>(k)
+        let zk = Vec.with_capacity<f64>(k)
+        let size: f64 = 0.0
+        for i in open {
+            dk.push(w[i])
+            zk.push(z[i])
+            size += z[i] * z[i]
+        }
+        // row j holds dk[..] - value j
+        let gaps = std.Vec.filled(k * k, 0.0f64)
+        let values = Vec.with_capacity<f64>(k)
+        let far = std.Vec.filled(k, 0.0f64)
+        for j in 0..k {
+            let (origin, x) = secular(dk, zk, rho, size, j, false, mut gaps[j * k..(j + 1) * k], mut far)
+            values.push(dk[origin] + x)
+        }
+        // z that belongs exactly to the values as found, Gu and Eisenstat
+        let exact = std.Vec.filled(k, 1.0f64)
+        for i in 0..k {
+            exact[i] = -gaps[i * k + i]
+        }
+        for j in 0..k { for i in 0..k { if i != j { exact[i] *= gaps[j * k + i] / (dk[i] - dk[j]) } } }
+        for i in 0..k { exact[i] = std.f64.copysign(std.f64.sqrt(std.f64.abs(exact[i])), zk[i]) }
+        for j in 0..k {
+            let sum: f64 = 0.0
+            for i in 0..k {
+                let x = exact[i] / gaps[j * k + i]
+                gaps[j * k + i] = x
+                sum += x * x
+            }
+            linalg.scale_run(mut gaps, 1.0 / std.f64.sqrt(sum), j * k, k)
+        }
+        let new = mixed(gaps, open, part, v, n, (0, m), (m, n))
+        for j in 0..k {
+            w[open[j]] = values[j]
+            for c in 0..n { v[open[j] * n + c] = new[j * n + c] }
+        }
+    }
+    let last = order_of(w)
+    let values = Vec.with_capacity<f64>(n)
+    let rows = Vec.with_capacity<f64>(n * n)
+    for i in last {
+        values.push(w[i])
+        for x in v[i * n..(i + 1) * n] { rows.push(x) }
+    }
+    w = values
+    v = rows
+}
+/// Products of the rows `open` of v with the rows of `by`, where a row is 0 outside the columns that its `part` names: 1 for the
+/// first two bounds, 2 for the second two, 3 for all of them.
+priv fn mixed(by: [f64], open: [u64], part: [u64], v: [f64], n: u64, one: (u64, u64), two: (u64, u64)) -> Vec<f64> {
+    let k = open.len()
+    let new = std.Vec.filled(k * n, 0.0f64)
+    for side in 1u64..3 {
+        let rows = Vec.new<u64>()
+        for q in 0..k { if part[open[q]] & side != 0 { rows.push(q) } }
+        let (from, till) = if side == 1 { one } else { two }
+        let wide = till - from
+        let few = rows.len()
+        let left = Vec.with_capacity<f64>(k * few)
+        for j in 0..k { for q in rows { left.push(by[j * k + q]) } }
+        let right = Vec.with_capacity<f64>(few * wide)
+        for q in rows { for x in v[open[q] * n + from..open[q] * n + till] { right.push(x) } }
+        linalg.add_product(mut new, from, n, 1.0, linalg.grid(left, few), linalg.grid(right, wide), k, few, wide)
+    }
+    new
+}
+/// The distance between two poles: d[i] - d[j], or d[i]^2 - d[j]^2 when they are `squares`.
+@inline
+priv fn apart(d: [f64], i: u64, j: u64, squares: bool) -> f64 { if squares { (d[i] - d[j]) * (d[i] + d[j]) } else { d[i] - d[j] } }
+/// Root j of 1 + rho sum z[i]^2 / (d[i] - x), which lies between d[j] and d[j + 1], or the same with `squares` of d.
+/// `gaps` gets d[..] - x, each with full precision. The root comes as the pole next to it and the distance from there.
+/// Steps of the "middle way" of Li, held inside a bracket.
+priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, squares: bool, mut gaps: [f64], mut far: [f64]) -> (u64, f64) {
+    let k = d.len()
+    let last = j + 1 == k
+    let width = if last { rho * size } else { apart(d, j + 1, j, squares) }
+    if k == 1 {
+        gaps[0] = -width
+        return (0, width)
+    }
+    // the pole nearer to the root is the origin
+    let mid = 0.5 * width
+    let f: f64 = 1.0
+    for i in 0..k { f += rho * z[i] * z[i] / (apart(d, i, j, squares) - mid) }
+    let from_left = last || f > 0.0
+    let origin = if from_left { j } else { j + 1 }
+    let low = if !from_left { -mid } else if f > 0.0 { 0.0 } else { mid }
+    let high = if !from_left { 0.0 } else if f > 0.0 { mid } else { width }
+    let x = 0.5 * (low + high)
+    if from_left && f > 0.0 || !from_left {
+        // the root of the two nearest terms with the others frozen at the middle
+        let a = z[j] * z[j] * rho
+        let next = if last { j - 1 } else { j + 1 }
+        let b = z[next] * z[next] * rho
+        let pj = apart(d, j, origin, squares)
+        let pn = apart(d, next, origin, squares)
+        let rest = f + a / mid - b / (apart(d, next, j, squares) - mid)
+        let guess = two_poles(rest, a, b, pj, pn, low, high)
+        if guess > low && guess < high { x = guess }
+    }
+    let (left, right) = if last { (k - 2, k - 1) } else { (j, j + 1) }
+    for i in 0..k { far[i] = apart(d, i, origin, squares) }
+    for _ in 0..80 {
+        let psi: f64 = 0.0
+        let phi: f64 = 0.0
+        let dpsi: f64 = 0.0
+        let dphi: f64 = 0.0
+        let error: f64 = 0.0
+        for i in 0..k {
+            let gap = far[i] - x
+            gaps[i] = gap
+            let t = z[i] / gap
+            let term = rho * z[i] * t
+            if i <= left {
+                psi += term
+                dpsi += rho * t * t
+                error += std.f64.abs(psi)
+            } else {
+                phi += term
+                dphi += rho * t * t
+                error += std.f64.abs(phi)
+            }
+        }
+        let f = 1.0 + psi + phi
+        let bound = 1.0 + std.f64.abs(psi) + std.f64.abs(phi) + std.f64.abs(x) * (dpsi + dphi)
+        if std.f64.abs(f) <= EPS * std.f64.max(bound, std.f64.min(error, 8.0 * bound)) { break }
+        if f < 0.0 { low = x } else { high = x }
+        if high - low <= 2.0 * EPS * std.f64.max(std.f64.abs(low), std.f64.abs(high)) { break }
+        // a term for each side, matched in value and slope
+        let gl = gaps[left]
+        let gr = gaps[right]
+        let a = dpsi * gl * gl
+        let b = dphi * gr * gr
+        let c = f - gl * dpsi - gr * dphi
+        let next = two_poles(c, a, b, gl + x, gr + x, low, high)
+        if !(next > low && next < high) { next = 0.5 * (low + high) }
+        if next == x { break }
+        x = next
+    }
+    for i in 0..k { gaps[i] = far[i] - x }
+    (origin, x)
+}
+/// The root of c + a / (p - x) + b / (q - x) between low and high.
+priv fn two_poles(c: f64, a: f64, b: f64, p: f64, q: f64, low: f64, high: f64) -> f64 {
+    // c (p - x)(q - x) + a (q - x) + b (p - x) = 0
+    let qb = -(c * (p + q) + a + b)
+    let qc = c * p * q + a * q + b * p
+    if c == 0.0 { return -qc / qb }
+    let root = std.f64.sqrt(std.f64.max(qb * qb - 4.0 * c * qc, 0.0))
+    let t = -0.5 * (qb + std.f64.copysign(root, qb))
+    let x = t / c
+    let y = if t == 0.0 { x } else { qc / t }
+    if x > low && x < high { x } else { y }
+}
+/// How many eigenvalues of the rows lo..hi are below x. `squares` are those of e.
+@overflow(wrap)
+priv fn count_below(d: [f64], squares: [f64], lo: u64, hi: u64, x: f64) -> u64 {
+    let many: u64 = 0
+    let t = d[lo] - x
+    if t < 0.0 { many += 1 }
+    for i in lo + 1..hi {
+        if t == 0.0 { t = TINY }
+        t = d[i] - x - squares[i - 1] / t
+        if t < 0.0 { many += 1 }
+    }
+    many
+}
+/// Eigenvalue `at` (from the smallest) of the rows lo..hi, by halving. LAPACK's stebz.
+priv fn bisect(d: [f64], squares: [f64], lo: u64, hi: u64, at: u64, from: f64, till: f64) -> f64 {
+    let low = from
+    let high = till
+    while true {
+        let mid = 0.5 * (low + high)
+        if high - low <= 2.0 * EPS * std.f64.max(std.f64.abs(low), std.f64.abs(high)) + 2.0 * TINY || mid <= low || mid >= high { break }
+        if count_below(d, squares, lo, hi, mid) > at { high = mid } else { low = mid }
+    }
+    0.5 * (low + high)
+}
+/// Which eigenvalues are wanted, counted from the smallest.
+@derive(Copy)
+pub enum Pick {
+    All
+    /// Those with the first number up to the last, both included, from 0.
+    Index(u64, u64)
+    /// Those above the first number and not above the last.
+    Between(f64, f64)
+}
+/// The picked eigenvalues in order, each with the first and last row of the block it belongs to.
+priv fn picked_values(d: [f64], e: [f64], n: u64, pick: Pick) -> (Vec<f64>, Vec<(u64, u64)>) {
+    let squares = Vec.with_capacity<f64>(n)
+    let ends = Vec.new<u64>()
+    for i in 0..std.num.max(n, 1) - 1 {
+        let s = e[i] * e[i]
+        // a link this small parts the matrix
+        if s <= EPS * EPS * std.f64.abs(d[i]) * std.f64.abs(d[i + 1]) + TINY {
+            squares.push(0.0)
+            ends.push(i + 1)
+        } else { squares.push(s) }
+    }
+    ends.push(n)
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for i in 0..n {
+        let r = (if i > 0 { std.f64.abs(e[i - 1]) } else { 0.0 }) + (if i + 1 < n { std.f64.abs(e[i]) } else { 0.0 })
+        low = std.f64.min(low, d[i] - r)
+        high = std.f64.max(high, d[i] + r)
+    }
+    let room = 2.0 * EPS * std.f64.max(std.f64.abs(low), std.f64.abs(high)) * n.to_f64() + 4.0 * TINY
+    low -= room
+    high += room
+    let (from, till) = match pick {
+        .All => (low, high),
+        .Between(a, b) => (std.f64.max(low, a), std.f64.min(high, b)),
+        .Index(a, b) => {
+            let x = bisect(d, squares, 0, n, a, low, high)
+            let y = bisect(d, squares, 0, n, b, low, high)
+            let more = 4.0 * EPS * std.f64.max(std.f64.abs(x), std.f64.abs(y)) + 4.0 * TINY
+            (x - more, y + more)
+        }
+    }
+    let found = Vec.new<(f64, u64, u64)>()
+    let lo: u64 = 0
+    if from < till {
+        for hi in ends {
+            // `Between` takes the upper end in, so the counts are of values not above the ends
+            let a = count_below(d, squares, lo, hi, nd.next_after(from, std.f64.INFINITY))
+            let b = count_below(d, squares, lo, hi, nd.next_after(till, std.f64.INFINITY))
+            for k in a..b { found.push((if hi == lo + 1 { d[lo] } else { bisect(d, squares, lo, hi, k, low, high) }, lo, hi)) }
+            lo = hi
+        }
+    }
+    found.sort_by({ a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    // of equal values at the ends of `Index` there may be too many
+    let (skip, many) = if pick is .Index(a, b) {
+        let below: u64 = 0
+        let start: u64 = 0
+        for hi in ends {
+            below += count_below(d, squares, start, hi, nd.next_after(from, std.f64.INFINITY))
+            start = hi
+        }
+        (a - std.num.min(a, below), b - a + 1)
+    } else { (0u64, found.len()) }
+    let values = Vec.new<f64>()
+    let blocks = Vec.new<(u64, u64)>()
+    for i in skip..std.num.min(found.len(), skip + many) {
+        values.push(found[i].0)
+        blocks.push((found[i].1, found[i].2))
+    }
+    (values, blocks)
+}
+/// The vectors, as rows, of eigenvalues that are known: a few steps of inverse iteration, and those of close values are kept
+/// at right angles. LAPACK's stein.
+priv fn vectors_of(d: [f64], e: [f64], n: u64, values: [f64], blocks: [(u64, u64)]) -> Vec<f64> fails { Error } {
+    let out = std.Vec.filled(values.len() * n, 0.0f64)
+    let used = Vec.with_capacity<f64>(values.len())
+    let seed: u64 = 1
+    for k in 0..values.len() {
+        let (lo, hi) = blocks[k]
+        let m = hi - lo
+        if m == 1 {
+            out[k * n + lo] = 1.0
+            used.push(values[k])
+            continue
+        }
+        let size: f64 = 0.0
+        for i in lo..hi { size = std.f64.max(size, std.f64.abs(d[i]) + (if i > lo { std.f64.abs(e[i - 1]) } else { 0.0 }) + (if i + 1 < hi { std.f64.abs(e[i]) } else { 0.0 })) }
+        // close neighbours of the same block, moved apart by a hair so that their systems differ
+        let x = values[k]
+        let first = k
+        let near = k
+        while near > 0 {
+            near -= 1
+            if blocks[near].0 != lo { continue }
+            if first == k && x - used[near] < 10.0 * EPS * size { x = used[near] + 10.0 * EPS * size }
+            if values[k] - values[near] > 1e-3 * size { break }
+            first = near
+        }
+        used.push(x)
+        // P (T - x) = L U with three diagonals in U
+        let u0 = Vec.with_capacity<f64>(m)
+        let u1 = std.Vec.filled(m, 0.0f64)
+        let u2 = std.Vec.filled(m, 0.0f64)
+        let l = std.Vec.filled(m, 0.0f64)
+        let swapped = std.Vec.filled(m, false)
+        let least = EPS * size
+        let a = d[lo] - x
+        let b = e[lo]
+        for i in 0..m - 1 {
+            let c = e[lo + i]
+            let a2 = d[lo + i + 1] - x
+            let b2 = if i + 2 < m { e[lo + i + 1] } else { 0.0 }
+            if std.f64.abs(c) > std.f64.abs(a) {
+                swapped[i] = true
+                l[i] = a / c
+                u0.push(c)
+                u1[i] = a2
+                u2[i] = b2
+                a = b - l[i] * a2
+                b = -l[i] * b2
+            } else {
+                let p = if std.f64.abs(a) < least { std.f64.copysign(least, a) } else { a }
+                l[i] = c / p
+                u0.push(p)
+                u1[i] = b
+                a = a2 - l[i] * b
+                b = b2
+            }
+        }
+        u0.push(if std.f64.abs(a) < least { std.f64.copysign(least, a) } else { a })
+        let y = Vec.with_capacity<f64>(m)
+        for _ in 0..m {
+            seed = (seed * 48271) % 2147483647
+            y.push(seed.to_f64() / 2147483647.0 - 0.5)
+        }
+        let good: u64 = 0
+        for round in 0..8 {
+            if round > 0 {
+                for i in 0..m - 1 {
+                    if swapped[i] {
+                        let t = y[i]
+                        y[i] = y[i + 1]
+                        y[i + 1] = t - l[i] * y[i]
+                    } else { y[i + 1] -= l[i] * y[i] }
+                }
+            }
+            for back in 0..m {
+                let i = m - 1 - back
+                let t = y[i]
+                if i + 1 < m { t -= u1[i] * y[i + 1] }
+                if i + 2 < m { t -= u2[i] * y[i + 2] }
+                y[i] = t / u0[i]
+                if std.f64.abs(y[i]) > 1e200 { for j in 0..m { y[j] *= 1e-200 } }
+            }
+            let grown: f64 = 0.0
+            for v in y { grown = std.f64.max(grown, std.f64.abs(v)) }
+            for q in first..k {
+                if blocks[q].0 != lo { continue }
+                let s = linalg.dot_run(y, 0, out, q * n + lo, m)
+                linalg.add_run_from(mut y, 0, -s, out, q * n + lo, m)
+            }
+            let long = length(y, 0, 1, m)
+            if !(long > 0.0) { fail .NotConverged }
+            for i in 0..m { y[i] /= long }
+            // the solution grows by 1 / (the distance from an eigenvalue), so this much is as near as it gets
+            if grown * least * std.f64.sqrt(m.to_f64()) >= 0.01 { good += 1 }
+            if good >= 3 { break }
+        }
+        if good == 0 { fail .NotConverged }
+        let top: u64 = 0
+        for i in 1..m { if std.f64.abs(y[i]) > std.f64.abs(y[top]) { top = i } }
+        for i in 0..m { out[k * n + lo + i] = if y[top] < 0.0 { -y[i] } else { y[i] } }
+    }
+    out
+}
+/// Eigenvalues `w` in order and the vectors as columns of `v`.
+pub struct Eigh<T> { pub w: nd.Array<f64>, pub v: nd.Array<T> }
+/// The eigenvalues and vectors of the symmetric matrix with d on the diagonal and e beside it. A stack of them must have the
+/// same count of picked values in each.
+pub fn eigh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .All) -> Eigh<f64> fails { Error } {
+    let n = d.shape[d.shape.len() - 1]
+    assert n > 0 && e.shape[e.shape.len() - 1] + 1 == n
+    let s = stack_of(d.shape, 1).with(e.shape, 1)
+    let w = Vec.new<f64>()
+    let v = Vec.new<f64>()
+    let many = n
+    for i in 0..s.many {
+        let x = s.part(d, 1, i)
+        let y = s.part(e, 1, i)
+        finite(x)?
+        finite(y)?
+        let (values, rows) = tridiagonal_picked(x, y, n, pick)?
+        assert i == 0 || values.len() == many
+        many = values.len()
+        w.append_move(move values)
+        v.append_move(turned(rows, many, n))
+    }
+    Eigh { w: nd.of(s.shape([many]), w), v: nd.of(s.shape([n, many]), v) }
+}
+priv fn tridiagonal_picked(d: [f64], e: [f64], n: u64, pick: Pick) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    if pick is .Index(a, b) { assert a <= b && b < n }
+    if pick is .All { return tridiagonal_eigen(d, e, n, true)? }
+    let (values, blocks) = picked_values(d, e, n, pick)
+    let rows = vectors_of(d, e, n, values, blocks)?
+    (values, rows)
+}
+/// Only the values.
+pub fn eigvalsh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .All) -> nd.Array<f64> fails { Error } {
+    let n = d.shape[d.shape.len() - 1]
+    assert n > 0 && e.shape[e.shape.len() - 1] + 1 == n
+    if pick is .Index(a, b) { assert a <= b && b < n }
+    let s = stack_of(d.shape, 1).with(e.shape, 1)
+    let w = Vec.new<f64>()
+    let many = n
+    for i in 0..s.many {
+        let x = s.part(d, 1, i)
+        let y = s.part(e, 1, i)
+        finite(x)?
+        finite(y)?
+        let values = if pick is .All { tridiagonal_eigen(x, y, n, false)?.0 } else { picked_values(x, y, n, pick).0 }
+        assert i == 0 || values.len() == many
+        many = values.len()
+        w.append_move(move values)
+    }
+    nd.of(s.shape([many]), w)
+}

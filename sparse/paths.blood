@@ -1,0 +1,318 @@
+namespace sparse
+
+// The shortest paths between nodes.
+
+/// A way round makes the path shorter each time, so that there is no shortest one.
+pub enum NegativeCycleError { NegativeCycle }
+
+pub struct Paths {
+    /// How far it is from each start (row) to each node (column); infinity where no path leads.
+    pub dist: nd.Array<f64>
+    /// The node before each node on its path, or `NO_NODE`. Empty when not asked for.
+    pub predecessors: nd.Array<i64>
+}
+pub struct Search {
+    /// Without this an edge can be gone in both directions.
+    pub directed: bool = true
+    /// Where the paths start: every node when not given. Less than 0 counts from the end.
+    pub indices: Option<Vec<i64>> = .None
+    pub return_predecessors: bool = false
+    /// Every edge counts as 1.
+    pub unweighted: bool = false
+    /// Paths longer than this are not followed. Only for `dijkstra`.
+    pub limit: f64 = std.f64.INFINITY
+}
+pub enum Method {
+    /// `Dijkstra` or `Johnson` for a graph with few edges or when `indices` are given, else `FloydWarshall`.
+    Auto
+    FloydWarshall
+    Dijkstra
+    BellmanFord
+    Johnson
+}
+pub fn shortest_path(csgraph: Csr<f64>, method: Method, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
+    match method {
+        .FloydWarshall => floyd_warshall(csgraph, o)?,
+        .Dijkstra => dijkstra(csgraph, o),
+        .BellmanFord => bellman_ford(csgraph, o)?,
+        .Johnson => johnson(csgraph, o)?,
+        .Auto => {
+            if o.indices is .None && 4 * csgraph.nnz() >= csgraph.rows * csgraph.rows { return floyd_warshall(csgraph, o)? }
+            for x in csgraph.data { if x < 0.0 { return johnson(csgraph, o)? } }
+            dijkstra(csgraph, o)
+        }
+    }
+}
+/// The nodes to start from.
+priv fn starts(o: Search, n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if o.indices is .Some(list) {
+        for i in list {
+            let at = if i < 0 { i + n.to_i64() } else { i }
+            assert at >= 0 && at < n.to_i64()
+            out.push(at.to_u64())
+        }
+    } else { for i in 0..n { out.push(i) } }
+    out
+}
+/// All edges of weight 1 if asked for.
+priv fn weighed(g: Csr<f64>, o: Search) -> Csr<f64> {
+    if !o.unweighted { return g.clone() }
+    Csr { rows: g.rows, cols: g.cols, indptr: g.indptr.clone(), indices: g.indices.clone(), data: std.Vec.filled(g.data.len(), 1.0) }
+}
+/// A node waits in the heap with its distance.
+priv struct Waiting {
+    dist: f64
+    node: u64
+}
+/// The nearest first; among equals the node of the higher number.
+@inline priv fn sooner(a: Waiting, b: Waiting) -> bool { a.dist < b.dist || (a.dist == b.dist && a.node > b.node) }
+@overflow(wrap)
+priv fn enter(mut heap: Vec<Waiting>, x: Waiting) {
+    let at = heap.len()
+    heap.push(x.clone())
+    while at > 0 {
+        let up = (at - 1) / 2
+        if !sooner(x, heap[up]) { break }
+        heap[at] = heap[up].clone()
+        at = up
+    }
+    heap[at] = x.clone()
+}
+/// Takes out the first; the heap must hold one.
+@overflow(wrap)
+priv fn leave(mut heap: Vec<Waiting>) -> Waiting {
+    let n = heap.len() - 1
+    let first = heap[0].clone()
+    let last = heap[n].clone()
+    heap.truncate(n)
+    if n == 0 { return first }
+    let at: u64 = 0
+    while 2 * at + 1 < n {
+        let down = 2 * at + 1
+        if down + 1 < n && sooner(heap[down + 1], heap[down]) { down += 1 }
+        if !sooner(heap[down], last) { break }
+        heap[at] = heap[down].clone()
+        at = down
+    }
+    heap[at] = last
+    first
+}
+/// Room for one run of Dijkstra's algorithm, used again by the next.
+priv struct Run {
+    dist: Vec<f64>
+    pred: Vec<i64>
+    source: Vec<i64>
+    heap: Vec<Waiting>
+}
+priv fn new_run(n: u64) -> Run { Run { dist: std.Vec.filled(n, std.f64.INFINITY), pred: std.Vec.filled(n, NO_NODE), source: std.Vec.filled(n, NO_NODE), heap: Vec.new<Waiting>() } }
+/// The nearest of the starts for every node. An edge replaces another only when the path gets shorter.
+@overflow(wrap)
+priv fn run_from(mut r: Run, g: Csr<f64>, from: [u64], limit: f64) {
+    for i in 0..r.dist.len() {
+        r.dist[i] = std.f64.INFINITY
+        r.pred[i] = NO_NODE
+        r.source[i] = NO_NODE
+    }
+    r.heap.clear()
+    for s in from {
+        r.dist[s] = 0.0
+        r.source[s] = s.to_i64()
+        enter(mut r.heap, Waiting { dist: 0.0, node: s })
+    }
+    while r.heap.len() > 0 {
+        let v = leave(mut r.heap)
+        if r.dist[v.node] < v.dist { continue }
+        let (a, b) = (g.indptr[v.node], g.indptr[v.node + 1])
+        let to = g.indices[a..b]
+        let w = g.data[a..b]
+        for k in 0..to.len() {
+            let next = v.dist + w[k]
+            let j = to[k]
+            if next <= limit && next < r.dist[j] {
+                r.dist[j] = next
+                r.pred[j] = v.node.to_i64()
+                r.source[j] = r.source[v.node]
+                enter(mut r.heap, Waiting { dist: next, node: j })
+            }
+        }
+    }
+}
+priv fn run_each(g: Csr<f64>, from: [u64], limit: f64, with_pred: bool) -> Paths {
+    let n = g.rows
+    let dist = Vec.with_capacity<f64>(from.len() * n)
+    let pred = Vec.with_capacity<i64>(if with_pred { from.len() * n } else { 0 })
+    let r = new_run(n)
+    for s in from {
+        run_from(mut r, g, [s], limit)
+        for x in r.dist { dist.push(x) }
+        if with_pred { for p in r.pred { pred.push(p) } }
+    }
+    paths(from.len(), n, dist, pred)
+}
+priv fn paths(starts: u64, n: u64, move dist: Vec<f64>, move pred: Vec<i64>) -> Paths {
+    let empty = pred.len() == 0
+    Paths { dist: nd.of([starts, n], dist), predecessors: nd.of(if empty { [0, n] } else { [starts, n] }, pred) }
+}
+/// For weights that are not less than 0; with others the answer may be wrong, or never come where a cycle is negative.
+///
+/// E. W. Dijkstra, "A note on two problems in connexion with graphs", Numerische Mathematik 1, 1959.
+pub fn dijkstra(csgraph: Csr<f64>, o: Search = Search {}) -> Paths {
+    assert o.limit >= 0.0
+    let from = starts(o, nodes(csgraph))
+    let g = weighed(csgraph, o)
+    if !o.directed { g = both_ways(g) }
+    run_each(g, from, o.limit, o.return_predecessors)
+}
+pub struct Nearest {
+    pub dist: Vec<f64>
+    pub predecessors: Vec<i64>
+    /// The start that is nearest to each node.
+    pub sources: Vec<i64>
+}
+/// `dijkstra` with `min_only`: for every node the path from the nearest of the starts.
+pub fn dijkstra_min_only(csgraph: Csr<f64>, o: Search = Search {}) -> Nearest {
+    assert o.limit >= 0.0
+    let n = nodes(csgraph)
+    let from = starts(o, n)
+    let g = weighed(csgraph, o)
+    if !o.directed { g = both_ways(g) }
+    let r = new_run(n)
+    run_from(mut r, g, from, o.limit)
+    Nearest { dist: r.dist, predecessors: r.pred, sources: r.source }
+}
+/// How much shorter a path must get in the last look for a negative cycle.
+priv const SLACK: f64 = 1e-15
+
+/// Goes over all edges once; whether a path became shorter. Without `directed` an edge is tried both ways at once.
+@overflow(wrap)
+priv fn relax(g: Csr<f64>, directed: bool, mut d: Vec<f64>, mut pred: Vec<i64>) -> bool {
+    let changed = false
+    for i in 0..g.rows {
+        let here = d[i]
+        for k in g.indptr[i]..g.indptr[i + 1] {
+            let j = g.indices[k]
+            let w = g.data[k]
+            let there = d[j]
+            if here + w < there {
+                there = here + w
+                d[j] = there
+                pred[j] = i.to_i64()
+                changed = true
+            }
+            if !directed && there + w < here {
+                here = there + w
+                d[i] = here
+                pred[i] = j.to_i64()
+                changed = true
+            }
+        }
+    }
+    changed
+}
+priv fn is_settled(g: Csr<f64>, directed: bool, d: [f64]) -> bool {
+    for i in 0..g.rows {
+        for k in g.indptr[i]..g.indptr[i + 1] {
+            let there = d[g.indices[k]]
+            if directed && d[i] + g.data[k] + SLACK < there { return false }
+            if !directed && std.f64.abs(there - d[i]) > g.data[k] + SLACK { return false }
+        }
+    }
+    true
+}
+/// For weights of any sign. Without `directed` a negative edge is a negative cycle.
+///
+/// R. Bellman, "On a routing problem", Quarterly of Applied Mathematics 16, 1958.
+pub fn bellman_ford(csgraph: Csr<f64>, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
+    let n = nodes(csgraph)
+    let from = starts(o, n)
+    let g = weighed(csgraph, o)
+    let dist = Vec.with_capacity<f64>(from.len() * n)
+    let pred = Vec.new<i64>()
+    for s in from {
+        let d = std.Vec.filled(n, std.f64.INFINITY)
+        let p = std.Vec.filled(n, NO_NODE)
+        d[s] = 0.0
+        for _ in 1..n { if !relax(g, o.directed, mut d, mut p) { break } }
+        if !is_settled(g, o.directed, d) { fail .NegativeCycle }
+        for x in d { dist.push(x) }
+        if o.return_predecessors { for x in p { pred.push(x) } }
+    }
+    paths(from.len(), n, dist, pred)
+}
+/// How much each node adds to the weights of its edges, so that none is less than 0 and the shortest paths stay the same.
+priv fn heights(g: Csr<f64>, directed: bool) -> Vec<f64> fails { NegativeCycleError } {
+    let d = std.Vec.filled(g.rows, 0.0f64)
+    let p = std.Vec.filled(g.rows, NO_NODE)
+    for _ in 0..g.rows { if !relax(g, directed, mut d, mut p) { break } }
+    if !is_settled(g, directed, d) { fail .NegativeCycle }
+    d
+}
+priv fn lift(mut g: Csr<f64>, by: [f64]) {
+    for i in 0..g.rows { for k in g.indptr[i]..g.indptr[i + 1] { g.data[k] = g.data[k] + by[i] - by[g.indices[k]] } }
+}
+/// For weights of any sign and few edges: one round of Bellman and Ford makes the weights positive for Dijkstra's algorithm.
+///
+/// D. B. Johnson, "Efficient algorithms for shortest paths in sparse networks", Journal of the ACM 24, 1977.
+pub fn johnson(csgraph: Csr<f64>, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
+    let n = nodes(csgraph)
+    let from = starts(o, n)
+    let g = weighed(csgraph, o)
+    let h = heights(g, o.directed)?
+    lift(mut g, h)
+    if !o.directed { g = both_ways(g) }
+    let out = run_each(g, from, std.f64.INFINITY, o.return_predecessors)
+    for r in 0..from.len() { for j in 0..n { out.dist.data[r * n + j] = out.dist.data[r * n + j] + h[j] - h[from[r]] } }
+    out
+}
+/// All pairs at once, for graphs with many edges. Takes no `indices`.
+///
+/// R. W. Floyd, "Algorithm 97: shortest path", Communications of the ACM 5, 1962.
+@overflow(wrap)
+pub fn floyd_warshall(csgraph: Csr<f64>, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
+    assert o.indices is .None
+    let n = nodes(csgraph)
+    let d = csgraph_to_dense(csgraph, std.f64.INFINITY).data
+    if o.unweighted { for k in 0..d.len() { if !is_inf(d[k]) { d[k] = 1.0 } } }
+    for i in 0..n { d[i * n + i] = 0.0 }
+    if !o.directed { lighter_way(mut d, n) }
+    let pred = Vec.new<i64>()
+    if o.return_predecessors {
+        for i in 0..n { for j in 0..n { pred.push(if i == j || is_inf(d[i * n + j]) { NO_NODE } else { i.to_i64() }) } }
+    }
+    for k in 0..n {
+        let via = Vec.with_capacity<f64>(n)
+        for x in d[k * n..(k + 1) * n] { via.push(x) }
+        for i in 0..n {
+            let x = d[i * n + k]
+            if x == std.f64.INFINITY { continue }
+            let at = i * n
+            if o.return_predecessors {
+                for j in 0..n {
+                    if x + via[j] < d[at + j] {
+                        d[at + j] = x + via[j]
+                        pred[at + j] = pred[k * n + j]
+                    }
+                }
+            } else {
+                for j in 0..n {
+                    let sum = x + via[j]
+                    let had = d[at + j]
+                    d[at + j] = if sum < had { sum } else { had }
+                }
+            }
+        }
+    }
+    for i in 0..n { if d[i * n + i] < 0.0 { fail .NegativeCycle } }
+    paths(n, n, d, pred)
+}
+test "a detour, a negative edge and a negative cycle" {
+    let g = csgraph_from_dense(nd.array([3, 3], [0.0, 1.0, 5.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0]))
+    let p = shortest_path(g, .Auto, Search { return_predecessors: true, indices: .Some([0]) })?
+    assert p.dist.data == [0.0, 1.0, 3.0]
+    assert p.predecessors.data == [NO_NODE, 0, 1]
+    let down = csgraph_from_dense(nd.array([3, 3], [0.0, 1.0, 5.0, 0.0, 0.0, -2.0, 0.5, 0.0, 0.0]))
+    assert try { johnson(down)? } is .Err(.NegativeCycle)
+    assert try { bellman_ford(down)? } is .Err(.NegativeCycle)
+    assert try { floyd_warshall(down)? } is .Err(.NegativeCycle)
+}

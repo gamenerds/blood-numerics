@@ -1,0 +1,142 @@
+namespace scilinalg_check
+
+// Factors of matrices without full rank. Once nothing but rounding errors is left, the pivots and directions that follow are
+// free: scipy's own differ from one machine to the next. Such factors are judged by their product and their form.
+
+fn deficient<T: scilinalg.Scalar + Copy>(a: nd.Array<T>) -> bool {
+    let s = scilinalg.svdvals(a) catch { _ => { return false } }
+    let n = s.shape[s.shape.len() - 1]
+    for i in 0..s.data.len() / std.num.max(n, 1) { if s.data[(i + 1) * n - 1] <= 1e-13 * s.data[i * n] { return true } }
+    false
+}
+fn is_upper<T: scilinalg.Scalar + Copy>(r: nd.Array<T>) -> bool {
+    let n = r.shape[1]
+    for i in 0..r.data.len() { if i / n > i % n && scilinalg.Scalar.size(r.data[i]) != 0.0 { return false } }
+    true
+}
+fn near<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> bool { off(a, b) <= NEAR }
+/// The columns (or rows) of a in this order.
+fn columns<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, p: [i64]) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(a.data.len())
+    for i in 0..a.shape[0] { for j in p { out.push(scilinalg.Scalar.own(a.data[i * a.shape[1] + j.to_u64()])) } }
+    nd.of([a.shape[0], p.len()], out)
+}
+fn rows<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, p: [i64]) -> nd.Array<T> { turn(columns(turn(a), p)) }
+/// Whether what we give for one matrix without full rank is a factorization of it. `shaky` has compared the numbers before.
+fn stands<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> bool fails { replay.Skip, scilinalg.Error } {
+    let a = take<T>(c, if c.name == "ldl" { "A" } else { "a" })?
+    if a.shape.len() != 2 || a.data.len() == 0 || !deficient(a) { return false }
+    match c.name {
+        "ldl" => {
+            let f = scilinalg.ldl(a, scilinalg.LdlOptions { lower: c.flag("lower", true)?, hermitian: c.flag("hermitian", true)? })?
+            let back = if c.flag("hermitian", true)? { turn(f.lu) } else { f.lu.transpose([1, 0]) }
+            let half = rows(f.lu, f.perm.data)
+            near(mul(mul(f.lu, f.d), back), a) && is_upper(if c.flag("lower", true)? { turn(half) } else { half })
+        }
+        // nothing but rounding errors, against the product of the lengths of the rows
+        "det" => {
+            let most: f64 = 1.0
+            let n = a.shape[1]
+            for i in 0..n { most *= std.f64.sqrt(squares_of(a.data[i * n..(i + 1) * n])) }
+            let got = scilinalg.det(a)
+            let want = read<T>(c.want)?
+            scilinalg.Scalar.size(got.data[0]) <= 1e-13 * most && scilinalg.Scalar.size(want.data[0]) <= 1e-13 * most
+        }
+        "lu" => {
+            let f = scilinalg.lu(a)
+            near(rows(a, order_of(f.p.data)), mul(f.l, f.u)) && is_upper(turn(f.l)) && is_upper(f.u) && below_one(f.l)
+        }
+        "lu_factor" => {
+            let (f, piv) = scilinalg.lu_factor(a)
+            let g = scilinalg.lu(a)
+            let l = f.slice([])
+            let (m, n) = (a.shape[0], a.shape[1])
+            for i in 0..m { for j in 0..n { if j >= i { l.data[i * n + j] = scilinalg.Scalar.make(if i == j { 1.0 } else { 0.0 }, 0.0) } } }
+            let u = f.slice([])
+            for i in 0..m { for j in 0..std.num.min(i, n) { u.data[i * n + j] = scilinalg.Scalar.make(0.0, 0.0) } }
+            piv.data.len() == std.num.min(m, n) && near(l, g.l) && near(u.slice([.To(n.to_i64())]), g.u)
+        }
+        "polar" => {
+            let right = c.text("side", "right")? != "left"
+            let f = scilinalg.polar(a, if right { scilinalg.Side.Right } else { scilinalg.Side.Left })?
+            let thin = if a.shape[0] >= a.shape[1] { f.u.slice([]) } else { turn(f.u) }
+            let p = read<T>(part(c.want, 1)?)?
+            near(if right { mul(f.u, f.p) } else { mul(f.p, f.u) }, a) && unitary(thin) && near(f.p, p)
+        }
+        "qr" => {
+            let pivoting = c.flag("pivoting", false)?
+            let mode = qr_mode(c)?
+            let f = scilinalg.qr(a, scilinalg.QrOptions { mode, pivoting })?
+            let g = scilinalg.qr(a, scilinalg.QrOptions { mode: if mode is .Full { .Full } else { .Economic }, pivoting })?
+            let moved_ = if pivoting { columns(a, g.p.data) } else { a.slice([]) }
+            near(mul(g.q, g.r), moved_) && unitary(g.q) && is_upper(g.r) && near(f.r.slice([.To(g.r.shape[0].to_i64())]), g.r) && (!pivoting || falling(g.r))
+        }
+        "rq" => {
+            let f = scilinalg.rq(a, qr_mode(c)?)?
+            let g = scilinalg.rq(a, .Economic)?
+            near(mul(g.r, g.q), a) && unitary(turn(g.q)) && (f.r.shape != g.r.shape || near(f.r, g.r)) && (qr_mode(c)? is .R || near(mul(f.r, f.q), a) && unitary(turn(f.q)))
+        }
+        "qr_multiply" => {
+            let pivoting = c.flag("pivoting", false)?
+            let left = c.text("mode", "right")? == "left"
+            let conjugate = c.flag("conjugate", false)?
+            let b = take<T>(c, "c")?
+            let f = scilinalg.qr_multiply(a, b, scilinalg.QrMultiply { side: if left { .Left } else { .Right }, pivoting, conjugate })?
+            let g = scilinalg.qr(a, scilinalg.QrOptions { mode: .Economic, pivoting })?
+            let q = if conjugate { turn(g.q).transpose([1, 0]) } else { g.q.slice([]) }
+            let x = if b.shape.len() == 1 { b.reshape(if left { [-1, 1] } else { [1, -1] }) } else { b }
+            near(f.r, g.r) && near(f.q.reshape(if left { [q.shape[0].to_i64(), x.shape[1].to_i64()] } else { [x.shape[0].to_i64(), q.shape[1].to_i64()] }), if left { mul(q, x) } else { mul(x, q) })
+        }
+        // the cut of the rank lies among the rounding errors: with one above them the answers are the same
+        "lstsq" => {
+            let f = scilinalg.lstsq(a, take<T>(c, "b")?, .Some(1e-13))?
+            !c.has("cond") && alike(.List([show(f.x), replay.vf(f.residues), replay.vi(f.rank), replay.vf(f.s)]), c.want, replay.Loose { scale: 1e-11 })
+        }
+        _ => false,
+    }
+}
+fn squares_of<T: scilinalg.Scalar + Copy>(x: [T]) -> f64 {
+    let out: f64 = 0.0
+    for v in x { out += scilinalg.Scalar.size(v) * scilinalg.Scalar.size(v) }
+    out
+}
+fn order_of(p: [i64]) -> Vec<i64> {
+    let out = std.Vec.filled(p.len(), 0i64)
+    for i in 0..p.len() { out[p[i].to_u64()] = i.to_i64() }
+    out
+}
+fn below_one<T: scilinalg.Scalar + Copy>(l: nd.Array<T>) -> bool { !l.data.any({ x => std.f64.abs(scilinalg.Scalar.re(x)) + std.f64.abs(scilinalg.Scalar.im(x)) > 1.5 }) }
+/// The diagonal of a pivoted R does not grow.
+fn falling<T: scilinalg.Scalar + Copy>(r: nd.Array<T>) -> bool {
+    let (k, n) = (r.shape[0], r.shape[1])
+    for i in 1..std.num.min(k, n) { if scilinalg.Scalar.size(r.data[i * n + i]) > scilinalg.Scalar.size(r.data[(i - 1) * n + i - 1]) * (1.0 + 1e-9) + 1e-13 * scilinalg.Scalar.size(r.data[0]) { return false } }
+    true
+}
+/// H and Q where a number below the diagonal is a rounding error: what comes after it is free.
+fn hessenberg_stands<T: Kind + scilinalg.Scalar + Copy>(a: nd.Array<T>, f: scilinalg.Hessenberg<T>, want: nd.Array<T>) -> bool {
+    let n = a.shape[a.shape.len() - 1]
+    if a.shape.len() != 2 || n < 3 || want.shape != a.shape { return false }
+    let most: f64 = 0.0
+    let least: f64 = std.f64.INFINITY
+    for x in want.data { most = std.f64.max(most, scilinalg.Scalar.size(x)) }
+    for i in 0..n - 1 { least = std.f64.min(least, scilinalg.Scalar.size(want.data[(i + 1) * n + i])) }
+    for i in 0..n { for j in 0..n { if i > j + 1 && scilinalg.Scalar.size(f.h.data[i * n + j]) != 0.0 { return false } } }
+    least <= 1e-13 * most && unitary(f.q) && near(mul(mul(f.q, f.h), turn(f.q)), a)
+}
+/// Whether two answers are the same but for numbers that are not finite in both: whether x / 0 and what overflows is inf or nan
+/// depends on the order of the steps.
+fn same_but_lost(got: replay.Val, want: replay.Val) -> bool {
+    let (a, b) = match try { (got.c()?, want.c()?) } { .Ok(p) => p, .Err(_) => { return false } }
+    if a.shape != b.shape { return false }
+    let some = false
+    let (x, y) = (a.slice([]), b.slice([]))
+    for i in 0..x.data.len() {
+        if !finite_pair(x.data[i]) && !finite_pair(y.data[i]) {
+            x.data[i] = fourier.Complex { re: 0.0, im: 0.0 }
+            y.data[i] = x.data[i]
+            some = true
+        }
+    }
+    some && alike(replay.vc(x), replay.vc(y))
+}
+fn finite_pair(x: fourier.Complex) -> bool { std.f64.is_finite(x.re) && std.f64.is_finite(x.im) }

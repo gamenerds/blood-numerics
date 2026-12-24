@@ -1,0 +1,314 @@
+namespace signal
+
+/// With `sym: false` the window is one round of a repeating one, as spectra want it: that of m + 1 points without its last.
+pub struct Sym { pub sym: bool = true }
+
+/// The windows by name, for the functions that take one. The numbers are the parameters of the function of the same name.
+pub enum Window {
+    Boxcar
+    Triang
+    Parzen
+    Bohman
+    Blackman
+    Nuttall
+    BlackmanHarris
+    Flattop
+    Bartlett
+    Barthann
+    Hamming
+    Hann
+    Cosine
+    Lanczos
+    Kaiser(f64)
+    KaiserBesselDerived(f64)
+    Gaussian(f64)
+    /// p and sig
+    GeneralGaussian(f64, f64)
+    GeneralCosine(Vec<f64>)
+    GeneralHamming(f64)
+    Chebwin(f64)
+    /// tau
+    Exponential(f64)
+    Tukey(f64)
+    /// nbar and sll
+    Taylor(u64, f64)
+    Dpss(f64)
+    /// The weights themselves.
+    Given(Vec<f64>)
+}
+/// A repeating window unless `fftbins` is off. `.Given` has to be n long.
+pub fn get_window(w: Window, n: u64, fftbins: bool = true) -> nd.Array<f64> requires n > 0 {
+    let sym = !fftbins
+    match w {
+        .Boxcar => boxcar(n, sym: sym),
+        .Triang => triang(n, sym: sym),
+        .Parzen => parzen(n, sym: sym),
+        .Bohman => bohman(n, sym: sym),
+        .Blackman => blackman(n, sym: sym),
+        .Nuttall => nuttall(n, sym: sym),
+        .BlackmanHarris => blackmanharris(n, sym: sym),
+        .Flattop => flattop(n, sym: sym),
+        .Bartlett => bartlett(n, sym: sym),
+        .Barthann => barthann(n, sym: sym),
+        .Hamming => hamming(n, sym: sym),
+        .Hann => hann(n, sym: sym),
+        .Cosine => cosine(n, sym: sym),
+        .Lanczos => lanczos(n, sym: sym),
+        .Kaiser(beta) => kaiser(n, beta, sym: sym),
+        .KaiserBesselDerived(beta) => {
+            assert sym
+            kaiser_bessel_derived(n, beta)
+        }
+        .Gaussian(sigma) => gaussian(n, sigma, sym: sym),
+        .GeneralGaussian(p, sig) => general_gaussian(n, p, sig, sym: sym),
+        .GeneralCosine(a) => general_cosine(n, a, sym: sym),
+        .GeneralHamming(alpha) => general_hamming(n, alpha, sym: sym),
+        .Chebwin(at) => chebwin(n, at, sym: sym),
+        .Exponential(tau) => exponential(n, tau: tau, sym: sym),
+        .Tukey(alpha) => tukey(n, alpha, sym: sym),
+        .Taylor(nbar, sll) => taylor(n, nbar: nbar, sll: sll, sym: sym),
+        .Dpss(nw) => dpss(n, nw, sym: sym),
+        .Given(x) => {
+            assert x.len() == n
+            nd.list(x)
+        }
+    }
+}
+
+/// The weight of every place, by its number and the length of the symmetric window.
+@inline
+priv fn weights(m: u64, o: Sym, f: |f64, f64| -> f64 from {}) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(m)
+    if m <= 1 { return nd.ones([m]) }
+    let whole = (if o.sym { m } else { m + 1 }).to_f64()
+    for i in 0..m { out.push(f(i.to_f64(), whole)) }
+    nd.list(out)
+}
+/// a[0] + a[1] cos(x) + a[2] cos(2 x) + ... for x from -pi to pi.
+pub fn general_cosine(m: u64, a: [f64], o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        let x = -std.f64.PI + i * (2.0 * std.f64.PI / (n - 1.0))
+        let w: f64 = 0.0
+        for k in 0..a.len() { w += a[k] * std.f64.cos(k.to_f64() * x) }
+        w
+    }
+}
+pub fn general_hamming(m: u64, alpha: f64, o: Sym = Sym {}) -> nd.Array<f64> { general_cosine(m, [alpha, 1.0 - alpha], o) }
+pub fn hamming(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_hamming(m, 0.54, o) }
+pub fn hann(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_hamming(m, 0.5, o) }
+pub fn blackman(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_cosine(m, [0.42, 0.50, 0.08], o) }
+pub fn nuttall(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_cosine(m, [0.3635819, 0.4891775, 0.1365995, 0.0106411], o) }
+pub fn blackmanharris(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_cosine(m, [0.35875, 0.48829, 0.14128, 0.01168], o) }
+pub fn flattop(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { general_cosine(m, [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368], o) }
+pub fn boxcar(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { nd.ones([m]) }
+pub fn triang(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        let k = std.f64.min(i + 1.0, n - i)
+        if n % 2.0 == 0.0 { (2.0 * k - 1.0) / n } else { 2.0 * k / (n + 1.0) }
+    }
+}
+pub fn parzen(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        let k = std.f64.abs(i - (n - 1.0) / 2.0)
+        let x = k / (n / 2.0)
+        if k <= (n - 1.0) / 4.0 { 1.0 - 6.0 * x * x + 6.0 * x * x * x } else { 2.0 * (1.0 - x) * (1.0 - x) * (1.0 - x) }
+    }
+}
+pub fn bohman(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        if i == 0.0 || i == n - 1.0 { 0.0 } else {
+            let x = std.f64.abs(-1.0 + i * (2.0 / (n - 1.0)))
+            (1.0 - x) * std.f64.cos(std.f64.PI * x) + std.f64.sin(std.f64.PI * x) / std.f64.PI
+        }
+    }
+}
+pub fn bartlett(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n => if i <= (n - 1.0) / 2.0 { 2.0 * i / (n - 1.0) } else { 2.0 - 2.0 * i / (n - 1.0) } }
+}
+pub fn barthann(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        let x = std.f64.abs(i / (n - 1.0) - 0.5)
+        0.62 - 0.48 * x + 0.38 * std.f64.cos(2.0 * std.f64.PI * x)
+    }
+}
+pub fn cosine(m: u64, o: Sym = Sym {}) -> nd.Array<f64> { weights(m, o) { i, n => std.f64.sin(std.f64.PI / n * (i + 0.5)) } }
+pub fn lanczos(m: u64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n =>
+        let x = std.f64.PI * (2.0 * std.f64.max(i, n - 1.0 - i) / (n - 1.0) - 1.0)
+        if x == 0.0 { 1.0 } else { std.f64.sin(x) / x }
+    }
+}
+/// Flat in the middle, with half a cosine over the share `alpha` at the ends.
+pub fn tukey(m: u64, alpha: f64, o: Sym = Sym {}) -> nd.Array<f64> {
+    if alpha <= 0.0 { return nd.ones([m]) }
+    if alpha >= 1.0 { return hann(m, o) }
+    weights(m, o) { i, n =>
+        let width = std.f64.floor(alpha * (n - 1.0) / 2.0)
+        if i <= width { 0.5 * (1.0 + std.f64.cos(std.f64.PI * (-1.0 + 2.0 * i / alpha / (n - 1.0)))) } else if i < n - width - 1.0 { 1.0 } else { 0.5 * (1.0 + std.f64.cos(std.f64.PI * (-2.0 / alpha + 1.0 + 2.0 * i / alpha / (n - 1.0)))) }
+    }
+}
+pub fn kaiser(m: u64, beta: f64, o: Sym = Sym {}) -> nd.Array<f64> {
+    let top = nd.i0(beta)
+    weights(m, o) { i, n =>
+        let half = (n - 1.0) / 2.0
+        let r = (i - half) / half
+        nd.i0(beta * std.f64.sqrt(1.0 - r * r)) / top
+    }
+}
+/// For the modified cosine transform; m has to be even.
+pub fn kaiser_bessel_derived(m: u64, beta: f64) -> nd.Array<f64> requires m % 2 == 0 {
+    if m == 0 { return nd.zeros([0]) }
+    let sums = kaiser(m / 2 + 1, beta).cumsum(0)
+    let out = nd.zeros([m])
+    for i in 0..m / 2 {
+        let w = std.f64.sqrt(sums.data[i] / sums.data[m / 2])
+        out.data[i] = w
+        out.data[m - 1 - i] = w
+    }
+    out
+}
+pub fn gaussian(m: u64, sigma: f64, o: Sym = Sym {}) -> nd.Array<f64> {
+    let twice = 2.0 * sigma * sigma
+    weights(m, o) { i, n =>
+        let x = i - (n - 1.0) / 2.0
+        std.f64.exp(-(x * x) / twice)
+    }
+}
+pub fn general_gaussian(m: u64, p: f64, sig: f64, o: Sym = Sym {}) -> nd.Array<f64> {
+    weights(m, o) { i, n => std.f64.exp(-0.5 * std.f64.pow(std.f64.abs((i - (n - 1.0) / 2.0) / sig), 2.0 * p)) }
+}
+/// `center` may be set only for a window that is not symmetric.
+pub struct Decay { pub center: Option<f64> = .None, pub tau: f64 = 1.0, pub sym: bool = true }
+pub fn exponential(m: u64, o: Decay = Decay {}) -> nd.Array<f64> {
+    assert !o.sym || o.center is .None
+    weights(m, Sym { sym: o.sym }) { i, n => std.f64.exp(-std.f64.abs(i - (o.center ?? (n - 1.0) / 2.0)) / o.tau) }
+}
+/// The Dolph and Chebyshev window, whose side lobes all lie `at` decibels down.
+pub fn chebwin(m: u64, at: f64, o: Sym = Sym {}) -> nd.Array<f64> {
+    if m <= 1 { return nd.ones([m]) }
+    let n = if o.sym { m } else { m + 1 }
+    let order = n.to_f64() - 1.0
+    let beta = std.f64.cosh(acosh(std.f64.pow(10.0, std.f64.abs(at) / 20.0)) / order)
+    let p = Vec.with_capacity<fourier.Complex>(n)
+    for k in 0..n {
+        let x = beta * std.f64.cos(std.f64.PI * k.to_f64() / n.to_f64())
+        let y = if x > 1.0 { std.f64.cosh(order * acosh(x)) } else if x < -1.0 { (if n % 2 == 1 { 1.0 } else { -1.0 }) * std.f64.cosh(order * acosh(-x)) } else { std.f64.cos(order * std.f64.acos(x)) }
+        p.push(if n % 2 == 1 { fourier.complex(y, 0.0) } else { turn(std.f64.PI / n.to_f64() * k.to_f64()).scale(y) })
+    }
+    let w = fourier.fft(p)
+    // the half from the middle on, which starts between two points when n is even
+    let half = Vec.new<f64>()
+    for k in 0..(n + 1) / 2 { half.push(w[if n % 2 == 1 { k } else { k + 1 }].re) }
+    let out = nd.zeros([n])
+    let top: f64 = -std.f64.INFINITY
+    for x in half { top = std.f64.max(top, x) }
+    for k in 0..half.len() {
+        out.data[n / 2 + k] = half[k] / top
+        out.data[(n - 1) / 2 - k] = half[k] / top
+    }
+    out.slice([.To(m.to_i64())])
+}
+pub struct Lobes {
+    /// How many side lobes next to the main one are alike.
+    pub nbar: u64 = 4
+    /// How far they lie below it, in decibels.
+    pub sll: f64 = 30.0
+    /// Whether the middle of the window is 1; without it the mean is.
+    pub norm: bool = true
+    pub sym: bool = true
+}
+pub fn taylor(m: u64, o: Lobes = Lobes {}) -> nd.Array<f64> {
+    let a = acosh(std.f64.pow(10.0, o.sll / 20.0)) / std.f64.PI
+    let bar = o.nbar.to_f64()
+    let s2 = bar * bar / (a * a + (bar - 0.5) * (bar - 0.5))
+    let f = Vec.new<f64>()
+    for i in 1..o.nbar {
+        let m2 = (i * i).to_f64()
+        let up = if i % 2 == 1 { 1.0 } else { -1.0 }
+        let down: f64 = 2.0
+        for j in 1..o.nbar {
+            let v = j.to_f64()
+            up *= 1.0 - m2 / s2 / (a * a + (v - 0.5) * (v - 0.5))
+            if j != i { down *= 1.0 - m2 / (v * v) }
+        }
+        f.push(up / down)
+    }
+    let whole = (if o.sym { m } else { m + 1 }).to_f64()
+    let top = if o.norm { taylor_at(f, (whole - 1.0) / 2.0, whole) } else { 1.0 }
+    weights(m, Sym { sym: o.sym }) { i, n => taylor_at(f, i, n) / top }
+}
+priv fn taylor_at(f: [f64], i: f64, n: f64) -> f64 {
+    let w: f64 = 1.0
+    for k in 0..f.len() { w += 2.0 * f[k] * std.f64.cos(2.0 * std.f64.PI * (k + 1).to_f64() * (i - n / 2.0 + 0.5) / n) }
+    w
+}
+
+/// How the sequences of `dpss` are scaled: to a square sum of 1, or to a largest value of 1 with one of two corrections for an even length.
+@derive(Copy, Eq) pub enum DpssNorm { Two, Approximate, Subsample }
+/// Slepian's sequence: of all windows of its length the one with the most energy within `nw` / m of frequency 0.
+pub fn dpss(m: u64, nw: f64, o: Sym = Sym {}) -> nd.Array<f64> { dpss_many(m, nw, 1, DpssNorm.Approximate, o).0.slice([.At(0)]) }
+/// The first `kmax` such sequences as rows, each at right angles to the others, and the share of its energy that each keeps.
+pub fn dpss_many(m: u64, nw: f64, kmax: u64, norm: DpssNorm = .Two, o: Sym = Sym {}) -> (nd.Array<f64>, nd.Array<f64>) {
+    if m <= 1 { return (nd.ones([kmax, m]), nd.ones([1])) }
+    assert kmax > 0 && kmax <= m && nw > 0.0 && nw < m.to_f64() / 2.0
+    let n = if o.sym { m } else { m + 1 }
+    let w = nw / n.to_f64()
+    let d = Vec.with_capacity<f64>(n)
+    let e = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let x = (n.to_f64() - 1.0 - 2.0 * i.to_f64()) / 2.0
+        d.push(x * x * std.f64.cos(2.0 * std.f64.PI * w))
+        if i > 0 { e.push(i.to_f64() * (n - i).to_f64() / 2.0) }
+    }
+    let rows = Vec.with_capacity<f64>(kmax * n)
+    let ratios = Vec.with_capacity<f64>(kmax)
+    let least = std.f64.max(1e-7, 1.0 / n.to_f64())
+    // finite numbers beside the diagonal, none of them 0, always have their eigenvectors
+    let all = scilinalg.eigh_tridiagonal(nd.list(d), nd.list(e), .Index(n - kmax, n - 1)) ?? no_sequences()
+    for k in 0..kmax {
+        let v = all.v.slice([.All, .At((kmax - 1 - k).to_i64())]).data
+        // an even one has a sum above 0, an odd one starts above 0
+        let sign: f64 = 0.0
+        for x in v {
+            if k % 2 == 0 { sign += x } else if x * x > least {
+                sign = x
+                break
+            }
+        }
+        if sign < 0.0 { for x in mut v { x = -x } }
+        ratios.push(kept_energy(v, w))
+        rows.append_copy(v)
+    }
+    if norm != DpssNorm.Two {
+        let top: f64 = -std.f64.INFINITY
+        for x in rows { top = std.f64.max(top, x) }
+        let size = n.to_f64()
+        let by = 1.0 / top
+        if n % 2 == 0 {
+            if norm == DpssNorm.Approximate { by *= size * size / (size * size + nw) } else {
+                let s = nd.rfft(nd.list(rows[0..n])).data
+                let sum = s[0].re * by
+                for i in 1..n / 2 + 1 { sum += 2.0 * by * s[i].mul(turn(std.f64.PI * (1.0 - 1.0 / size) * i.to_f64())).re }
+                by *= size / sum
+            }
+        }
+        for x in mut rows { x = x * by }
+    }
+    (nd.of([kmax, n], rows).slice([.All, .To(m.to_i64())]), nd.list(ratios))
+}
+priv fn no_sequences() -> scilinalg.Eigh<f64> {
+    assert false
+    scilinalg.Eigh { w: nd.zeros([0]), v: nd.zeros([0, 0]) }
+}
+/// The share of the energy of v at frequencies up to w.
+priv fn kept_energy(v: [f64], w: f64) -> f64 {
+    let n = v.len()
+    let f = nd.rfft(nd.list(v), n: .Some(fast_len(2 * n - 1)))
+    let own = nd.irfft(f.map { z => fourier.complex(z.re * z.re + z.im * z.im, 0.0) }, n: .Some(fast_len(2 * n - 1)))
+    let sum = 2.0 * w * own.data[0]
+    for i in 1..n {
+        let x = 2.0 * w * i.to_f64() * std.f64.PI
+        sum += own.data[i] * 4.0 * w * std.f64.sin(x) / x
+    }
+    sum
+}

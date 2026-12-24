@@ -1,0 +1,294 @@
+namespace signal_check
+
+// Filters without feedback, splines, waveforms, partial fractions and the chirp transform.
+
+fn weights_of(c: replay.Case, name: str) -> Option<Vec<f64>> fails { replay.Skip } { if c.has(name) { .Some(row_f(c, name)?) } else { .None } }
+fn fir(c: replay.Case) -> nd.Array<f64> fails { replay.Skip, linalg.Error } {
+    let n = count(c, "numtaps")?
+    match c.name {
+        "firwin" => {
+            let cutoff = row_f(c, "cutoff")?
+            let pass = true
+            if c.has("pass_zero") {
+                let v = c.get("pass_zero")?
+                if v is .Text(t) { pass = t == "lowpass" || t == "bandstop" } else { pass = c.flag("pass_zero", true)? }
+            }
+            let o = signal.Firwin { pass_zero: pass, scale: c.flag("scale", true)?, fs: c.num("fs", 2.0)? }
+            if c.has("window") { o.window = window_of(c.get("window")?)? }
+            if c.has("width") { o.width = .Some(c.get("width")?.num()?) }
+            signal.firwin(n, cutoff, o)
+        }
+        "firwin2" => {
+            let o = signal.Firwin2 { nfreqs: maybe(c, "nfreqs")?, antisymmetric: c.flag("antisymmetric", false)?, fs: c.num("fs", 2.0)? }
+            for a in c.args { if a.name == "window" { o.window = if a.val is .None { .None } else { .Some(window_of(a.val)?) } } }
+            signal.firwin2(n, row_f(c, "freq")?, row_f(c, "gain")?, o)
+        }
+        "firls" => signal.firls(n, row_f(c, "bands")?, row_f(c, "desired")?, weight: weights_of(c, "weight")?, fs: c.num("fs", 2.0)?)?,
+        _ => {
+            let kind: signal.Remez = match c.text("type", "bandpass")? {
+                "bandpass" => .Bandpass,
+                "differentiator" => .Differentiator,
+                _ => .Hilbert,
+            }
+            signal.remez(n, row_f(c, "bands")?, row_f(c, "desired")?, weight: weights_of(c, "weight")?, kind: kind, maxiter: count_or(c, "maxiter", 25)?, grid_density: count_or(c, "grid_density", 16)?, fs: c.num("fs", 1.0)?)?
+        }
+    }
+}
+fn fir2(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let n = counts(c, "hsize")?
+    let fc = row_f(c, "fc")?
+    let fs = c.num("fs", 2.0)?
+    if c.has("pass_zero") || c.has("scale") { fail .Skip }
+    if c.flag("circular", false)? { return replay.vf(signal.firwin_circular((n[0], n[1]), window_of(c.get("window")?)?, fc, fs)) }
+    let .List(w) = c.get("window")? else { fail .Skip }
+    replay.vf(signal.firwin_2d((n[0], n[1]), (window_of(w[0])?, window_of(w[1])?), fc, fs))
+}
+fn merge_of(c: replay.Case, usual: str) -> signal.Merge fails { replay.Skip } {
+    match c.text("rtype", usual)? {
+        "min" | "minimum" => .Min,
+        "max" | "maximum" => .Max,
+        "avg" | "mean" => .Mean,
+        _ => fail .Skip,
+    }
+}
+fn grouping(c: replay.Case) -> signal.Grouping fails { replay.Skip } { signal.Grouping { tol: c.num("tol", 0.001)?, how: merge_of(c, "avg")? } }
+fn fractions<T: signal.Sample + nd.Num + nd.Field + Copy>(b: [T], a: [T], c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    let r = if c.name == "residue" { signal.residue(b, a, grouping(c)?)? } else { signal.residuez(b, a, grouping(c)?)? }
+    let k = Vec.with_capacity<fourier.Complex>(r.k.len())
+    for x in r.k { k.push(signal.Sample.wide(x)) }
+    .List([vec_c(r.r), vec_c(r.p), vec_c(k)])
+}
+/// Partial fractions by the pole: the poles in the order of their real and imaginary parts, those of one place in the order they came.
+fn parted(v: replay.Val) -> replay.Val fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    let r = l[0].c()?.data.clone()
+    let p = l[1].c()?.data.clone()
+    let k = l[2].c()?.data.clone()
+    let size: f64 = 0.0
+    for z in p { size = std.f64.max(size, nd.c_abs(z)) }
+    let same = 1e-6 * size
+    for i in 1..p.len() {
+        let j = i
+        while j > 0 && (p[j].re < p[j - 1].re - same || (std.f64.abs(p[j].re - p[j - 1].re) <= same && p[j].im < p[j - 1].im - same)) {
+            p.swap(j, j - 1)
+            r.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    .List([vec_c(r), vec_c(p), vec_c(k)])
+}
+fn splines<T: signal.Sample + Copy>(c: replay.Case, x: nd.Array<T>) -> nd.Array<T> fails { replay.Skip, linalg.Error } {
+    let o = signal.Knots { dx: c.num("dx", 1.0)?, x0: c.num("x0", 0.0)? }
+    let fine = c.num("precision", -1.0)?
+    let sym = signal.Symmetric {}
+    // scipy stops its sums earlier for float32, and spline_filter turns complex numbers into such ones
+    let rough = kind_in(c.kind(c.args[0].name), ["f4"]) || (c.name == "spline_filter" && any_complex(c, ["Iin"]))
+    if rough && !(fine > 0.0 && fine < 1.0) { fine = if c.name == "symiirorder1" || c.name == "symiirorder2" { 1e-6 } else { 1e-3 } }
+    if fine > 0.0 && fine < 1.0 { sym.precision = fine }
+    match c.name {
+        "cspline1d" => signal.cspline1d(x.data, c.num("lamb", 0.0)?),
+        "qspline1d" => signal.qspline1d(x.data),
+        "cspline1d_eval" => signal.cspline1d_eval(x.data, c.f("newx")?, o),
+        "qspline1d_eval" => signal.qspline1d_eval(x.data, c.f("newx")?, o),
+        "symiirorder1" => {
+            let q = row_c(c, "c0")?[0]
+            let z = row_c(c, "z1")?[0]
+            if q.im != 0.0 || z.im != 0.0 { fail replay.Skip.Skip }
+            signal.symiirorder1(x, signal.Sample.real<T>(q.re), signal.Sample.real<T>(z.re), sym)?
+        }
+        "symiirorder2" => signal.symiirorder2(x, c.get("r")?.num()?, c.get("omega")?.num()?, sym)?,
+        "cspline2d" => {
+            let p = signal.Spline2d { lamb: c.num("lamb", 0.0)? }
+            if fine > 0.0 && fine < 1.0 { p.precision = fine }
+            signal.cspline2d(x, p)?
+        }
+        "qspline2d" => if fine > 0.0 && fine < 1.0 { signal.qspline2d(x, fine)? } else { signal.qspline2d(x)? },
+        "spline_filter" => signal.spline_filter(x, c.num("lmbda", 5.0)?, if rough { 1e-3 } else { 1e-6 })?,
+        _ => fail replay.Skip.Skip,
+    }
+}
+fn waves(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "sawtooth" => {
+            let t = c.f("t")?
+            replay.vf(if c.has("width") { t.zip(c.f("width")?) { x, w => signal.sawtooth(x, w) } } else { t.map { x => signal.sawtooth(x) } })
+        }
+        "square" => {
+            let t = c.f("t")?
+            replay.vf(if c.has("duty") { t.zip(c.f("duty")?) { x, w => signal.square(x, w) } } else { t.map { x => signal.square(x) } })
+        }
+        "gausspulse" => {
+            let o = signal.Gausspulse { fc: c.num("fc", 1000.0)?, bw: c.num("bw", 0.5)?, bwr: c.num("bwr", -6.0)? }
+            if c.get("t")? is .Text(_) { return .Num(signal.gausspulse_cutoff(c.num("tpr", -60.0)?, o)) }
+            let t = c.f("t")?
+            let parts: Vec<replay.Val> = [replay.vf(t.map { x => signal.gausspulse(x, o).real })]
+            if c.flag("retquad", false)? { parts.push(replay.vf(t.map { x => signal.gausspulse(x, o).quad })) }
+            if c.flag("retenv", false)? { parts.push(replay.vf(t.map { x => signal.gausspulse(x, o).envelope })) }
+            if parts.len() == 1 { parts[0].clone() } else { .List(parts) }
+        }
+        "chirp" => {
+            let kind: signal.Sweep = match c.text("method", "linear")? {
+                "linear" | "lin" | "li" => .Linear,
+                "quadratic" | "quad" | "q" => .Quadratic,
+                "logarithmic" | "log" | "lo" => .Logarithmic,
+                "hyperbolic" | "hyp" => .Hyperbolic,
+                _ => fail .Skip,
+            }
+            let o = signal.Chirp { method: kind, phi: c.num("phi", 0.0)?, vertex_zero: c.flag("vertex_zero", true)? }
+            let (f0, t1, f1) = (c.get("f0")?.num()?, c.get("t1")?.num()?, c.get("f1")?.num()?)
+            if c.flag("complex", false)? { replay.vc(signal.chirp_complex(c.f("t")?, f0, t1, f1, o)) } else { replay.vf(signal.chirp(c.f("t")?, f0, t1, f1, o)) }
+        }
+        "sweep_poly" => replay.vf(signal.sweep_poly(c.f("t")?, row_f(c, "poly")?, c.num("phi", 0.0)?)),
+        "unit_impulse" => {
+            let at: signal.Spot = .First
+            if c.has("idx") {
+                let v = c.get("idx")?
+                at = if v is .Text(_) { .Mid } else if v is .Int(i) { .Each(i) } else { .At(v.list()?) }
+            }
+            replay.vf(signal.unit_impulse(counts(c, "shape")?, at))
+        }
+        "max_len_seq" => {
+            let state: Option<Vec<bool>> = if c.has("state") { .Some(c.get("state")?.flags()?.data.clone()) } else { .None }
+            let taps: Option<Vec<u64>> = if c.has("taps") { .Some(counts(c, "taps")?) } else { .None }
+            let (x, end) = signal.max_len_seq(count(c, "nbits")?, state: state, length: maybe(c, "length")?, taps: taps)
+            .List([replay.vi(x), replay.vb(nd.list(end))])
+        }
+        "kaiser_beta" => .Num(signal.kaiser_beta(c.get("a")?.num()?)),
+        "kaiser_atten" => .Num(signal.kaiser_atten(count(c, "numtaps")?, c.get("width")?.num()?)),
+        "kaiserord" => {
+            let (n, beta) = signal.kaiserord(c.get("ripple")?.num()?, c.get("width")?.num()?)
+            .List([.Int(n.to_i64()), .Num(beta)])
+        }
+        "gauss_spline" => {
+            let n = count(c, "n")?
+            replay.vf(c.f("x")?.map { x => signal.gauss_spline(x, n) })
+        }
+        _ => fail .Skip,
+    }
+}
+fn chirped(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let o = signal.Spiral { m: maybe(c, "m")?, axis: axis_or(c, -1)? }
+    if c.has("w") { o.w = .Some(row_c(c, "w")?[0]) }
+    if c.has("a") { o.a = row_c(c, "a")?[0] }
+    if c.name == "czt_points" { return replay.vc(signal.czt_points(count(c, "m")?, o)) }
+    let real = !any_complex(c, ["x"])
+    if c.name == "czt" { return replay.vc(if real { signal.czt(c.f("x")?, o) } else { signal.czt(c.get("x")?.c()?, o) }) }
+    let f = row_f(c, "fn")?
+    let (f1, f2) = if f.len() == 1 { (0.0f64, f[0]) } else { (f[0], f[1]) }
+    let z = signal.Zoom { m: o.m, fs: c.num("fs", 2.0)?, endpoint: c.flag("endpoint", false)?, axis: o.axis }
+    replay.vc(if real { signal.zoom_fft(c.f("x")?, f1, f2, z) } else { signal.zoom_fft(c.get("x")?.c()?, f1, f2, z) })
+}
+fn shapes(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    match c.name {
+        "firwin" | "firwin2" | "firls" | "remez" => replay.vf(fir(c)?),
+        "firwin_2d" => fir2(c)?,
+        "minimum_phase" => replay.vf(signal.minimum_phase(row_f(c, "h")?, method: if c.text("method", "homomorphic")? == "hilbert" { .Hilbert } else { .Homomorphic }, n_fft: maybe(c, "n_fft")?, half: c.flag("half", true)?)),
+        "unique_roots" => {
+            let (p, n) = signal.unique_roots(row_c(c, "p")?, c.num("tol", 0.001)?, merge_of(c, "min")?)
+            .List([vec_c(p), replay.vi(nd.list(n.map { i => i.to_i64() }))])
+        }
+        "residue" | "residuez" => if any_complex(c, ["b", "a"]) { fractions(row_c(c, "b")?, row_c(c, "a")?, c)? } else { fractions(row_f(c, "b")?, row_f(c, "a")?, c)? },
+        "invres" => two_c(signal.invres(row_c(c, "r")?, row_c(c, "p")?, row_c(c, "k")?, grouping(c)?)),
+        "invresz" => two_c(signal.invresz(row_c(c, "r")?, row_c(c, "p")?, row_c(c, "k")?, grouping(c)?)),
+        "cspline1d" | "qspline1d" | "cspline1d_eval" | "qspline1d_eval" | "symiirorder1" | "symiirorder2" | "cspline2d" | "qspline2d" | "spline_filter" => {
+            let name = match c.name {
+                "cspline1d_eval" | "qspline1d_eval" => "cj",
+                "symiirorder2" => "input",
+                "spline_filter" => "Iin",
+                _ => "signal",
+            }
+            if any_complex(c, [name.clone()]) { return replay.vc(splines(c, c.get(name)?.c()?)?) }
+            replay.vf(splines(c, c.f(name)?)?)
+        }
+        "whittaker_henderson" => {
+            let r = smoothed(c, row_f(c, "signal")?)?
+            .List([.Text("x"), replay.vf(r.x), .Text("lamb"), .Num(r.lamb)])
+        }
+        "czt" | "zoom_fft" | "czt_points" => chirped(c)?,
+        _ => waves(c)?,
+    }
+}
+/// How a filter answers inside the bands that it was fitted to: between them its numbers are free.
+fn in_bands(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
+    let h = v.f()?.data
+    let edges = row_f(c, "bands")?
+    let fs = c.num("fs", 2.0)?
+    let half = h.len() / 2
+    let out = Vec.new<f64>()
+    for b in 0..edges.len() / 2 {
+        for i in 0..41 {
+            let f = edges[2 * b] + (edges[2 * b + 1] - edges[2 * b]) * i.to_f64() / 40.0
+            let sum = h[half]
+            for k in 1..half + 1 { sum += 2.0 * h[half + k] * std.f64.cos(2.0 * std.f64.PI * f / fs * k.to_f64()) }
+            out.push(sum)
+        }
+    }
+    // the filter is the same from both ends
+    let odd: f64 = 0.0
+    for i in 0..h.len() { odd = std.f64.max(odd, std.f64.abs(h[i] - h[h.len() - 1 - i])) }
+    out.push(odd)
+    vec_f(out)
+}
+/// How far off a filter of least phase may be. Where the response of h touches 0, the transform leaves a rounding error there, and the
+/// logarithm (or the root) of it goes into every number of the answer with the share of one point of n_fft.
+fn phase_noise(c: replay.Case) -> f64 fails { replay.Skip } {
+    let h = row_f(c, "h")?
+    let n = maybe(c, "n_fft")? ?? 1 << std.f64.ceil(std.f64.log2(2.0 * (h.len() - 1).to_f64() / 0.01)).to_u64()
+    let x = h.clone()
+    for _ in h.len()..n { x.push(0.0) }
+    let size = nd.fft(nd.list(x).to_complex()).map { z => nd.c_abs(z) }
+    let most = size.max()
+    if c.text("method", "homomorphic")? == "hilbert" {
+        // here the lowest point is lifted to 0 itself, and the root of what rounding leaves there stands against 1e-10:
+        // with scipy's own filter from scipy.fft or from numpy.fft its answers are 5e-5 apart
+        return 4.0 * std.f64.ln(1.0 + std.f64.sqrt(4.0 * std.f64.EPSILON * most) / 1e-10) / n.to_f64()
+    }
+    let share: f64 = 0.0
+    for y in size.data { share += std.f64.min(1.0, std.f64.EPSILON * most / y) }
+    10.0 * share / n.to_f64()
+}
+/// The equations of a very smooth answer are badly scaled: by the largest number of the matrix, which is that of the differences times lamb.
+fn smooth_noise(c: replay.Case) -> f64 fails { replay.Skip } {
+    let given = c.has("lamb") && !(c.get("lamb")? is .Text(_))
+    if !given { return 0.0 }
+    std.f64.min(1e-3, c.num("lamb", 0.0)? * std.f64.pow(4.0, count_or(c, "order", 2)?.to_f64()) * std.f64.EPSILON) * largest(c, ["signal"])
+}
+
+fn smoothed(c: replay.Case, y: [f64]) -> signal.Smoothed fails { replay.Skip, linalg.Error } {
+    let o = signal.Whittaker { order: count_or(c, "order", 2)?, weights: weights_of(c, "weights")? }
+    if c.has("lamb") { if c.get("lamb")? is .Text(_) {} else { o.lamb = .Some(c.get("lamb")?.num()?) } }
+    signal.whittaker_henderson(y, o)?
+}
+/// The numbers with the last digit of every third or so changed, another way for each k.
+fn nudged(x: [f64], k: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    let seed = k + 1
+    for v in x {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(v * (1.0 + ((seed / 65536 % 3).to_f64() - 1.0) * std.f64.EPSILON))
+    }
+    out
+}
+/// The best lamb lies in a flat valley, and where the signal is nearly a polynomial it has no end: there a last digit of the signal moves lamb
+/// a thousand times, in scipy too. So the recorded answer has to lie among those from signals that differ in the last digit.
+fn among_nudged(c: replay.Case) -> bool fails { replay.Skip } {
+    let .List(l) = c.want else { return false }
+    let want = l[1].f()?.data.clone()
+    want.push(l[3].num()?)
+    let y = row_f(c, "signal")?
+    let low = std.Vec.filled(want.len(), std.f64.INFINITY)
+    let high = std.Vec.filled(want.len(), -std.f64.INFINITY)
+    for k in 0..24 {
+        let r = smoothed(c, nudged(y, k)) ?? return false
+        for i in 0..want.len() {
+            let v = if i + 1 == want.len() { r.lamb } else { r.x.data[i] }
+            low[i] = std.f64.min(low[i], v)
+            high[i] = std.f64.max(high[i], v)
+        }
+    }
+    for i in 0..want.len() {
+        let room = high[i] - low[i] + 1e-5 * std.f64.abs(want[i])
+        if want[i] < low[i] - room || want[i] > high[i] + room { return false }
+    }
+    true
+}

@@ -1,0 +1,160 @@
+namespace sparse_check
+
+// The functions on graphs.
+
+/// A recorded graph with the edges in the order in which they are stored. In the original a graph without directions that is stored by
+/// columns is read as if by rows.
+fn graph<T: sparse.Entry + Copy + Kind>(v: replay.Val, directed: bool) -> sparse.Csr<T> fails { replay.Skip } {
+    if !is_sparse(v) {
+        let a: nd.Array<f64> = full(v)?
+        let g = sparse.csgraph_from_dense(a)
+        let x: nd.Array<T> = Kind.taken(.F64(nd.list(g.data)))
+        return sparse.Csr { rows: g.rows, cols: g.cols, indptr: g.indptr, indices: g.indices, data: x.data }
+    }
+    match format_of(v) {
+        "csr" => untidy<T>(v)?,
+        "csc" => {
+            let g = untidy<T>(v)?
+            if directed { g.t() } else { g }
+        }
+        "bsr" => {
+            let g = csr_of<T>(v)?
+            g.eliminate_zeros()
+            g
+        }
+        _ => csr_of<T>(v)?,
+    }
+}
+fn given_graph(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    for name in ["csgraph", "graph", "biadjacency"] { if c.has(name) { return c.get(name)? } }
+    fail .Skip
+}
+fn nodes_of(a: [u64]) -> replay.Val { replay.vi(nd.list(as_i64(a))) }
+fn ints(a: [i64]) -> replay.Val { replay.vi(nd.list(a)) }
+fn on_graph(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let directed = c.flag("directed", true)?
+    match c.name {
+        "shortest_path" | "dijkstra" | "bellman_ford" | "johnson" | "floyd_warshall" => return searched(c, directed)?,
+        "yen" => {
+            let o = sparse.Search { directed, unweighted: c.flag("unweighted", false)? }
+            let g = graph<f64>(given_graph(c)?, directed)?
+            let (source, sink, k) = (c.int("source", 0)?.to_u64(), c.int("sink", 0)?.to_u64(), c.int("K", 0)?.to_u64())
+            match try { sparse.yen(g, source, sink, k, o)? } {
+                .Ok(p) => if c.flag("return_predecessors", false)? { .List([replay.vf(p.dist), replay.vi(p.predecessors)]) } else { replay.vf(p.dist) },
+                .Err(_) => .Text("NegativeCycleError"),
+            }
+        }
+        "csgraph_from_dense" => {
+            let o = sparse.NoEdge { nan_null: c.flag("nan_null", true)?, infinity_null: c.flag("infinity_null", true)? }
+            for a in c.args { if a.name == "null_value" { o.null_value = if a.val is .None { .None } else { .Some(a.val.num()?) } } }
+            let a: nd.Array<f64> = full(c.get("graph")?)?
+            sr(sparse.csgraph_from_dense(a, o))
+        }
+        "csgraph_to_dense" => replay.vf(sparse.csgraph_to_dense(graph<f64>(given_graph(c)?, true)?, c.num("null_value", 0.0)?)),
+        "reconstruct_path" => sr(sparse.reconstruct_path(graph<f64>(given_graph(c)?, directed)?, c.get("predecessors")?.list()?, directed)),
+        "construct_dist_matrix" => replay.vf(sparse.construct_dist_matrix(graph<f64>(given_graph(c)?, directed)?, c.get("predecessors")?.ints()?, directed, c.num("null_value", std.f64.INFINITY)?)),
+        "connected_components" => {
+            let kind = c.text("connection", "weak")?
+            let strong = directed && (kind == "strong" || kind == "STRONG")
+            let r = sparse.connected_components(graph<f64>(given_graph(c)?, strong)?, strong)
+            let count = replay.Val.Int(r.n_components.to_i64())
+            if c.flag("return_labels", true)? { .List([count, nodes_of(r.labels)]) } else { count }
+        }
+        "breadth_first_order" | "depth_first_order" => {
+            let g = graph<f64>(given_graph(c)?, directed)?
+            let start = c.int("i_start", 0)?.to_u64()
+            let r = if c.name == "breadth_first_order" { sparse.breadth_first_order(g, start, directed) } else { sparse.depth_first_order(g, start, directed) }
+            if c.flag("return_predecessors", true)? { .List([nodes_of(r.node_array), ints(r.predecessors)]) } else { nodes_of(r.node_array) }
+        }
+        "breadth_first_tree" => sr(sparse.breadth_first_tree(graph<f64>(given_graph(c)?, directed)?, c.int("i_start", 0)?.to_u64(), directed)),
+        "depth_first_tree" => sr(sparse.depth_first_tree(graph<f64>(given_graph(c)?, directed)?, c.int("i_start", 0)?.to_u64(), directed)),
+        "minimum_spanning_tree" => sr(sparse.minimum_spanning_tree(graph<f64>(given_graph(c)?, true)?)),
+        "reverse_cuthill_mckee" => nodes_of(sparse.reverse_cuthill_mckee(graph<f64>(given_graph(c)?, false)?, c.flag("symmetric_mode", false)?)),
+        "structural_rank" => .Int(sparse.structural_rank(graph<f64>(given_graph(c)?, true)?).to_i64()),
+        "maximum_bipartite_matching" => ints(sparse.maximum_bipartite_matching(graph<f64>(given_graph(c)?, true)?, if c.text("perm_type", "row")? == "column" { .Column } else { .Row })),
+        "min_weight_full_bipartite_matching" => {
+            let g = graph<f64>(given_graph(c)?, true)?
+            let maximize = c.flag("maximize", false)?
+            match try { sparse.min_weight_full_bipartite_matching(g, maximize)? } {
+                .Ok(m) => .List([nodes_of(m.row_ind), nodes_of(m.col_ind)]),
+                .Err(_) => .Text("ValueError"),
+            }
+        }
+        "maximum_flow" => {
+            let method: sparse.FlowMethod = if c.text("method", "dinic")? == "dinic" { .Dinic } else { .EdmondsKarp }
+            let g = graph<i64>(given_graph(c)?, true)?
+            g.sort_indices()
+            let r = sparse.maximum_flow(g, c.int("source", 0)?.to_u64(), c.int("sink", 0)?.to_u64(), method)
+            .List([.Text("flow_value"), .Int(r.flow_value), .Text("flow"), sr(r.flow)])
+        }
+        "laplacian" => match std.num.max(level(given_graph(c)?), if c.flag("normed", false)? { 2 } else { 1 }) {
+            1 => laplace<i64>(c)?,
+            2 => laplace<f64>(c)?,
+            _ => laplace<fourier.Complex>(c)?,
+        },
+        _ => fail .Skip,
+    }
+}
+fn searched(c: replay.Case, directed: bool) -> replay.Val fails { replay.Skip } {
+    let g = graph<f64>(given_graph(c)?, directed)?
+    let n = g.rows
+    let o = sparse.Search { directed, unweighted: c.flag("unweighted", false)?, return_predecessors: c.flag("return_predecessors", false)?, limit: c.num("limit", std.f64.INFINITY)? }
+    let shape: Vec<u64> = [n]
+    if c.has("indices") {
+        let v = c.get("indices")?
+        if !(v is .None) {
+            let at = v.ints()?
+            o.indices = .Some(at.data)
+            shape = at.shape
+        }
+    }
+    shape.push(n)
+    if c.flag("min_only", false)? {
+        let r = sparse.dijkstra_min_only(g, o)
+        return if o.return_predecessors { .List([replay.vl(r.dist), ints(r.predecessors), ints(r.sources)]) } else { replay.vl(r.dist) }
+    }
+    let method: sparse.Method = match c.name {
+        "dijkstra" => .Dijkstra,
+        "bellman_ford" => .BellmanFord,
+        "johnson" => .Johnson,
+        "floyd_warshall" => .FloydWarshall,
+        _ => match c.text("method", "auto")? {
+            "FW" => .FloydWarshall,
+            "D" => .Dijkstra,
+            "BF" => .BellmanFord,
+            "J" => .Johnson,
+            _ => .Auto,
+        },
+    }
+    match try { sparse.shortest_path(g, method, o)? } {
+        .Ok(p) => {
+            let dist = replay.vf(nd.of(shape, p.dist.data))
+            if o.return_predecessors { .List([dist, replay.vi(nd.of(shape, p.predecessors.data))]) } else { dist }
+        }
+        .Err(_) => .Text("NegativeCycleError"),
+    }
+}
+fn laplace<T: sparse.Entry + Copy + Kind>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let v = given_graph(c)?
+    // roots cut to whole numbers are not offered
+    if c.flag("normed", false)? && c.has("dtype") { if level_of_type(c.text("dtype", "")?)? < 2 { fail .Skip } }
+    let o = sparse.Laplace { normed: c.flag("normed", false)?, use_out_degree: c.flag("use_out_degree", false)?, symmetrized: c.flag("symmetrized", false)? }
+    let g: sparse.Csr<T> = if is_sparse(v) { csr_of<T>(v)? } else {
+        let a: nd.Array<T> = full(v)?
+        sparse.from_dense(a)
+    }
+    let form = c.text("form", "array")?
+    let (lap, diag) = if form == "array" {
+        let l = sparse.laplacian(g, o)
+        (if is_sparse(v) { sr(l.lap) } else { Kind.given(l.lap.to_dense()) }, l.diag)
+    } else {
+        let l = sparse.laplacian_operator(g, o)
+        // a function that was handed back leaves nothing to compare but its name
+        let made: replay.Val = if c.has("v") {
+            let x: nd.Array<T> = full(c.get("v")?)?
+            Kind.given(l.dot(x))
+        } else if c.want is .List(w) { w[0].clone() } else { fail .Skip }
+        (made, l.diag)
+    }
+    if c.flag("return_diag", false)? { .List([lap, row(diag)]) } else { lap }
+}

@@ -1,0 +1,281 @@
+namespace sparse
+
+/// A matrix by rows of small full blocks, all of one size. `data` has the blocks one after the other, each row after row, and with the
+/// zeros in them. `indptr` and `indices` count blocks.
+@derive(Eq)
+pub struct Bsr<T> { pub rows: u64, pub cols: u64, pub block: (u64, u64), pub indptr: Vec<u64>, pub indices: Vec<u64>, pub data: Vec<T> }
+
+/// From the three lists as they are. Blocks in the same place are added up.
+pub fn bsr<T: Entry + Copy>(rows: u64, cols: u64, block: (u64, u64), move indptr: Vec<u64>, move indices: Vec<u64>, move data: Vec<T>) -> Bsr<T> {
+    let (r, c) = block
+    assert r > 0 && c > 0 && rows % r == 0 && cols % c == 0
+    let out = Bsr { rows, cols, block, indptr, indices, data }
+    assert out.data.len() == out.indices.len() * r * c && out.frame().is_valid()
+    if !out.frame().has_canonical_format() { out.sum_duplicates() }
+    out
+}
+/// One mark for each block, as a matrix of blocks.
+fn Bsr.frame<T>(a: Bsr<T>) -> Csr<bool> {
+    let (r, c) = a.block
+    Csr { rows: a.rows / r, cols: a.cols / c, indptr: a.indptr.clone(), indices: a.indices.clone(), data: std.Vec.filled(a.indices.len(), true) }
+}
+/// How many numbers are stored, with the zeros in the blocks.
+pub fn Bsr.nnz<T>(a: Bsr<T>) -> u64 { a.data.len() }
+/// How many blocks of r by c hold at least one stored number.
+pub fn Csr.count_blocks<T>(a: Csr<T>, r: u64, c: u64) -> u64 {
+    assert r > 0 && c > 0
+    let seen = std.Vec.filled(a.cols / c + 1, 0u64)
+    let n: u64 = 0
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let j = a.indices[k] / c
+            if seen[j] != i / r + 1 {
+                seen[j] = i / r + 1
+                n += 1
+            }
+        }
+    }
+    n
+}
+/// The size of block, of those up to 6 by 6, whose blocks are at least so full.
+pub fn Csr.estimate_blocksize<T>(a: Csr<T>, efficiency: f64) -> (u64, u64) {
+    if a.data.len() == 0 { return (1, 1) }
+    assert efficiency > 0.0 && efficiency < 1.0
+    let high = (1.0 + efficiency) / 2.0
+    let e2 = a.fullness(2)
+    let e3 = a.fullness(3)
+    if e2 > high && e3 > high { return if a.fullness(6) > efficiency { (6, 6) } else { (3, 3) } }
+    if a.fullness(4) > efficiency { return (4, 4) }
+    if e3 > efficiency { return (3, 3) }
+    if e2 > efficiency { (2, 2) } else { (1, 1) }
+}
+fn Csr.fullness<T>(a: Csr<T>, n: u64) -> f64 { if a.rows % n == 0 && a.cols % n == 0 { a.data.len().to_f64() / (n * n * a.count_blocks(n, n)).to_f64() } else { 0.0 } }
+/// By blocks of this size, which has to divide the shape. `estimate_blocksize` finds a good one.
+pub fn Csr.to_bsr<T: Entry + Copy>(a: Csr<T>, block: (u64, u64)) -> Bsr<T> {
+    let (r, c) = block
+    assert r > 0 && c > 0 && a.rows % r == 0 && a.cols % c == 0
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    // where the block of each column of blocks begins in this row of blocks, plus 1
+    let place = std.Vec.filled(a.cols / c, 0u64)
+    let there = Vec.new<u64>()
+    for i in 0..a.rows / r {
+        there.clear()
+        for k in a.indptr[i * r]..a.indptr[(i + 1) * r] {
+            let j = a.indices[k] / c
+            if place[j] == 0 {
+                place[j] = 1
+                there.push(j)
+            }
+        }
+        std.Vec.sort_unstable(mut there)
+        for j in there {
+            place[j] = data.len() + 1
+            indices.push(j)
+            for _ in 0..r * c { data.push(Entry.zero()) }
+        }
+        for e in 0..r {
+            for k in a.indptr[i * r + e]..a.indptr[i * r + e + 1] {
+                let at = place[a.indices[k] / c] - 1 + e * c + a.indices[k] % c
+                data[at] = Entry.plus(data[at], a.data[k])
+            }
+        }
+        for j in there { place[j] = 0 }
+        indptr.push(indices.len())
+    }
+    Bsr { rows: a.rows, cols: a.cols, block, indptr, indices, data }
+}
+/// With the zeros of the blocks as stored numbers; `eliminate_zeros` drops them.
+pub fn Bsr.to_csr<T: Entry + Copy>(a: Bsr<T>) -> Csr<T> {
+    let (r, c) = a.block
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.with_capacity<u64>(a.data.len())
+    let data = Vec.with_capacity<T>(a.data.len())
+    for i in 0..a.rows {
+        for k in a.indptr[i / r]..a.indptr[i / r + 1] {
+            for j in 0..c {
+                indices.push(a.indices[k] * c + j)
+                data.push(a.data[k * r * c + i % r * c + j].clone())
+            }
+        }
+        indptr.push(data.len())
+    }
+    let out = Csr { rows: a.rows, cols: a.cols, indptr, indices, data }
+    out.sum_duplicates()
+    out
+}
+pub fn Bsr.to_coo<T: Entry + Copy>(a: Bsr<T>) -> Coo<T> { a.to_csr().to_coo() }
+pub fn Bsr.to_dense<T: Entry + Copy>(a: Bsr<T>) -> nd.Array<T> { a.to_csr().to_dense() }
+fn Bsr.with<T: Copy>(a: Bsr<T>, move data: Vec<T>) -> Bsr<T> { Bsr { rows: a.rows, cols: a.cols, block: a.block, indptr: a.indptr.clone(), indices: a.indices.clone(), data } }
+pub fn Bsr.scale<T: Entry + Copy>(a: Bsr<T>, by: T) -> Bsr<T> { a.with(with_num(a.data, .Times, by)) }
+/// Every number divided by one.
+pub fn Bsr.shrink<T: Entry + Copy>(a: Bsr<T>, by: T) -> Bsr<T> { a.with(with_num(a.data, .Over, by)) }
+pub fn Bsr.neg<T: Entry + Copy>(a: Bsr<T>) -> Bsr<T> { a.with(each(a.data, .Negative)) }
+pub fn Bsr.abs<T: Entry + Copy>(a: Bsr<T>) -> Bsr<T> { a.with(each(a.data, .Size)) }
+pub fn Bsr.conj<T: Entry + Copy>(a: Bsr<T>) -> Bsr<T> { a.with(each(a.data, .Mirror)) }
+pub fn Bsr.power<T: Entry + Copy>(a: Bsr<T>, n: f64) -> Bsr<T> requires n != 0.0 { a.with(each(a.data, .Power(n))) }
+pub fn Bsr.add<T: Entry + Copy>(a: Bsr<T>, b: Bsr<T>) -> Bsr<T> { a.beside(b, .Plus) }
+pub fn Bsr.sub<T: Entry + Copy>(a: Bsr<T>, b: Bsr<T>) -> Bsr<T> { a.beside(b, .Minus) }
+/// Element by element.
+pub fn Bsr.multiply<T: Entry + Copy>(a: Bsr<T>, b: Bsr<T>) -> Bsr<T> { a.beside(b, .Times) }
+/// By the blocks of a.
+fn Bsr.beside<T: Entry + Copy>(a: Bsr<T>, b: Bsr<T>, how: Pair) -> Bsr<T> { merge(a.to_csr(), b.to_csr(), how).to_bsr(a.block) }
+/// How many stored numbers are not 0.
+pub fn Bsr.count_nonzero<T: Entry + Copy>(a: Bsr<T>) -> u64 { a.to_csr().count_nonzero() }
+pub fn Bsr.diagonal<T: Entry + Copy>(a: Bsr<T>, k: i64) -> Vec<T> { a.to_csr().diagonal(k) }
+pub fn Bsr.sum<T: Entry + Copy>(a: Bsr<T>) -> T { Entry.total(a.data) }
+pub fn Bsr.sum_axis<T: Entry + Copy>(a: Bsr<T>, axis: i64) -> Vec<T> { a.to_csr().sum_axis(axis) }
+
+/// Block k as r rows of c numbers.
+priv fn Bsr.blocks_in<T: Entry + Copy>(mut a: Bsr<T>, order: [u64]) {
+    let (r, c) = a.block
+    let data = Vec.with_capacity<T>(order.len() * r * c)
+    let indices = Vec.with_capacity<u64>(order.len())
+    for k in order {
+        indices.push(a.indices[k])
+        for x in a.data[k * r * c..(k + 1) * r * c] { data.push(x.clone()) }
+    }
+    a.indices = indices
+    a.data = data
+}
+/// Puts the blocks of every row in order.
+pub fn Bsr.sort_indices<T: Entry + Copy>(mut a: Bsr<T>) {
+    let line = Vec.new<(u64, u64)>()
+    let order = Vec.with_capacity<u64>(a.indices.len())
+    for i in 0..a.indptr.len() - 1 {
+        line.clear()
+        for k in a.indptr[i]..a.indptr[i + 1] { line.push((a.indices[k], k)) }
+        std.Vec.sort_unstable(mut line)
+        for (_, k) in line { order.push(k) }
+    }
+    a.blocks_in(order)
+}
+/// Puts the blocks in order and adds up those in the same place.
+pub fn Bsr.sum_duplicates<T: Entry + Copy>(mut a: Bsr<T>) {
+    a.sort_indices()
+    let (r, c) = a.block
+    let order = Vec.new<u64>()
+    let indptr: Vec<u64> = [0]
+    for i in 0..a.indptr.len() - 1 {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            if order.len() > indptr[i] && a.indices[order[order.len() - 1]] == a.indices[k] {
+                let to = order[order.len() - 1] * r * c
+                for e in 0..r * c { a.data[to + e] = Entry.plus(a.data[to + e], a.data[k * r * c + e]) }
+            } else { order.push(k) }
+        }
+        indptr.push(order.len())
+    }
+    a.blocks_in(order)
+    a.indptr = indptr
+}
+/// Drops the blocks that have only zeros.
+pub fn Bsr.eliminate_zeros<T: Entry + Copy>(mut a: Bsr<T>) {
+    let (r, c) = a.block
+    let order = Vec.new<u64>()
+    let indptr: Vec<u64> = [0]
+    for i in 0..a.indptr.len() - 1 {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let empty = true
+            for x in a.data[k * r * c..(k + 1) * r * c] { if !is_zero(x) { empty = false } }
+            if !empty { order.push(k) }
+        }
+        indptr.push(order.len())
+    }
+    a.blocks_in(order)
+    a.indptr = indptr
+}
+/// Cuts off what lies outside the new shape, which the blocks have to divide, and adds empty rows and columns where it is larger.
+pub fn Bsr.resize<T: Entry + Copy>(mut a: Bsr<T>, rows: u64, cols: u64) {
+    let b = a.to_csr()
+    b.resize(rows, cols)
+    a = b.to_bsr(a.block)
+}
+/// Rows become columns.
+pub fn Bsr.t<T: Entry + Copy>(a: Bsr<T>) -> Bsr<T> {
+    let (r, c) = a.block
+    let number = a.frame()
+    let from = Csr { rows: number.rows, cols: number.cols, indptr: number.indptr, indices: number.indices, data: upto(a.indices.len()) }.t()
+    let data = Vec.with_capacity<T>(a.data.len())
+    for k in from.data { for j in 0..c { for i in 0..r { data.push(a.data[k * r * c + i * c + j].clone()) } } }
+    Bsr { rows: a.cols, cols: a.rows, block: (c, r), indptr: from.indptr, indices: from.indices, data }
+}
+/// The matrix times a vector.
+@overflow(wrap)
+pub fn Bsr.dot<T: Entry + Copy>(a: Bsr<T>, x: [T]) -> Vec<T> {
+    assert x.len() == a.cols
+    let (r, c) = a.block
+    let out: Vec<T> = zeros(a.rows)
+    for i in 0..a.indptr.len() - 1 {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let have = x[a.indices[k] * c..(a.indices[k] + 1) * c]
+            for e in 0..r {
+                let line = a.data[(k * r + e) * c..(k * r + e + 1) * c]
+                let s = out[i * r + e].clone()
+                for j in 0..c { s = Entry.plus(s, Entry.times(line[j], have[j])) }
+                out[i * r + e] = s
+            }
+        }
+    }
+    out
+}
+/// The product with a full matrix.
+@overflow(wrap)
+pub fn Bsr.matmul_dense<T: Entry + Copy>(a: Bsr<T>, b: nd.Array<T>) -> nd.Array<T> {
+    assert b.shape.len() == 2 && b.shape[0] == a.cols
+    let (r, c) = a.block
+    let n = b.shape[1]
+    let out: Vec<T> = zeros(a.rows * n)
+    for i in 0..a.indptr.len() - 1 {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            add_product(mut out, (i * r) * n, a.data[k * r * c..(k + 1) * r * c], b.data[a.indices[k] * c * n..(a.indices[k] + 1) * c * n], r, c, n)
+        }
+    }
+    nd.of([a.rows, n], out)
+}
+/// Adds the r by c block x times the c by n block y to the r by n numbers from `at` on.
+@overflow(wrap)
+priv fn add_product<T: Entry + Copy>(mut out: Vec<T>, at: u64, x: [T], y: [T], r: u64, c: u64, n: u64) {
+    for i in 0..r {
+        for j in 0..c {
+            let v = x[i * c + j]
+            let from = y[j * n..(j + 1) * n]
+            for k in 0..n { out[at + i * n + k] = Entry.plus(out[at + i * n + k], Entry.times(v, from[k])) }
+        }
+    }
+}
+/// The matrix product, where the blocks of a have as many columns as those of b have rows.
+pub fn Bsr.matmul<T: Entry + Copy>(a: Bsr<T>, b: Bsr<T>) -> Bsr<T> {
+    let (r, c) = a.block
+    let (c2, n) = b.block
+    assert a.cols == b.rows && c == c2
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    // where the block of each column of blocks begins in this row, plus 1
+    let place = std.Vec.filled(b.cols / n, 0u64)
+    let there = Vec.new<u64>()
+    for i in 0..a.indptr.len() - 1 {
+        there.clear()
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            for q in b.indptr[a.indices[p]]..b.indptr[a.indices[p] + 1] {
+                if place[b.indices[q]] == 0 {
+                    place[b.indices[q]] = 1
+                    there.push(b.indices[q])
+                }
+            }
+        }
+        std.Vec.sort_unstable(mut there)
+        for j in there {
+            place[j] = data.len() + 1
+            indices.push(j)
+            for _ in 0..r * n { data.push(Entry.zero()) }
+        }
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            for q in b.indptr[a.indices[p]]..b.indptr[a.indices[p] + 1] { add_product(mut data, place[b.indices[q]] - 1, a.data[p * r * c..(p + 1) * r * c], b.data[q * c * n..(q + 1) * c * n], r, c, n) }
+        }
+        for j in there { place[j] = 0 }
+        indptr.push(indices.len())
+    }
+    Bsr { rows: a.rows, cols: b.cols, block: (r, n), indptr, indices, data }
+}

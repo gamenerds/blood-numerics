@@ -1,0 +1,162 @@
+namespace spatial
+
+/// The number of rows that a list of `n` pair distances comes from.
+priv fn sides(n: u64) -> Option<u64> {
+    let d = std.f64.ceil(std.f64.sqrt((2 * n).to_f64())).to_u64()
+    if d * std.num.max(d, 1) - d == 2 * n { .Some(d) } else { .None }
+}
+/// Whether an array has the form of a matrix of distances: square, 0 along the diagonal, the same below as above, all within `tol`.
+pub fn is_valid_dm(d: nd.Array<f64>, tol: f64 = 0.0) -> bool {
+    if d.shape.len() != 2 || d.shape[0] != d.shape[1] { return false }
+    let n = d.shape[0]
+    for i in 0..n {
+        let own = d.data[i * n + i]
+        if !(if tol == 0.0 { own == 0.0 } else { own <= tol }) { return false }
+        for j in 0..n {
+            let x = d.data[i * n + j]
+            let y = d.data[j * n + i]
+            if !(if tol == 0.0 { x == y } else { x - y <= tol }) { return false }
+        }
+    }
+    true
+}
+/// Whether an array has the form of the pair distances that `pdist` gives: one list of n (n - 1) / 2 numbers.
+pub fn is_valid_y(y: nd.Array<f64>) -> bool { y.shape.len() == 1 && sides(y.data.len()).is_some() }
+/// The number of rows that a matrix of distances comes from.
+pub fn num_obs_dm(d: nd.Array<f64>) -> u64 requires d.shape.len() == 2 && d.shape[0] == d.shape[1] { d.shape[0] }
+/// The number of rows that a list of pair distances comes from.
+pub fn num_obs_y(y: nd.Array<f64>) -> u64 {
+    assert is_valid_y(y) && y.data.len() > 0
+    sides(y.data.len()) ?? 0
+}
+/// A list of pair distances as a matrix with `zero` along the diagonal, or the matrix as a list. Of a matrix the numbers above the diagonal count.
+pub fn squareform<T: Copy>(x: nd.Array<T>, zero: T) -> nd.Array<T> {
+    assert x.shape.len() == 1 || x.shape.len() == 2
+    if x.shape.len() == 2 {
+        let n = x.shape[0]
+        assert x.shape[1] == n
+        let out = Vec.with_capacity<T>(n * n / 2)
+        for i in 0..n { for j in i + 1..n { out.push(x.data[i * n + j].clone()) } }
+        return nd.of([out.len()], out)
+    }
+    let .Some(d) = sides(x.data.len()) else {
+        assert false // the length is not n (n - 1) / 2
+        return x.clone()
+    }
+    let n = std.num.max(d, 1)
+    let out = nd.full([n, n], zero)
+    let k: u64 = 0
+    for i in 0..n {
+        for j in i + 1..n {
+            out.data[i * n + j] = x.data[k].clone()
+            out.data[j * n + i] = x.data[k].clone()
+            k += 1
+        }
+    }
+    out
+}
+
+/// The distance of two points along the last dimension, to the power p; for an infinite p the largest difference.
+pub fn minkowski_distance_p(x: nd.Array<f64>, y: nd.Array<f64>, p: f64 = 2.0) -> nd.Array<f64> {
+    let d = y.sub(x).abs()
+    if p == std.f64.INFINITY { return d.max_axis(-1) }
+    if p == 1.0 { return d.sum_axis(-1) }
+    if p == 2.0 { return d.square().sum_axis(-1) }
+    d.map { v => std.f64.pow(v, p) }.sum_axis(-1)
+}
+/// The distance of two points along the last dimension; the dimensions before it are stretched to fit.
+pub fn minkowski_distance(x: nd.Array<f64>, y: nd.Array<f64>, p: f64 = 2.0) -> nd.Array<f64> {
+    let d = minkowski_distance_p(x, y, p)
+    if p == std.f64.INFINITY || p == 1.0 { return d }
+    if p == 2.0 { return d.sqrt() }
+    d.map { v => std.f64.pow(v, 1.0 / p) }
+}
+/// The distances between the rows of `x` (down) and of `y` (across).
+pub fn distance_matrix(x: nd.Array<f64>, y: nd.Array<f64>, p: f64 = 2.0) -> nd.Array<f64> { cdist(x, y, .Minkowski(p)) }
+
+/// How far the farthest point of one set is from the nearest of the other, and which two these are.
+pub struct Hausdorff { pub distance: f64, pub index_1: u64, pub index_2: u64 }
+/// The rows of `u` are the set to start from. The points are shuffled first, which only matters for the speed and between equal distances;
+/// `seed` is that of numpy's old generator.
+pub fn directed_hausdorff(u: nd.Array<f64>, v: nd.Array<f64>, seed: u32 = 0) -> Hausdorff {
+    let r = nprand.RandomState.new(seed)
+    let a = counted(u.shape[0])
+    let b = counted(v.shape[0])
+    r.shuffle(mut a)
+    r.shuffle(mut b)
+    farthest(u, v, a, b)
+}
+/// The same with the order drawn from numpy's new generator.
+pub fn directed_hausdorff_with(u: nd.Array<f64>, v: nd.Array<f64>, mut g: nprand.Generator) -> Hausdorff {
+    let a = counted(u.shape[0])
+    let b = counted(v.shape[0])
+    g.shuffle(mut a)
+    g.shuffle(mut b)
+    farthest(u, v, a, b)
+}
+priv fn counted(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+/// Taha and Hanbury, "An efficient algorithm for calculating the exact Hausdorff distance" (2015): the search for the nearest point
+/// ends as soon as one is nearer than the farthest found so far.
+priv fn farthest(u: nd.Array<f64>, v: nd.Array<f64>, a: [u64], b: [u64]) -> Hausdorff {
+    assert u.shape.len() == 2 && v.shape.len() == 2 && u.shape[1] == v.shape[1] && a.len() > 0 && b.len() > 0
+    let n = u.shape[1]
+    let most: f64 = 0.0
+    let first: u64 = 0
+    let second: u64 = 0
+    for i in a {
+        let x = u.data[i * n..(i + 1) * n]
+        let least = std.f64.INFINITY
+        let at: u64 = 0
+        let d: f64 = 0.0
+        for j in b {
+            let y = v.data[j * n..(j + 1) * n]
+            d = 0.0
+            for k in 0..n { d += (x[k] - y[k]) * (x[k] - y[k]) }
+            if d < most { break }
+            if d < least {
+                least = d
+                at = j
+            }
+        }
+        if least >= most && d >= most {
+            most = least
+            first = i
+            second = at
+        }
+    }
+    Hausdorff { distance: std.f64.sqrt(most), index_1: first, index_2: second }
+}
+
+/// Two sets of points brought to the same place, size and turn, and the sum of the squares of what still differs.
+pub struct Procrustes { pub mtx1: nd.Array<f64>, pub mtx2: nd.Array<f64>, pub disparity: f64 }
+
+/// Moves, scales, turns and mirrors `data2` to lie on `data1`, whose centre goes to the origin and whose size to 1. Row i of the one
+/// belongs to row i of the other. The points of a set must not be all the same.
+pub fn procrustes(data1: nd.Array<f64>, data2: nd.Array<f64>) -> Procrustes fails { linalg.Error } requires data1.shape.len() == 2 {
+    assert data1.shape == data2.shape
+    assert data1.data.len() > 0
+    let d = data1.shape[1]
+    let a = to_unit(data1)
+    let b = to_unit(data2)
+    // the best turn comes from the singular vectors of a^T b
+    let s = linalg.svd(nd.matmul(a.t(), b).data, d, d)?
+    let turn = std.Vec.filled(d * d, 0.0f64)
+    let scale: f64 = 0.0
+    for v in 0..s.few {
+        scale += s.values[v]
+        for i in 0..d { for k in 0..d { turn[i * d + k] += s.u[v * d + k] * s.v[v * d + i] } }
+    }
+    let moved = nd.matmul(b, nd.of([d, d], turn)).with(.Mul, scale)
+    let rest = a.sub(moved)
+    Procrustes { mtx1: a, mtx2: moved, disparity: rest.mul(rest).sum() }
+}
+priv fn to_unit(x: nd.Array<f64>) -> nd.Array<f64> {
+    let r = x.sub(x.mean_axis(0))
+    let size = std.f64.sqrt(r.mul(r).sum())
+    assert size > 0.0
+    r.with(.Div, size)
+}

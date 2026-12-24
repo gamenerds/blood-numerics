@@ -1,0 +1,421 @@
+namespace scilinalg
+
+// Two matrices taken to triangles by the same turns, A = Q S Z^H and B = Q T Z^H. W and V hold Q^H and Z^H, whose rows are turned.
+
+struct Pencil<T> { n: u64, s: Vec<T>, t: Vec<T>, w: Vec<T>, v: Vec<T> }
+
+/// Rows i and i + 1 turned by [c, s; -conj(s), c], from column `left` on.
+fn Pencil.turn_rows<T: Scalar + Copy>(mut p: Pencil<T>, i: u64, j: u64, left: u64, c: f64, s: T) {
+    let n = p.n
+    Scalar.turn_runs(mut p.s, i * n + left, j * n + left, n - left, c, s)
+    Scalar.turn_runs(mut p.t, i * n + left, j * n + left, n - left, c, s)
+    Scalar.turn_runs(mut p.w, i * n, j * n, n, c, s)
+}
+/// Columns j and j + 1 of the first rows of S and T.
+fn Pencil.turn_cols<T: Scalar + Copy>(mut p: Pencil<T>, j: u64, rows_s: u64, rows_t: u64, c: f64, s: T) {
+    let n = p.n
+    turn_cols(mut p.s, n, 0, rows_s, j, c, s)
+    turn_cols(mut p.t, n, 0, rows_t, j, c, s)
+    Scalar.turn_runs(mut p.v, j * n, (j + 1) * n, n, c, s)
+}
+/// The turn of two columns that makes the first of (x, y) 0.
+priv fn turn_away<T: Scalar + Copy>(x: T, y: T) -> (f64, T) {
+    // (x, y) G^H = (0, r) for G = [c, s; -conj(s), c]: c x + conj(s) y = 0
+    let (c, s, _) = turn_of(y, x)
+    (c, neg(s))
+}
+/// S becomes a Hessenberg matrix and T a triangle. LAPACK's gghrd after a QR of B.
+priv fn to_pencil<T: Scalar + Copy>(move a: Vec<T>, move b: Vec<T>, n: u64) -> Pencil<T> {
+    let taus = factor_qr(mut b, n, n)
+    apply_q(b, taus, n, n, true, mut a, n)
+    let w = eye<T>(n)
+    apply_q(b, taus, n, n, true, mut w, n)
+    for i in 1..n { for j in 0..i { b[i * n + j] = zero() } }
+    let p = Pencil { n, s: a, t: b, w, v: eye<T>(n) }
+    if n < 3 { return p }
+    for j in 0..n - 2 {
+        for back in 0..n - 2 - j {
+            let i = n - 1 - back
+            if !is_zero(p.s[i * n + j]) {
+                let (c, s, r) = turn_of(p.s[(i - 1) * n + j], p.s[i * n + j])
+                Scalar.turn_runs(mut p.s, (i - 1) * n + j + 1, i * n + j + 1, n - j - 1, c, s)
+                p.s[(i - 1) * n + j] = r
+                p.s[i * n + j] = zero()
+                Scalar.turn_runs(mut p.t, (i - 1) * n + i - 1, i * n + i - 1, n - i + 1, c, s)
+                Scalar.turn_runs(mut p.w, (i - 1) * n, i * n, n, c, s)
+            }
+            if !is_zero(p.t[i * n + i - 1]) {
+                let (c, s) = turn_away(p.t[i * n + i - 1], p.t[i * n + i])
+                p.turn_cols(i - 1, n, i + 1, c, s)
+                p.t[i * n + i - 1] = zero()
+            }
+        }
+    }
+    p
+}
+/// A 0 on the diagonal of T at `k` goes down to the end of the active part, where it leaves an infinite eigenvalue behind.
+fn Pencil.chase_zero<T: Scalar + Copy>(mut p: Pencil<T>, k: u64, lo: u64, hi: u64) {
+    let n = p.n
+    p.t[k * n + k] = zero()
+    for j in k..hi - 1 {
+        let (c, s, _) = turn_of(p.t[j * n + j + 1], p.t[(j + 1) * n + j + 1])
+        p.turn_rows(j, j + 1, if j > lo { j - 1 } else { j }, c, s)
+        p.t[(j + 1) * n + j + 1] = zero()
+        if j > lo {
+            let (c, s) = turn_away(p.s[(j + 1) * n + j - 1], p.s[(j + 1) * n + j])
+            p.turn_cols(j - 1, std.num.min(hi, j + 2), j, c, s)
+            p.s[(j + 1) * n + j - 1] = zero()
+        }
+    }
+    let (c, s) = turn_away(p.s[(hi - 1) * n + hi - 2], p.s[(hi - 1) * n + hi - 1])
+    p.turn_cols(hi - 2, hi, hi - 1, c, s)
+    p.s[(hi - 1) * n + hi - 2] = zero()
+}
+/// The block of two rows at i: two triangles where the eigenvalues allow it, else T diagonal. T may come full.
+fn Pencil.split<T: Scalar + Copy>(mut p: Pencil<T>, i: u64) {
+    let n = p.n
+    if !is_zero(p.t[(i + 1) * n + i]) {
+        let (c, s) = turn_away(p.t[(i + 1) * n + i], p.t[(i + 1) * n + i + 1])
+        p.turn_cols(i, i + 2, i + 2, c, s)
+        p.t[(i + 1) * n + i] = zero()
+    }
+    if is_zero(p.s[(i + 1) * n + i]) { return }
+    let a = [Scalar.own(p.s[i * n + i]), Scalar.own(p.s[i * n + i + 1]), Scalar.own(p.s[(i + 1) * n + i]), Scalar.own(p.s[(i + 1) * n + i + 1])]
+    let b = [Scalar.own(p.t[i * n + i]), Scalar.own(p.t[i * n + i + 1]), Scalar.own(p.t[(i + 1) * n + i + 1])]
+    if is_zero(b[0]) {
+        // an infinite eigenvalue on top
+        let (c, s, _) = turn_of(a[0], a[2])
+        p.turn_rows(i, i + 1, i, c, s)
+        p.s[(i + 1) * n + i] = zero()
+        p.t[(i + 1) * n + i] = zero()
+        return
+    }
+    if is_zero(b[2]) {
+        let (c, s) = turn_away(a[2], a[3])
+        p.turn_cols(i, i + 2, i + 1, c, s)
+        p.s[(i + 1) * n + i] = zero()
+        return
+    }
+    let (far, near) = pencil_pair(a, b)
+    if !Scalar.is_complex(a[0]) && far.im != 0.0 {
+        p.make_diagonal(i)
+        return
+    }
+    // the eigenvalue of the larger size is the better known one
+    let value = if std.f64.hypot(far.re, far.im) > std.f64.hypot(near.re, near.im) { far } else { near }
+    let l: T = Scalar.make(value.re, value.im)
+    // a row of A - l B tells the vector z with (A - l B) z = 0, which becomes the first column
+    let m = [Scalar.minus(a[0], Scalar.times(l, b[0])), Scalar.minus(a[1], Scalar.times(l, b[1])), Scalar.own(a[2]), Scalar.minus(a[3], Scalar.times(l, b[2]))]
+    let row = if size1(m[0]) + size1(m[1]) > size1(m[2]) + size1(m[3]) { 0u64 } else { 2 }
+    let (c, s) = turn_away(m[row], m[row + 1])
+    p.turn_cols(i, i + 2, i + 2, c, s)
+    let size_s = size1(p.s[i * n + i]) + size1(p.s[(i + 1) * n + i])
+    let size_t = size1(p.t[i * n + i]) + size1(p.t[(i + 1) * n + i])
+    let by_t = size1(l) * size_t >= size_s
+    let (c, s, _) = if by_t { turn_of(p.t[i * n + i], p.t[(i + 1) * n + i]) } else { turn_of(p.s[i * n + i], p.s[(i + 1) * n + i]) }
+    p.turn_rows(i, i + 1, i, c, s)
+    p.s[(i + 1) * n + i] = zero()
+    p.t[(i + 1) * n + i] = zero()
+}
+/// The eigenvalues of a full A and a triangle B = [b0, b1; 0, b2] of two rows.
+priv fn pencil_pair<T: Scalar + Copy>(a: [T; 4], b: [T; 3]) -> (fourier.Complex, fourier.Complex) {
+    let u = Scalar.over(b[1], b[0])
+    pair_of(Scalar.over(a[0], b[0]), Scalar.over(Scalar.minus(a[1], Scalar.times(a[0], u)), b[2]), Scalar.over(a[2], b[0]), Scalar.over(Scalar.minus(a[3], Scalar.times(a[2], u)), b[2]))
+}
+/// T's block becomes diagonal by Jacobi's turns from both sides.
+fn Pencil.make_diagonal<T: Scalar + Copy>(mut p: Pencil<T>, i: u64) {
+    let n = p.n
+    let f = Scalar.re(p.t[i * n + i])
+    let g = Scalar.re(p.t[i * n + i + 1])
+    let h = Scalar.re(p.t[(i + 1) * n + i + 1])
+    if g == 0.0 { return }
+    // the right turn makes the columns of T orthogonal, the left one brings them to the axes
+    let x = f * f - g * g - h * h
+    let angle = 0.5 * std.f64.atan2(2.0 * f * g, x)
+    let (c, s) = (std.f64.cos(angle), std.f64.sin(angle))
+    p.turn_cols(i, i + 2, i + 2, c, real(s))
+    let (c, s, _) = turn_of(p.t[i * n + i], p.t[(i + 1) * n + i])
+    p.turn_rows(i, i + 1, i, c, s)
+    p.t[(i + 1) * n + i] = zero()
+    p.t[i * n + i + 1] = zero()
+}
+/// One double step on the rows lo..hi, three or more. LAPACK's hgeqz.
+fn Pencil.step<T: Scalar + Copy>(mut p: Pencil<T>, lo: u64, hi: u64, odd: bool) {
+    let n = p.n
+    let m = hi - 2
+    let a = [Scalar.own(p.s[m * n + m]), Scalar.own(p.s[m * n + m + 1]), Scalar.own(p.s[(m + 1) * n + m]), Scalar.own(p.s[(m + 1) * n + m + 1])]
+    let b = [Scalar.own(p.t[m * n + m]), Scalar.own(p.t[m * n + m + 1]), Scalar.own(p.t[(m + 1) * n + m + 1])]
+    let (x, y) = if odd { odd_shifts(Scalar.over(a[3], b[2]), Scalar.size(Scalar.over(a[2], b[0]))) } else { pencil_pair(a, b) }
+    if Scalar.is_complex(a[0]) || x.im == 0.0 { x = y }
+    // S T^-1 in its first two columns
+    let t00 = Scalar.own(p.t[lo * n + lo])
+    let t11 = Scalar.own(p.t[(lo + 1) * n + lo + 1])
+    let u = Scalar.over(p.t[lo * n + lo + 1], t00)
+    let c0 = [Scalar.over(p.s[lo * n + lo], t00), Scalar.over(p.s[(lo + 1) * n + lo], t00)]
+    let part = std.Vec.filled(9, zero<T>())
+    part[0] = Scalar.own(c0[0])
+    part[3] = Scalar.own(c0[1])
+    part[1] = Scalar.over(Scalar.minus(p.s[lo * n + lo + 1], Scalar.times(p.s[lo * n + lo], u)), t11)
+    part[4] = Scalar.over(Scalar.minus(p.s[(lo + 1) * n + lo + 1], Scalar.times(p.s[(lo + 1) * n + lo], u)), t11)
+    part[7] = Scalar.over(p.s[(lo + 2) * n + lo + 1], t11)
+    let v = first_column(part, 3, 0, 3, x, y)
+    for k in lo..hi - 1 {
+        let three = k + 2 < hi
+        if k > lo { v = [Scalar.own(p.s[k * n + k - 1]), Scalar.own(p.s[(k + 1) * n + k - 1]), if three { Scalar.own(p.s[(k + 2) * n + k - 1]) } else { zero() }] }
+        let (kept, v1, v2, tau) = mirror3(v)
+        let turn = Scalar.conj(tau)
+        if k > lo {
+            p.s[k * n + k - 1] = kept
+            p.s[(k + 1) * n + k - 1] = zero()
+            if three { p.s[(k + 2) * n + k - 1] = zero() }
+        }
+        let (r0, r1, r2) = (k * n, (k + 1) * n, (k + 2) * n)
+        Scalar.mirror_runs(mut p.s, r0 + k, r1 + k, r2 + k, n - k, v1, v2, turn, three)
+        Scalar.mirror_runs(mut p.t, r0 + k, r1 + k, r2 + k, n - k, v1, v2, turn, three)
+        Scalar.mirror_runs(mut p.w, r0, r1, r2, n, v1, v2, turn, three)
+        if three {
+            // the last row of T back to one number
+            let z = [Scalar.conj(p.t[r2 + k + 2]), Scalar.conj(p.t[r2 + k + 1]), Scalar.conj(p.t[r2 + k])]
+            let (kept, v1, v2, tau) = mirror3(z)
+            mirror3_cols(mut p.s, n, 0, std.num.min(k + 4, hi), k + 2, k + 1, k, v1, v2, tau, true)
+            mirror3_cols(mut p.t, n, 0, k + 2, k + 2, k + 1, k, v1, v2, tau, true)
+            Scalar.mirror_runs(mut p.v, r2, r1, r0, n, v1, v2, Scalar.conj(tau), true)
+            p.t[r2 + k + 2] = Scalar.conj(kept)
+            p.t[r2 + k + 1] = zero()
+            p.t[r2 + k] = zero()
+        }
+        let (c, s) = turn_away(p.t[r1 + k], p.t[r1 + k + 1])
+        p.turn_cols(k, std.num.min(k + 4, hi), k + 2, c, s)
+        p.t[r1 + k] = zero()
+    }
+}
+/// Steps until S is a triangle, with blocks of two rows for pairs of conjugate eigenvalues of real matrices, and the
+/// diagonal of T is real and not negative.
+fn Pencil.finish<T: Scalar + Copy>(mut p: Pencil<T>) fails { Error } {
+    let n = p.n
+    if n == 0 { return }
+    let small = std.f64.max(TINY, EPS * length(p.t, 0, 1, n * n))
+    let least = std.f64.max(TINY, EPS * length(p.s, 0, 1, n * n))
+    let hi = n
+    let round: u64 = 0
+    let left = 30 * std.num.max(n, 10)
+    while hi > 0 {
+        let lo = hi - 1
+        while lo > 0 {
+            let sum = size1(p.s[(lo - 1) * n + lo - 1]) + size1(p.s[lo * n + lo])
+            if size1(p.s[lo * n + lo - 1]) <= std.f64.max(TINY, EPS * (if sum == 0.0 { least / EPS } else { sum })) { break }
+            lo -= 1
+        }
+        if lo > 0 { p.s[lo * n + lo - 1] = zero() }
+        if lo + 1 >= hi {
+            hi = lo
+            round = 0
+            continue
+        }
+        let none = hi
+        for k in lo..hi { if size1(p.t[k * n + k]) <= small { none = k } }
+        if none < hi {
+            p.chase_zero(none, lo, hi)
+            hi -= 1
+            round = 0
+            continue
+        }
+        if lo + 2 == hi {
+            p.split(lo)
+            hi = lo
+            round = 0
+            continue
+        }
+        if left == 0 { fail .NotConverged }
+        left -= 1
+        round += 1
+        p.step(lo, hi, round % 10 == 0)
+    }
+    for i in 0..n { if size1(p.t[i * n + i]) <= small { p.t[i * n + i] = zero() } }
+    p.make_positive()
+}
+fn Pencil.make_positive<T: Scalar + Copy>(mut p: Pencil<T>) {
+    let n = p.n
+    for i in 0..n {
+        let d = Scalar.own(p.t[i * n + i])
+        if Scalar.im(d) == 0.0 && Scalar.re(d) >= 0.0 { continue }
+        let size = Scalar.size(d)
+        let by = Scalar.scaled(Scalar.conj(d), 1.0 / size)
+        Scalar.scale_run(mut p.v, Scalar.conj(by), i * n, n)
+        for r in 0..i + 1 { p.t[r * n + i] = Scalar.times(p.t[r * n + i], by) }
+        for r in 0..std.num.min(n, i + 2) { p.s[r * n + i] = Scalar.times(p.s[r * n + i], by) }
+        p.t[i * n + i] = real(size)
+    }
+}
+/// The blocks of n1 rows at j and of n2 rows after it change places. LAPACK's tgex2.
+fn Pencil.exchange<T: Scalar + Copy>(mut p: Pencil<T>, j: u64, n1: u64, n2: u64) -> bool {
+    let n = p.n
+    let m = n1 + n2
+    let a = cut(p.s, n, j, j + m, j, j + m)
+    let b = cut(p.t, n, j, j + m, j, j + m)
+    // A11 R - L A22 = A12 and B11 R - L B22 = B12, both brought to the same size
+    let sizes = [most_of(a), most_of(b)]
+    let k = n1 * n2
+    let g = std.Vec.filled(4 * k * k, zero<T>())
+    let x = Vec.with_capacity<T>(2 * k)
+    for half in 0u64..2 {
+        for r in 0..n1 {
+            for c in 0..n2 {
+                let of = if half == 0 { a } else { b }
+                let by = if sizes[half] > 0.0 { 1.0 / sizes[half] } else { 1.0 }
+                let row = (half * k + r * n2 + c) * 2 * k
+                for q in 0..n1 { g[row + q * n2 + c] = Scalar.scaled(of[r * m + q], by) }
+                for q in 0..n2 { g[row + k + r * n2 + q] = Scalar.scaled(of[(n1 + q) * m + n1 + c], -by) }
+                x.push(Scalar.scaled(of[r * m + n1 + c], by))
+            }
+        }
+    }
+    if !tiny_solve(mut g, 2 * k, mut x) { return false }
+    let right = std.Vec.filled(m * n2, zero<T>())
+    let left = std.Vec.filled(m * n2, zero<T>())
+    for i in 0..k {
+        right[i] = neg(x[i])
+        left[i] = neg(x[k + i])
+    }
+    for i in 0..n2 {
+        right[(n1 + i) * n2 + i] = one()
+        left[(n1 + i) * n2 + i] = one()
+    }
+    let taus = factor_qr(mut right, m, n2)
+    let z = form_q(right, taus, m, n2, m)
+    let taus = factor_qr(mut left, m, n2)
+    let q = form_q(left, taus, m, n2, m)
+    for half in 0u64..2 {
+        let of = if half == 0 { a } else { b }
+        let now = mul(mul_h(q, of, m, m, m), z, m, m, m)
+        for r in n2..m { for c in 0..n2 { if !(Scalar.size(now[r * m + c]) <= std.f64.max(20.0 * EPS * length(of, 0, 1, m * m), TINY / EPS)) { return false } } }
+    }
+    turn_block_rows(mut p.s, n, j, m, q)
+    turn_block_rows(mut p.t, n, j, m, q)
+    turn_block_rows(mut p.w, n, j, m, q)
+    turn_block_rows(mut p.v, n, j, m, z)
+    turn_block_cols(mut p.s, n, j + m, j, m, z)
+    turn_block_cols(mut p.t, n, j + m, j, m, z)
+    for r in n2..m {
+        for c in 0..n2 {
+            p.s[(j + r) * n + j + c] = zero()
+            p.t[(j + r) * n + j + c] = zero()
+        }
+    }
+    if n2 == 2 { p.split(j) }
+    if n1 == 2 { p.split(j + n2) }
+    true
+}
+/// The rows j..j + m become q^H times them.
+priv fn turn_block_rows<T: Scalar + Copy>(mut a: [T], n: u64, j: u64, m: u64, q: [T]) {
+    let old = cut(a, n, j, j + m, 0, n)
+    let new = mul_h(q, old, m, m, n)
+    for i in 0..m * n { a[j * n + i] = Scalar.own(new[i]) }
+}
+/// The columns j..j + m of the first rows become them times q.
+priv fn turn_block_cols<T: Scalar + Copy>(mut a: [T], n: u64, rows: u64, j: u64, m: u64, q: [T]) {
+    let old = cut(a, n, 0, rows, j, j + m)
+    let new = mul(old, q, rows, m, m)
+    for i in 0..rows { for c in 0..m { a[i * n + j + c] = Scalar.own(new[i * m + c]) } }
+}
+fn Pencil.move_up<T: Scalar + Copy>(mut p: Pencil<T>, from: u64, to: u64) -> bool {
+    let n = p.n
+    let here = from
+    let size = block_at(p.s, n, from)
+    while here > to {
+        let above = if here >= 2 && !is_zero(p.s[(here - 1) * n + here - 2]) { 2 } else { 1 }
+        if !p.exchange(here - above, above, size) { return false }
+        here -= above
+        if size == 2 && is_zero(p.s[(here + 1) * n + here]) { return p.move_up(here, to) && p.move_up(here + 1, to + 1) }
+    }
+    true
+}
+/// The eigenvalues as pairs of numbers, alpha / beta.
+fn Pencil.values<T: Scalar + Copy>(p: Pencil<T>) -> (Vec<fourier.Complex>, Vec<f64>) {
+    let n = p.n
+    let alpha = Vec.with_capacity<fourier.Complex>(n)
+    let beta = Vec.with_capacity<f64>(n)
+    let i: u64 = 0
+    while i < n {
+        if block_at(p.s, n, i) == 1 {
+            alpha.push(wide_of(p.s[i * n + i]))
+            beta.push(Scalar.re(p.t[i * n + i]))
+            i += 1
+            continue
+        }
+        let m = i * n + i
+        let (x, y) = pencil_pair([Scalar.own(p.s[m]), Scalar.own(p.s[m + 1]), Scalar.own(p.s[m + n]), Scalar.own(p.s[m + n + 1])], [Scalar.own(p.t[m]), Scalar.own(p.t[m + 1]), Scalar.own(p.t[m + n + 1])])
+        for v in (if x.im > 0.0 { [x, y] } else { [y, x] }) {
+            let b = std.f64.sqrt(std.f64.abs(Scalar.re(p.t[m]) * Scalar.re(p.t[m + n + 1])))
+            alpha.push(v.scale(b))
+            beta.push(b)
+        }
+        i += 2
+    }
+    (alpha, beta)
+}
+/// A = Q S Z^H and B = Q T Z^H.
+pub struct Qz<T> { pub aa: nd.Array<T>, pub bb: nd.Array<T>, pub q: nd.Array<T>, pub z: nd.Array<T>, pub alpha: nd.Array<fourier.Complex>, pub beta: nd.Array<f64> }
+/// The generalised Schur form: AA is a triangle, of real matrices with blocks of two rows for pairs of conjugate
+/// eigenvalues, and BB a triangle whose diagonal is not negative. The eigenvalues are alpha / beta.
+pub fn qz<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> Qz<T> fails { Error } { qz_sorted(a, b, { _, _ => false })? }
+/// The same with chosen eigenvalues first. An infinite one lies outside the circle and in neither half.
+pub fn ordqz<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, sort: Sort = .LeftHalf) -> Qz<T> fails { Error } {
+    match sort {
+        .None => qz(a, b)?,
+        .LeftHalf => qz_sorted(a, b, { x, y => y != 0.0 && x.re / y < 0.0 })?,
+        .RightHalf => qz_sorted(a, b, { x, y => y != 0.0 && x.re / y > 0.0 })?,
+        .InsideCircle => qz_sorted(a, b, { x, y => y != 0.0 && std.f64.hypot(x.re, x.im) / y < 1.0 })?,
+        .OutsideCircle => qz_sorted(a, b, { x, y => (x.re != 0.0 || x.im != 0.0) && (y == 0.0 || std.f64.hypot(x.re, x.im) / y > 1.0) })?,
+    }
+}
+/// The same with the eigenvalues first that `keep(alpha, beta)` wants.
+pub fn qz_sorted<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, keep: (fourier.Complex, f64) -> bool from {}) -> Qz<T> fails { Error } {
+    let n = square_of(a.shape)
+    assert square_of(b.shape) == n
+    let s = stack_of(a.shape, 2).with(b.shape, 2)
+    let aa = Vec.new<T>()
+    let bb = Vec.new<T>()
+    let q = Vec.new<T>()
+    let z = Vec.new<T>()
+    let alphas = Vec.new<fourier.Complex>()
+    let betas = Vec.new<f64>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let y = s.part(b, 2, i)
+        finite(x)?
+        finite(y)?
+        let p = to_pencil(move x, move y, n)
+        p.finish()?
+        let (alpha, beta) = p.values()
+        let done: u64 = 0
+        let k: u64 = 0
+        let moved = false
+        while k < n {
+            let size = block_at(p.s, n, k)
+            if keep(alpha[k], beta[k]) || size == 2 && keep(alpha[k + 1], beta[k + 1]) {
+                if k != done {
+                    if !p.move_up(k, done) { fail .NotReordered }
+                    moved = true
+                }
+                done += size
+            }
+            k += size
+        }
+        if moved {
+            p.make_positive()
+            let (x, y) = p.values()
+            alpha = x
+            beta = y
+        }
+        for v in alpha { alphas.push(v) }
+        for v in beta { betas.push(v) }
+        q.append_move(turned_h(p.w, n, n))
+        z.append_move(turned_h(p.v, n, n))
+        for v in p.s { aa.push(Scalar.own(v)) }
+        for v in p.t { bb.push(Scalar.own(v)) }
+    }
+    let shape = s.shape([n, n])
+    let list = s.shape([n])
+    Qz { aa: nd.of(shape, aa), bb: nd.of(shape, bb), q: nd.of(shape, q), z: nd.of(shape, z), alpha: nd.of(list, alphas), beta: nd.of(list, betas) }
+}

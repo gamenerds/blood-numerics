@@ -1,0 +1,148 @@
+namespace scilinalg
+
+// A matrix with few diagonals is a list of them: row `high + i - j` of the band, column j, holds a[i, j].
+
+priv fn to_band<T: Scalar + Copy>(a: [T], n: u64, low: u64, high: u64) -> Vec<T> {
+    let out = std.Vec.filled((low + high + 1) * n, zero<T>())
+    for i in 0..n {
+        let from = if i > low { i - low } else { 0 }
+        for j in from..std.num.min(n, i + high + 1) { out[(high + i - j) * n + j] = Scalar.own(a[i * n + j]) }
+    }
+    out
+}
+/// Gauss's elimination on the band with exchange of rows. b, n rows of `cols` numbers, becomes the answer.
+priv fn band_solve<T: Scalar + Copy>(mut ab: [T], n: u64, low: u64, high: u64, mut b: [T], cols: u64) fails { Error } {
+    // each row of the matrix as a run that starts at column i - low; exchanges fill `low` more places on the right
+    let wide = 2 * low + high + 1
+    let r = std.Vec.filled(n * wide, zero<T>())
+    for i in 0..n {
+        for k in 0..low + high + 1 {
+            // column j = i - low + k is at row high + low - k of the band
+            if i + k < low || i + k - low >= n { continue }
+            r[i * wide + k] = Scalar.own(ab[(high + low - k) * n + i + k - low])
+        }
+    }
+    for j in 0..n {
+        let last = std.num.min(n, j + low + 1)
+        let best = j
+        for i in j + 1..last { if size1(r[i * wide + low + j - i]) > size1(r[best * wide + low + j - best]) { best = i } }
+        let p = Scalar.own(r[best * wide + low + j - best])
+        if is_zero(p) { fail .Singular }
+        let long = std.num.min(n - j, low + high + 1)
+        if best != j {
+            for t in 0..long { r.swap(j * wide + low + t, best * wide + low + j - best + t) }
+            swap_rows(mut b, cols, j, best)
+        }
+        for i in j + 1..last {
+            let l = Scalar.over(r[i * wide + low + j - i], p)
+            if is_zero(l) { continue }
+            Scalar.add_run(mut r, neg(l), j * wide + low + 1, i * wide + low + j - i + 1, long - 1)
+            Scalar.add_run(mut b, neg(l), j * cols, i * cols, cols)
+        }
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for t in 1..std.num.min(n - i, low + high + 1) { Scalar.add_run(mut b, neg(r[i * wide + low + t]), (i + t) * cols, i * cols, cols) }
+        divide_run(mut b, r[i * wide + low], i * cols, cols)
+    }
+}
+/// The x of A x = b for a matrix with `low` diagonals below the main one and `high` above it.
+/// `ab` holds them as rows, the topmost first: a[i, j] is ab[high + i - j, j].
+pub fn solve_banded<T: Scalar + Copy>(low: u64, high: u64, ab: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> fails { Error } {
+    let (rows, n) = sides(ab.shape)
+    let own = side_rank(b.shape)
+    let s = stack_of(ab.shape, 2).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert rows == low + high + 1 && b.shape[b.shape.len() - own] == n
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(ab, 2, i)
+        let y = s.part(b, own, i)
+        finite(x)?
+        finite(y)?
+        if n == 1 { for k in 0..cols { y[k] = Scalar.over(y[k], x[high]) } } else if cols > 0 { band_solve(mut x, n, low, high, mut y, cols)? }
+        out.append_move(move y)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}
+/// The band of L with A = L L^H, each row r of `rows` holding a[j + r, j], over the band of A.
+priv fn band_cholesky<T: Scalar + Copy>(mut ab: [T], rows: u64, n: u64) fails { Error } {
+    for j in 0..n {
+        let d = Scalar.re(ab[j])
+        if !(d > 0.0) { fail .NotPositiveDefinite }
+        d = std.f64.sqrt(d)
+        ab[j] = real(d)
+        let below = std.num.min(rows, n - j)
+        for r in 1..below { ab[r * n + j] = Scalar.scaled(ab[r * n + j], 1.0 / d) }
+        for c in 1..below {
+            let x = Scalar.conj(ab[c * n + j])
+            if is_zero(x) { continue }
+            for r in c..below { ab[(r - c) * n + j + c] = Scalar.minus(ab[(r - c) * n + j + c], Scalar.times(ab[r * n + j], x)) }
+        }
+    }
+}
+/// The band of the half above the diagonal as that of the half below, or back.
+priv fn band_turned<T: Scalar + Copy>(ab: [T], rows: u64, n: u64, up: bool) -> Vec<T> {
+    let out = std.Vec.filled(rows * n, zero<T>())
+    for r in 0..rows {
+        for j in 0..n - std.num.min(r, n) {
+            // a[j + r, j] below is a[j, j + r] above, in row rows - 1 - r and column j + r
+            let low = r * n + j
+            let high = (rows - 1 - r) * n + j + r
+            if up { out[high] = Scalar.conj(ab[low]) } else { out[low] = Scalar.conj(ab[high]) }
+        }
+    }
+    out
+}
+priv fn band_cholesky_back<T: Scalar + Copy>(l: [T], rows: u64, n: u64, mut b: [T], cols: u64) {
+    for j in 0..n {
+        divide_run(mut b, l[j], j * cols, cols)
+        for r in 1..std.num.min(rows, n - j) { Scalar.add_run(mut b, neg(l[r * n + j]), j * cols, (j + r) * cols, cols) }
+    }
+    for back in 0..n {
+        let j = n - 1 - back
+        for r in 1..std.num.min(rows, n - j) { Scalar.add_run(mut b, neg(Scalar.conj(l[r * n + j])), (j + r) * cols, j * cols, cols) }
+        divide_run(mut b, Scalar.conj(l[j]), j * cols, cols)
+    }
+}
+/// The band of U with A = U^H U, or with `lower` that of L with A = L L^H, in the same layout as `ab`:
+/// the main diagonal is the last row, or the first one when `lower`.
+pub fn cholesky_banded<T: Scalar + Copy>(ab: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> fails { Error } {
+    let (rows, n) = sides(ab.shape)
+    let s = stack_of(ab.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(ab, 2, i)
+        finite(x)?
+        let l = if o.lower { copied(x) } else { band_turned(x, rows, n, false) }
+        band_cholesky(mut l, rows, n)?
+        if o.lower { out.append_move(move l) } else {
+            // the corner that belongs to no diagonal stays as it was
+            let u = band_turned(l, rows, n, true)
+            for r in 0..rows { for j in 0..std.num.min(n, rows - 1 - r) { u[r * n + j] = Scalar.own(x[r * n + j]) } }
+            out.append_move(move u)
+        }
+    }
+    nd.of(ab.shape, out)
+}
+/// The x of A x = b from what `cholesky_banded` gave, with the same `lower`.
+pub fn cho_solve_banded<T: Scalar + Copy>(cb: nd.Array<T>, b: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> {
+    let (rows, n) = sides(cb.shape)
+    let own = side_rank(b.shape)
+    let s = stack_of(cb.shape, 2).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert b.shape[b.shape.len() - own] == n
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(cb, 2, i)
+        let y = s.part(b, own, i)
+        band_cholesky_back(if o.lower { x } else { band_turned(x, rows, n, false) }, rows, n, mut y, cols)
+        out.append_move(move y)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}
+/// The x of A x = b for a positive definite A that is its own mirror image, from the band of one half.
+pub fn solveh_banded<T: Scalar + Copy>(ab: nd.Array<T>, b: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> fails { Error } {
+    finite(b.data)?
+    cho_solve_banded(cholesky_banded(ab, o)?, b, o)
+}

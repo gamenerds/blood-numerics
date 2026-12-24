@@ -1,0 +1,290 @@
+namespace signal
+
+// Linear systems that do not change with time, in three forms. Those with a step `dt` go in steps, the others run on without.
+
+/// A transfer function: the row i of `num` over `den` for output i, highest power first.
+pub struct TransferFunction { pub num: nd.Array<f64>, pub den: Vec<f64>, pub dt: Option<f64> = .None }
+pub struct ZerosPolesGain { pub zeros: Vec<fourier.Complex>, pub poles: Vec<fourier.Complex>, pub gain: f64, pub dt: Option<f64> = .None }
+/// x' = a x + b u and y = c x + d u; with `dt`, the left side of the first is the next x.
+pub struct StateSpace<T> { pub a: nd.Array<T>, pub b: nd.Array<T>, pub c: nd.Array<T>, pub d: nd.Array<T>, pub dt: Option<f64> = .None }
+
+pub fn TransferFunction.new(num: [f64], den: [f64], dt: Option<f64> = .None) -> TransferFunction { TransferFunction.many(nd.of([1, num.len()], num.to_vec()), den, dt) }
+/// A row of `num` for each output. Divided by the first number of den, and without the columns in front that are 0 for all.
+pub fn TransferFunction.many(num: nd.Array<f64>, den: [f64], dt: Option<f64> = .None) -> TransferFunction requires num.shape.len() == 2 {
+    let bottom = no_lead(den)
+    assert bottom.len() > 0
+    let cols = num.shape[1]
+    let from: u64 = 0
+    while from + 1 < cols {
+        let empty = true
+        for r in 0..num.shape[0] { if std.f64.abs(num.data[r * cols + from] / bottom[0]) > 1e-14 { empty = false } }
+        if !empty { break }
+        from += 1
+    }
+    let top = num.with(.Div, bottom[0])
+    TransferFunction { num: columns(top, from, cols), den: over_first(bottom, bottom[0], bottom.len()), dt }
+}
+priv fn columns<T: Copy>(a: nd.Array<T>, from: u64, to: u64) -> nd.Array<T> { a.slice([.All, .Span(from.to_i64(), to.to_i64())]) }
+priv fn rows_of<T: Copy>(a: nd.Array<T>, from: u64, to: u64) -> nd.Array<T> { a.slice([.Span(from.to_i64(), to.to_i64())]) }
+
+/// Puts matrices of zeros where some are missing: the others say how large. The sizes have to fit.
+pub fn abcd_normalize<T: Sample + Copy>(a: Option<nd.Array<T>> = .None, b: Option<nd.Array<T>> = .None, c: Option<nd.Array<T>> = .None, d: Option<nd.Array<T>> = .None) -> StateSpace<T> {
+    let sa = shape_of(a)
+    let sb = shape_of(b)
+    let sc = shape_of(c)
+    let sd = shape_of(d)
+    assert !(a is .None && b is .None && c is .None) && !(b is .None && d is .None) && !(c is .None && d is .None)
+    let n = if sa.0 > 0 { sa.0 } else if sb.0 > 0 { sb.0 } else { sc.1 }
+    let p = if sb.1 > 0 { sb.1 } else { sd.1 }
+    let q = if sc.0 > 0 { sc.0 } else { sd.0 }
+    StateSpace { a: fitted(a, n, n), b: fitted(b, n, p), c: fitted(c, q, n), d: fitted(d, q, p) }
+}
+priv fn shape_of<T>(m: Option<nd.Array<T>>) -> (u64, u64) {
+    let .Some(x) = m else { return (0, 0) }
+    match x.shape.len() {
+        0 => (1, 1),
+        1 => (1, x.shape[0]),
+        _ => (x.shape[0], x.shape[1]),
+    }
+}
+priv fn fitted<T: Sample + Copy>(m: Option<nd.Array<T>>, rows: u64, cols: u64) -> nd.Array<T> {
+    let .Some(x) = m else { return nd.full([rows, cols], Sample.nil<T>()) }
+    if x.data.len() == 0 { return nd.full([rows, cols], Sample.nil<T>()) }
+    assert shape_of(.Some(x.clone())) == (rows, cols) && x.shape.len() <= 2
+    nd.of([rows, cols], x.data.clone())
+}
+pub fn StateSpace.new<T: Sample + Copy>(a: nd.Array<T>, b: nd.Array<T>, c: nd.Array<T>, d: nd.Array<T>, dt: Option<f64> = .None) -> StateSpace<T> {
+    let s = abcd_normalize(.Some(a.clone()), .Some(b.clone()), .Some(c.clone()), .Some(d.clone()))
+    s.dt = dt
+    s
+}
+/// The states are those of the controller canonical form.
+pub fn tf2ss(num: nd.Array<f64>, den: [f64]) -> StateSpace<f64> { TransferFunction.many(if num.shape.len() == 2 { num.clone() } else { nd.of([1, num.data.len()], num.data.clone()) }, den).to_ss() }
+pub fn TransferFunction.to_ss(f: TransferFunction) -> StateSpace<f64> {
+    let outs = f.num.shape[0]
+    let k = f.den.len()
+    let m = f.num.shape[1]
+    // more zeros than poles is no system: it would look ahead
+    assert m <= k
+    let num = nd.hstack([nd.zeros([outs, k - m]), f.num.clone()])
+    let d = columns(num, 0, 1)
+    if k == 1 { return StateSpace { a: nd.zeros([1, 1]), b: nd.zeros([1, 1]), c: nd.zeros([outs, 1]), d, dt: f.dt } }
+    let n = k - 1
+    let a = nd.zeros([n, n])
+    let c = nd.zeros([outs, n])
+    for i in 0..n {
+        a.data[i] = -f.den[i + 1]
+        if i > 0 { a.data[i * n + i - 1] = 1.0 }
+        for r in 0..outs { c.data[r * n + i] = num.data[r * k + i + 1] - num.data[r * k] * f.den[i + 1] }
+    }
+    let b = nd.zeros([n, 1])
+    b.data[0] = 1.0
+    StateSpace { a, b, c, d, dt: f.dt }
+}
+pub fn TransferFunction.to_zpk(f: TransferFunction) -> ZerosPolesGain fails { linalg.Error } requires f.num.shape[0] == 1 {
+    let r = tf2zpk(f.num.data, f.den)?
+    ZerosPolesGain { zeros: r.z.clone(), poles: r.p.clone(), gain: r.k, dt: f.dt }
+}
+pub fn ZerosPolesGain.to_tf(f: ZerosPolesGain) -> TransferFunction {
+    let r = zpk2tf(f.zeros, f.poles, f.gain)
+    TransferFunction.new(r.b, r.a, f.dt)
+}
+pub fn ZerosPolesGain.to_ss(f: ZerosPolesGain) -> StateSpace<f64> { f.to_tf().to_ss() }
+pub fn zpk2ss(z: [fourier.Complex], p: [fourier.Complex], k: f64) -> StateSpace<f64> { ZerosPolesGain { zeros: z.to_vec(), poles: p.to_vec(), gain: k }.to_ss() }
+/// The numerators, a row for each output, and the denominator for the one input `input`.
+pub fn ss2tf<T: Sample + nd.Num + nd.Field + scilinalg.Scalar + Copy>(s: StateSpace<T>, input: u64 = 0) -> (nd.Array<T>, Vec<T>) fails { linalg.Error } {
+    let n = s.a.shape[0]
+    let outs = s.d.shape[0]
+    assert input < s.d.shape[1]
+    let den = characteristic(s.a)?
+    if n == 0 { return (columns(s.d, input, input + 1), den) }
+    let b = columns(s.b, input, input + 1)
+    let num = Vec.with_capacity<T>(outs * (n + 1))
+    for r in 0..outs {
+        let p = characteristic(s.a.sub(nd.matmul(b, rows_of(s.c, r, r + 1))))?
+        let by: T = Sample.minus(s.d.data[r * s.d.shape[1] + input], Sample.real<T>(1.0))
+        for i in 0..n + 1 { num.push(Sample.plus(p[i], Sample.times(by, den[i]))) }
+    }
+    (nd.of([outs, n + 1], num), den)
+}
+/// The polynomial whose zeros are the eigenvalues.
+priv fn characteristic<T: Sample + nd.Num + nd.Field + Copy>(a: nd.Array<T>) -> Vec<T> fails { linalg.Error } {
+    let out = Vec.new<T>()
+    for z in poly_of(if a.data.len() == 0 { Vec.new<fourier.Complex>() } else { Sample.eigenvalues(a)? }) { out.push(Sample.cell<T>(z)) }
+    out
+}
+pub fn ss2zpk(s: StateSpace<f64>, input: u64 = 0) -> ZerosPolesGain fails { linalg.Error } { s.to_tf(input)?.to_zpk()? }
+pub fn StateSpace.to_tf(s: StateSpace<f64>, input: u64 = 0) -> TransferFunction fails { linalg.Error } {
+    let (num, den) = ss2tf(s, input)?
+    TransferFunction.many(num, den, s.dt)
+}
+pub fn StateSpace.to_zpk(s: StateSpace<f64>, input: u64 = 0) -> ZerosPolesGain fails { linalg.Error } { s.to_tf(input)?.to_zpk()? }
+
+/// One after the other: `first` feeds s.
+pub fn StateSpace.mul<T: Sample + nd.Num + Copy>(s: StateSpace<T>, first: StateSpace<T>) -> StateSpace<T> {
+    assert s.dt == first.dt
+    let n = s.a.shape[0]
+    let m = first.a.shape[0]
+    StateSpace {
+        a: nd.vstack([nd.hstack([s.a.clone(), nd.matmul(s.b, first.c)]), nd.hstack([nd.full([m, n], Sample.nil<T>()), first.a.clone()])])
+        b: nd.vstack([nd.matmul(s.b, first.d), first.b.clone()])
+        c: nd.hstack([s.c.clone(), nd.matmul(s.d, first.c)])
+        d: nd.matmul(s.d, first.d)
+        dt: s.dt
+    }
+}
+/// Side by side: both get the input, and the outputs add up.
+pub fn StateSpace.add<T: Sample + nd.Num + Copy>(s: StateSpace<T>, other: StateSpace<T>) -> StateSpace<T> {
+    assert s.dt == other.dt
+    let n = s.a.shape[0]
+    let m = other.a.shape[0]
+    StateSpace {
+        a: nd.vstack([nd.hstack([s.a.clone(), nd.full([n, m], Sample.nil<T>())]), nd.hstack([nd.full([m, n], Sample.nil<T>()), other.a.clone()])])
+        b: nd.vstack([s.b.clone(), other.b.clone()])
+        c: nd.hstack([s.c.clone(), other.c.clone()])
+        d: s.d.add(other.d)
+        dt: s.dt
+    }
+}
+pub fn StateSpace.sub<T: Sample + nd.Num + Copy>(s: StateSpace<T>, other: StateSpace<T>) -> StateSpace<T> { s.add(other.neg()) }
+pub fn StateSpace.neg<T: Sample + nd.Num + Copy>(s: StateSpace<T>) -> StateSpace<T> { StateSpace { a: s.a.clone(), b: s.b.clone(), c: s.c.with(.Mul, Sample.real<T>(-1.0)), d: s.d.with(.Mul, Sample.real<T>(-1.0)), dt: s.dt } }
+/// All inputs times a number.
+pub fn StateSpace.scale<T: Sample + nd.Num + Copy>(s: StateSpace<T>, by: T) -> StateSpace<T> { StateSpace { a: s.a.clone(), b: s.b.with(.Mul, by), c: s.c.clone(), d: s.d.with(.Mul, by), dt: s.dt } }
+/// The inputs come through the matrix m.
+pub fn StateSpace.after<T: Sample + nd.Num + Copy>(s: StateSpace<T>, m: nd.Array<T>) -> StateSpace<T> { StateSpace { a: s.a.clone(), b: nd.matmul(s.b, m), c: s.c.clone(), d: nd.matmul(s.d, m), dt: s.dt } }
+/// The outputs go through the matrix m.
+pub fn StateSpace.before<T: Sample + nd.Num + Copy>(s: StateSpace<T>, m: nd.Array<T>) -> StateSpace<T> { StateSpace { a: s.a.clone(), b: s.b.clone(), c: nd.matmul(m, s.c), d: nd.matmul(m, s.d), dt: s.dt } }
+/// The inputs times the matrix m are added to the outputs.
+pub fn StateSpace.beside<T: Sample + nd.Num + Copy>(s: StateSpace<T>, m: nd.Array<T>) -> StateSpace<T> {
+    assert m.shape == s.d.shape
+    StateSpace { a: s.a.clone(), b: s.b.clone(), c: s.c.clone(), d: s.d.add(m), dt: s.dt }
+}
+
+/// How a system without steps becomes one with steps.
+@derive(Copy, Eq) pub enum Steps {
+    /// The input stays as it is until the next step.
+    Zoh
+    /// The input goes on a straight line to the next step.
+    Foh
+    /// The answer to an impulse is that of the first system.
+    Impulse
+    /// Tustin's: s = 2 / dt (z - 1) / (z + 1).
+    Bilinear
+    Euler
+    BackwardDiff
+    /// Between Euler's (0) and the backward difference (1).
+    Gbt(f64)
+}
+/// Fails when a method that solves equations meets a singular matrix.
+pub fn cont2discrete<T: Sample + nd.Num + nd.Field + scilinalg.Scalar + Copy>(s: StateSpace<T>, dt: f64, how: Steps = .Zoh) -> StateSpace<T> fails { linalg.Error } {
+    let n = s.a.shape[0]
+    let m = s.b.shape[1]
+    let step: T = Sample.real(dt)
+    let nil: T = Sample.nil()
+    let one: T = Sample.real(1.0)
+    match how {
+        .Bilinear => cont2discrete(s, dt, .Gbt(0.5))?,
+        .Euler => cont2discrete(s, dt, .Gbt(0.0))?,
+        .BackwardDiff => cont2discrete(s, dt, .Gbt(1.0))?,
+        .Gbt(alpha) => {
+            assert alpha >= 0.0 && alpha <= 1.0
+            let ima = nd.full([n, n], nil).sub(s.a.with(.Mul, Sample.real<T>(alpha * dt)))
+            let right = s.a.with(.Mul, Sample.real<T>((1.0 - alpha) * dt))
+            for i in 0..n {
+                ima.data[i * n + i] = Sample.plus(ima.data[i * n + i], one)
+                right.data[i * n + i] = Sample.plus(right.data[i * n + i], one)
+            }
+            let b = nd.solve(ima, s.b.with(.Mul, step))?
+            StateSpace { a: nd.solve(ima, right)?, c: nd.solve(ima.t(), s.c.t())?.t(), d: s.d.add(nd.matmul(s.c, b).with(.Mul, Sample.real<T>(alpha))), b, dt: .Some(dt) }
+        }
+        .Zoh => {
+            let e = scilinalg.expm(nd.vstack([nd.hstack([s.a.clone(), s.b.clone()]), nd.full([m, n + m], nil)]).with(.Mul, step))
+            let top = rows_of(e, 0, n)
+            StateSpace { a: columns(top, 0, n), b: columns(top, n, n + m), c: s.c.clone(), d: s.d.clone(), dt: .Some(dt) }
+        }
+        .Foh => {
+            let e = rows_of(scilinalg.expm(with_ramp(s, step)), 0, n)
+            let a = columns(e, 0, n)
+            let held = columns(e, n, n + m)
+            let ramp = columns(e, n + m, n + 2 * m)
+            StateSpace { b: held.sub(ramp).add(nd.matmul(a, ramp)), a, c: s.c.clone(), d: s.d.add(nd.matmul(s.c, ramp)), dt: .Some(dt) }
+        }
+        .Impulse => {
+            // what goes straight through would be an impulse in the answer
+            for x in s.d.data { assert Sample.size(x) <= 1e-8 }
+            let a = scilinalg.expm(s.a.with(.Mul, step))
+            StateSpace { b: nd.matmul(a, s.b).with(.Mul, step), a, c: s.c.clone(), d: nd.matmul(s.c, s.b).with(.Mul, step), dt: .Some(dt) }
+        }
+    }
+}
+/// The matrix of the states, the inputs and their slopes over one step (C. van Loan 1978).
+priv fn with_ramp<T: Sample + nd.Num + Copy>(s: StateSpace<T>, step: T) -> nd.Array<T> {
+    let n = s.a.shape[0]
+    let m = s.b.shape[1]
+    let all = n + 2 * m
+    let out = nd.full([all, all], Sample.nil<T>())
+    for i in 0..n {
+        for j in 0..n { out.data[i * all + j] = Sample.times(s.a.data[i * n + j], step) }
+        for j in 0..m { out.data[i * all + n + j] = Sample.times(s.b.data[i * m + j], step) }
+    }
+    for i in 0..m { out.data[(n + i) * all + n + m + i] = Sample.real<T>(1.0) }
+    out
+}
+pub fn TransferFunction.to_discrete(f: TransferFunction, dt: f64, how: Steps = .Zoh) -> TransferFunction fails { linalg.Error } { cont2discrete(f.to_ss(), dt, how)?.to_tf()? }
+pub fn ZerosPolesGain.to_discrete(f: ZerosPolesGain, dt: f64, how: Steps = .Zoh) -> ZerosPolesGain fails { linalg.Error } { cont2discrete(f.to_ss(), dt, how)?.to_zpk()? }
+
+/// A system with one input and one output that can be asked for its response to waves.
+pub trait Lti {
+    /// At s = i w, w in radians a unit of time.
+    fn along(f: Self, at: Points) -> Response from {} fails { linalg.Error };
+    /// At z = exp(i w), w in radians a step.
+    fn around(f: Self, o: Freqz) -> Response from {} fails { linalg.Error };
+    fn step_of(f: Self) -> Option<f64> from {};
+}
+priv fn led_by_zeros(p: [f64], n: u64) -> Vec<f64> {
+    let out = std.Vec.filled(n - p.len(), 0.0f64)
+    for v in p { out.push(v) }
+    out
+}
+impl Lti for TransferFunction {
+    fn along(f: Self, at: Points) -> Response fails { linalg.Error } {
+        assert f.num.shape[0] == 1
+        freqs(f.num.data, f.den, at)?
+    }
+    fn around(f: Self, o: Freqz) -> Response fails { linalg.Error } {
+        assert f.num.shape[0] == 1
+        // `freqz` counts powers of 1 / z from the front
+        let n = std.num.max(f.num.data.len(), f.den.len())
+        freqz(led_by_zeros(f.num.data, n), led_by_zeros(f.den, n), o)
+    }
+    fn step_of(f: Self) -> Option<f64> { f.dt }
+}
+impl Lti for ZerosPolesGain {
+    fn along(f: Self, at: Points) -> Response fails { linalg.Error } { freqs_zpk(f.zeros, f.poles, f.gain, at)? }
+    fn around(f: Self, o: Freqz) -> Response fails { linalg.Error } { freqz_zpk(f.zeros, f.poles, f.gain, o) }
+    fn step_of(f: Self) -> Option<f64> { f.dt }
+}
+impl Lti for StateSpace<f64> {
+    fn along(f: Self, at: Points) -> Response fails { linalg.Error } { Lti.along(f.to_zpk()?, at)? }
+    fn around(f: Self, o: Freqz) -> Response fails { linalg.Error } { Lti.around(f.to_tf()?, o)? }
+    fn step_of(f: Self) -> Option<f64> { f.dt }
+}
+
+pub fn freqresp<S: Lti>(system: S, at: Points = .Count(10000)) -> Response fails { linalg.Error } {
+    assert Lti.step_of(system) is .None
+    Lti.along(system, at)?
+}
+/// At `worN` radians a step.
+pub fn dfreqresp<S: Lti>(system: S, at: Points = .Count(10000), whole: bool = false) -> Response fails { linalg.Error } {
+    assert Lti.step_of(system) is .Some(_)
+    Lti.around(system, worN: at.clone(), whole: whole)?
+}
+/// A response as decibels and degrees, the phase without jumps.
+pub struct Bode { pub w: nd.Array<f64>, pub mag: nd.Array<f64>, pub phase: nd.Array<f64> }
+priv fn in_decibels(r: Response, by: f64) -> Bode {
+    let turns = 180.0 / std.f64.PI
+    Bode { w: r.w.with(.Mul, by), mag: r.h.map { z => 20.0 * std.f64.log10(nd.c_abs(z)) }, phase: nd.unwrap(r.h.map { z => std.f64.atan2(z.im, z.re) }, 2.0 * std.f64.PI, -1).with(.Mul, turns) }
+}
+pub fn bode<S: Lti>(system: S, at: Points = .Count(100)) -> Bode fails { linalg.Error } { in_decibels(freqresp(system, at)?, 1.0) }
+/// The frequencies go in as radians a step and come out as radians a unit of time.
+pub fn dbode<S: Lti>(system: S, at: Points = .Count(100)) -> Bode fails { linalg.Error } { in_decibels(dfreqresp(system, at)?, 1.0 / (Lti.step_of(system) ?? 1.0)) }

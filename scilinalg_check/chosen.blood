@@ -1,0 +1,81 @@
+namespace scilinalg_check
+
+// Decompositions into chosen columns.
+
+fn how_good(c: replay.Case) -> scilinalg.Wanted fails { replay.Skip } {
+    let e = c.get("eps_or_k")?.num()?
+    if e < 1.0 { .Eps(e) } else { .Rank(e.to_u64()) }
+}
+/// Without a seed in the call, scipy's own tests ask for what no random number changes.
+fn seeded(c: replay.Case) -> nprand.Generator { nprand.default_rng((c.int("rng", 0) catch { _ => 0 }).to_u64()) }
+fn as_index(v: replay.Val) -> nd.Array<i64> fails { replay.Skip } { v.ints()? }
+/// A x and A^H x for a list x.
+fn times_list<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, x: [T]) -> Vec<T> { mul(a, nd.of([x.len(), 1], x.to_vec())).data }
+
+fn chosen<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    let g = seeded(c)
+    match c.name {
+        "interp_decomp" => {
+            let a = take<T>(c, "A")?
+            judged_choice(c, a, scilinalg.interp_decomp(a, how_good(c)?, mut g, c.flag("rand", true)?)?)?
+        }
+        "interp_decomp_by" => {
+            let a = take<T>(c, "A")?
+            let back = turn(a)
+            judged_choice(c, a, scilinalg.interp_decomp_by(a.shape[0], a.shape[1], { x => times_list(back, x) }, how_good(c)?, mut g)?)?
+        }
+        "interp_svd" => {
+            let a = take<T>(c, "A")?
+            judged_values(c, scilinalg.interp_svd(a, how_good(c)?, mut g, c.flag("rand", true)?)?)?
+        }
+        "interp_svd_by" => {
+            let a = take<T>(c, "A")?
+            let back = turn(a)
+            judged_values(c, scilinalg.interp_svd_by(a.shape[0], a.shape[1], { x => times_list(a, x) }, { x => times_list(back, x) }, how_good(c)?, mut g)?)?
+        }
+        "id_to_svd" => judged_values(c, scilinalg.id_to_svd(take<T>(c, "B")?, as_index(c.get("idx")?)?, take<T>(c, "proj")?)?)?,
+        "estimate_rank" => verdict(c, replay.vi(nd.of([], [scilinalg.estimate_rank(take<T>(c, "A")?, c.num("eps", 0.0)?, mut g)?.to_i64()]))),
+        "estimate_rank_by" => {
+            let a = take<T>(c, "A")?
+            let back = turn(a)
+            verdict(c, replay.vi(nd.of([], [scilinalg.estimate_rank_by(a.shape[0], a.shape[1], { x => times_list(back, x) }, c.num("eps", 0.0)?, mut g).to_i64()])))
+        }
+        "estimate_spectral_norm" => verdict(c, replay.vf(nd.of([], [scilinalg.estimate_spectral_norm(take<T>(c, "A")?, mut g, c.int("its", 20)?.to_u64())]))),
+        "estimate_spectral_norm_diff" => verdict(c, replay.vf(nd.of([], [scilinalg.estimate_spectral_norm_diff(take<T>(c, "A")?, take<T>(c, "B")?, mut g, c.int("its", 20)?.to_u64())]))),
+        "reconstruct_skel_matrix" => verdict(c, show(scilinalg.reconstruct_skel_matrix(take<T>(c, "A")?, c.int("k", 0)?.to_u64(), as_index(c.get("idx")?)?))),
+        "reconstruct_interp_matrix" => verdict(c, show(scilinalg.reconstruct_interp_matrix(as_index(c.get("idx")?)?, take<T>(c, "proj")?))),
+        "reconstruct_matrix_from_id" => verdict(c, show(scilinalg.reconstruct_matrix_from_id(take<T>(c, "B")?, as_index(c.get("idx")?)?, take<T>(c, "proj")?))),
+        _ => fail .Skip,
+    }
+}
+/// How far the chosen columns are from giving the matrix.
+fn missed<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, k: u64, idx: nd.Array<i64>, proj: nd.Array<T>) -> f64 { off(scilinalg.reconstruct_matrix_from_id(scilinalg.reconstruct_skel_matrix(a, k, idx), idx, proj), a) }
+fn judged_choice<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, a: nd.Array<T>, d: scilinalg.Interp<T>) -> replay.Verdict fails { replay.Skip } {
+    let counted = parts(c.want) == 3
+    let got = if counted { replay.Val.List([.Int(d.k.to_i64()), replay.vi(d.idx), show(d.proj)]) } else { replay.Val.List([replay.vi(d.idx), show(d.proj)]) }
+    if alike(got, c.want) { return .Agrees }
+    let skip: u64 = if counted { 1 } else { 0 }
+    let idx = as_index(part(c.want, skip)?)?
+    let proj = read<T>(part(c.want, skip + 1)?)?
+    if d.proj.shape != proj.shape { return no("${d.k} columns, not ${proj.shape[0]}") }
+    let (ours, theirs) = (missed(a, d.k, d.idx, d.proj), missed(a, proj.shape[0], idx, proj))
+    if ours <= NEAR && c.name == "interp_decomp_by" && complex_kind<T>() && !(theirs <= 1e-6) { return .Theirs("the decomposition of a complex operator stands for the conjugate matrix") }
+    // where columns are equally long, or nothing but rounding errors is left of them, the choice is free
+    if ours <= std.f64.max(NEAR, 2.0 * theirs) { return .Agrees }
+    .Differs(replay.difference(got, c.want), "off by ${ours}, scipy by ${theirs}")
+}
+fn judged_values<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, f: scilinalg.InterpSvd<T>) -> replay.Verdict fails { replay.Skip } {
+    if !unitary(f.u) || !unitary(f.v) { return no("vectors are not orthogonal") }
+    let ours = mul(mul(f.u, scilinalg.diagsvd(real_as<T>(f.s), f.s.data.len(), f.s.data.len())), turn(f.v))
+    let (u, s, v) = (read<T>(part(c.want, 0)?)?, part(c.want, 1)?.f()?, read<T>(part(c.want, 2)?)?)
+    let theirs = mul(mul(u, scilinalg.diagsvd(real_as<T>(s), s.data.len(), s.data.len())), turn(v))
+    if s.shape != f.s.shape { return no("${f.s.data.len()} values, not ${s.data.len()}") }
+    let near = off(ours, theirs) <= NEAR && alike(replay.vf(f.s), replay.vf(s))
+    if near { return .Agrees }
+    if c.name != "id_to_svd" {
+        let a = take<T>(c, "A")?
+        if off(ours, a) <= NEAR && complex_kind<T>() && c.name == "interp_svd_by" && !(off(theirs, a) <= 1e-6) { return .Theirs("the decomposition of a complex operator stands for the conjugate matrix") }
+        if off(ours, a) <= std.f64.max(NEAR, 2.0 * off(theirs, a)) { return .Agrees }
+    }
+    no("off by ${off(ours, theirs)}")
+}

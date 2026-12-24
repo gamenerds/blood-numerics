@@ -1,0 +1,209 @@
+namespace sparse_check
+
+// Recorded arrays and answers as those of the package, and back.
+
+trait Kind {
+    fn taken(a: nd.Any) -> nd.Array<Self> from {};
+    fn given(a: nd.Array<Self>) -> replay.Val from {};
+}
+impl Kind for f64 {
+    fn taken(a: nd.Any) -> nd.Array<Self> { a.to_f64() }
+    fn given(a: nd.Array<Self>) -> replay.Val { replay.vf(a) }
+}
+impl Kind for i64 {
+    fn taken(a: nd.Any) -> nd.Array<Self> {
+        match a {
+            .I64(x) => x.clone(),
+            .Bool(x) => x.to_i64(),
+            _ => a.to_f64().map { y => y.to_i64() },
+        }
+    }
+    fn given(a: nd.Array<Self>) -> replay.Val { replay.vi(a) }
+}
+impl Kind for bool {
+    fn taken(a: nd.Any) -> nd.Array<Self> {
+        match a {
+            .Bool(x) => x.clone(),
+            .I64(x) => x.map { y => y != 0 },
+            .F64(x) => x.map { y => y != 0.0 },
+            .Complex(x) => x.map { y => y.re != 0.0 || y.im != 0.0 },
+        }
+    }
+    fn given(a: nd.Array<Self>) -> replay.Val { replay.vb(a) }
+}
+impl Kind for fourier.Complex {
+    fn taken(a: nd.Any) -> nd.Array<Self> { if a is .Complex(x) { x.clone() } else { a.to_f64().to_complex() } }
+    fn given(a: nd.Array<Self>) -> replay.Val { replay.vc(a) }
+}
+fn one<T: Kind + Copy>(x: T) -> replay.Val { Kind.given(nd.scalar(x)) }
+fn row<T: Kind + Copy>(x: [T]) -> replay.Val { Kind.given(nd.list(x)) }
+
+/// 0 for marks, 1 for whole numbers, 2 for fractions, 3 for complex numbers.
+fn level(v: replay.Val) -> u64 {
+    match v {
+        .Num(_) => 2,
+        .Int(_) => 1,
+        .Arr(.I64(_)) => 1,
+        .Arr(.F64(_)) => 2,
+        .Arr(.Complex(_)) => 3,
+        .List(l) => {
+            if is_sparse(v) { return level(l[l.len() - 1]) }
+            let most: u64 = 0
+            for x in l { most = std.num.max(most, level(x)) }
+            most
+        }
+        _ => 0,
+    }
+}
+fn is_sparse(v: replay.Val) -> bool {
+    if v is .List(l) { if l.len() > 0 { if l[0] is .Text(t) { return t.starts_with("raw:") || t.starts_with("sparse") } } }
+    false
+}
+fn format_of(v: replay.Val) -> str {
+    if v is .List(l) { if l.len() > 0 { if l[0] is .Text(t) { return t.replace("raw:", "").replace("sparse:", "") } } }
+    ""
+}
+fn sizes(v: replay.Val) -> Vec<u64> fails { replay.Skip } { v.shape()? }
+fn as_u64(a: [i64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len())
+    for i in a { out.push(i.to_u64()) }
+    out
+}
+
+/// A sparse array as it was stored.
+enum Mat<T> {
+    Csr(sparse.Csr<T>)
+    Csc(sparse.Csc<T>)
+    Coo(sparse.Coo<T>)
+    Bsr(sparse.Bsr<T>)
+    Dia(sparse.Dia<T>)
+    Lil(sparse.Lil<T>)
+    Dok(sparse.Dok<T>)
+}
+fn mat<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> Mat<T> fails { replay.Skip } {
+    if !is_sparse(v) { fail .Skip }
+    let l = if v is .List(l) { l.clone() } else { fail .Skip }
+    let shape = sizes(l[1])?
+    let x: nd.Array<T> = Kind.taken(l[l.len() - 1].any()?)
+    let kind = format_of(v)
+    if kind == "csr" || kind == "csc" || kind == "bsr" {
+        let indptr = as_u64(l[2].list()?)
+        let indices = as_u64(l[3].list()?)
+        // an array of one dimension, which the package has as coordinates
+        if shape.len() == 1 { return .Coo(sparse.coo(shape, [indices], x.data)) }
+        if kind == "csr" { return .Csr(sparse.csr(shape[0], shape[1], indptr, indices, x.data)) }
+        if kind == "csc" { return .Csc(sparse.csc(shape[0], shape[1], indptr, indices, x.data)) }
+        return .Bsr(sparse.bsr(shape[0], shape[1], (x.shape[1], x.shape[2]), indptr, indices, x.data))
+    }
+    if kind == "dia" { return .Dia(sparse.dia(shape[0], shape[1], l[2].list()?, x)) }
+    let at = l[2].ints()?
+    let n = x.data.len()
+    let coords = Vec.new<Vec<u64>>()
+    for d in 0..shape.len() { coords.push(as_u64(at.data[d * n..(d + 1) * n])) }
+    let c = sparse.coo(shape, coords, x.data)
+    if kind == "lil" { return .Lil(c.to_csr().to_lil()) }
+    if kind == "dok" { return .Dok(c.to_dok()) }
+    .Coo(c)
+}
+fn Mat.coo<T: sparse.Entry + Copy>(m: Mat<T>) -> sparse.Coo<T> {
+    match m {
+        .Csr(a) => a.to_coo(),
+        .Csc(a) => a.to_coo(),
+        .Coo(a) => a.clone(),
+        .Bsr(a) => a.to_coo(),
+        .Dia(a) => a.to_coo(),
+        .Lil(a) => a.to_coo(),
+        .Dok(a) => a.to_coo(),
+    }
+}
+fn coo_of<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> sparse.Coo<T> fails { replay.Skip } {
+    let m: Mat<T> = mat(v)?
+    m.coo()
+}
+fn csr_of<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> sparse.Csr<T> fails { replay.Skip } {
+    let m: Mat<T> = mat(v)?
+    if m is .Csr(a) { a.clone() } else { m.coo().to_csr() }
+}
+/// A sparse answer: its shape, the places in order, and the numbers there. A number alone when it has no dimension.
+fn sp<T: sparse.Entry + Copy + Kind>(a: sparse.Coo<T>) -> replay.Val {
+    let b = a.clone()
+    b.sum_duplicates()
+    if b.shape.len() == 0 { return Kind.given(b.to_dense()) }
+    let shape = Vec.new<i64>()
+    for s in b.shape { shape.push(s.to_i64()) }
+    let at = Vec.new<i64>()
+    for c in b.coords { for i in c { at.push(i.to_i64()) } }
+    .List([.Text("sparse"), replay.vi(nd.list(shape)), replay.vi(nd.of([b.shape.len(), b.data.len()], at)), row(b.data)])
+}
+fn sr<T: sparse.Entry + Copy + Kind>(a: sparse.Csr<T>) -> replay.Val { sp(a.to_coo()) }
+
+/// The parts of a recorded `A[...]`.
+fn keys_of(v: replay.Val) -> Vec<sparse.Pick> fails { replay.Skip } {
+    let out = Vec.new<sparse.Pick>()
+    let l: Vec<replay.Val> = if v is .List(l) { if is_sparse(v) || is_slice(v) { [v.clone()] } else { l.clone() } } else { [v.clone()] }
+    for k in l {
+        if is_sparse(k) {
+            let m: sparse.Coo<bool> = coo_of(k)?
+            out.push(.Where(m.to_dense()))
+            continue
+        }
+        match k {
+            .None => out.push(.Cut(.New)),
+            .Int(i) => out.push(.Cut(.At(i))),
+            .Text(_) => out.push(.Cut(.Rest)),
+            .List(s) => {
+                if !is_slice(k) { fail .Skip }
+                let from: Option<i64> = if s[1] is .Int(i) { .Some(i) } else { .None }
+                let to: Option<i64> = if s[2] is .Int(i) { .Some(i) } else { .None }
+                let step: i64 = if s[3] is .Int(i) { i } else { 1 }
+                out.push(.Cut(.Step { from, to, step }))
+            }
+            .Arr(.Bool(m)) => out.push(.Where(m.clone())),
+            .Arr(_) => out.push(.Of(k.ints()?)),
+            _ => fail .Skip,
+        }
+    }
+    out
+}
+fn is_slice(v: replay.Val) -> bool {
+    if v is .List(l) { if l.len() == 4 { if l[0] is .Text(t) { return t == "slice" } } }
+    false
+}
+/// Any number, array or list of lists as an array of one kind; whole numbers keep all their digits.
+fn full<T: Kind + Copy>(v: replay.Val) -> nd.Array<T> fails { replay.Skip } {
+    if v is .List(l) {
+        let shape: Vec<u64> = [l.len()]
+        let data = Vec.new<T>()
+        for x in l {
+            let a: nd.Array<T> = full(x)?
+            if shape.len() == 1 { for s in a.shape { shape.push(s) } }
+            for y in a.data { data.push(y.clone()) }
+        }
+        return nd.of(shape, data)
+    }
+    Kind.taken(v.any()?)
+}
+/// A sparse answer as a full array; any other as it is.
+fn filled(v: replay.Val) -> replay.Val fails { replay.Skip } {
+    if !is_sparse(v) { return v.clone() }
+    match level(v) {
+        0 => Kind.given(coo_of<bool>(raw(v))?.to_dense()),
+        1 => Kind.given(coo_of<i64>(raw(v))?.to_dense()),
+        2 => Kind.given(coo_of<f64>(raw(v))?.to_dense()),
+        _ => Kind.given(coo_of<fourier.Complex>(raw(v))?.to_dense()),
+    }
+}
+priv fn raw(v: replay.Val) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    if v is .List(l) { for k in 0..l.len() { out.push(if k == 0 { .Text("raw:coo") } else { l[k].clone() }) } }
+    .List(out)
+}
+/// The three lists of a matrix by rows as they were recorded, also when a place comes twice or the columns do not rise.
+fn untidy<T: Kind + Copy>(v: replay.Val) -> sparse.Csr<T> fails { replay.Skip } {
+    let l = if v is .List(l) { l.clone() } else { fail .Skip }
+    let shape = sizes(l[1])?
+    if shape.len() != 2 { shape = [1, shape[0]] }
+    let x: nd.Array<T> = Kind.taken(l[4].any()?)
+    let along = if format_of(v) == "csc" { 1 } else { 0 }
+    sparse.Csr { rows: shape[along], cols: shape[1 - along], indptr: as_u64(l[2].list()?), indices: as_u64(l[3].list()?), data: x.data }
+}

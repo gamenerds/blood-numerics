@@ -1,0 +1,256 @@
+namespace scilinalg
+
+/// The eigenvectors of a triangle S, or of the pencil S - (alpha / beta) T where T is not empty, as columns after a product
+/// with `z`. With `below` they are those of the triangles turned over, which `s` and `t` then hold, and so left vectors.
+/// Back substitution as in LAPACK's trevc and tgevc.
+priv fn triangle_vectors<T: Scalar + Copy>(s: [T], t: [T], n: u64, alpha: [fourier.Complex], beta: [f64], below: bool, z: [T]) -> Vec<fourier.Complex> {
+    let none = fourier.Complex { re: 0.0, im: 0.0 }
+    let most: f64 = 0.0
+    for x in s { most = std.f64.max(most, size1(x)) }
+    let most_t: f64 = if t.len() == 0 { 1.0 } else { 0.0 }
+    for x in t { most_t = std.f64.max(most_t, size1(x)) }
+    // a row for each vector, or two for a pair: real and imaginary part
+    let rows = std.Vec.filled(n * n, zero<T>())
+    let k: u64 = 0
+    let x = std.Vec.filled(n, zero<T>())
+    let y = std.Vec.filled(n, zero<T>())
+    let real_kind = n > 0 && !Scalar.is_complex(s[0])
+    while k < n {
+        let pair = real_kind && k + 1 < n && !is_zero(s[if below { k * n + k + 1 } else { (k + 1) * n + k }])
+        let last = if pair { k + 1 } else { k }
+        let a = if below { fourier.Complex { re: alpha[k].re, im: -alpha[k].im } } else { alpha[k] }
+        // alpha and beta of size 1
+        let size = std.f64.max(std.f64.hypot(a.re, a.im) / std.f64.max(most, TINY), beta[k] / std.f64.max(most_t, TINY))
+        if !(size > 0.0) { size = 1.0 }
+        a = a.scale(1.0 / size)
+        let b = beta[k] / size
+        let least = std.f64.max(EPS * std.f64.max(b * most, std.f64.hypot(a.re, a.im) * most_t), TINY / EPS)
+        for i in 0..n {
+            x[i] = zero()
+            y[i] = zero()
+        }
+        if pair {
+            let m = [pencil_entry(s, t, n, k, k, a, b), pencil_entry(s, t, n, k, k + 1, a, b), pencil_entry(s, t, n, k + 1, k, a, b), pencil_entry(s, t, n, k + 1, k + 1, a, b)]
+            let first = std.f64.hypot(m[0].re, m[0].im) + std.f64.hypot(m[1].re, m[1].im) >= std.f64.hypot(m[2].re, m[2].im) + std.f64.hypot(m[3].re, m[3].im)
+            let p = if first { m[1] } else { m[3] }
+            let q = if first { m[0].scale(-1.0) } else { m[2].scale(-1.0) }
+            let by = 1.0 / (std.f64.hypot(p.re, p.im) + std.f64.hypot(q.re, q.im))
+            x[k] = real(p.re * by)
+            y[k] = real(p.im * by)
+            x[k + 1] = real(q.re * by)
+            y[k + 1] = real(q.im * by)
+        } else { x[k] = one() }
+        let i = if below { last + 1 } else { k }
+        while if below { i < n } else { i > 0 } {
+            // the block at r, r + 1 or r alone
+            let (r, two) = if below { (i, real_kind && i + 1 < n && !is_zero(s[i * n + i + 1])) } else {
+                let t = real_kind && i >= 2 && !is_zero(s[(i - 1) * n + i - 2])
+                (if t { i - 2 } else { i - 1 }, t)
+            }
+            let (from, till) = if below { (k, r) } else { (if two { r + 2 } else { r + 1 }, last + 1) }
+            let right = [none, none]
+            for h in 0..(if two { 2u64 } else { 1 }) {
+                let row = (r + h) * n
+                let sum = wide_of(Scalar.dot_run(s, row + from, x, from, till - from, false))
+                if pair { sum.im += Scalar.re(Scalar.dot_run(s, row + from, y, from, till - from, false)) }
+                sum = sum.scale(b)
+                if t.len() > 0 {
+                    let other = wide_of(Scalar.dot_run(t, row + from, x, from, till - from, false))
+                    if pair { other.im += Scalar.re(Scalar.dot_run(t, row + from, y, from, till - from, false)) }
+                    sum = sum.sub(a.mul(other))
+                }
+                right[h] = sum.scale(-1.0)
+            }
+            let grown: f64 = 0.0
+            if two {
+                let m = [pencil_entry(s, t, n, r, r, a, b), pencil_entry(s, t, n, r, r + 1, a, b), pencil_entry(s, t, n, r + 1, r, a, b), pencil_entry(s, t, n, r + 1, r + 1, a, b), right[0], right[1]]
+                let g = m[0..4].to_vec()
+                tiny_solve(mut g, 2, mut right)
+                x[r] = real(right[0].re)
+                y[r] = real(right[0].im)
+                x[r + 1] = real(right[1].re)
+                y[r + 1] = real(right[1].im)
+                grown = std.f64.max(std.f64.hypot(right[0].re, right[0].im), std.f64.hypot(right[1].re, right[1].im))
+            } else {
+                let d = pencil_entry(s, t, n, r, r, a, b)
+                if std.f64.abs(d.re) + std.f64.abs(d.im) < least { d = fourier.Complex { re: least, im: 0.0 } }
+                let v = nd.c_div(right[0], d)
+                x[r] = Scalar.make(v.re, v.im)
+                if pair { y[r] = real(v.im) }
+                grown = std.f64.hypot(v.re, v.im)
+            }
+            if grown > 1e100 {
+                for q in 0..n {
+                    x[q] = Scalar.scaled(x[q], 1.0 / grown)
+                    y[q] = Scalar.scaled(y[q], 1.0 / grown)
+                }
+            }
+            i = if below { if two { r + 2 } else { r + 1 } } else { r }
+        }
+        for q in 0..n {
+            rows[k * n + q] = Scalar.own(x[q])
+            if pair { rows[(k + 1) * n + q] = Scalar.own(y[q]) }
+        }
+        k = last + 1
+    }
+    // columns of z times them
+    let v = std.Vec.filled(n * n, zero<T>())
+    Scalar.add_product(mut v, 0, n, one(), at(z, 0, n), place(rows, 0, 1, n, false), n, n, n)
+    let out = std.Vec.filled(n * n, none)
+    k = 0
+    while k < n {
+        let pair = real_kind && k + 1 < n && !is_zero(s[if below { k * n + k + 1 } else { (k + 1) * n + k }])
+        for i in 0..n {
+            if pair {
+                let re = Scalar.re(v[i * n + k])
+                let im = Scalar.re(v[i * n + k + 1])
+                out[i * n + k] = fourier.Complex { re, im }
+                out[i * n + k + 1] = fourier.Complex { re, im: -im }
+            } else { out[i * n + k] = wide_of(v[i * n + k]) }
+        }
+        k += if pair { 2 } else { 1 }
+    }
+    out
+}
+/// The number at (i, j) of b S - a T, with 1 for an empty T.
+@inline
+priv fn pencil_entry<T: Scalar + Copy>(s: [T], t: [T], n: u64, i: u64, j: u64, a: fourier.Complex, b: f64) -> fourier.Complex {
+    let x = wide_of(s[i * n + j]).scale(b)
+    if t.len() > 0 { x.sub(a.mul(wide_of(t[i * n + j]))) } else if i == j { x.sub(a) } else { x }
+}
+/// Columns of length 1 whose largest number is real.
+priv fn unit_columns(mut v: [fourier.Complex], n: u64) {
+    for k in 0..n {
+        let size = length(v, k, n, n)
+        if !(size > 0.0) { continue }
+        let top: u64 = 0
+        for i in 0..n { if square(v[i * n + k]) > square(v[top * n + k]) { top = i } }
+        let x = v[top * n + k]
+        let turned = x.im != 0.0
+        let by = if turned { fourier.Complex { re: x.re, im: -x.im }.scale(1.0 / std.f64.hypot(x.re, x.im) / size) } else { fourier.Complex { re: 1.0 / size, im: 0.0 } }
+        for i in 0..n { v[i * n + k] = v[i * n + k].mul(by) }
+        if turned { v[top * n + k].im = 0.0 }
+    }
+}
+/// Eigenvalues `w`, and the vectors as columns: A vr = B vr diag(w) and vl^H A = diag(w) vl^H B. The eigenvalues are
+/// alpha / beta, and beta is 1 without a second matrix. What was not asked for is empty.
+pub struct Eig { pub w: nd.Array<fourier.Complex>, pub vl: nd.Array<fourier.Complex>, pub vr: nd.Array<fourier.Complex>, pub alpha: nd.Array<fourier.Complex>, pub beta: nd.Array<f64> }
+pub struct Vectors { pub left: bool = false, pub right: bool = true }
+/// The eigenvalues and vectors of a square matrix, or of A v = w B v. An infinite eigenvalue has beta = 0, and 0 / 0 is nan.
+pub fn eig<T: Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>> = .None, o: Vectors = Vectors {}) -> Eig fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    if b is .Some(m) {
+        assert square_of(m.shape) == n
+        s = s.with(m.shape, 2)
+    }
+    let alphas = Vec.new<fourier.Complex>()
+    let betas = Vec.new<f64>()
+    let vl = Vec.new<fourier.Complex>()
+    let vr = Vec.new<fourier.Complex>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        finite(x)?
+        if b is .Some(m) {
+            let y = s.part(m, 2, i)
+            finite(y)?
+            let p = to_pencil(move x, move y, n)
+            p.finish()?
+            let (alpha, beta) = p.values()
+            if o.right {
+                let v = triangle_vectors(p.s, p.t, n, alpha, beta, false, turned_h(p.v, n, n))
+                unit_columns(mut v, n)
+                vr.append_move(move v)
+            }
+            if o.left {
+                let v = triangle_vectors(turned_h(p.s, n, n), turned_h(p.t, n, n), n, alpha, beta, true, turned_h(p.w, n, n))
+                unit_columns(mut v, n)
+                vl.append_move(move v)
+            }
+            alphas.append_move(move alpha)
+            betas.append_move(move beta)
+            continue
+        }
+        let (scaling, perm) = balance(mut x, n, Balance {})
+        let ones = std.Vec.filled(n, 1.0f64)
+        let none = Vec.new<T>()
+        if o.left || o.right {
+            let z = schur_one(mut x, n)?
+            let alpha = values_of(x, n)
+            if o.right {
+                let v = balanced_back(triangle_vectors(x, none, n, alpha, ones, false, z), n, scaling, perm, false)
+                unit_columns(mut v, n)
+                vr.append_move(move v)
+            }
+            if o.left {
+                let v = balanced_back(triangle_vectors(turned_h(x, n, n), none, n, alpha, ones, true, z), n, scaling, perm, true)
+                unit_columns(mut v, n)
+                vl.append_move(move v)
+            }
+            alphas.append_move(move alpha)
+        } else {
+            let _ = to_hessenberg(mut x, n)
+            schur_of(mut x, n, mut none, false)?
+            alphas.append_move(values_of(x, n))
+        }
+        betas.append_move(move ones)
+    }
+    let w = Vec.with_capacity<fourier.Complex>(alphas.len())
+    for i in 0..alphas.len() {
+        let x = alphas[i]
+        w.push(if betas[i] != 0.0 { x.scale(1.0 / betas[i]) } else { fourier.Complex { re: if x.re == 0.0 && x.im == 0.0 { std.f64.NAN } else { std.f64.INFINITY }, im: 0.0 } })
+    }
+    let list = s.shape([n])
+    let left = if o.left { s.shape([n, n]) } else { [0u64].to_vec() }
+    let right = if o.right { s.shape([n, n]) } else { [0u64].to_vec() }
+    Eig { w: nd.of(list, w), vl: nd.of(left, vl), vr: nd.of(right, vr), alpha: nd.of(list, alphas), beta: nd.of(list, betas) }
+}
+/// Vectors of the matrix as it was before `balance`.
+priv fn balanced_back(v: [fourier.Complex], n: u64, scaling: [f64], perm: [i64], left: bool) -> Vec<fourier.Complex> {
+    let out = std.Vec.filled(n * n, fourier.Complex { re: 0.0, im: 0.0 })
+    for j in 0..n {
+        let by = if left { 1.0 / scaling[j] } else { scaling[j] }
+        let to = perm[j].to_u64() * n
+        for k in 0..n { out[to + k] = v[j * n + k].scale(by) }
+    }
+    out
+}
+/// Only the values.
+pub fn eigvals<T: Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>> = .None) -> nd.Array<fourier.Complex> fails { Error } { eig(a, b, Vectors { right: false })?.w }
+/// Real numbers in place of pairs of conjugates: a matrix W with a block [re, im; -im, re] for each pair, and V with
+/// A V = V W. The two of a pair must stand side by side.
+pub struct Paired { pub w: nd.Array<f64>, pub v: nd.Array<f64> }
+pub fn cdf2rdf(w: nd.Array<fourier.Complex>, v: nd.Array<fourier.Complex>) -> Paired {
+    let n = square_of(v.shape)
+    assert w.shape[w.shape.len() - 1] == n && w.data.len() * n == v.data.len()
+    let out = nd.zeros(v.shape)
+    let real_v = nd.zeros(v.shape)
+    for at in 0..w.data.len() / std.num.max(n, 1) {
+        let base = at * n * n
+        let open = n
+        for k in 0..n {
+            let x = w.data[at * n + k]
+            out.data[base + k * n + k] = x.re
+            if x.im == 0.0 {
+                for i in 0..n { real_v.data[base + i * n + k] = v.data[base + i * n + k].re }
+                continue
+            }
+            if open == n {
+                open = k
+                continue
+            }
+            out.data[base + open * n + k] = w.data[at * n + open].im
+            out.data[base + k * n + open] = x.im
+            for i in 0..n {
+                // v u with u = [i / 2, 1 / 2; -i / 2, 1 / 2]
+                let p = v.data[base + i * n + open]
+                let q = v.data[base + i * n + k]
+                real_v.data[base + i * n + open] = 0.5 * (q.im - p.im)
+                real_v.data[base + i * n + k] = 0.5 * (p.re + q.re)
+            }
+            open = n
+        }
+        assert open == n
+    }
+    Paired { w: out, v: real_v }
+}

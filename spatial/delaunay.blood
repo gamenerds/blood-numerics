@@ -1,0 +1,430 @@
+namespace spatial
+
+/// How to triangulate or to divide space between sites.
+pub struct SiteOptions {
+    /// Cells of the points that are farthest from the site instead of nearest.
+    pub furthest_site: bool = false
+    /// Keep what `add_points` needs.
+    pub incremental: bool = false
+    /// Letters as for `HullOptions`. Without it "Qbb Qc Qz Q12" ("Qc" with `incremental`) and "Qx" from five dimensions on; a Voronoi
+    /// diagram does without "Q12".
+    pub qhull_options: Option<str> = .None
+}
+
+/// The simplices whose circumscribed spheres have no point inside. Points on one sphere are split into simplices without regard to them.
+pub struct Delaunay {
+    pub points: nd.Array<f64>
+    /// The corners of each simplex, counterclockwise in the plane.
+    pub simplices: nd.Array<i64>
+    /// The simplex opposite to each corner, -1 at the border.
+    pub neighbors: nd.Array<i64>
+    /// The normal and the offset of each simplex lifted onto the paraboloid.
+    pub equations: nd.Array<f64>
+    /// Points that are no corners because of rounding, with a simplex and the corner nearest to them.
+    pub coplanar: nd.Array<i64>
+    pub good: nd.Array<bool>
+    /// For a simplex with the corners r the inverse of the matrix with columns r[i] - r[ndim], and below it r[ndim]: `T (x - r)` gives the
+    /// first ndim barycentric coordinates of x. nan where a simplex is too flat.
+    pub transform: nd.Array<f64>
+    pub paraboloid_scale: f64
+    pub paraboloid_shift: f64
+    pub furthest_site: bool
+    pub min_bound: nd.Array<f64>
+    pub max_bound: nd.Array<f64>
+    pub ndim: u64
+    pub npoints: u64
+    pub nsimplex: u64
+    priv o: SiteOptions
+    priv hull: Option<Hull>
+}
+pub fn Delaunay.new(points: nd.Array<f64>, o: SiteOptions = SiteOptions {}) -> Delaunay fails { QhullError } {
+    let dim = fit_points(points)?
+    let r = site_options(dim, o, "Qbb Qc Qz Q12", true)?
+    delaunay_of(points, Hull.build(points.data, dim, move r)?, o)?
+}
+/// Adds points to a triangulation that was built with `incremental`; `restart` builds it anew from all points.
+pub fn Delaunay.add_points(mut t: Delaunay, points: nd.Array<f64>, restart: bool = false) fails { QhullError } requires points.shape.len() == 2 && points.shape[1] == t.ndim {
+    let all = nd.concat([t.points.clone(), points.clone()], 0)
+    if restart {
+        t = Delaunay.new(all, t.o)?
+        return
+    }
+    if points.shape[0] == 0 { return }
+    assert t.o.incremental
+    let .Some(h) = std.mem.replace(mut t.hull, .None) else { fail .Closed }
+    h.add_points(points.data)?
+    t = delaunay_of(all, move h, t.o)?
+}
+/// Lets go of what `add_points` needs.
+pub fn Delaunay.close(mut t: Delaunay) { t.hull = .None }
+
+/// Options for sites; `split` asks for simplices.
+fn site_options(dim: u64, o: SiteOptions, usual: str, split: bool) -> Options fails { QhullError } {
+    let text = o.qhull_options ?? "${if o.incremental { "Qc" } else { usual }}${if dim >= 5 { " Qx" } else { "" }}"
+    let r = Options { delaunay: true, voronoi: !split }
+    r.read(text)?
+    if o.incremental { fit_for_more(text)? }
+    if o.furthest_site {
+        r.infinity = false
+        r.upper = true
+    }
+    if split && !has_word(text, "QJ") { r.split = true }
+    if o.incremental && r.split { r.own_normals = true }
+    r
+}
+priv fn delaunay_of(points: nd.Array<f64>, move hull: Hull, o: SiteOptions) -> Delaunay fails { QhullError } {
+    let h = move hull
+    h.triangulate()?
+    let s = h.simplices()?
+    let scale = if h.scaled { h.last_newhigh / (h.last_high - h.last_low) } else { 1.0 }
+    let shift = if h.scaled { -h.last_low * scale } else { 0.0 }
+    let transform = barycentric_transforms(points, s.corners)
+    let n = s.corners.shape[0]
+    Delaunay {
+        points: points.clone(), simplices: s.corners, neighbors: s.neighbors, equations: s.planes, coplanar: s.coplanar, good: s.good, transform,
+        paraboloid_scale: scale, paraboloid_shift: shift, furthest_site: o.furthest_site, min_bound: points.min_axis(0), max_bound: points.max_axis(0),
+        ndim: points.shape[1], npoints: points.shape[0], nsimplex: n, o: o.clone(), hull: if o.incremental { .Some(move h) } else { .None },
+    }
+}
+priv fn barycentric_transforms(points: nd.Array<f64>, simplices: nd.Array<i64>) -> nd.Array<f64> {
+    let d = points.shape[1]
+    let n = simplices.shape[0]
+    let r = std.Vec.filled(n * (d + 1) * d, 0.0f64)
+    let a = std.Vec.filled(d * d, 0.0f64)
+    let x = std.Vec.filled(d * d, 0.0f64)
+    for s in 0..n {
+        let corners = simplices.data[s * (d + 1)..(s + 1) * (d + 1)]
+        let last = corners[d].to_u64() * d
+        for i in 0..d {
+            let p = corners[i].to_u64() * d
+            for k in 0..d {
+                a[i * d + k] = points.data[p + k] - points.data[last + k]
+                x[i * d + k] = if i == k { 1.0 } else { 0.0 }
+            }
+        }
+        let out = s * (d + 1) * d
+        if invert(mut a, mut x, d) {
+            for i in 0..d { for k in 0..d { r[out + i * d + k] = x[k * d + i] } }
+            for k in 0..d { r[out + d * d + k] = points.data[last + k] }
+        } else { for k in 0..(d + 1) * d { r[out + k] = std.f64.NAN } }
+    }
+    nd.of([n, d + 1, d], r)
+}
+/// Turns the identity in x into the inverse of a, unless a is nearly singular.
+priv fn invert(mut a: [f64], mut x: [f64], n: u64) -> bool {
+    let size = norm(a, n)
+    let rows = std.Vec.filled(n, 0u64)
+    for i in 0..n { rows[i] = i }
+    for c in 0..n {
+        let best = c
+        for i in c + 1..n { if std.f64.abs(a[i * n + c]) > std.f64.abs(a[best * n + c]) { best = i } }
+        if a[best * n + c] == 0.0 { return false }
+        if best != c {
+            rows.swap(best, c)
+            for k in 0..n {
+                a.swap(best * n + k, c * n + k)
+                x.swap(best * n + k, c * n + k)
+            }
+        }
+        for i in c + 1..n {
+            let f = a[i * n + c] / a[c * n + c]
+            for k in c + 1..n { a[i * n + k] = std.f64.fma(-f, a[c * n + k], a[i * n + k]) }
+            for k in 0..n { x[i * n + k] = std.f64.fma(-f, x[c * n + k], x[i * n + k]) }
+        }
+    }
+    let c = n
+    while c > 0 {
+        c -= 1
+        for k in 0..n {
+            x[c * n + k] /= a[c * n + c]
+            for i in 0..c { x[i * n + k] = std.f64.fma(-a[i * n + c], x[c * n + k], x[i * n + k]) }
+        }
+    }
+    // at least three digits have to be right
+    1.0 / size / estimated_norm(x, rows, n) >= 1000.0 * std.f64.EPSILON
+}
+/// The largest sum of a column as Higham's method finds it, which LAPACK uses in dgecon; at times it stops at a smaller column.
+/// The columns are taken in the order of `cols`.
+priv fn estimated_norm(a: [f64], cols: [u64], n: u64) -> f64 {
+    let v = column_mix(a, cols, std.Vec.filled(n, 1.0 / n.to_f64()), n)
+    let most = total(v)
+    if n == 1 { return most }
+    let signs = signs_of(v)
+    let slopes = row_mix(a, cols, signs, n)
+    let at = steepest(slopes)
+    for turn in 0..4 {
+        let unit = std.Vec.filled(n, 0.0f64)
+        unit[at] = 1.0
+        v = column_mix(a, cols, unit, n)
+        let before = most
+        most = total(v)
+        let now = signs_of(v)
+        if now == signs || most <= before { break }
+        signs = now
+        slopes = row_mix(a, cols, signs, n)
+        let last = at
+        at = steepest(slopes)
+        if slopes[last] == std.f64.abs(slopes[at]) { break }
+    }
+    // a vector that a chance cancellation does not fool
+    let wave = Vec.new<f64>()
+    for i in 0..n { wave.push(if i % 2 == 0 { 1.0 } else { -1.0 } * (1.0 + i.to_f64() / (n - 1).to_f64())) }
+    std.f64.max(most, 2.0 * total(column_mix(a, cols, wave, n)) / (3 * n).to_f64())
+}
+priv fn column_mix(a: [f64], cols: [u64], x: [f64], n: u64) -> Vec<f64> {
+    let r = std.Vec.filled(n, 0.0f64)
+    for i in 0..n { for k in 0..n { r[i] += a[i * n + cols[k]] * x[k] } }
+    r
+}
+priv fn row_mix(a: [f64], cols: [u64], x: [f64], n: u64) -> Vec<f64> {
+    let r = std.Vec.filled(n, 0.0f64)
+    for i in 0..n { for k in 0..n { r[k] += a[i * n + cols[k]] * x[i] } }
+    r
+}
+priv fn total(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { s += std.f64.abs(v) }
+    s
+}
+priv fn signs_of(x: [f64]) -> Vec<f64> {
+    let r = Vec.with_capacity<f64>(x.len())
+    for v in x { r.push(if v > 0.0 { 1.0 } else { -1.0 }) }
+    r
+}
+priv fn steepest(x: [f64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..x.len() { if std.f64.abs(x[i]) > std.f64.abs(x[best]) { best = i } }
+    best
+}
+/// The largest sum of a column.
+priv fn norm(a: [f64], n: u64) -> f64 {
+    let most: f64 = 0.0
+    for k in 0..n {
+        let s: f64 = 0.0
+        for i in 0..n { s += std.f64.abs(a[i * n + k]) }
+        most = std.f64.max(most, s)
+    }
+    most
+}
+
+/// For each point a simplex that has it as a corner; for a coplanar point the one near it, and -1 for a point that was left out.
+pub fn Delaunay.vertex_to_simplex(t: Delaunay) -> nd.Array<i64> {
+    let r = std.Vec.filled(t.npoints, -1i64)
+    for i in 0..t.coplanar.shape[0] {
+        let p = t.coplanar.data[3 * i].to_u64()
+        if p < t.npoints { r[p] = t.coplanar.data[3 * i + 1] }
+    }
+    for i in 0..t.simplices.data.len() {
+        let p = t.simplices.data[i].to_u64()
+        if r[p] == -1 { r[p] = (i / (t.ndim + 1)).to_i64() }
+    }
+    nd.list(r)
+}
+/// The points that share an edge with point k are `indices[indptr[k]..indptr[k + 1]]`.
+pub struct VertexNeighbors {
+    pub indptr: nd.Array<i64>
+    pub indices: nd.Array<i64>
+}
+pub fn Delaunay.vertex_neighbor_vertices(t: Delaunay) -> VertexNeighbors {
+    let w = t.ndim + 1
+    let sets: Vec<Vec<i64>> = Vec.with_capacity(t.npoints)
+    for _ in 0..t.npoints { sets.push(Vec.new()) }
+    for s in 0..t.nsimplex {
+        let c = t.simplices.data[s * w..(s + 1) * w]
+        for a in c { for b in c { if a != b && !sets[a.to_u64()].contains(b) { sets[a.to_u64()].push(b) } } }
+    }
+    let indptr = Vec.with_capacity<i64>(t.npoints + 1)
+    let indices = Vec.new<i64>()
+    indptr.push(0)
+    for set in sets {
+        for x in set { indices.push(x) }
+        indptr.push(indices.len().to_i64())
+    }
+    VertexNeighbors { indptr: nd.list(indptr), indices: nd.list(indices) }
+}
+/// The facets of the convex hull of the points.
+pub fn Delaunay.convex_hull(t: Delaunay) -> nd.Array<i64> {
+    let w = t.ndim + 1
+    let r = Vec.new<i64>()
+    for i in 0..t.neighbors.data.len() {
+        if t.neighbors.data[i] != -1 { continue }
+        let s = i / w * w
+        for k in s..s + w { if k != i { r.push(t.simplices.data[k]) } }
+    }
+    let rows = r.len() / t.ndim
+    nd.of([rows, t.ndim], r)
+}
+
+/// Points lifted onto the paraboloid of the triangulation.
+pub fn Delaunay.lift_points(t: Delaunay, x: nd.Array<f64>) -> nd.Array<f64> requires x.shape.len() > 0 && x.shape[x.shape.len() - 1] == t.ndim {
+    let r = Vec.with_capacity<f64>(x.data.len() / t.ndim * (t.ndim + 1))
+    for i in 0..x.data.len() / t.ndim { t.lift_point(x.data[i * t.ndim..(i + 1) * t.ndim], mut r) }
+    let shape = x.shape.clone()
+    shape[shape.len() - 1] = t.ndim + 1
+    nd.of(shape, r)
+}
+priv fn Delaunay.lift_point(t: Delaunay, x: [f64], mut r: Vec<f64>) {
+    let s: f64 = 0.0
+    for v in x {
+        r.push(v)
+        s += v * v
+    }
+    r.push(s * t.paraboloid_scale + t.paraboloid_shift)
+}
+/// How far points lifted onto the paraboloid lie above the plane of each simplex.
+pub fn Delaunay.plane_distance(t: Delaunay, x: nd.Array<f64>) -> nd.Array<f64> requires x.shape.len() > 0 && x.shape[x.shape.len() - 1] == t.ndim {
+    let count = x.data.len() / t.ndim
+    let r = Vec.with_capacity<f64>(count * t.nsimplex)
+    let z = Vec.new<f64>()
+    for i in 0..count {
+        z.clear()
+        t.lift_point(x.data[i * t.ndim..(i + 1) * t.ndim], mut z)
+        for s in 0..t.nsimplex { r.push(t.above_plane(s, z)) }
+    }
+    let shape = x.shape.clone()
+    shape[shape.len() - 1] = t.nsimplex
+    nd.of(shape, r)
+}
+priv fn Delaunay.above_plane(t: Delaunay, s: u64, z: [f64]) -> f64 { height_over(t.equations.data, s, z) }
+/// How far the lifted point z is above the plane of simplex s.
+@inline
+priv fn height_over(planes: [f64], s: u64, z: [f64]) -> f64 {
+    let w = z.len() + 1
+    if w == 4 {
+        let e = planes[4 * s..4 * s + 4]
+        return std.f64.fma(e[2], z[2], std.f64.fma(e[1], z[1], std.f64.fma(e[0], z[0], e[3])))
+    }
+    let e = planes[s * w..(s + 1) * w]
+    let r = e[w - 1]
+    for k in 0..w - 1 { r = std.f64.fma(e[k], z[k], r) }
+    r
+}
+
+pub struct FindSimplex {
+    /// Look at all simplices instead of walking towards the point.
+    pub bruteforce: bool = false
+    /// How far barycentric coordinates may lie outside of 0 to 1.
+    pub tol: f64 = 2.220446049250313e-14
+}
+/// The simplex that has each point inside, -1 for a point outside of the triangulation.
+pub fn Delaunay.find_simplex(t: Delaunay, xi: nd.Array<f64>, o: FindSimplex = FindSimplex {}) -> nd.Array<i64> requires xi.shape.len() > 0 && xi.shape[xi.shape.len() - 1] == t.ndim {
+    let d = t.ndim
+    let count = xi.data.len() / d
+    let r = Vec.with_capacity<i64>(count)
+    let c = std.Vec.filled(d + 1, 0.0f64)
+    let z = Vec.with_capacity<f64>(d + 1)
+    let start: i64 = 0
+    for i in 0..count {
+        let x = xi.data[i * d..(i + 1) * d]
+        if o.bruteforce { r.push(t.search_all(x, mut c, o.tol)) } else {
+            let (s, near) = t.walk_to(x, start, mut c, mut z, o.tol)
+            r.push(s)
+            start = near
+        }
+    }
+    nd.of(xi.shape[0..xi.shape.len() - 1].to_vec(), r)
+}
+priv fn Delaunay.out_of_bounds(t: Delaunay, x: [f64], eps: f64) -> bool {
+    for k in 0..t.ndim { if x[k] < t.min_bound.data[k] - eps || x[k] > t.max_bound.data[k] + eps { return true } }
+    false
+}
+/// One barycentric coordinate; the last one needs the others.
+@inline
+priv fn Delaunay.coordinate(t: Delaunay, s: u64, x: [f64], c: [f64], i: u64) -> f64 {
+    let d = t.ndim
+    if i == d {
+        let r: f64 = 1.0
+        for k in 0..d { r -= c[k] }
+        return r
+    }
+    let m = t.transform.data.view_of()
+    let at = s * d * (d + 1)
+    let r: f64 = 0.0
+    for k in 0..d { r = std.f64.fma(m[at + i * d + k], x[k] - m[at + d * d + k], r) }
+    r
+}
+/// The simplex of a point, and one near it to start from for the next point.
+priv fn Delaunay.walk_to(t: Delaunay, x: [f64], start: i64, mut c: [f64], mut z: Vec<f64>, eps: f64) -> (i64, i64) {
+    if t.nsimplex == 0 || t.out_of_bounds(x, eps) { return (-1, start) }
+    let w = t.ndim + 1
+    let s = if start < 0 { 0 } else { start.to_u64() }
+    // a simplex below the lifted point is not far away
+    z.clear()
+    t.lift_point(x, mut z)
+    let planes = t.equations.data.view_of()
+    let beside = t.neighbors.data.view_of()
+    let lifted = z.view_of()
+    let most = height_over(planes, s, lifted)
+    // the row is cut out where the walk moves on: that keeps a branch there, and the next heights need not wait for this one
+    let row = beside[s * w..s * w + w]
+    let changed = true
+    while changed && !(most > 0.0) {
+        changed = false
+        for k in 0..w {
+            let g = row[k]
+            if g == -1 { continue }
+            let y = height_over(planes, g.to_u64(), lifted)
+            if y > most + eps * (1.0 + std.f64.abs(most)) {
+                // the walk goes on with the next corner, not from the first one
+                s = g.to_u64()
+                most = y
+                row = beside[s * w..s * w + w]
+                changed = true
+            }
+        }
+    }
+    // then towards the point: a negative coordinate says on which side it lies
+    for _ in 0..1 + t.nsimplex / 4 {
+        let inside = true
+        let next: Option<i64> = .None
+        for k in 0..w {
+            c[k] = t.coordinate(s, x, c, k)
+            if c[k] < -eps {
+                next = .Some(t.neighbors.data[s * w + k])
+                break
+            }
+            if !(c[k] <= 1.0 + eps) { inside = false }
+        }
+        if next is .Some(g) {
+            if g == -1 { return (-1, s.to_i64()) }
+            s = g.to_u64()
+            continue
+        }
+        if inside { return (s.to_i64(), s.to_i64()) }
+        break
+    }
+    let r = t.search_all(x, mut c, eps)
+    (r, r)
+}
+priv fn Delaunay.search_all(t: Delaunay, x: [f64], mut c: [f64], eps: f64) -> i64 {
+    if t.out_of_bounds(x, eps) { return -1 }
+    let w = t.ndim + 1
+    let size = t.ndim * w
+    for s in 0..t.nsimplex {
+        if !std.f64.is_nan(t.transform.data[s * size]) {
+            let inside = true
+            for k in 0..w {
+                c[k] = t.coordinate(s, x, c, k)
+                if !(-eps <= c[k] && c[k] <= 1.0 + eps) {
+                    inside = false
+                    break
+                }
+            }
+            if inside { return s.to_i64() }
+            continue
+        }
+        // a flat simplex: its neighbours reach a little into it
+        for i in 0..w {
+            let g = t.neighbors.data[s * w + i]
+            if g == -1 || std.f64.is_nan(t.transform.data[g.to_u64() * size]) { continue }
+            let inside = true
+            for k in 0..w {
+                c[k] = t.coordinate(g.to_u64(), x, c, k)
+                let least = if t.neighbors.data[g.to_u64() * w + k] == s.to_i64() { std.f64.sqrt(eps) } else { eps }
+                if !(-least <= c[k] && c[k] <= 1.0 + eps) { inside = false }
+            }
+            if inside { return g }
+        }
+    }
+    -1
+}
