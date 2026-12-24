@@ -7,6 +7,8 @@ pub trait Number {
     fn pair(re: f64, im: f64) -> Self from {};
     /// A copy that owes nothing to where it came from, so that it may be kept next to what is written.
     fn own(a: Self) -> Self from {};
+    /// The same of a list.
+    fn own_all(a: [Self]) -> Vec<Self> from {};
     fn re(a: Self) -> f64 from {};
     fn im(a: Self) -> f64 from {};
     fn plus(a: Self, b: Self) -> Self from {};
@@ -26,6 +28,10 @@ pub trait Number {
     fn add_scaled(mut y: [Self], a: Self, x: [Self]);
     /// y[to..to + rows] -= A x[from..from + cols], where column j of A starts at a[at + j * down].
     fn take_product(mut y: [Self], to: u64, rows: u64, a: [Self], at: u64, down: u64, from: u64, cols: u64);
+    /// `inner` of each of the first k columns of v with w. The columns stand one after the other and are as long as w.
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> from {};
+    /// y += the sum of by[k] * v[at + k * down..], each as long as y.
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]);
     /// The sum of a[k] * x[at[k]].
     fn gather(a: [Self], at: [u64], x: [Self]) -> Self from {};
 }
@@ -33,6 +39,7 @@ impl Number for f64 {
     @inline fn of(x: f64) -> Self { x }
     @inline fn pair(re: f64, im: f64) -> Self { re }
     @inline fn own(a: Self) -> Self { a }
+    fn own_all(a: [Self]) -> Vec<Self> { a.to_vec() }
     @inline fn re(a: Self) -> f64 { a }
     @inline fn im(a: Self) -> f64 { 0.0 }
     @inline fn plus(a: Self, b: Self) -> Self { a + b }
@@ -125,6 +132,74 @@ impl Number for f64 {
             j += 1
         }
     }
+    /// Two columns at once, each summed as `inner` sums it.
+    @overflow(wrap)
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> {
+        let n = w.len()
+        assert k * n <= v.len()
+        let out = Vec.with_capacity<f64>(k)
+        let j: u64 = 0
+        while j + 2 <= k {
+            let a = v[j * n..(j + 1) * n]
+            let b = v[(j + 1) * n..(j + 2) * n]
+            let (s0, s1, s2, s3) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+            let (t0, t1, t2, t3) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+            let i: u64 = 0
+            while i + 16 <= n {
+                let (w0, w1) = (std.simd.f64x4.load_slice(w, i), std.simd.f64x4.load_slice(w, i + 4))
+                s0 = std.simd.f64x4.add(s0, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i), w0))
+                t0 = std.simd.f64x4.add(t0, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i), w0))
+                s1 = std.simd.f64x4.add(s1, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 4), w1))
+                t1 = std.simd.f64x4.add(t1, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 4), w1))
+                let (w2, w3) = (std.simd.f64x4.load_slice(w, i + 8), std.simd.f64x4.load_slice(w, i + 12))
+                s2 = std.simd.f64x4.add(s2, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 8), w2))
+                t2 = std.simd.f64x4.add(t2, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 8), w2))
+                s3 = std.simd.f64x4.add(s3, std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i + 12), w3))
+                t3 = std.simd.f64x4.add(t3, std.simd.f64x4.mul(std.simd.f64x4.load_slice(b, i + 12), w3))
+                i += 16
+            }
+            let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(s0, s1), std.simd.f64x4.add(s2, s3)))
+            let t = std.simd.f64x4.reduce_add(std.simd.f64x4.add(std.simd.f64x4.add(t0, t1), std.simd.f64x4.add(t2, t3)))
+            while i < n {
+                s += a[i] * w[i]
+                t += b[i] * w[i]
+                i += 1
+            }
+            out.push(s)
+            out.push(t)
+            j += 2
+        }
+        if j < k { out.push(Number.inner(v[j * n..(j + 1) * n], w)) }
+        out
+    }
+    @overflow(wrap)
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]) {
+        let n = y.len()
+        let j: u64 = 0
+        while j + 4 <= by.len() {
+            let c = at + j * down
+            let (a0, a1, a2, a3) = (v[c..c + n], v[c + down..c + down + n], v[c + 2 * down..c + 2 * down + n], v[c + 3 * down..c + 3 * down + n])
+            let (x0, x1, x2, x3) = (by[j], by[j + 1], by[j + 2], by[j + 3])
+            let (s0, s1, s2, s3) = (std.simd.f64x4.splat(x0), std.simd.f64x4.splat(x1), std.simd.f64x4.splat(x2), std.simd.f64x4.splat(x3))
+            let i: u64 = 0
+            while i + 4 <= n {
+                let u = std.simd.f64x4.fma(s0, std.simd.f64x4.load_slice(a0, i), std.simd.f64x4.load_slice(y, i))
+                u = std.simd.f64x4.fma(s1, std.simd.f64x4.load_slice(a1, i), u)
+                u = std.simd.f64x4.fma(s2, std.simd.f64x4.load_slice(a2, i), u)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(s3, std.simd.f64x4.load_slice(a3, i), u), mut y, i)
+                i += 4
+            }
+            while i < n {
+                y[i] = std.f64.fma(x3, a3[i], std.f64.fma(x2, a2[i], std.f64.fma(x1, a1[i], std.f64.fma(x0, a0[i], y[i]))))
+                i += 1
+            }
+            j += 4
+        }
+        while j < by.len() {
+            Number.add_scaled(mut y, by[j], v[at + j * down..at + j * down + n])
+            j += 1
+        }
+    }
     @overflow(wrap)
     fn gather(a: [Self], at: [u64], x: [Self]) -> Self {
         let n = a.len()
@@ -138,6 +213,7 @@ impl Number for fourier.Complex {
     @inline fn of(x: f64) -> Self { fourier.complex(x, 0.0) }
     @inline fn pair(re: f64, im: f64) -> Self { fourier.complex(re, im) }
     @inline fn own(a: Self) -> Self { a }
+    fn own_all(a: [Self]) -> Vec<Self> { a.to_vec() }
     @inline fn re(a: Self) -> f64 { a.re }
     @inline fn im(a: Self) -> f64 { a.im }
     @inline fn plus(a: Self, b: Self) -> Self { fourier.complex(a.re + b.re, a.im + b.im) }
@@ -185,6 +261,16 @@ impl Number for fourier.Complex {
                 y[to + i] = fourier.complex(v.re - (x.re * u.re - x.im * u.im), v.im - (x.re * u.im + x.im * u.re))
             }
         }
+    }
+    fn inner_columns(v: [Self], k: u64, w: [Self]) -> Vec<Self> {
+        let n = w.len()
+        let out = Vec.with_capacity<fourier.Complex>(k)
+        for j in 0..k { out.push(Number.inner(v[j * n..(j + 1) * n], w)) }
+        out
+    }
+    fn add_columns(mut y: [Self], v: [Self], at: u64, down: u64, by: [Self]) {
+        let n = y.len()
+        for j in 0..by.len() { Number.add_scaled(mut y, by[j], v[at + j * down..at + j * down + n]) }
     }
     @overflow(wrap)
     fn gather(a: [Self], at: [u64], x: [Self]) -> Self {
