@@ -1,0 +1,86 @@
+namespace stats
+
+/// How much each number, or each row, counts; empty for all the same. Weights need not add to 1.
+pub struct TwoWeights { pub u: Vec<f64> = [], pub v: Vec<f64> = [] }
+priv fn t_check_weights(w: [f64], n: u64) {
+    assert n > 0 && (w.len() == 0 || w.len() == n)
+    if w.len() == 0 { return }
+    for x in w { assert x >= 0.0 }
+    let sum = t_total(w)
+    assert sum > 0.0 && sum < std.f64.INFINITY
+}
+/// The least work that turns one distribution into the other: the area between their distribution functions.
+pub fn wasserstein_distance(u: [f64], v: [f64], weights: TwoWeights = TwoWeights {}) -> f64 { t_cdf_distance(u, v, weights, false) }
+/// The root of twice the integral of the squared difference of the distribution functions, by G. J. Szekely, "E-statistics" (2002).
+pub fn energy_distance(u: [f64], v: [f64], weights: TwoWeights = TwoWeights {}) -> f64 { std.f64.sqrt(2.0) * std.f64.sqrt(t_cdf_distance(u, v, weights, true)) }
+priv fn t_cdf_distance(u: [f64], v: [f64], w: TwoWeights, square: bool) -> f64 {
+    t_check_weights(w.u, u.len())
+    t_check_weights(w.v, v.len())
+    let (a, b) = (nd.order_of(u), nd.order_of(v))
+    let (whole_u, whole_v) = (if w.u.len() > 0 { t_total(w.u) } else { u.len().to_f64() }, if w.v.len() > 0 { t_total(w.v) } else { v.len().to_f64() })
+    let (i, j): (u64, u64) = (0, 0)
+    let (below_u, below_v): (f64, f64) = (0.0, 0.0)
+    let sum: f64 = 0.0
+    let last = std.f64.NAN
+    while i < u.len() || j < v.len() {
+        // nan comes last
+        let first = j == v.len() || (i < u.len() && (u[a[i]] <= v[b[j]] || v[b[j]] != v[b[j]]))
+        let x = if first { u[a[i]] } else { v[b[j]] }
+        if i + j > 0 {
+            let d = std.f64.abs(below_u / whole_u - below_v / whole_v)
+            sum += (if square { d * d } else { d }) * (x - last)
+        }
+        last = x
+        if first {
+            below_u += if w.u.len() > 0 { w.u[a[i]] } else { 1.0 }
+            i += 1
+        } else {
+            below_v += if w.v.len() > 0 { w.v[b[j]] } else { 1.0 }
+            j += 1
+        }
+    }
+    sum
+}
+/// The least work that carries the rows of u, points in space, to those of v: a linear program over what goes from where to where. Points at infinity on one side
+/// are infinitely far, and nan on both.
+pub fn wasserstein_distance_nd(u: nd.Array<f64>, v: nd.Array<f64>, weights: TwoWeights = TwoWeights {}) -> f64 fails { DataError } {
+    assert u.shape.len() == v.shape.len() && u.shape.len() > 0 && u.shape.len() < 3
+    if u.shape.len() == 1 { return wasserstein_distance(u.data, v.data, weights) }
+    assert u.shape[1] == v.shape[1]
+    let (m, n) = (u.shape[0], v.shape[0])
+    t_check_weights(weights.u, m)
+    t_check_weights(weights.v, n)
+    let (far_u, far_v) = (t_endless(u.data), t_endless(v.data))
+    if far_u != far_v { return std.f64.INFINITY }
+    if far_u { return std.f64.NAN }
+    let (whole_u, whole_v) = (t_total(weights.u), t_total(weights.v))
+    let sides = Vec.with_capacity<f64>(m + n)
+    for i in 0..m { sides.push(if weights.u.len() == 0 { 1.0 / m.to_f64() } else { weights.u[i] / whole_u }) }
+    for j in 0..n { sides.push(if weights.v.len() == 0 { 1.0 / n.to_f64() } else { weights.v[j] / whole_v }) }
+    let cost = spatial.cdist(u, v)
+    if m == n && weights.u.len() == 0 && weights.v.len() == 0 {
+        // equal shares move whole
+        let r = try { optimize.linear_sum_assignment(cost)? }
+        let .Ok((_, to)) = r else { fail .NotFinite }
+        let sum: f64 = 0.0
+        for i in 0..m { sum += cost.data[i * n + to[i]] }
+        return sum / m.to_f64()
+    }
+    let (row, col, one): (Vec<u64>, Vec<u64>, Vec<f64>) = ([], [], [])
+    for i in 0..m {
+        for j in 0..n {
+            for r in [i, m + j] {
+                row.push(r)
+                col.push(i * n + j)
+                one.push(1.0)
+            }
+        }
+    }
+    let r = optimize.linprog(cost.data, optimize.Linprog { a_eq: .Some(optimize.LpMatrix.triplets(m + n, m * n, row, col, one)), b_eq: sides })
+    if !r.success { fail .NoFit }
+    r.fun
+}
+priv fn t_endless(x: [f64]) -> bool {
+    for v in x { if std.f64.abs(v) == std.f64.INFINITY { return true } }
+    false
+}

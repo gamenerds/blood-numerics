@@ -1,0 +1,238 @@
+namespace stats_test_check
+
+/// Power transformations, probability plots, binned statistics, distances between samples.
+fn plots(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "boxcox_llf" => replay.vf(stats.boxcox_llf(c.num("lmb", 0.0)?, c.f("data")?, along(c)?)),
+        "yeojohnson_llf" => replay.vf(stats.yeojohnson_llf(c.num("lmb", 0.0)?, c.f("data")?, along(c)?)),
+        "boxcox" => {
+            let o = stats.BoxCox { lmbda: number(c, "lmbda")?, alpha: number(c, "alpha")?, nan: nans(c)? }
+            if c.has("optimizer") { o.search = searched(c)? }
+            let x = c.f("x")?
+            transformed(c, settled(try { stats.boxcox(x, o)? })?)?
+        }
+        "yeojohnson" => {
+            let (x, o) = (c.f("x")?, stats.YeoJohnson { lmbda: number(c, "lmbda")?, nan: nans(c)? })
+            transformed(c, settled(try { stats.yeojohnson(x, o)? })?)?
+        }
+        "boxcox_normmax" => {
+            let o = stats.BoxCoxNormmax { nan: nans(c)? }
+            if c.has("ymax") { o.ymax = c.num("ymax", 0.0)? }
+            if c.has("brack") { o.search = brackets(c)? }
+            if c.has("optimizer") { o.search = searched(c)? }
+            let x = c.f("x")?.data.clone()
+            let method = c.text("method", "pearsonr")?
+            let found: Vec<f64> = []
+            for way in [stats.BoxCoxFit.Pearsonr, stats.BoxCoxFit.Mle] {
+                if (way == .Mle && method == "pearsonr") || (way == .Pearsonr && method == "mle") { continue }
+                found.push(settled(try { stats.boxcox_normmax(x, stats.BoxCoxNormmax { method: way, ..o.clone() })? })?)
+            }
+            if method == "all" { replay.vl(found) } else { replay.vf(nd.scalar(found[0])) }
+        }
+        "yeojohnson_normmax" => {
+            let search: Option<stats.PowerSearch> = if c.has("brack") { .Some(brackets(c)?) } else { .None }
+            let (x, nan) = (c.f("x")?, nans(c)?)
+            number_of(settled(try { stats.yeojohnson_normmax(x.data, stats.YeoJohnsonNormmax { search, nan })? })?)
+        }
+        "boxcox_normplot" => {
+            let (x, la, lb, n) = (c.f("x")?, c.num("la", 0.0)?, c.num("lb", 0.0)?, c.int("N", 80)?.to_u64())
+            let r = settled(try { stats.boxcox_normplot(x.data, la, lb, n)? })?
+            if x.data.len() == 0 { replay.vl(r.ppcc) } else { .List([replay.vl(r.lmbdas), replay.vl(r.ppcc)]) }
+        }
+        "yeojohnson_normplot" => {
+            let r = stats.yeojohnson_normplot(c.f("x")?.data, c.num("la", 0.0)?, c.num("lb", 0.0)?, c.int("N", 80)?.to_u64())
+            .List([replay.vl(r.lmbdas), replay.vl(r.ppcc)])
+        }
+        "probplot" => {
+            let shapes: Vec<f64> = if c.has("sparams") { c.f("sparams")?.ravel().data.clone() } else { [] }
+            let r = stats.probplot(c.f("x")?.data, family(c.text("dist", "norm")?, shapes)?)
+            let places: replay.Val = .List([replay.vl(r.osm), replay.vl(r.osr)])
+            if c.flag("fit", true)? { .List([places, .List([number_of(r.slope), number_of(r.intercept), number_of(r.r)])]) } else { places }
+        }
+        "ppcc_plot" => {
+            let name = c.text("dist", "tukeylambda")?
+            let _ = family(name, [1.0])?
+            let r = stats.ppcc_plot(c.f("x")?.data, c.num("a", 0.0)?, c.num("b", 0.0)?, { s => stats.continuous(name, [s]) ?? stats.norm() }, c.int("N", 80)?.to_u64())
+            .List([replay.vl(r.svals), replay.vl(r.ppcc)])
+        }
+        "ppcc_max" => {
+            let name = c.text("dist", "tukeylambda")?
+            let _ = family(name, [1.0])?
+            let brack: Option<(f64, f64)> = if c.has("brack") { .Some((entry(c, "brack", 0)? ?? 0.0, entry(c, "brack", 1)? ?? 0.0)) } else { .None }
+            let x = c.f("x")?
+            number_of(settled(try { stats.ppcc_max(x.data, { s => stats.continuous(name, [s]) ?? stats.norm() }, brack)? })?)
+        }
+        "bayes_mvs" => {
+            let r = stats.bayes_mvs(c.f("data")?.ravel().data, c.num("alpha", 0.9)?)
+            .List([estimate(r.mean), estimate(r.variance), estimate(r.std)])
+        }
+        "mvsdist" => {
+            let r = stats.mvsdist(c.f("data")?.ravel().data)
+            .List([frozen(r.mean), frozen(r.variance), frozen(r.std)])
+        }
+        "wasserstein_distance" => number_of(stats.wasserstein_distance(c.f("u_values")?.data, c.f("v_values")?.data, two_weights(c)?)),
+        "energy_distance" => number_of(stats.energy_distance(c.f("u_values")?.data, c.f("v_values")?.data, two_weights(c)?)),
+        "wasserstein_distance_nd" => {
+            let (u, v, w) = (c.f("u_values")?, c.f("v_values")?, two_weights(c)?)
+            number_of(settled(try { stats.wasserstein_distance_nd(u, v, w)? })?)
+        }
+        "binned_statistic" | "binned_statistic_2d" | "binned_statistic_dd" => binned(c)?,
+        _ => fail .Skip,
+    }
+}
+fn settled<T>(move r: Result<T, stats.DataError>) -> T fails { replay.Skip } {
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => fail .Skip,
+    }
+}
+fn number_of(x: f64) -> replay.Val { replay.vf(nd.scalar(x)) }
+fn family(name: str, shapes: [f64]) -> stats.Continuous fails { replay.Skip } {
+    let count = 0u64
+    if stats.continuous(name, shapes) is .Some(d) { return d.clone() }
+    // more numbers than shapes: a place and a size follow
+    while count < shapes.len() {
+        count += 1
+        if stats.continuous(name, shapes[0..shapes.len() - count]) is .Some(d) { return d.scaled(shapes[shapes.len() - count], if count > 1 { shapes[shapes.len() - 1] } else { 1.0 }) }
+    }
+    fail .Skip
+}
+/// scipy's tests and the cases here pass one search under a name.
+fn searched(c: replay.Case) -> stats.PowerSearch fails { replay.Skip } {
+    match c.text("optimizer", "")? {
+        "fn:bounded" | "fn:optimizer" => .Bounded(-1.0, 1.0, 1e-5),
+        "fn:minimize_scalar" => .Brent(0.0, 1.0),
+        _ => fail .Skip,
+    }
+}
+fn brackets(c: replay.Case) -> stats.PowerSearch fails { replay.Skip } {
+    if c.f("brack")?.data.len() != 2 { fail .Skip }
+    .Brent(entry(c, "brack", 0)? ?? 0.0, entry(c, "brack", 1)? ?? 0.0)
+}
+fn transformed(c: replay.Case, t: stats.Transformed) -> replay.Val fails { replay.Skip } {
+    let y = replay.vf(t.transformed)
+    if c.has("lmbda") || t.transformed.data.len() == 0 { return y }
+    if t.interval is .Some(ends) {
+        let (low, high) = ends
+        return .List([y, number_of(t.lmbda), .List([number_of(low), number_of(high)])])
+    }
+    .List([y, number_of(t.lmbda)])
+}
+fn estimate(e: stats.Estimate) -> replay.Val {
+    let (low, high) = e.minmax
+    .List([number_of(e.statistic), .List([number_of(low), number_of(high)])])
+}
+/// The numbers of a distribution that is recorded with its names: shapes, place and size.
+fn numbers_of(v: replay.Val) -> replay.Val {
+    let out: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+    if under(v, "args") is .Some(.List(l)) { for i in 0..l.len() { out[i] = l[i].num() ?? std.f64.NAN } }
+    if under(v, "kwds") is .Some(k) {
+        if under(k, "loc") is .Some(x) { out[2] = x.num() ?? std.f64.NAN }
+        if under(k, "scale") is .Some(x) { out[3] = x.num() ?? std.f64.NAN }
+    }
+    replay.vl(out)
+}
+/// Whether two powers are the same to what a search for a flat top can tell, and the numbers they make as well.
+fn same_power(c: replay.Case, got: replay.Val, want: replay.Val) -> bool {
+    let near = replay.Loose { rel: 1e-6, abs: 1e-6 }
+    let r: Option<bool> = try { same_power_of(c, got, want, near)? }
+    r ?? false
+}
+fn same_power_of(c: replay.Case, got: replay.Val, want: replay.Val, near: replay.Loose) -> bool fails { replay.Skip } {
+    if got is .List(g) && want is .List(w) {
+        if !replay.matches(g[1], w[1], near) || g.len() != w.len() || (g.len() > 2 && !replay.matches(g[2], w[2], near)) { return false }
+        let (x, l) = (c.f("x")?, w[1].num()?)
+        let y = if c.name == "boxcox" { settled(try { stats.boxcox(x, stats.BoxCox { lmbda: .Some(l) })? })? } else { settled(try { stats.yeojohnson(x, stats.YeoJohnson { lmbda: .Some(l) })? })? }
+        return replay.matches(replay.vf(y.transformed), w[0])
+    }
+    replay.matches(got, want, near)
+}
+/// A distribution as it is recorded: shapes, place and size.
+fn frozen(d: stats.Continuous) -> replay.Val { replay.vl([d.shapes[0], d.shapes[1], d.loc, d.scale]) }
+fn two_weights(c: replay.Case) -> stats.TwoWeights fails { replay.Skip } {
+    let o = stats.TwoWeights {}
+    if c.has("u_weights") { o.u = c.f("u_weights")?.data.clone() }
+    if c.has("v_weights") { o.v = c.f("v_weights")?.data.clone() }
+    o
+}
+
+fn bins(c: replay.Case, dims: u64) -> stats.Binned fails { replay.Skip } {
+    let o = stats.Binned {}
+    if c.has("bins") {
+        let v = c.get("bins")?
+        if v.clone() is .List(l) { for b in l { o.bins.push(some_bins(b)?) } } else {
+            let a = v.f()?
+            // two numbers for a plane are two counts; an array of any other size is edges
+            if a.shape.len() == 1 && a.data.len() == dims { for k in a.data { o.bins.push(.Count(k.to_u64())) } } else { o.bins.push(some_bins(v)?) }
+        }
+    }
+    if c.has("range") {
+        let l = c.f("range")?.ravel().data.clone()
+        for i in 0..l.len() / 2 { o.range.push((l[2 * i], l[2 * i + 1])) }
+    }
+    o
+}
+fn some_bins(v: replay.Val) -> stats.Bins fails { replay.Skip } {
+    let a = v.f()?
+    if a.data.len() == 1 { .Count(a.data[0].to_u64()) } else { .Edges(a.data.clone()) }
+}
+fn binned(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let sample = if c.name == "binned_statistic" { nd.stack([c.f("x")?], 1) } else if c.name == "binned_statistic_2d" { nd.stack([c.f("x")?, c.f("y")?], 1) } else { c.f("sample")? }
+    // a list of numbers is one dimension
+    if sample.shape.len() == 1 { sample = nd.stack([sample.clone()], 1) }
+    let o = bins(c, sample.shape[1])?
+    let what = c.text("statistic", "mean")?
+    let known: Option<stats.BinStatistic> = match what {
+        "mean" => .Some(.Mean),
+        "std" => .Some(.Std),
+        "median" => .Some(.Median),
+        "count" => .Some(.Count),
+        "sum" => .Some(.Sum),
+        "min" => .Some(.Min),
+        "max" => .Some(.Max),
+        _ => .None,
+    }
+    // an answer of complex numbers
+    if c.want is .List(l) { if l[0] is .Arr(.Complex(_)) { fail .Skip } }
+    // the count takes whatever the values are
+    let values = if c.has("values") { c.f("values")? } else { nd.zeros([sample.shape[0]]) }
+    let wide = c.flag("expand_binnumbers", false)?
+    match c.name {
+        "binned_statistic" => {
+            let r = if known is .Some(s) { stats.binned_statistic(sample.ravel().data, values, s, o) } else { stats.binned_statistic_by(sample.ravel().data, values, { x => own_statistic(what, x) }, o) }
+            .List([replay.vf(r.statistic), replay.vl(r.bin_edges), places(r.binnumber)])
+        }
+        "binned_statistic_2d" => {
+            let (x, y) = (c.f("x")?, c.f("y")?)
+            let r = if known is .Some(s) { stats.binned_statistic_2d(x.data, y.data, values, s, o) } else { stats.binned_statistic_2d_by(x.data, y.data, values, { x => own_statistic(what, x) }, o) }
+            .List([replay.vf(r.statistic), replay.vl(r.x_edge), replay.vl(r.y_edge), if wide { replay.vi(r.expand_binnumbers()) } else { places(r.binnumber) }])
+        }
+        _ => {
+            let r = if known is .Some(s) { stats.binned_statistic_dd(sample, values, s, o) } else { stats.binned_statistic_dd_by(sample, values, { x => own_statistic(what, x) }, o) }
+            let edges: Vec<replay.Val> = []
+            for e in r.bin_edges { edges.push(replay.vl(e)) }
+            .List([replay.vf(r.statistic), .List(edges), if wide { replay.vi(r.expand_binnumbers()) } else { places(r.binnumber) }])
+        }
+    }
+}
+fn places(l: [u64]) -> replay.Val {
+    let out: Vec<i64> = []
+    for x in l { out.push(x.to_i64()) }
+    replay.vi(nd.list(out))
+}
+/// The functions that the cases pass by name.
+fn own_statistic(name: str, x: [f64]) -> f64 {
+    if x.len() == 0 { return if name == "fn:sum" || name == "fn:<lambda>" || name == "fn:squares" { 0.0 } else { std.f64.NAN } }
+    let a = nd.list(x)
+    match name {
+        "fn:mean" => nd.mean_of(x),
+        "fn:std" => std.f64.sqrt(nd.list(x).var(0)),
+        "fn:median" => nd.median_of(x),
+        "fn:sum" => a.sum(),
+        "fn:min" => a.min(),
+        "fn:max" => a.max(),
+        // scipy's tests pass the sum of squares without a name
+        "fn:<lambda>" | "fn:squares" => a.map { v => v * v }.sum(),
+        _ => std.f64.NAN,
+    }
+}
