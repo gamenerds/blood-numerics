@@ -1,0 +1,515 @@
+namespace sciio
+
+// netCDF 3 files, in the classic format and the one with 64-bit offsets.
+
+/// Text stays as bytes, for the format does not say how letters are written.
+pub enum NcValue {
+    Text(Vec<u8>)
+    /// One number has no axes, more have one.
+    Numbers(Numbers)
+}
+pub struct NcAttribute { pub name: str, pub value: NcValue }
+pub enum NcData {
+    Chars(nd.Array<u8>)
+    /// Of the kinds I8, I16, I32, F32 and F64.
+    Numbers(Numbers)
+}
+pub fn NcData.shape(d: NcData) -> Vec<u64> {
+    match d {
+        .Chars(a) => a.shape.clone(),
+        .Numbers(x) => x.shape(),
+    }
+}
+/// The bytes of one entry.
+priv fn NcData.size(d: NcData) -> u64 {
+    match d {
+        .Chars(_) => 1,
+        .Numbers(x) => x.kind.size(),
+    }
+}
+pub struct NcVariable {
+    pub name: str
+    pub dimensions: Vec<str>
+    pub attributes: Vec<NcAttribute>
+    pub data: NcData
+    /// Whether the first axis is that of the records and may grow.
+    pub is_record: bool
+}
+pub struct NcDimension {
+    pub name: str
+    /// None for the records.
+    pub length: Option<u64>
+}
+pub struct NetcdfFile {
+    /// 1 for the classic format, 2 for 64-bit offsets.
+    pub version: u8
+    pub records: u64
+    pub dimensions: Vec<NcDimension>
+    pub attributes: Vec<NcAttribute>
+    pub variables: Vec<NcVariable>
+}
+
+priv const DIMENSION: i64 = 10
+priv const VARIABLE: i64 = 11
+priv const ATTRIBUTE: i64 = 12
+priv const CHAR: i64 = 2
+priv fn code(k: Kind) -> i64 fails { Error } {
+    match k {
+        .I8 => 1,
+        .I16 => 3,
+        .I32 => 4,
+        .F32 => 5,
+        .F64 => 6,
+        _ => fail .Unsupported("numbers of the kind ${k.name()} in netCDF"),
+    }
+}
+/// The kind for a code; none for text.
+priv fn kind_for(code: i64) -> Option<Kind> fails { Error } {
+    match code {
+        1 => .Some(.I8),
+        2 => .None,
+        3 => .Some(.I16),
+        4 => .Some(.I32),
+        5 => .Some(.F32),
+        6 => .Some(.F64),
+        _ => fail .Bad("a type with the number $code"),
+    }
+}
+fn latin(b: [u8]) -> str {
+    let out = ""
+    for c in b { out.push_char(std.text.Char(c.to_u32())) }
+    out
+}
+/// The text as one byte for each letter.
+fn latin_bytes(t: str) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    for c in t.chars() {
+        if c > 255 { fail .Bad("a name with letters that are not in Latin-1") }
+        out.push(c.to_u8())
+    }
+    out
+}
+fn without_zeros(b: [u8]) -> Vec<u8> {
+    let n = b.len()
+    while n > 0 && b[n - 1] == 0 { n -= 1 }
+    b[0..n].to_vec()
+}
+priv fn padding(n: u64) -> u64 { (4 - n % 4) % 4 }
+
+priv fn Reader.name(mut r: Reader) -> str fails { Error } {
+    let n = r.i32()?
+    if n < 0 { fail .Bad("a name with a negative length") }
+    let at = r.skip(n.to_u64())?
+    let name = latin(without_zeros(r.b[at..r.at]))
+    let _ = r.skip(padding(n.to_u64()))?
+    name
+}
+/// The count at the beginning of a list.
+priv fn Reader.list(mut r: Reader, tag: i64) -> i64 fails { Error } {
+    let found = r.i32()?
+    if found != 0 && found != tag { fail .Bad("another list than the one that has its place here") }
+    r.i32()?
+}
+priv fn put_attribute(mut list: Vec<NcAttribute>, move name: str, move value: NcValue) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            list[i].value = value
+            return
+        }
+    }
+    list.push(NcAttribute { name, value })
+}
+priv fn Reader.attributes(mut r: Reader) -> Vec<NcAttribute> fails { Error } {
+    let out = Vec.new<NcAttribute>()
+    for _ in 0..r.list(ATTRIBUTE)? {
+        let name = r.name()?
+        let kind = kind_for(r.i32()?)?
+        let n = r.i32()?
+        if n < 0 { fail .Bad("a negative count of values") }
+        let size = if kind is .Some(k) { k.size() } else { 1 }
+        let at = r.skip(n.to_u64() * size)?
+        let value: NcValue = if kind is .Some(k) {
+            let x = numbers(r.b[at..r.at], k, true)
+            .Numbers(if n == 1 { x.reshaped([]) } else { x })
+        } else { .Text(without_zeros(r.b[at..r.at])) }
+        let _ = r.skip(padding(n.to_u64() * size))?
+        put_attribute(mut out, name, value)
+    }
+    out
+}
+/// The product, or an end of the file where it is larger than any file.
+priv fn product(shape: [u64], size: u64) -> u64 fails { Error } {
+    let n = size
+    for s in shape { n = std.u64.checked_mul(n, s) ?? fail .Short }
+    n
+}
+priv fn data_from(b: [u8], kind: Option<Kind>, shape: [u64]) -> NcData { if kind is .Some(k) { .Numbers(numbers(b, k, true).reshaped(shape)) } else { .Chars(nd.of(shape.to_vec(), b.to_vec())) } }
+
+/// What the head says of a variable that has records.
+priv struct Recorded { at: u64, kind: Option<Kind>, shape: Vec<u64>, bytes: u64 }
+
+/// Reads a whole file.
+pub fn netcdf_read(b: [u8]) -> NetcdfFile fails { Error } {
+    if b.len() < 4 || b[0] != 'C' || b[1] != 'D' || b[2] != 'F' { fail .Bad("not a netCDF 3 file") }
+    let version = b[3]
+    if version != 1 && version != 2 { fail .Unsupported("version $version of netCDF") }
+    let r = Reader { b, at: 4, big: true }
+    let records = r.i32()?
+    let dimensions = Vec.new<NcDimension>()
+    let names = Vec.new<str>()
+    for _ in 0..r.list(DIMENSION)? {
+        let name = r.name()?
+        let n = r.i32()?
+        if n < 0 { fail .Bad("a dimension with a negative length") }
+        let length: Option<u64> = if n == 0 { .None } else { .Some(n.to_u64()) }
+        let known = false
+        for i in 0..dimensions.len() {
+            if dimensions[i].name == name {
+                dimensions[i].length = length.clone()
+                known = true
+            }
+        }
+        if !known { dimensions.push(NcDimension { name: name.clone(), length }) }
+        names.push(name)
+    }
+    let attributes = r.attributes()?
+    let variables = Vec.new<NcVariable>()
+    let recorded = Vec.new<Recorded>()
+    // The parts of a record follow each other, so only the first place counts.
+    let first: i64 = 0
+    let record_size: i64 = 0
+    for _ in 0..r.list(VARIABLE)? {
+        let name = r.name()?
+        let axes = Vec.new<str>()
+        let shape = Vec.new<u64>()
+        let is_record = false
+        for axis in 0..r.i32()? {
+            let i = r.i32()?
+            if i < 0 || i.to_u64() >= names.len() { fail .Bad("a dimension that is not there") }
+            let dimension = names[i.to_u64()].clone()
+            for d in dimensions {
+                if d.name == dimension {
+                    if d.length is .Some(n) { shape.push(n) } else if axis == 0 { is_record = true } else { fail .Bad("records that are not the first axis") }
+                }
+            }
+            axes.push(dimension)
+        }
+        let own = r.attributes()?
+        let kind = kind_for(r.i32()?)?
+        let bytes = r.i32()?
+        let begin = if version == 1 { r.i32()? } else { r.bits(8)?.cast_signed() }
+        let size = product(shape, if kind is .Some(k) { k.size() } else { 1 })?
+        let data: NcData = .Chars(nd.of([0], []))
+        if is_record {
+            record_size += bytes
+            if first == 0 { first = begin }
+            recorded.push(Recorded { at: variables.len(), kind: kind.clone(), shape, bytes: size })
+        } else {
+            if begin < 0 { fail .Bad("a place before the file") }
+            let there = Reader { b, at: begin.to_u64(), big: true }
+            let at = there.skip(size)?
+            data = data_from(b[at..at + size], kind, shape)
+        }
+        // A name that comes again takes the place of the one before.
+        let place = variables.len()
+        for i in 0..variables.len() { if variables[i].name == name { place = i } }
+        if place < variables.len() {
+            if is_record || variables[place].is_record { fail .Bad("two variables with the name $name") }
+            variables[place] = NcVariable { name, dimensions: axes, attributes: own, data, is_record }
+        } else { variables.push(NcVariable { name, dimensions: axes, attributes: own, data, is_record }) }
+    }
+    let count: u64 = if records < 0 { 0 } else { records.to_u64() }
+    if recorded.len() > 0 {
+        // Bytes and short numbers are filled up to four bytes, unless one variable alone has records.
+        let used: u64 = 0
+        for v in recorded {
+            let small = if v.kind is .Some(k) { k.size() < 4 } else { true }
+            used += v.bytes + (if small && recorded.len() > 1 { padding(v.bytes) } else { 0 })
+        }
+        if first < 0 { fail .Bad("a place before the file") }
+        let there = Reader { b, at: first.to_u64(), big: true }
+        if records < 0 && used > 0 {
+            // A file that was not closed: as many records as there are.
+            if there.left() % used != 0 { fail .Short }
+            count = there.left() / used
+        } else {
+            // The head may promise more than its records need only where the file ends with them.
+            let promised = if record_size < 0 { there.left() } else { product([count], record_size.to_u64())? }
+            if count > 0 && product([count], used)? != (if promised < there.left() { promised } else { there.left() }) { fail .Bad("records that are not as long as their parts") }
+        }
+        let from = there.skip(count * used)?
+        let before: u64 = 0
+        for v in recorded {
+            let bytes = Vec.with_capacity<u8>(count * v.bytes)
+            for i in 0..count {
+                let at = from + i * used + before
+                bytes.push_bytes(b[at..at + v.bytes])
+            }
+            let small = if v.kind is .Some(k) { k.size() < 4 } else { true }
+            before += v.bytes + (if small && recorded.len() > 1 { padding(v.bytes) } else { 0 })
+            let shape: Vec<u64> = [count]
+            for n in v.shape { shape.push(n) }
+            variables[v.at].data = data_from(bytes, v.kind, shape)
+        }
+    }
+    NetcdfFile { version, records: count, dimensions, attributes, variables }
+}
+
+/// An empty file to fill.
+pub fn NetcdfFile.new(version: u8 = 1) -> NetcdfFile {
+    assert version == 1 || version == 2
+    NetcdfFile { version, records: 0, dimensions: [], attributes: [], variables: [] }
+}
+/// A dimension without a length is that of the records. It has to be the first one.
+pub fn NetcdfFile.create_dimension(mut f: NetcdfFile, name: str, length: Option<u64>) {
+    assert length is .Some(_) || f.dimensions.len() == 0
+    f.dimensions.push(NcDimension { name: name.clone(), length: if length is .Some(0) { .None } else { length.clone() } })
+}
+/// A variable over dimensions that are there, and its place in `variables`. Its data must have the lengths of the dimensions; for records, any count.
+pub fn NetcdfFile.create_variable(mut f: NetcdfFile, name: str, dimensions: [str], move data: NcData) -> u64 {
+    let shape = data.shape()
+    assert shape.len() == dimensions.len()
+    let is_record = false
+    for i in 0..dimensions.len() {
+        let known = false
+        for d in f.dimensions {
+            if d.name == dimensions[i] {
+                known = true
+                if d.length is .Some(n) { assert shape[i] == n } else {
+                    assert i == 0
+                    is_record = true
+                }
+            }
+        }
+        assert known
+    }
+    f.variables.push(NcVariable { name: name.clone(), dimensions: dimensions.to_vec(), attributes: [], data, is_record })
+    f.variables.len() - 1
+}
+/// The place of the variable with this name.
+pub fn NetcdfFile.variable(f: NetcdfFile, name: str) -> Option<u64> {
+    for i in 0..f.variables.len() { if f.variables[i].name == name { return .Some(i) } }
+    .None
+}
+fn value_of(list: [NcAttribute], name: str) -> Option<NcValue> {
+    for a in list { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+pub fn NetcdfFile.attribute(f: NetcdfFile, name: str) -> Option<NcValue> { value_of(f.attributes, name) }
+pub fn NcVariable.attribute(v: NcVariable, name: str) -> Option<NcValue> { value_of(v.attributes, name) }
+pub fn NetcdfFile.set_attribute(mut f: NetcdfFile, name: str, move value: NcValue) { put_attribute(mut f.attributes, name.clone(), value) }
+pub fn NcVariable.set_attribute(mut v: NcVariable, name: str, move value: NcValue) { put_attribute(mut v.attributes, name.clone(), value) }
+
+priv fn put_i32(mut out: Vec<u8>, x: u64) fails { Error } {
+    if x > 2147483647 { fail .Unsupported("more than 2 GB in a place of 32 bits") }
+    put_bits(mut out, x, 4, true)
+}
+priv fn put_zeros(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push(0) } }
+priv fn put_name(mut out: Vec<u8>, name: str) fails { Error } {
+    let b = latin_bytes(name)?
+    put_i32(mut out, b.len())?
+    out.push_bytes(b)
+    put_zeros(mut out, padding(b.len()))
+}
+priv fn put_attributes(mut out: Vec<u8>, list: [NcAttribute]) fails { Error } {
+    put_i32(mut out, if list.len() > 0 { ATTRIBUTE.to_u64() } else { 0 })?
+    put_i32(mut out, list.len())?
+    for a in list {
+        put_name(mut out, a.name)?
+        match a.value {
+            .Text(b) => {
+                put_i32(mut out, CHAR.to_u64())?
+                // scipy writes an empty text as one zero.
+                put_i32(mut out, if b.len() == 0 { 1 } else { b.len() })?
+                out.push_bytes(b)
+                put_zeros(mut out, if b.len() == 0 { 4 } else { padding(b.len()) })
+            }
+            .Numbers(x) => {
+                put_i32(mut out, code(x.kind)?.to_u64())?
+                put_i32(mut out, x.len())?
+                put(mut out, x, true)
+                put_zeros(mut out, padding(x.len() * x.kind.size()))
+            }
+        }
+    }
+}
+/// The bytes that fill up a variable: its `_FillValue`, or that of the format.
+priv fn NcVariable.fill(v: NcVariable) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let own = v.attribute("_FillValue")
+    match v.data {
+        .Chars(_) => {
+            if own is .Some(.Text(b)) && b.len() == 1 { return b.clone() }
+            [0]
+        }
+        .Numbers(x) => {
+            if own is .Some(.Numbers(f)) && f.len() == 1 {
+                put(mut out, f.recast(x.kind), true)
+                return out
+            }
+            match x.kind {
+                .I8 => out.push(0x81),
+                .I16 => put_bits(mut out, 0x8001, 2, true),
+                .I32 => put_bits(mut out, 0x80000001, 4, true),
+                .F32 => put_bits(mut out, 0x7cf00000, 4, true),
+                _ => put_bits(mut out, 0x479e000000000000, 8, true),
+            }
+            out
+        }
+    }
+}
+/// The same numbers in another real or whole kind.
+fn Numbers.recast(x: Numbers, kind: Kind) -> Numbers {
+    let a: nd.Any = if kind.is_whole() { if x.a is .I64(v) { .I64(copied(v)) } else { .I64(x.a.to_f64().map { y => std.f64.trunc(y).to_i64() }) } } else { .F64(x.a.to_f64()) }
+    Numbers { kind: kind.clone(), a }
+}
+priv fn NcData.bytes(d: NcData) -> Vec<u8> {
+    match d {
+        .Chars(a) => a.data.clone(),
+        .Numbers(x) => {
+            let out = Vec.with_capacity<u8>(x.len() * x.kind.size())
+            put(mut out, x, true)
+            out
+        }
+    }
+}
+priv fn put_fill(mut out: Vec<u8>, fill: [u8], n: u64) { for _ in 0..n / fill.len() { out.push_bytes(fill) } }
+
+priv fn NcVariable.rank(v: NcVariable) -> u64 { if v.is_record { 1 } else { 0 } }
+/// Whether `a` stands before `b` in the file: the longest first, and those with records at the end.
+priv fn before(a: NcVariable, b: NcVariable) -> bool {
+    if a.rank() != b.rank() { return a.rank() < b.rank() }
+    if a.is_record { return false }
+    let s = a.data.shape()
+    let t = b.data.shape()
+    for i in 0..if s.len() < t.len() { s.len() } else { t.len() } { if s[i] != t[i] { return s[i] > t[i] } }
+    s.len() > t.len()
+}
+/// The bytes of the file. Variables with fewer records than others get zeros for the rest.
+pub fn NetcdfFile.write(f: NetcdfFile) -> Vec<u8> fails { Error } {
+    let records = f.records
+    let recorded: u64 = 0
+    for v in f.variables {
+        if v.data is .Numbers(x) { assert x.fits() }
+        if v.is_record {
+            recorded += 1
+            if v.data.shape()[0] > records { records = v.data.shape()[0] }
+        }
+    }
+    let out: Vec<u8> = ['C', 'D', 'F', f.version]
+    put_i32(mut out, records)?
+    put_i32(mut out, if f.dimensions.len() > 0 { DIMENSION.to_u64() } else { 0 })?
+    put_i32(mut out, f.dimensions.len())?
+    for d in f.dimensions {
+        put_name(mut out, d.name)?
+        put_i32(mut out, d.length ?? 0)?
+    }
+    put_attributes(mut out, f.attributes)?
+    put_i32(mut out, if f.variables.len() > 0 { VARIABLE.to_u64() } else { 0 })?
+    put_i32(mut out, f.variables.len())?
+    let order = Vec.new<u64>()
+    for i in 0..f.variables.len() {
+        order.push(i)
+        let at = i
+        while at > 0 && before(f.variables[i], f.variables[order[at - 1]]) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = i
+    }
+    // Bytes of a variable or of one record, and where their place in the file is written.
+    let sizes = Vec.filled(f.variables.len(), 0u64)
+    let begins = Vec.filled(f.variables.len(), 0u64)
+    let record_size: u64 = 0
+    for i in order {
+        let v = f.variables[i]
+        put_name(mut out, v.name)?
+        put_i32(mut out, v.dimensions.len())?
+        for name in v.dimensions {
+            for k in 0..f.dimensions.len() {
+                if f.dimensions[k].name == name {
+                    put_i32(mut out, k)?
+                    break
+                }
+            }
+        }
+        put_attributes(mut out, v.attributes)?
+        put_i32(mut out, if v.data is .Numbers(x) { code(x.kind)?.to_u64() } else { CHAR.to_u64() })?
+        let shape = v.data.shape()
+        let size = v.data.size() * (if v.is_record { nd.count(shape[1..]) } else { nd.count(shape) })
+        if !v.is_record || recorded > 1 { size += padding(size) }
+        if v.is_record && records == 0 { size = 0 }
+        if v.is_record { record_size += size }
+        put_i32(mut out, size)?
+        sizes[i] = size
+        begins[i] = out.len()
+        put_zeros(mut out, if f.version == 1 { 4 } else { 8 })
+    }
+    let start = out.len()
+    for i in order {
+        let v = f.variables[i]
+        let n: u64 = if f.version == 1 { 4 } else { 8 }
+        if n == 4 && start > 2147483647 { fail .Unsupported("more than 2 GB in a place of 32 bits") }
+        for k in 0..n { out[begins[i] + k] = ((start >> (8 * (n - 1 - k))) & 255).to_u8() }
+        let bytes = v.data.bytes()
+        let fill = v.fill()
+        if !v.is_record {
+            out.push_bytes(bytes)
+            put_fill(mut out, fill, sizes[i] - bytes.len())
+        } else {
+            let shape = v.data.shape()
+            let one = v.data.size() * nd.count(shape[1..])
+            for k in 0..records {
+                let at = start + k * record_size
+                let row = if k < shape[0] { bytes[k * one..(k + 1) * one].to_vec() } else { Vec.filled(one, 0u8) }
+                put_fill(mut row, fill, sizes[i] - one)
+                if at + row.len() > out.len() { out.resize_u8(at + row.len(), 0) }
+                for j in 0..row.len() { out[at + j] = row[j] }
+            }
+        }
+        start += sizes[i]
+    }
+    out
+}
+
+/// Numbers in the unit that a variable stands for, and the places without a value.
+pub struct Scaled {
+    pub data: nd.Array<f64>
+    pub masked: nd.Array<bool>
+}
+priv fn NcVariable.number(v: NcVariable, name: str) -> Option<f64> {
+    if v.attribute(name) is .Some(.Numbers(x)) && x.len() == 1 { return .Some(x.a.to_f64().data[0]) }
+    .None
+}
+/// The data times `scale_factor` plus `add_offset`. Without a value are the places that hold `_FillValue`, or `missing_value` where there is none; they keep that number.
+pub fn NcVariable.scaled(v: NcVariable) -> Scaled fails { Error } {
+    if v.data is .Numbers(x) {
+        let raw = x.a.to_f64()
+        let missing = v.number(if v.attribute("_FillValue") is .Some(_) { "_FillValue" } else { "missing_value" })
+        let masked = if missing is .Some(m) { raw.map { y => y == m || (std.f64.is_nan(m) && std.f64.is_nan(y)) } } else { raw.map { _ => false } }
+        let by = v.number("scale_factor")
+        let plus = v.number("add_offset")
+        let data = raw.zip(masked) { y, hole =>
+            let z = if by is .Some(s) && !hole { y * s } else { y }
+            if plus is .Some(o) && !hole { z + o } else { z }
+        }
+        return Scaled { data, masked }
+    }
+    fail .Unsupported("scaled text")
+}
+/// Puts numbers in place of the data, the other way round from `scaled`. Where a variable has no `_FillValue` or `missing_value`, `missing` becomes both; without it 999999.
+pub fn NcVariable.set_scaled(mut v: NcVariable, x: Scaled, missing: Option<Numbers> = .None) fails { Error } {
+    let kind = if v.data is .Numbers(old) { old.kind.clone() } else { fail .Unsupported("scaled text") }
+    let own = v.attribute("_FillValue") ?? v.attribute("missing_value") ?? NcValue.Numbers(missing.clone() ?? Numbers { kind: .I32, a: .I64(nd.of([], [999999i64])) })
+    if v.attribute("missing_value") is .None { v.set_attribute("missing_value", own.clone()) }
+    if v.attribute("_FillValue") is .None { v.set_attribute("_FillValue", own.clone()) }
+    let hole = v.number("_FillValue") ?? 999999.0
+    let by = v.number("scale_factor") ?? 1.0
+    let plus = v.number("add_offset") ?? 0.0
+    let out = Vec.with_capacity<f64>(x.data.data.len())
+    for i in 0..x.data.data.len() {
+        let y = if x.masked.data[i] { hole } else { (x.data.data[i] - plus) / by }
+        out.push(if kind.is_whole() { std.f64.round_ties_even(y) } else { y })
+    }
+    v.data = .Numbers(reals(nd.of(x.data.shape.clone(), out)).recast(kind))
+}
