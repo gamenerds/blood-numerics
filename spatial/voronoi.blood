@@ -1,0 +1,205 @@
+namespace spatial
+
+/// The cells of space that are nearest to each point, or farthest from it with `furthest_site`.
+pub struct Voronoi {
+    pub points: nd.Array<f64>
+    /// The corners of the cells.
+    pub vertices: nd.Array<f64>
+    /// The two points between which each wall lies.
+    pub ridge_points: nd.Array<i64>
+    /// The corners of each wall, in order around it for points in the plane and in space; -1 is a corner at infinity.
+    pub ridge_vertices: Vec<Vec<i64>>
+    /// The corners of each cell; -1 is a corner at infinity. The point that option "Qz" adds has an empty cell.
+    pub regions: Vec<Vec<i64>>
+    /// The cell of each point, -1 for a point that was left out.
+    pub point_region: nd.Array<i64>
+    pub furthest_site: bool
+    pub min_bound: nd.Array<f64>
+    pub max_bound: nd.Array<f64>
+    pub ndim: u64
+    pub npoints: u64
+    priv o: SiteOptions
+    priv hull: Option<Hull>
+}
+pub fn Voronoi.new(points: nd.Array<f64>, o: SiteOptions = SiteOptions {}) -> Voronoi fails { QhullError } {
+    let dim = fit_points(points)?
+    let r = site_options(dim, o, "Qbb Qc Qz", false)?
+    voronoi_of(points, Hull.build(points.data, dim, move r)?, o)?
+}
+/// Adds points to a diagram that was built with `incremental`; `restart` builds it anew from all points.
+pub fn Voronoi.add_points(mut t: Voronoi, points: nd.Array<f64>, restart: bool = false) fails { QhullError } requires points.shape.len() == 2 && points.shape[1] == t.ndim {
+    let all = nd.concat([t.points.clone(), points.clone()], 0)
+    if restart {
+        t = Voronoi.new(all, t.o)?
+        return
+    }
+    if points.shape[0] == 0 { return }
+    assert t.o.incremental
+    let .Some(h) = std.mem.replace(mut t.hull, .None) else { fail .Closed }
+    h.add_points(points.data)?
+    t = voronoi_of(all, move h, t.o)?
+}
+/// Lets go of what `add_points` needs.
+pub fn Voronoi.close(mut t: Voronoi) { t.hull = .None }
+/// The corners of the wall between two points.
+pub fn Voronoi.ridge_dict(t: Voronoi) -> Map<(i64, i64), Vec<i64>> {
+    let r = Map.new<(i64, i64), Vec<i64>>()
+    for i in 0..t.ridge_vertices.len() { r.insert((t.ridge_points.data[2 * i], t.ridge_points.data[2 * i + 1]), t.ridge_vertices[i].clone()) }
+    r
+}
+priv fn voronoi_of(points: nd.Array<f64>, move hull: Hull, o: SiteOptions) -> Voronoi fails { QhullError } {
+    let h = move hull
+    let dim = points.shape[1]
+    let count = points.shape[0]
+    let walls = Vec.new<i64>()
+    let wall_corners = Vec.new<Vec<i64>>()
+    h.each_wall(mut walls, mut wall_corners)?
+    let regions = Vec.new<Vec<i64>>()
+    let cell = std.Vec.filled(count, -1i64)
+    for v in h.from_vertex(h.vertex_list) {
+        h.order_neighbors(v)?
+        let p = h.vertices[v].point
+        if p < count { cell[p] = regions.len().to_i64() }
+        let r = Vec.new<i64>()
+        let open = false
+        for f in h.vertices[v].neighbors {
+            let i = h.facets[f].visit.to_i64() - 1
+            if i == -1 && open { continue }
+            open = open || i == -1
+            r.push(i)
+        }
+        if r.len() == 1 && open { r.clear() }
+        regions.push(r)
+    }
+    let corners = Vec.new<f64>()
+    for f in h.from_facet(h.facet_list) {
+        if h.facets[f].visit == 0 { continue }
+        let c = h.voronoi_center(h.facets[f].vertices.view_of().to_vec())?
+        for k in 0..dim { corners.push(h.centers[c * h.dim + k]) }
+        h.free_centers.push(c)
+        for p in h.facets[f].coplanar { if p < count { cell[p] = cell[h.vertices[h.near_vertex(f, p)].point] } }
+    }
+    Voronoi {
+        points: points.clone(), vertices: nd.of([corners.len() / dim, dim], corners), ridge_points: nd.of([wall_corners.len(), 2], walls), ridge_vertices: wall_corners,
+        regions, point_region: nd.list(cell), furthest_site: o.furthest_site, min_bound: points.min_axis(0), max_bound: points.max_axis(0), ndim: dim, npoints: count,
+        o: o.clone(), hull: if o.incremental { .Some(move h) } else { .None },
+    }
+}
+
+/// Numbers the facets that have a corner of the diagram, 0 for the others, and lists the walls between the points.
+priv fn Hull.each_wall(mut h: Hull, mut walls: Vec<i64>, mut corners: Vec<Vec<i64>>) fails { QhullError } {
+    h.use_voronoi_centers()
+    h.find_vertex_neighbors()
+    h.visit_id = std.num.max(h.visit_id, h.num_facets)
+    let next: u64 = 1
+    for f in h.from_facet(h.facet_list) {
+        h.facets[f].seen = false
+        h.facets[f].seen2 = true
+        h.facets[f].visit = 0
+        if h.facets[f].upper == h.o.upper {
+            h.facets[f].visit = next
+            next += 1
+        }
+    }
+    let all = h.from_vertex(h.vertex_list)
+    for v in all { h.vertices[v].seen = false }
+    for at in all {
+        h.vertex_visit += 1
+        h.vertices[at].seen = true
+        let around = h.vertices[at].neighbors.clone()
+        for f in around { h.facets[f].seen = h.facets[f].visit < h.num_facets }
+        for f in around {
+            if !h.facets[f].seen { continue }
+            for i in 0..h.facets[f].vertices.len() {
+                let v = h.facets[f].vertices[i]
+                if h.vertices[v].visit == h.vertex_visit || h.vertices[v].seen { continue }
+                h.vertices[v].visit = h.vertex_visit
+                if h.shared_corners(h.vertices[v].neighbors).len() + 1 < h.dim { continue }
+                walls.push(h.vertices[at].point.to_i64())
+                walls.push(h.vertices[v].point.to_i64())
+                let r = Vec.new<i64>()
+                for g in if h.dim == 4 { h.corners_around(at, v) } else { h.sorted_by_number(h.shared_corners(h.vertices[v].neighbors)) } { r.push(h.facets[g].visit.to_i64() - 1) }
+                corners.push(r)
+            }
+        }
+        for f in around { h.facets[f].seen = false }
+    }
+}
+/// Of the facets those that are marked as seen, only one of them at infinity, and one for all that share a centre.
+priv fn Hull.shared_corners(h: Hull, facets: [u64]) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    let centers = Vec.new<u64>()
+    let open = false
+    for f in facets {
+        if !h.facets[f].seen { continue }
+        if h.facets[f].visit != 0 {
+            if h.facets[f].tricoplanar && h.facets[f].center != 0 && !put_new(mut centers, h.facets[f].center) { continue }
+        } else {
+            if open { continue }
+            open = true
+        }
+        r.push(f)
+    }
+    r
+}
+/// The same facets, each one next to the one before it. Only for points in space.
+priv fn Hull.corners_around(mut h: Hull, at: u64, v: u64) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    for i in 0..h.vertices[at].neighbors.len() { h.facets[h.vertices[at].neighbors[i]].seen2 = false }
+    let f: u64 = 0
+    for g in h.vertices[v].neighbors {
+        if !h.facets[g].seen2 {
+            f = g
+            break
+        }
+    }
+    while f != 0 {
+        h.facets[f].seen2 = true
+        r.push(f)
+        let next: u64 = 0
+        for i in 0..h.facets[f].neighbors.len() {
+            let g = h.facets[f].neighbors[i]
+            if h.facets[g].seen2 { continue }
+            if is_in(h.vertices[v].neighbors, g) {
+                next = g
+                break
+            }
+            h.facets[g].seen2 = true
+        }
+        f = next
+    }
+    for i in 0..h.vertices[at].neighbors.len() { h.facets[h.vertices[at].neighbors[i]].seen2 = true }
+    h.shared_corners(r)
+}
+/// By the number of the corner; those at infinity come first, the newest at the front.
+priv fn Hull.sorted_by_number(h: Hull, move facets: Vec<u64>) -> Vec<u64> {
+    facets.sort_by({ a, b => h.number_of(a).cmp(h.number_of(b)) })
+    facets
+}
+priv fn Hull.number_of(h: Hull, f: u64) -> i64 { if h.facets[f].visit != 0 { h.facets[f].visit.to_i64() } else { -h.facets[f].id.to_i64() } }
+/// Puts the facets of a vertex in order: around it for points in the plane, by number otherwise.
+priv fn Hull.order_neighbors(mut h: Hull, v: u64) fails { QhullError } {
+    let left = std.mem.take(mut h.vertices[v].neighbors)
+    if h.dim > 3 {
+        h.vertices[v].neighbors = h.sorted_by_number(move left)
+        return
+    }
+    let r = Vec.with_capacity<u64>(left.len())
+    let f = left[left.len() - 1]
+    left.truncate(left.len() - 1)
+    r.push(f)
+    while left.len() > 0 {
+        let next = NOWHERE
+        for i in 0..left.len() {
+            if is_in(h.facets[f].neighbors, left[i]) {
+                next = i
+                break
+            }
+        }
+        if next == NOWHERE { fail .Broken }
+        f = left[next]
+        drop_at(mut left, next)
+        r.push(f)
+    }
+    h.vertices[v].neighbors = move r
+}
