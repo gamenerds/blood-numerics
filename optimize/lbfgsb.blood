@@ -1,0 +1,665 @@
+namespace optimize
+
+// The limited-memory method for bounded variables of Byrd, Lu, Nocedal and Zhu, after version 3.0 of their L-BFGS-B
+// (ACM Transactions on Mathematical Software 23, 1997, and 38, 2011). Small matrices are kept column after column.
+
+pub struct LbfgsB {
+    /// How many steps are remembered.
+    pub maxcor: u64 = 10
+    /// The least relative fall of the value in an iteration.
+    pub ftol: f64 = 2.2204460492503131e-9
+    pub gtol: f64 = 1e-5
+    pub eps: Vec<f64> = [1e-8f64]
+    pub maxfun: u64 = 15000
+    pub maxiter: u64 = 15000
+    /// The most steps tried along one line.
+    pub maxls: u64 = 20
+    pub finite_diff_rel_step: Vec<f64> = []
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+
+/// Where a variable stands: `Always` within open bounds, `Fixed` when both bounds are one.
+@derive(Copy, Eq)
+priv enum Where { Always, Free, Still, AtLower, AtUpper, Fixed }
+priv fn Where.held(w: Where) -> bool { w == .AtLower || w == .AtUpper || w == .Fixed }
+
+/// The last steps and changes of the gradient, with what is worked out from them.
+priv struct Pairs {
+    n: u64
+    m: u64
+    /// steps and changes, each in its own row, in a ring
+    ws: Vec<f64>
+    wy: Vec<f64>
+    /// S'Y, S'S, the factor of theta S'S + L D^-1 L', the factor of the middle matrix, and what it is updated from
+    sy: Vec<f64>
+    ss: Vec<f64>
+    wt: Vec<f64>
+    wn: Vec<f64>
+    wn1: Vec<f64>
+    theta: f64 = 1.0
+    col: u64 = 0
+    head: u64 = 0
+    tail: u64 = 0
+    updates: u64 = 0
+    updated: bool = false
+}
+priv fn Pairs.forget(mut p: Pairs) {
+    p.col = 0
+    p.head = 0
+    p.theta = 1.0
+    p.updates = 0
+    p.updated = false
+}
+/// The Cholesky factor in the upper triangle; false when there is none.
+fn upper_factor(mut a: [f64], at: u64, lda: u64, n: u64) -> bool {
+    for j in 0..n {
+        for i in 0..j {
+            let s = a[at + i + lda * j]
+            for k in 0..i { s -= a[at + k + lda * i] * a[at + k + lda * j] }
+            a[at + i + lda * j] = s / a[at + i + lda * i]
+        }
+        let d = a[at + j + lda * j]
+        for k in 0..j { d -= a[at + k + lda * j] * a[at + k + lda * j] }
+        if !(d > 0.0) { return false }
+        a[at + j + lda * j] = std.f64.sqrt(d)
+    }
+    true
+}
+/// Solves with an upper triangle, or with its transpose; false when a number of the diagonal is 0.
+fn upper_solve(a: [f64], lda: u64, n: u64, mut b: [f64], at: u64, transposed: bool) -> bool {
+    for i in 0..n { if a[i + lda * i] == 0.0 { return false } }
+    if transposed {
+        for j in 0..n {
+            let s = b[at + j]
+            for i in 0..j { s -= a[i + lda * j] * b[at + i] }
+            b[at + j] = s / a[j + lda * j]
+        }
+        return true
+    }
+    for back in 0..n {
+        let j = n - 1 - back
+        let t = b[at + j] / a[j + lda * j]
+        b[at + j] = t
+        for i in 0..j { b[at + i] -= t * a[i + lda * j] }
+    }
+    true
+}
+/// p = M v with the middle matrix of the compact form of the Hessian.
+priv fn Pairs.middle(s: Pairs, v: [f64], mut p: [f64]) -> bool {
+    let col = s.col
+    let m = s.m
+    if col == 0 { return true }
+    p[col] = v[col]
+    for i in 1..col {
+        let sum: f64 = 0.0
+        for k in 0..i { sum += s.sy[i + m * k] * v[k] / s.sy[k + m * k] }
+        p[col + i] = v[col + i] + sum
+    }
+    if !upper_solve(s.wt, m, col, mut p, col, true) { return false }
+    for i in 0..col { p[i] = v[i] / std.f64.sqrt(s.sy[i + m * i]) }
+    if !upper_solve(s.wt, m, col, mut p, col, false) { return false }
+    for i in 0..col { p[i] = -p[i] / std.f64.sqrt(s.sy[i + m * i]) }
+    for i in 0..col {
+        let sum: f64 = 0.0
+        for k in i + 1..col { sum += s.sy[k + m * i] * p[col + k] / s.sy[i + m * i] }
+        p[i] += sum
+    }
+    true
+}
+/// Takes in the step d and the change of the gradient r.
+priv fn Pairs.add(mut s: Pairs, d: [f64], r: [f64], rr: f64, dr: f64, stp: f64, dtd: f64) -> bool {
+    let n = s.n
+    let m = s.m
+    s.updated = true
+    s.updates += 1
+    if s.updates <= m {
+        s.col = s.updates
+        s.tail = (s.head + s.updates - 1) % m
+    } else {
+        s.tail = (s.tail + 1) % m
+        s.head = (s.head + 1) % m
+    }
+    let to = s.tail * n
+    for i in 0..n {
+        s.ws[to + i] = d[i]
+        s.wy[to + i] = r[i]
+    }
+    s.theta = rr / dr
+    let col = s.col
+    if s.updates > m {
+        for j in 1..col {
+            for i in 0..j { s.ss[i + m * (j - 1)] = s.ss[1 + i + m * j] }
+            for i in j..col { s.sy[i - 1 + m * (j - 1)] = s.sy[i + m * j] }
+        }
+    }
+    let at = s.head
+    for j in 0..col - 1 {
+        s.sy[col - 1 + m * j] = dot(d, s.wy.items.slice(at * n, (at + 1) * n))
+        s.ss[j + m * (col - 1)] = dot(s.ws.items.slice(at * n, (at + 1) * n), d)
+        at = (at + 1) % m
+    }
+    s.ss[col - 1 + m * (col - 1)] = if stp == 1.0 { dtd } else { stp * stp * dtd }
+    s.sy[col - 1 + m * (col - 1)] = dr
+    for j in 0..col { s.wt[m * j] = s.theta * s.ss[m * j] }
+    for i in 1..col {
+        for j in i..col {
+            let sum: f64 = 0.0
+            for k in 0..i { sum += s.sy[i + m * k] * s.sy[j + m * k] / s.sy[k + m * k] }
+            s.wt[i + m * j] = sum + s.theta * s.ss[i + m * j]
+        }
+    }
+    upper_factor(mut s.wt, 0, m, col)
+}
+
+/// The variables in order, the free ones first, and which of them came and went since the last iteration.
+priv struct FreeSet { index: Vec<u64>, count: u64, changed: Vec<u64>, entered: u64 = 0, left: u64 = 0 }
+/// Gives whether the middle matrix has to be worked out again.
+priv fn FreeSet.sort(mut s: FreeSet, at: [Where], compare: bool, updated: bool) -> bool {
+    let n = at.len()
+    s.entered = 0
+    s.left = n
+    if compare {
+        for i in 0..s.count {
+            let k = s.index[i]
+            if at[k].held() {
+                s.left -= 1
+                s.changed[s.left] = k
+            }
+        }
+        for i in s.count..n {
+            let k = s.index[i]
+            if !at[k].held() {
+                s.changed[s.entered] = k
+                s.entered += 1
+            }
+        }
+    }
+    s.count = 0
+    let end = n
+    for i in 0..n {
+        if at[i].held() {
+            end -= 1
+            s.index[end] = i
+        } else {
+            s.index[s.count] = i
+            s.count += 1
+        }
+    }
+    s.left < n || s.entered > 0 || updated
+}
+@inline priv fn sum_over(which: [u64], from: u64, to: u64, a: [f64], ra: u64, b: [f64], rb: u64) -> f64 {
+    let out: f64 = 0.0
+    for k in from..to { out += a[ra + which[k]] * b[rb + which[k]] }
+    out
+}
+/// Factors the middle matrix of the free variables.
+priv fn Pairs.factor(mut s: Pairs, f: FreeSet) -> bool {
+    let n = s.n
+    let m = s.m
+    let m2 = 2 * m
+    let col = s.col
+    let same_part = col
+    if s.updated {
+        if s.updates > m {
+            for jy in 0..m - 1 {
+                let js = m + jy
+                for i in 0..m - 1 - jy {
+                    s.wn1[jy + i + m2 * jy] = s.wn1[jy + 1 + i + m2 * (jy + 1)]
+                    s.wn1[js + i + m2 * js] = s.wn1[js + 1 + i + m2 * (js + 1)]
+                }
+                for i in 0..m - 1 { s.wn1[m + i + m2 * jy] = s.wn1[m + 1 + i + m2 * (jy + 1)] }
+            }
+        }
+        let last = (s.head + col - 1) % m * n
+        for jy in 0..col {
+            let r = (s.head + jy) % m * n
+            s.wn1[col - 1 + m2 * jy] = sum_over(f.index, 0, f.count, s.wy, last, s.wy, r)
+            s.wn1[m + col - 1 + m2 * (m + jy)] = sum_over(f.index, f.count, n, s.ws, last, s.ws, r)
+            s.wn1[m + col - 1 + m2 * jy] = sum_over(f.index, f.count, n, s.ws, last, s.wy, r)
+        }
+        for i in 0..col { s.wn1[m + i + m2 * (col - 1)] = sum_over(f.index, 0, f.count, s.ws, (s.head + i) % m * n, s.wy, last) }
+        same_part = col - 1
+    }
+    // the older rows change by the variables that came and went
+    for iy in 0..same_part {
+        let ri = (s.head + iy) % m * n
+        for jy in 0..iy + 1 {
+            let rj = (s.head + jy) % m * n
+            let yy_in = sum_over(f.changed, 0, f.entered, s.wy, ri, s.wy, rj)
+            let ss_in = sum_over(f.changed, 0, f.entered, s.ws, ri, s.ws, rj)
+            let yy_out = sum_over(f.changed, f.left, n, s.wy, ri, s.wy, rj)
+            let ss_out = sum_over(f.changed, f.left, n, s.ws, ri, s.ws, rj)
+            s.wn1[iy + m2 * jy] = s.wn1[iy + m2 * jy] + yy_in - yy_out
+            s.wn1[m + iy + m2 * (m + jy)] = s.wn1[m + iy + m2 * (m + jy)] - ss_in + ss_out
+        }
+    }
+    for iy in 0..same_part {
+        let ri = (s.head + iy) % m * n
+        for jy in 0..same_part {
+            let rj = (s.head + jy) % m * n
+            let sy_in = sum_over(f.changed, 0, f.entered, s.ws, ri, s.wy, rj)
+            let sy_out = sum_over(f.changed, f.left, n, s.ws, ri, s.wy, rj)
+            let at = m + iy + m2 * jy
+            s.wn1[at] = if iy <= jy { s.wn1[at] + sy_in - sy_out } else { s.wn1[at] - sy_in + sy_out }
+        }
+    }
+    for iy in 0..col {
+        let is = col + iy
+        for jy in 0..iy + 1 {
+            s.wn[jy + m2 * iy] = s.wn1[iy + m2 * jy] / s.theta
+            s.wn[col + jy + m2 * is] = s.wn1[m + iy + m2 * (m + jy)] * s.theta
+        }
+        for jy in 0..iy { s.wn[jy + m2 * is] = -s.wn1[m + iy + m2 * jy] }
+        for jy in iy..col { s.wn[jy + m2 * is] = s.wn1[m + iy + m2 * jy] }
+        s.wn[iy + m2 * iy] += s.sy[iy + m * iy]
+    }
+    if !upper_factor(mut s.wn, 0, m2, col) { return false }
+    for j in col..2 * col {
+        for i in 0..col {
+            let t = s.wn[i + m2 * j]
+            for k in 0..i { t -= s.wn[k + m2 * i] * s.wn[k + m2 * j] }
+            s.wn[i + m2 * j] = t / s.wn[i + m2 * i]
+        }
+    }
+    for i in col..2 * col {
+        for j in i..2 * col {
+            let t: f64 = 0.0
+            for k in 0..col { t += s.wn[k + m2 * i] * s.wn[k + m2 * j] }
+            s.wn[i + m2 * j] += t
+        }
+    }
+    upper_factor(mut s.wn, col + m2 * col, m2, col)
+}
+
+priv struct Box { l: Vec<f64>, u: Vec<f64>, any: bool }
+@inline priv fn Box.below(b: Box, i: u64) -> bool { b.any && b.l[i] != std.f64.NEG_INFINITY }
+@inline priv fn Box.above(b: Box, i: u64) -> bool { b.any && b.u[i] != std.f64.INFINITY }
+/// The largest part of the gradient that does not point out of the bounds.
+priv fn Box.slope(b: Box, x: [f64], g: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..x.len() {
+        let gi = g[i]
+        if std.f64.is_nan(gi) { return gi }
+        if gi < 0.0 {
+            if b.above(i) { gi = std.f64.max(x[i] - b.u[i], gi) }
+        } else if b.below(i) { gi = std.f64.min(x[i] - b.l[i], gi) }
+        out = std.f64.max(out, std.f64.abs(gi))
+    }
+    out
+}
+
+/// Moves the least of t[0..=n] to its end; the first time makes a heap of them.
+priv fn least_last(n: u64, mut t: [f64], mut order: [u64], make: bool) {
+    if make {
+        for k in 2..n + 2 {
+            let v = t[k - 1]
+            let w = order[k - 1]
+            let i = k
+            while i > 1 {
+                let j = i / 2
+                if !(v < t[j - 1]) { break }
+                t[i - 1] = t[j - 1]
+                order[i - 1] = order[j - 1]
+                i = j
+            }
+            t[i - 1] = v
+            order[i - 1] = w
+        }
+    }
+    if n == 0 { return }
+    let i: u64 = 1
+    let least = t[0]
+    let which = order[0]
+    let v = t[n]
+    let w = order[n]
+    while 2 * i <= n {
+        let j = 2 * i
+        if t[j] < t[j - 1] { j += 1 }
+        if !(t[j - 1] < v) { break }
+        t[i - 1] = t[j - 1]
+        order[i - 1] = order[j - 1]
+        i = j
+    }
+    t[i - 1] = v
+    order[i - 1] = w
+    t[n] = least
+    order[n] = which
+}
+@inline priv fn add_to(mut a: [f64], by: f64, b: [f64], n: u64) { for i in 0..n { a[i] += by * b[i] } }
+/// The first minimum along the bent path of the projected gradient, in `z`; `c` becomes W'(z - x). False when the matrix is singular.
+priv fn cauchy(s: Pairs, x: [f64], b: Box, g: [f64], mut at: Vec<Where>, slope: f64, mut z: Vec<f64>, mut c: Vec<f64>) -> bool {
+    let n = s.n
+    let col = s.col
+    let col2 = 2 * col
+    copy_to(mut z, x)
+    c.clear()
+    for _ in 0..col2 { c.push(0.0) }
+    if slope <= 0.0 { return true }
+    let d = zeros(n)
+    let p = zeros(col2)
+    let t = Vec.with_capacity<f64>(n)
+    let order = Vec.with_capacity<u64>(n)
+    let first: u64 = 0
+    let moving = false
+    let endless = false
+    let f1: f64 = 0.0
+    for i in 0..n {
+        let down = -g[i]
+        let tl = if b.below(i) { x[i] - b.l[i] } else { 0.0 }
+        let tu = if b.above(i) { b.u[i] - x[i] } else { 0.0 }
+        if at[i] != .Fixed && at[i] != .Always {
+            at[i] = .Free
+            if b.below(i) && tl <= 0.0 {
+                if down <= 0.0 { at[i] = .AtLower }
+            } else if b.above(i) && tu <= 0.0 {
+                if down >= 0.0 { at[i] = .AtUpper }
+            } else if std.f64.abs(down) <= 0.0 { at[i] = .Still }
+        }
+        if at[i] != .Free && at[i] != .Always { continue }
+        d[i] = down
+        f1 -= down * down
+        for j in 0..col {
+            let r = (s.head + j) % s.m * n
+            p[j] += s.wy[r + i] * down
+            p[col + j] += s.ws[r + i] * down
+        }
+        let until = if b.below(i) && down < 0.0 { tl / -down } else if b.above(i) && down > 0.0 { tu / down } else {
+            moving = true
+            if std.f64.abs(down) > 0.0 { endless = true }
+            continue
+        }
+        t.push(until)
+        order.push(i)
+        if until < t[first] { first = t.len() - 1 }
+    }
+    if s.theta != 1.0 { for j in col..col2 { p[j] *= s.theta } }
+    if t.len() == 0 && !moving { return true }
+    let v = zeros(col2)
+    let wbp = zeros(col2)
+    let f2 = -s.theta * f1
+    let f2_first = f2
+    if col > 0 {
+        if !s.middle(p, mut v) { return false }
+        f2 -= dot(v, p)
+    }
+    let best = -f1 / f2
+    let sum: f64 = 0.0
+    let now: f64 = 0.0
+    let count = t.len()
+    for iter in 0..count {
+        let left = count - 1 - iter
+        let before = now
+        let i: u64 = 0
+        if iter == 0 {
+            now = t[first]
+            i = order[first]
+        } else {
+            if iter == 1 {
+                t[first] = t[count - 1]
+                order[first] = order[count - 1]
+            }
+            least_last(left, mut t, mut order, iter == 1)
+            now = t[left]
+            i = order[left]
+        }
+        let dt = now - before
+        if best < dt { break }
+        sum += dt
+        let di = d[i]
+        d[i] = 0.0
+        z[i] = if di > 0.0 { b.u[i] } else { b.l[i] }
+        at[i] = if di > 0.0 { .AtUpper } else { .AtLower }
+        let zi = z[i] - x[i]
+        f1 = f1 + dt * f2 + di * di - s.theta * di * zi
+        f2 -= s.theta * di * di
+        if col > 0 {
+            add_to(mut c, dt, p, col2)
+            for j in 0..col {
+                let r = (s.head + j) % s.m * n
+                wbp[j] = s.wy[r + i]
+                wbp[col + j] = s.theta * s.ws[r + i]
+            }
+            if !s.middle(wbp, mut v) { return false }
+            let wmc = dot(c, v)
+            let wmp = dot(p, v)
+            let wmw = dot(wbp, v)
+            add_to(mut p, -di, wbp, col2)
+            f1 += di * wmc
+            f2 = f2 + di * 2.0 * wmp - di * di * wmw
+        }
+        f2 = std.f64.max(EPS * f2_first, f2)
+        best = if left > 0 || endless { -f1 / f2 } else { 0.0 }
+    }
+    if best <= 0.0 { best = 0.0 }
+    sum += best
+    add_to(mut z, sum, d, n)
+    if col > 0 { add_to(mut c, best, p, col2) }
+    true
+}
+/// The minimum of the model over the free variables, brought back within the bounds, in `z`.
+priv fn subspace(s: Pairs, f: FreeSet, x: [f64], b: Box, g: [f64], mut z: Vec<f64>, c: [f64]) -> bool {
+    let n = s.n
+    let col = s.col
+    let d = zeros(f.count)
+    if !b.any { for i in 0..n { d[i] = -g[i] } } else {
+        for i in 0..f.count {
+            let k = f.index[i]
+            d[i] = -s.theta * (z[k] - x[k]) - g[k]
+        }
+        let wa = zeros(2 * col)
+        if !s.middle(c, mut wa) { return false }
+        for j in 0..col {
+            let r = (s.head + j) % s.m * n
+            let a2 = s.theta * wa[col + j]
+            for i in 0..f.count { d[i] = d[i] + s.wy[r + f.index[i]] * wa[j] + s.ws[r + f.index[i]] * a2 }
+        }
+    }
+    let wv = zeros(2 * col)
+    for i in 0..col {
+        let r = (s.head + i) % s.m * n
+        let sum1: f64 = 0.0
+        let sum2: f64 = 0.0
+        for j in 0..f.count {
+            sum1 += s.wy[r + f.index[j]] * d[j]
+            sum2 += s.ws[r + f.index[j]] * d[j]
+        }
+        wv[i] = sum1
+        wv[col + i] = s.theta * sum2
+    }
+    if !upper_solve(s.wn, 2 * s.m, 2 * col, mut wv, 0, true) { return false }
+    for i in 0..col { wv[i] = -wv[i] }
+    if !upper_solve(s.wn, 2 * s.m, 2 * col, mut wv, 0, false) { return false }
+    for j in 0..col {
+        let r = (s.head + j) % s.m * n
+        for i in 0..f.count { d[i] = d[i] + s.wy[r + f.index[i]] * wv[j] / s.theta + s.ws[r + f.index[i]] * wv[col + j] }
+    }
+    let by = 1.0 / s.theta
+    for i in 0..f.count { d[i] *= by }
+    let before = z.clone()
+    let touched = false
+    for i in 0..f.count {
+        let k = f.index[i]
+        z[k] += d[i]
+        if b.below(k) {
+            z[k] = std.f64.max(b.l[k], z[k])
+            if z[k] == b.l[k] { touched = true }
+        }
+        if b.above(k) {
+            z[k] = std.f64.min(b.u[k], z[k])
+            if z[k] == b.u[k] { touched = true }
+        }
+    }
+    if !touched { return true }
+    let slope: f64 = 0.0
+    for i in 0..n { slope += (z[i] - x[i]) * g[i] }
+    if !(slope > 0.0) { return true }
+    // the projected point leads uphill: go back along the straight line until the first bound
+    copy_to(mut z, before)
+    let alpha: f64 = 1.0
+    let part: f64 = 1.0
+    let which: u64 = 0
+    for i in 0..f.count {
+        let k = f.index[i]
+        let room = if d[i] < 0.0 && b.below(k) { b.l[k] - z[k] } else if d[i] > 0.0 && b.above(k) { b.u[k] - z[k] } else { std.f64.NAN }
+        if d[i] < 0.0 && room >= 0.0 || d[i] > 0.0 && room <= 0.0 { part = 0.0 } else if d[i] < 0.0 && d[i] * alpha < room || d[i] > 0.0 && d[i] * alpha > room { part = room / d[i] }
+        if part < alpha {
+            alpha = part
+            which = i
+        }
+    }
+    if alpha < 1.0 && d[which] != 0.0 {
+        let k = f.index[which]
+        z[k] = if d[which] > 0.0 { b.u[k] } else { b.l[k] }
+        d[which] = 0.0
+    }
+    for i in 0..f.count { z[f.index[i]] += alpha * d[i] }
+    true
+}
+/// The longest step along d within the bounds.
+priv fn longest(b: Box, x: [f64], d: [f64]) -> f64 {
+    let most: f64 = 1e10
+    for i in 0..x.len() {
+        if d[i] < 0.0 && b.below(i) {
+            let room = b.l[i] - x[i]
+            if room >= 0.0 { most = 0.0 } else if d[i] * most < room { most = room / d[i] }
+        } else if d[i] > 0.0 && b.above(i) {
+            let room = b.u[i] - x[i]
+            if room <= 0.0 { most = 0.0 } else if d[i] * most > room { most = room / d[i] }
+        }
+    }
+    most
+}
+
+pub fn lbfgsb(x0: [f64], jac: Jac, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: LbfgsB = LbfgsB {}) -> OptimizeResult {
+    let n = x0.len()
+    let m = o.maxcor
+    assert n > 0 && m > 0 && o.maxls > 0
+    let b = Box { l: o.lb.clone(), u: o.ub.clone(), any: false }
+    let boxed = o.lb.len() > 0
+    let x = x0.to_vec()
+    if o.lb.len() > 0 {
+        for i in 0..n {
+            assert !(b.l[i] > b.u[i])
+            if b.l[i] == std.f64.INFINITY { b.l[i] = std.f64.NEG_INFINITY }
+            if b.u[i] == std.f64.NEG_INFINITY { b.u[i] = std.f64.INFINITY }
+            if std.f64.is_finite(b.l[i]) || std.f64.is_finite(b.u[i]) { b.any = true }
+            if !(std.f64.is_finite(b.l[i]) && std.f64.is_finite(b.u[i])) { boxed = false }
+        }
+        clip_to(mut x, o.lb, o.ub)
+    }
+    let at = Vec.with_capacity<Where>(n)
+    for i in 0..n { at.push(if !b.below(i) && !b.above(i) { .Always } else if b.above(i) && b.below(i) && b.u[i] - b.l[i] <= 0.0 { .Fixed } else { .Free }) }
+    let fun = Fun.new(x, jac, differences(jac, o.eps, o.finite_diff_rel_step, o.lb, o.ub), .Unknown, tell)
+    let f = fun.f
+    let g = fun.g.clone()
+    let s = Pairs { n, m, ws: zeros(n * m), wy: zeros(n * m), sy: zeros(m * m), ss: zeros(m * m), wt: zeros(m * m), wn: zeros(4 * m * m), wn1: zeros(4 * m * m) }
+    let free = FreeSet { index: std.Vec.from_fn(n, { i => i }), count: n, changed: std.Vec.filled(n, 0u64) }
+    let z = x.clone()
+    let c = Vec.new<f64>()
+    let nit: u64 = 0
+    // counts the lines given up without a remembered step as well
+    let iter: u64 = 0
+    let status: i64 = 2
+    let message = "ABNORMAL: "
+    let slope = b.slope(x, g)
+    if slope <= o.gtol {
+        status = 0
+        message = "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL"
+    }
+    while status == 2 {
+        let again = s.updated
+        if b.any || s.col == 0 {
+            if !cauchy(s, x, b, g, mut at, slope, mut z, mut c) {
+                s.forget()
+                continue
+            }
+            again = free.sort(at, iter > 0 && b.any, s.updated)
+        } else { copy_to(mut z, x) }
+        if free.count != 0 && s.col != 0 {
+            if (again && !s.factor(free)) || !subspace(s, free, x, b, g, mut z, c) {
+                s.forget()
+                continue
+            }
+        }
+        let d = minus(z, x)
+        let size = norm2(d)
+        let dtd = size * size
+        let most = if !b.any { 1e10 } else if iter == 0 { 1.0 } else { longest(b, x, d) }
+        let stp = if iter == 0 && !boxed { std.f64.min(1.0 / size, most) } else { 1.0 }
+        let old_x = x.clone()
+        let old_g = g.clone()
+        let old_f = f
+        let gd = dot(g, d)
+        let gd0 = gd
+        let tries: u64 = 0
+        let good = !(gd >= 0.0)
+        if good {
+            let search = Dcsrch { ftol: 1e-3, gtol: 0.9, xtol: 0.1, stpmin: 0.0, stpmax: most, lenient: true }
+            search.start(stp, f, gd)
+            loop {
+                tries += 1
+                if tries > o.maxls {
+                    good = false
+                    break
+                }
+                if stp == 1.0 { copy_to(mut x, z) } else {
+                    for i in 0..n {
+                        x[i] = stp * d[i] + old_x[i]
+                        if b.below(i) { x[i] = std.f64.max(x[i], b.l[i]) }
+                        if b.above(i) { x[i] = std.f64.min(x[i], b.u[i]) }
+                    }
+                }
+                f = fun.value(x, tell)
+                fun.know_g(tell)
+                copy_to(mut g, fun.g)
+                gd = dot(g, d)
+                if search.next(mut stp, f, gd) != .More { break }
+            }
+        }
+        if !good {
+            copy_to(mut x, old_x)
+            copy_to(mut g, old_g)
+            f = old_f
+            if s.col == 0 { break }
+            s.forget()
+            continue
+        }
+        iter += 1
+        nit += 1
+        slope = b.slope(x, g)
+        if nit >= o.maxiter {
+            status = 1
+            message = "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT"
+            break
+        }
+        if fun.nfev > o.maxfun {
+            status = 1
+            message = "STOP: TOTAL NO. OF F,G EVALUATIONS EXCEEDS LIMIT"
+            break
+        }
+        if slope <= o.gtol {
+            status = 0
+            message = "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL"
+            break
+        }
+        if old_f - f <= o.ftol * std.f64.max(std.f64.max(std.f64.abs(old_f), std.f64.abs(f)), 1.0) {
+            status = 0
+            message = "CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH"
+            break
+        }
+        let r = minus(g, old_g)
+        let rn = norm2(r)
+        let dr = if stp == 1.0 { gd - gd0 } else { (gd - gd0) * stp }
+        if stp != 1.0 { for i in 0..n { d[i] *= stp } }
+        if dr <= EPS * (if stp == 1.0 { -gd0 } else { -gd0 * stp }) {
+            s.updated = false
+            continue
+        }
+        if !s.add(d, r, rn * rn, dr, stp, dtd) { s.forget() }
+    }
+    if status == 2 && (fun.nfev > o.maxfun || nit >= o.maxiter) { status = 1 }
+    let k = std.num.min(s.updates, m)
+    let pairs = lbfgs_inv_hess(nd.of([k, n], s.ws.items.slice(0, k * n).to_vec()), nd.of([k, n], s.wy.items.slice(0, k * n).to_vec()))
+    OptimizeResult { x, fun: f, jac: g, nit, nfev: fun.nfev, njev: fun.ngev, success: status == 0, status, message, lbfgs: .Some(pairs) }
+}

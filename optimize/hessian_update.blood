@@ -1,0 +1,119 @@
+namespace optimize
+
+// Matrices of second derivatives, or their inverses, built up from the changes of the gradient (Nocedal and Wright,
+// "Numerical Optimization", chapter 6).
+
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    /// Broyden, Fletcher, Goldfarb and Shanno; stays positive definite. A change with too little curvature is left out.
+    Bfgs
+    /// The same, but a change with too little curvature is mixed with what the matrix says.
+    BfgsDamped
+    /// The symmetric change of rank one.
+    Sr1
+}
+/// The matrix starts as the unit matrix times a number, or as one of your own.
+pub enum InitScale {
+    Auto
+    Of(f64)
+    Matrix(nd.Array<f64>)
+}
+pub struct HessianUpdate {
+    pub strategy: Strategy = .Bfgs
+    /// 1e-8 for Bfgs and 0.2 for BfgsDamped when absent
+    pub min_curvature: Option<f64> = .None
+    /// of Sr1
+    pub min_denominator: f64 = 1e-8
+    pub init_scale: InitScale = .Auto
+    /// Whether the matrix is the inverse of the Hessian.
+    pub inverse: bool = false
+    priv n: u64 = 0
+    priv first: bool = true
+    priv m: Vec<f64> = []
+}
+/// A strategy whose matrix is the unit matrix of size n.
+pub fn hessian_update(n: u64, strategy: Strategy, inverse: bool = false) -> HessianUpdate {
+    let u = HessianUpdate { strategy, inverse }
+    u.initialize(n)
+    u
+}
+pub fn HessianUpdate.initialize(mut u: HessianUpdate, n: u64) {
+    u.n = n
+    u.first = true
+    u.m = linalg.identity(n)
+}
+pub fn HessianUpdate.dot(u: HessianUpdate, p: [f64]) -> Vec<f64> { linalg.matvec(u.m, p, u.n, u.n) }
+pub fn HessianUpdate.matrix(u: HessianUpdate) -> nd.Array<f64> { nd.of([u.n, u.n], u.m.clone()) }
+priv fn HessianUpdate.auto_scale(u: HessianUpdate, dx: [f64], dg: [f64]) -> f64 {
+    let s2 = dot(dx, dx)
+    let y2 = dot(dg, dg)
+    let ys = std.f64.abs(dot(dg, dx))
+    if ys == 0.0 || y2 == 0.0 || s2 == 0.0 { return 1.0 }
+    if u.inverse { ys / y2 } else { y2 / ys }
+}
+/// Adds by * v v^T.
+priv fn HessianUpdate.add_square(mut u: HessianUpdate, by: f64, v: [f64]) {
+    let n = u.n
+    for i in 0..n {
+        let k = by * v[i]
+        let row = u.m.items.slice_mut(i * n, (i + 1) * n)
+        for j in 0..n { row[j] += k * v[j] }
+    }
+}
+/// Takes in how the gradient changed by `dg` over the step `dx`.
+pub fn HessianUpdate.update(mut u: HessianUpdate, dx: [f64], dg: [f64]) {
+    let n = u.n
+    assert dx.len() == n && dg.len() == n
+    let still = true
+    for x in dx { still = still && x == 0.0 }
+    let level = true
+    for x in dg { level = level && x == 0.0 }
+    if still || level { return }
+    if u.first {
+        let scale: f64 = 1.0
+        match u.init_scale {
+            .Auto => { scale = u.auto_scale(dx, dg) }
+            .Of(x) => { scale = x }
+            .Matrix(a) => {
+                assert a.shape == [n, n]
+                u.m = a.data.clone()
+            }
+        }
+        for i in 0..n * n { u.m[i] *= scale }
+        u.first = false
+    }
+    let w = if u.inverse { dg.to_vec() } else { dx.to_vec() }
+    let z = if u.inverse { dx.to_vec() } else { dg.to_vec() }
+    let mw = u.dot(w)
+    if u.strategy == .Sr1 {
+        let off = minus(z, mw)
+        let denom = dot(w, off)
+        if std.f64.abs(denom) <= u.min_denominator * norm2(w) * norm2(off) { return }
+        u.add_square(1.0 / denom, off)
+        return
+    }
+    let wz = dot(w, z)
+    let wmw = dot(mw, w)
+    if wmw <= 0.0 {
+        let scale = u.auto_scale(dx, dg)
+        u.m = linalg.identity(n)
+        for i in 0..n { u.m[i * n + i] = scale }
+        mw = u.dot(w)
+        wmw = dot(mw, w)
+    }
+    let least = u.min_curvature ?? (if u.strategy == .Bfgs { 1e-8 } else { 0.2 })
+    if wz <= least * wmw {
+        if u.strategy == .Bfgs { return }
+        let by = (1.0 - least) / (1.0 - wz / wmw)
+        for i in 0..n { z[i] = by * z[i] + (1.0 - by) * mw[i] }
+        wz = dot(w, z)
+    }
+    if u.inverse {
+        let k = -1.0 / wz
+        for i in 0..n { for j in 0..n { u.m[i * n + j] += k * (z[i] * mw[j] + mw[i] * z[j]) } }
+        u.add_square((wz + wmw) / (wz * wz), z)
+    } else {
+        u.add_square(1.0 / wz, z)
+        u.add_square(-1.0 / wmw, mw)
+    }
+}

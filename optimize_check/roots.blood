@@ -1,0 +1,184 @@
+namespace optimize_check
+
+fn vn(x: u64) -> replay.Val { .Int(x.to_i64()) }
+fn pairs(a: f64, b: f64) -> replay.Val { .List([.Num(a), .Num(b)]) }
+fn triple(a: (f64, f64, f64)) -> replay.Val { .List([.Num(a.0), .Num(a.1), .Num(a.2)]) }
+/// What a call gives, or that it fails.
+fn told(r: Result<replay.Val, optimize.Error>) -> replay.Val { if r is .Ok(v) { v.clone() } else { .Text("fails") } }
+fn count(c: replay.Case, name: str, other: u64) -> u64 fails { replay.Skip } { c.int(name, other.to_i64())?.to_u64() }
+fn maybe(c: replay.Case, name: str) -> Option<f64> fails { replay.Skip } { if c.has(name) { .Some(c.num(name, 0.0)?) } else { .None } }
+
+fn flag_name(f: optimize.RootFlag) -> str {
+    match f {
+        .Converged => "converged",
+        .NoConvergence => "convergence error",
+        // there only a warning tells of it
+        .ZeroDerivative => "convergence error",
+    }
+}
+fn method_name(m: optimize.RootMethod) -> str {
+    match m {
+        .Bisect => "bisect",
+        .Brentq => "brentq",
+        .Brenth => "brenth",
+        .Ridder => "ridder",
+        .Toms748 => "toms748",
+        .Newton => "newton",
+        .Secant => "secant",
+        .Halley => "halley",
+    }
+}
+fn root_list(r: optimize.RootResults<f64>) -> Vec<replay.Val> { [.Num(r.root), vn(r.iterations), vn(r.function_calls), .Flag(r.converged), .Text(flag_name(r.flag))] }
+fn bracketed(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let a = c.num("a", 0.0)?
+    let b = c.num("b", 0.0)?
+    let o = optimize.RootOptions { xtol: c.num("xtol", 2e-12)?, rtol: c.num("rtol", 8.881784197001252e-16)?, maxiter: count(c, "maxiter", 100)? }
+    let k = count(c, "k", 1)?
+    told(try {
+        let r = match c.name {
+            "bisect" => optimize.bisect(a, b, { x => f.at(x) }, o)?,
+            "brentq" => optimize.brentq(a, b, { x => f.at(x) }, o)?,
+            "brenth" => optimize.brenth(a, b, { x => f.at(x) }, o)?,
+            "ridder" => optimize.ridder(a, b, { x => f.at(x) }, o)?,
+            _ => optimize.toms748(a, b, { x => f.at(x) }, optimize.Toms748 { k, xtol: o.xtol, rtol: o.rtol, maxiter: o.maxiter })?,
+        }
+        .List(root_list(r))
+    })
+}
+fn newton(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let o = optimize.Newton { tol: c.num("tol", 1.48e-8)?, rtol: c.num("rtol", 0.0)?, maxiter: count(c, "maxiter", 50)? }
+    let x0 = c.num("x0", 0.0)?
+    if c.has("fprime2") {
+        let g = tape(c, "fprime")?
+        let h = tape(c, "fprime2")?
+        return .List(root_list(optimize.newton_fprime2(x0, { x => f.at(x) }, { x => g.at(x) }, { x => h.at(x) }, o)))
+    }
+    if c.has("fprime") {
+        let g = tape(c, "fprime")?
+        return .List(root_list(optimize.newton_fprime(x0, { x => f.at(x) }, { x => g.at(x) }, o)))
+    }
+    if c.has("x1") { return .List(root_list(optimize.newton_from(x0, c.num("x1", 0.0)?, { x => f.at(x) }, o))) }
+    .List(root_list(optimize.newton(x0, { x => f.at(x) }, o)))
+}
+fn each_at(f: Tape, x: nd.Array<f64>) -> nd.Array<f64> { x.map { v => f.at(v) } }
+fn newton_each(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let o = optimize.Newton { maxiter: count(c, "maxiter", 50)? }
+    let x0 = c.f("x0")?
+    let r = if c.has("fprime2") {
+        let g = tape(c, "fprime")?
+        let h = tape(c, "fprime2")?
+        optimize.newton_each_fprime2(x0, { x => each_at(f, x) }, { x => each_at(g, x) }, { x => each_at(h, x) }, o)
+    } else if c.has("fprime") {
+        let g = tape(c, "fprime")?
+        optimize.newton_each_fprime(x0, { x => each_at(f, x) }, { x => each_at(g, x) }, o)
+    } else { optimize.newton_each(x0, { x => each_at(f, x) }, o) }
+    // where nothing converges there, it raises
+    if !r.converged.data.contains(true) && !r.zero_der.data.contains(true) { return .Text("fails") }
+    .List([replay.vf(r.root), replay.vb(r.converged), replay.vb(r.zero_der)])
+}
+fn root_scalar(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let o = optimize.RootScalar { x0: maybe(c, "x0")?, x1: maybe(c, "x1")?, xtol: maybe(c, "xtol")?, rtol: maybe(c, "rtol")? }
+    if c.has("maxiter") { o.maxiter = .Some(count(c, "maxiter", 0)?) }
+    if c.has("bracket") {
+        let b = c.f("bracket")?.data
+        o.bracket = .Some((b[0], b[1]))
+    }
+    o.method = match c.text("method", "")? {
+        "" => .None,
+        "bisect" => .Some(.Bisect),
+        "brentq" => .Some(.Brentq),
+        "brenth" => .Some(.Brenth),
+        "ridder" => .Some(.Ridder),
+        "toms748" => .Some(.Toms748),
+        "newton" => .Some(.Newton),
+        "secant" => .Some(.Secant),
+        "halley" => .Some(.Halley),
+        _ => fail .Skip,
+    }
+    let g = if c.has("fprime") { tape(c, "fprime")? } else { f.clone() }
+    let h = if c.has("fprime2") { tape(c, "fprime2")? } else { f.clone() }
+    let two = c.has("fprime2")
+    let one = c.has("fprime")
+    told(try {
+        let r = if two { optimize.root_scalar_fprime2(o, { x => f.at(x) }, { x => g.at(x) }, { x => h.at(x) })? } else if one { optimize.root_scalar_fprime(o, { x => f.at(x) }, { x => g.at(x) })? } else { optimize.root_scalar(o, { x => f.at(x) })? }
+        let l = root_list(r)
+        l.push(.Text(method_name(r.method)))
+        .List(l)
+    })
+}
+fn status_number(s: optimize.ElementStatus) -> replay.Val {
+    .Int(match s {
+        .Converged => 0,
+        .BadValues => -1,
+        .TooManySteps => -2,
+        .NotFinite => -3,
+        .BadInput => -5,
+        .AtLimit => -1,
+    })
+}
+fn tolerances(c: replay.Case) -> optimize.Tolerances fails { replay.Skip } {
+    optimize.Tolerances { xatol: maybe(c, "xatol")?, xrtol: maybe(c, "xrtol")?, fatol: maybe(c, "fatol")?, frtol: maybe(c, "frtol")?, maxiter: if c.has("maxiter") { .Some(count(c, "maxiter", 0)?) } else { .None } }
+}
+fn spread(c: replay.Case) -> optimize.Spread fails { replay.Skip } {
+    optimize.Spread { xmin: c.num("xmin", std.f64.NEG_INFINITY)?, xmax: c.num("xmax", std.f64.INFINITY)?, factor: c.num("factor", 2.0)?, maxiter: count(c, "maxiter", 1000)? }
+}
+fn elementwise(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    match c.name {
+        "find_root" => {
+            let r = optimize.find_root(c.num("a", 0.0)?, c.num("b", 0.0)?, { x => f.at(x) }, tolerances(c)?)
+            .List([.Num(r.x), .Num(r.f_x), .Flag(r.success), status_number(r.status), vn(r.nfev), vn(r.nit), pairs(r.bracket.0, r.bracket.1), pairs(r.f_bracket.0, r.f_bracket.1)])
+        }
+        "find_minimum" => {
+            let r = optimize.find_minimum(c.num("a", 0.0)?, c.num("b", 0.0)?, c.num("c", 0.0)?, { x => f.at(x) }, tolerances(c)?)
+            .List([.Num(r.x), .Num(r.f_x), .Flag(r.success), status_number(r.status), vn(r.nfev), vn(r.nit), triple(r.bracket), triple(r.f_bracket)])
+        }
+        "bracket_root" => {
+            let r = optimize.bracket_root(c.num("xl0", 0.0)?, maybe(c, "xr0")?, { x => f.at(x) }, spread(c)?)
+            .List([.Flag(r.success), status_number(r.status), vn(r.nfev), vn(r.nit), pairs(r.bracket.0, r.bracket.1), pairs(r.f_bracket.0, r.f_bracket.1)])
+        }
+        _ => {
+            let r = optimize.bracket_minimum(c.num("xm0", 0.0)?, maybe(c, "xl0")?, maybe(c, "xr0")?, { x => f.at(x) }, spread(c)?)
+            .List([.Flag(r.success), status_number(r.status), vn(r.nfev), vn(r.nit), triple(r.bracket), triple(r.f_bracket)])
+        }
+    }
+}
+fn bracket(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let v = optimize.bracket(c.num("xa", 0.0)?, c.num("xb", 1.0)?, { x => f.at(x) })
+    if !v.valid { return .Text("fails") }
+    .List([.Num(v.xa), .Num(v.xb), .Num(v.xc), .Num(v.fa), .Num(v.fb), .Num(v.fc), .Num(v.funcalls.to_f64())])
+}
+fn minimize_scalar(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let o = optimize.MinimizeScalar { xtol: if c.has("tol") { maybe(c, "tol")? } else if c.has("xatol") { maybe(c, "xatol")? } else { maybe(c, "xtol")? } }
+    if c.has("maxiter") { o.maxiter = .Some(count(c, "maxiter", 0)?) }
+    o.method = match c.text("method", "")? {
+        "brent" => .Some(.Brent),
+        "golden" => .Some(.Golden),
+        _ => .None,
+    }
+    if c.has("bounds") {
+        let b = c.f("bounds")?.data
+        o.bounds = .Some((b[0], b[1]))
+    }
+    if c.has("bracket") {
+        let b = c.f("bracket")?.data
+        o.bracket = if b.len() == 2 { .From(b[0], b[1]) } else { .Within(b[0], b[1], b[2]) }
+    }
+    told(try {
+        let r = optimize.minimize_scalar({ x => f.at(x) }, o)?
+        if r.status == .NoBracket { return .Text("fails") }
+        .List([.Num(r.x), .Num(r.fun), vn(r.nit), vn(r.nfev), .Flag(r.success)])
+    })
+}
+fn fixed_point(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = c.f("x0")?
+    let o = optimize.FixedPoint { xtol: c.num("xtol", 1e-8)?, maxiter: count(c, "maxiter", 500)?, method: if c.text("method", "del2")? == "del2" { .Del2 } else { .Iteration } }
+    told(try { replay.vf(optimize.fixed_point(x0, { x => each_at(f, x) }, o)?) })
+}
