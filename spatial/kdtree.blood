@@ -1,0 +1,272 @@
+namespace spatial
+
+/// Points in boxes that are halved again and again (Maneewongvatana and Mount 1999), to find neighbours without looking at every point.
+pub struct KDTree {
+    /// One point a row.
+    pub data: nd.Array<f64>
+    /// The number of points and of their coordinates.
+    pub n: u64
+    pub m: u64
+    pub leafsize: u64
+    pub maxes: Vec<f64>
+    pub mins: Vec<f64>
+    /// The rows of `data` in the order of the leaves.
+    pub indices: Vec<u64>
+    /// The length of the box along each dimension, 0 where it does not repeat; empty when none does.
+    pub boxsize: Vec<f64>
+    /// The first one is the root.
+    pub nodes: Vec<KDNode>
+    /// The points in the order of `indices`, so that those of a leaf lie side by side.
+    priv points: Vec<f64>
+}
+/// The points `indices[start_idx..end_idx]`. An inner node has those below `split` along `split_dim` in `less` and the others in `greater`.
+@derive(Copy)
+pub struct KDNode {
+    /// -1 for a leaf
+    pub split_dim: i64
+    pub split: f64
+    pub start_idx: u64
+    pub end_idx: u64
+    /// Places in `nodes`.
+    pub less: u64
+    pub greater: u64
+}
+pub struct Build {
+    /// At most this many points stay together in a leaf.
+    pub leafsize: u64 = 10
+    /// Shrink each box to its points.
+    pub compact_nodes: bool = true
+    /// Halve at the median instead of the middle of the box.
+    pub balanced_tree: bool = true
+    /// The size of a box that repeats, one number for all dimensions or one for each, 0 where it does not repeat.
+    pub boxsize: Vec<f64> = []
+}
+
+/// A tree over the rows of `data`, which must be finite, and lie inside the box if it repeats.
+pub fn KDTree.new(data: nd.Array<f64>, o: Build = Build {}) -> KDTree requires data.shape.len() == 2 && o.leafsize > 0 {
+    let n = data.shape[0]
+    let m = data.shape[1]
+    for x in data.data { assert std.f64.is_finite(x) }
+    assert o.boxsize.len() <= 1 || o.boxsize.len() == m
+    let boxsize = if o.boxsize.len() == 1 { std.Vec.filled(m, o.boxsize[0]) } else { o.boxsize.clone() }
+    if boxsize.len() > 0 { for i in 0..data.data.len() { assert boxsize[i % m] <= 0.0 || (data.data[i] >= 0.0 && data.data[i] < boxsize[i % m]) } }
+    let maxes = std.Vec.filled(m, 0.0f64)
+    let mins = std.Vec.filled(m, 0.0f64)
+    let indices = counted(n)
+    if n > 0 { bounds(data.data, indices, m, mut maxes, mut mins) }
+    let nodes = Vec.new<KDNode>()
+    let upper = maxes.clone()
+    let lower = mins.clone()
+    grow(data.data, m, o, mut indices, mut nodes, 0, n, mut upper, mut lower)
+    let points = Vec.with_capacity<f64>(n * m)
+    for i in indices { for k in 0..m { points.push(data.data[i * m + k]) } }
+    KDTree { data: data.clone(), n, m, leafsize: o.leafsize, maxes, mins, indices, boxsize, nodes, points }
+}
+priv fn bounds(x: [f64], indices: [u64], m: u64, mut maxes: [f64], mut mins: [f64]) {
+    let first = indices[0] * m
+    for k in 0..m {
+        maxes[k] = x[first + k]
+        mins[k] = x[first + k]
+    }
+    for i in indices {
+        let p = x[i * m..(i + 1) * m]
+        for k in 0..m {
+            if p[k] > maxes[k] { maxes[k] = p[k] }
+            if p[k] < mins[k] { mins[k] = p[k] }
+        }
+    }
+}
+/// Puts the rows whose coordinate `d` is below `split` first and says how many there are.
+priv fn part(x: [f64], m: u64, d: u64, mut rows: [u64], split: f64) -> u64 {
+    let k: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if x[r * m + d] < split {
+            rows[i] = rows[k]
+            rows[k] = r
+            k += 1
+        }
+    }
+    k
+}
+/// Puts the row that a sort by coordinate `d` would leave at `k` there, with none larger before it and none smaller behind (Hoare's select).
+priv fn select(x: [f64], m: u64, d: u64, mut rows: [u64], k: u64) {
+    let lo: i64 = 0
+    let hi = rows.len().to_i64() - 1
+    let at = k.to_i64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        // the middle one of three
+        for (a, b) in [(lo, mid), (lo, hi), (mid, hi)] {
+            if x[rows[b.to_u64()] * m + d] < x[rows[a.to_u64()] * m + d] { rows.swap(a.to_u64(), b.to_u64()) }
+        }
+        let pivot = x[rows[mid.to_u64()] * m + d]
+        let i = lo
+        let j = hi
+        while i <= j {
+            while x[rows[i.to_u64()] * m + d] < pivot { i += 1 }
+            while pivot < x[rows[j.to_u64()] * m + d] { j -= 1 }
+            if i <= j {
+                rows.swap(i.to_u64(), j.to_u64())
+                i += 1
+                j -= 1
+            }
+        }
+        if at <= j { hi = j } else if at >= i { lo = i } else { return }
+    }
+}
+/// Adds the node of the rows from `start` to `end` and all below it; gives its place.
+priv fn grow(x: [f64], m: u64, o: Build, mut indices: Vec<u64>, mut nodes: Vec<KDNode>, start: u64, end: u64, mut maxes: Vec<f64>, mut mins: Vec<f64>) -> u64 {
+    let place = nodes.len()
+    nodes.push(KDNode { split_dim: -1, split: 0.0, start_idx: start, end_idx: end, less: 0, greater: 0 })
+    if end - start <= o.leafsize { return place }
+    if o.compact_nodes { bounds(x, indices[start..end], m, mut maxes, mut mins) }
+    while true {
+        let d: u64 = 0
+        let size: f64 = 0.0
+        for k in 0..m {
+            if maxes[k] - mins[k] > size {
+                d = k
+                size = maxes[k] - mins[k]
+            }
+        }
+        if m == 0 || maxes[d] == mins[d] { return place }
+        let rows = indices.slice_mut(start, end)
+        let split = (maxes[d] + mins[d]) / 2.0
+        let count: u64 = 0
+        if o.balanced_tree {
+            let mid = (end - start) / 2
+            select(x, m, d, mut rows, mid)
+            split = x[rows[mid] * m + d]
+            count = part(x, m, d, mut rows, split)
+        } else { count = part(x, m, d, mut rows, split) }
+        if count == 0 || count == end - start {
+            // slide to the nearest point that leaves something on both sides
+            let least = std.f64.INFINITY
+            let most = -std.f64.INFINITY
+            for r in rows {
+                least = std.f64.min(least, x[r * m + d])
+                most = std.f64.max(most, x[r * m + d])
+            }
+            split = if count == 0 { nd.next_after(least, std.f64.INFINITY) } else { most }
+            count = part(x, m, d, mut rows, split)
+            if count == 0 || count == end - start {
+                // all are equal along this dimension; the box did not know
+                maxes[d] = least
+                mins[d] = least
+                continue
+            }
+        }
+        let middle = start + count
+        let less: u64 = 0
+        let greater: u64 = 0
+        if o.compact_nodes {
+            less = grow(x, m, o, mut indices, mut nodes, start, middle, mut maxes, mut mins)
+            greater = grow(x, m, o, mut indices, mut nodes, middle, end, mut maxes, mut mins)
+        } else {
+            let upper = maxes.clone()
+            let lower = mins.clone()
+            upper[d] = split
+            less = grow(x, m, o, mut indices, mut nodes, start, middle, mut upper, mut lower)
+            upper = maxes.clone()
+            lower = mins.clone()
+            lower[d] = split
+            greater = grow(x, m, o, mut indices, mut nodes, middle, end, mut upper, mut lower)
+        }
+        nodes[place] = KDNode { split_dim: d.to_i64(), split, start_idx: start, end_idx: end, less, greater }
+        return place
+    }
+    place
+}
+
+@derive(Copy, Eq)
+enum Power { One, Two, Top, Other }
+/// How distances are measured inside a tree: all of them as sums of powers, whose root is taken at the end.
+struct Ruler { p: f64, power: Power, full: Vec<f64> }
+fn KDTree.ruler(t: KDTree, p: f64) -> Ruler {
+    assert p >= 1.0
+    Ruler { p, power: if p == 2.0 { .Two } else if p == 1.0 { .One } else if p == std.f64.INFINITY { .Top } else { .Other }, full: t.boxsize.clone() }
+}
+@inline
+fn Ruler.up(r: Ruler, d: f64) -> f64 {
+    match r.power {
+        .Two => d * d,
+        .One | .Top => d,
+        .Other => std.f64.pow(d, r.p),
+    }
+}
+@inline
+fn Ruler.down(r: Ruler, d: f64) -> f64 {
+    match r.power {
+        .Two => std.f64.sqrt(d),
+        .One | .Top => d,
+        .Other => std.f64.pow(d, 1.0 / r.p),
+    }
+}
+@inline
+fn Ruler.join(r: Ruler, sum: f64, d: f64) -> f64 { if r.power == .Top { std.f64.max(sum, d) } else { sum + d } }
+/// A limit as a sum of powers.
+fn Ruler.limit(r: Ruler, d: f64) -> f64 { if d == std.f64.INFINITY { d } else { r.up(d) } }
+/// What an allowed error does to a limit.
+fn Ruler.slack(r: Ruler, eps: f64) -> f64 { if eps == 0.0 { 1.0 } else { 1.0 / r.up(1.0 + eps) } }
+/// The distance of two points as a sum of powers; once it is above `most` any larger number may come out.
+@inline
+fn Ruler.apart(r: Ruler, x: [f64], y: [f64], most: f64) -> f64 {
+    let n = y.len()
+    let a = x[0..n]
+    let sum: f64 = 0.0
+    if r.power == .Two && r.full.len() == 0 {
+        for k in 0..n { sum += (a[k] - y[k]) * (a[k] - y[k]) }
+        return sum
+    }
+    for k in 0..n {
+        let d = std.f64.abs(a[k] - y[k])
+        if r.full.len() > 0 && r.full[k] > 0.0 && d > 0.5 * r.full[k] { d = std.f64.abs(d - r.full[k]) }
+        sum = r.join(sum, r.up(d))
+        if sum > most { return sum }
+    }
+    sum
+}
+/// The smallest and the largest distance along dimension k between two intervals.
+fn Ruler.gap(r: Ruler, k: u64, amin: f64, amax: f64, bmin: f64, bmax: f64) -> (f64, f64) {
+    let full = if r.full.len() > 0 { r.full[k] } else { 0.0 }
+    if full <= 0.0 { return (std.f64.max(0.0, std.f64.max(amin - bmax, bmin - amax)), std.f64.max(amax - bmin, bmax - amin)) }
+    let half = 0.5 * full
+    let near = amin - bmax
+    let far = amax - bmin
+    if far <= 0.0 || near >= 0.0 {
+        let lo = std.f64.min(std.f64.abs(near), std.f64.abs(far))
+        let hi = std.f64.max(std.f64.abs(near), std.f64.abs(far))
+        if hi < half { return (lo, hi) }
+        if lo > half { return (full - hi, full - lo) }
+        return (std.f64.min(lo, full - hi), half)
+    }
+    (0.0, std.f64.min(half, std.f64.max(-near, far)))
+}
+/// The distance of a coordinate from an interval.
+fn Ruler.side(r: Ruler, k: u64, x: f64, lo: f64, hi: f64) -> f64 {
+    let full = if r.full.len() > 0 { r.full[k] } else { 0.0 }
+    if full <= 0.0 { return std.f64.max(0.0, std.f64.max(x - hi, lo - x)) }
+    if x - hi < 0.0 && x - lo > 0.0 { return 0.0 }
+    let a = std.f64.abs(x - hi)
+    let b = std.f64.abs(x - lo)
+    let near = std.f64.min(a, b)
+    let far = std.f64.max(a, b)
+    if far < 0.5 * full { return near }
+    if near > 0.5 * full { return full - far }
+    std.f64.min(near, full - far)
+}
+/// A point moved into the box that repeats.
+fn KDTree.inside(t: KDTree, x: [f64], mut out: [f64]) {
+    for k in 0..t.m {
+        let v = x[k]
+        assert std.f64.is_finite(v)
+        let full = if t.boxsize.len() > 0 { t.boxsize[k] } else { 0.0 }
+        if full > 0.0 {
+            v -= std.f64.floor(v / full) * full
+            while v >= full { v -= full }
+            while v < 0.0 { v += full }
+        }
+        out[k] = v
+    }
+}

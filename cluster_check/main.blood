@@ -1,10 +1,316 @@
 namespace cluster_check
 
-/// The answer of the package to a recorded call; fails with Skip where it has none.
-fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
-    match c.name {
+fn metric(c: replay.Case) -> spatial.Metric fails { replay.Skip } {
+    match c.text("metric", "euclidean")? {
+        "braycurtis" => .Braycurtis,
+        "canberra" => .Canberra,
+        "chebyshev" => .Chebyshev,
+        "cityblock" => .Cityblock,
+        "correlation" => .Correlation,
+        "cosine" => .Cosine,
+        "euclidean" => .Euclidean,
+        "hamming" => .Hamming,
+        "jaccard" => .Jaccard,
+        "jensenshannon" => .Jensenshannon,
+        "minkowski" => .Minkowski(2.0),
+        "seuclidean" => .Seuclidean([]),
+        "sqeuclidean" => .Sqeuclidean,
         _ => fail .Skip,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+fn method(c: replay.Case) -> cluster.Method fails { replay.Skip } {
+    match c.text("method", "single")? {
+        "single" => .Single,
+        "complete" => .Complete,
+        "average" => .Average,
+        "weighted" => .Weighted,
+        "centroid" => .Centroid,
+        "median" => .Median,
+        "ward" => .Ward,
+        _ => fail .Skip,
+    }
+}
+fn criterion(c: replay.Case) -> cluster.Criterion fails { replay.Skip } {
+    match c.text("criterion", "inconsistent")? {
+        "inconsistent" => .Inconsistent,
+        "distance" => .Distance,
+        "maxclust" => .Maxclust,
+        "monocrit" => .Monocrit,
+        "maxclust_monocrit" => .MaxclustMonocrit,
+        _ => fail .Skip,
+    }
+}
+fn side(c: replay.Case, name: str) -> cluster.Side fails { replay.Skip } {
+    if !c.has(name) { return .AsGiven }
+    match c.get(name)? {
+        .Flag(on) => if on { .Ascending } else { .AsGiven },
+        .Text(t) => if t == "ascending" { .Ascending } else if t == "descending" { .Descending } else { fail .Skip },
+        _ => fail .Skip,
+    }
+}
+fn known<T>(move r: Result<T, cluster.Error>) -> T fails { replay.Skip } {
+    match move r {
+        .Ok(x) => x,
+        .Err(_) => fail .Skip,
+    }
+}
+fn texts(v: replay.Val) -> Vec<str> fails { replay.Skip } {
+    if v is .List(xs) {
+        let out = Vec.new<str>()
+        for x in xs { if x is .Text(t) { out.push(t.clone()) } else { fail .Skip } }
+        return out
+    }
+    fail .Skip
+}
+fn words(list: [str]) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for t in list { out.push(if t == "" { .None } else { .Text(t.clone()) }) }
+    .List(out)
+}
+fn numbers(list: [f64]) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for x in list { out.push(.Num(x)) }
+    .List(out)
+}
+fn corners(list: [[f64; 4]]) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for q in list { out.push(numbers(q)) }
+    .List(out)
+}
+fn drawing(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let above = c.text("above_threshold_color", "C0")?
+    // The one call of scipy's tests with a green top is made after `set_link_color_palette(['c', 'm', 'y', 'k'])`.
+    let palette: Vec<str> = if above == "g" { ["c", "m", "y", "k"] } else { cluster.Dendrogram {}.palette }
+    let z = c.f("Z")?
+    let o = cluster.Dendrogram {
+        p: c.num("p", 30.0)?.to_i64()
+        truncate_mode: match c.text("truncate_mode", "none")? {
+            "lastp" => .Lastp,
+            "level" | "mtica" => .Level,
+            _ => .Off,
+        }
+        color_threshold: if c.has("color_threshold") { .Some(c.num("color_threshold", 0.0)?) } else { .None }
+        labels: if c.has("labels") { texts(c.get("labels")?)? } else { [] }
+        count_sort: side(c, "count_sort")?
+        distance_sort: side(c, "distance_sort")?
+        show_leaf_counts: c.flag("show_leaf_counts", true)?
+        show_contracted: c.flag("show_contracted", false)?
+        palette
+        above_threshold_color: above
+    }
+    let d = if c.flag("named", false)? { cluster.dendrogram_by(z, o, { i => .Some("<$i>") }, { i => .Some("c${i % 3}") }) } else { cluster.dendrogram(z, o) }
+    let leaves = Vec.new<replay.Val>()
+    for x in d.leaves { leaves.push(.Int(x)) }
+    let ivl = Vec.new<replay.Val>()
+    for t in d.ivl { ivl.push(.Text(t.clone())) }
+    .List([.Text("icoord"), corners(d.icoord), .Text("dcoord"), corners(d.dcoord), .Text("ivl"), .List(ivl), .Text("leaves"), .List(leaves), .Text("color_list"), words(d.color_list), .Text("leaves_color_list"), words(d.leaves_color_list)])
+}
+fn node(tree: [cluster.ClusterNode], id: u64) -> replay.Val {
+    let c = tree[id]
+    let left: replay.Val = if c.left is .Some(l) { node(tree, l) } else { .None }
+    let right: replay.Val = if c.right is .Some(r) { node(tree, r) } else { .None }
+    .List([.Text("id"), .Int(id.to_i64()), .Text("left"), left, .Text("right"), right, .Text("dist"), .Num(c.dist), .Text("count"), .Int(c.count.to_i64())])
+}
+fn book(b: cluster.Book) -> replay.Val { .List([replay.vf(b.codebook), .Num(b.distortion)]) }
+fn groups(g: cluster.Groups) -> replay.Val { .List([replay.vf(g.centroid), replay.vi(g.label)]) }
+
+/// A set of `n` numbers after some merges, asked everything.
+fn sets(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let s = cluster.DisjointSet.new(c.int("n", 0)?.to_u64())
+    let done = Vec.new<replay.Val>()
+    let pairs = c.get("pairs")?.ints()?.data
+    for i in 0..pairs.len() / 2 { done.push(.Flag(s.merge(pairs[2 * i].to_u64(), pairs[2 * i + 1].to_u64()))) }
+    let roots = Vec.new<replay.Val>()
+    let sizes = Vec.new<replay.Val>()
+    let first = Vec.new<replay.Val>()
+    for x in 0..s.len() {
+        roots.push(.Int(s.find(x).to_i64()))
+        sizes.push(.Int(s.subset_size(x).to_i64()))
+        first.push(.Flag(s.connected(0, x)))
+    }
+    let parts = Vec.new<replay.Val>()
+    for set in s.subsets() {
+        let one = Vec.new<replay.Val>()
+        for x in set { one.push(.Int(x.to_i64())) }
+        parts.push(.List(one))
+    }
+    .List([.List(done), .List(roots), .List(sizes), .List(first), .List(parts), .Int(s.n_subsets.to_i64())])
+}
+
+/// The answer of the package to a recorded call; fails with Skip where it has none.
+fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "whiten" => replay.vf(cluster.whiten(c.f("obs")?)),
+        "vq" => {
+            let r = cluster.vq(c.f("obs")?, c.f(if c.has("codes") { "codes" } else { "code_book" })?)
+            .List([replay.vi(r.code), replay.vf(r.dist)])
+        }
+        "kmeans" => {
+            let k = c.f("k_or_guess")?
+            let thresh = c.num("thresh", 1e-5)?
+            if k.data.len() != 1 { return book(cluster.kmeans_from(c.f("obs")?, k, thresh)) }
+            let g = if c.has("rng") || c.has("seed") { generator(c)? } else { nprand.default_rng(0) }
+            book(cluster.kmeans(c.f("obs")?, k.data[0].to_u64(), mut g, iter: c.int("iter", 20)?.to_u64(), thresh: thresh))
+        }
+        "kmeans2" => {
+            let k = c.f("k")?
+            let minit = c.text("minit", "random")?
+            let start: cluster.Start = match minit {
+                "points" => .Points,
+                "++" => .PlusPlus,
+                _ => .Random,
+            }
+            let o = cluster.Kmeans2 { iter: c.int("iter", 10)?.to_u64(), minit: start, missing: if c.text("missing", "warn")? == "raise" { .Raise } else { .Warn } }
+            if k.data.len() > 1 || minit == "matrix" { return groups(known(move try { cluster.kmeans2_from(c.f("data") ?? nd.zeros([1]), k, o)? })?) }
+            let g = generator(c)?
+            let data = c.f("data")?
+            groups(known(move try { cluster.kmeans2(data, k.data[0].to_u64(), mut g, o)? })?)
+        }
+        "linkage" => {
+            let y = c.f("y")?
+            let o = cluster.Linkage { method: method(c)?, metric: metric(c)?, optimal_ordering: c.flag("optimal_ordering", false)? }
+            replay.vf(known(move try { cluster.linkage(y, o)? })?)
+        }
+        "single" | "complete" | "average" | "weighted" | "centroid" | "median" | "ward" => shorthand(c)?,
+        "optimal_leaf_ordering" => {
+            let y = c.f("y")?
+            let z = c.f("Z")?
+            let m = metric(c)?
+            replay.vf(known(move try { cluster.optimal_leaf_ordering(z, y, m)? })?)
+        }
+        "fcluster" => replay.vi(cluster.fcluster(c.f("Z")?, c.num("t", 0.0)?, cluster.Flat {
+            criterion: criterion(c)?
+            depth: c.int("depth", 2)?.to_u64()
+            r: if c.has("R") { .Some(c.f("R")?) } else { .None }
+            monocrit: if c.has("monocrit") { c.f("monocrit")?.data.clone() } else { [] }
+        })),
+        "fclusterdata" => {
+            let o = cluster.FlatData { criterion: criterion(c)?, metric: metric(c)?, depth: c.int("depth", 2)?.to_u64(), method: method(c)?, r: if c.has("R") { .Some(c.f("R")?) } else { .None } }
+            let x = c.f("X")?
+            let t = c.num("t", 0.0)?
+            replay.vi(known(move try { cluster.fclusterdata(x, t, o)? })?)
+        }
+        "leaders" => {
+            let z = c.f("Z")?
+            let t = c.get("T")?.ints()?
+            let l = known(move try { cluster.leaders(z, t)? })?
+            .List([replay.vi(l.l), replay.vi(l.m)])
+        }
+        "cut_tree" => {
+            let cut: cluster.Cut = if c.has("height") { .Heights(c.f("height")?.data.clone()) } else if c.has("n_clusters") { .Clusters(c.get("n_clusters")?.ints()?.data.clone()) } else { .All }
+            replay.vi(cluster.cut_tree(c.f("Z")?, cut))
+        }
+        "is_isomorphic" => .Flag(cluster.is_isomorphic(c.get("T1")?.ints()?, c.get("T2")?.ints()?)),
+        "is_valid_linkage" => if c.kind("Z") == "i" { fail .Skip } else { .Flag(cluster.is_valid_linkage(c.f("Z")?)) },
+        "is_valid_im" => if c.kind("R") == "i" { fail .Skip } else { .Flag(cluster.is_valid_im(c.f("R")?)) },
+        "is_monotonic" => .Flag(cluster.is_monotonic(c.f("Z")?)),
+        "num_obs_linkage" => .Int(cluster.num_obs_linkage(c.f("Z")?).to_i64()),
+        "correspond" => .Flag(cluster.correspond(c.f("Z")?, c.f("Y")?)),
+        "from_mlab_linkage" => {
+            let z = c.f("Z")?
+            replay.vf(known(move try { cluster.from_mlab_linkage(z)? })?)
+        }
+        "to_mlab_linkage" => replay.vf(cluster.to_mlab_linkage(c.f("Z")?)),
+        "inconsistent" => replay.vf(cluster.inconsistent(c.f("Z")?, c.int("d", 2)?.to_u64())),
+        "cophenet" => {
+            if !c.has("Y") { return replay.vf(cluster.cophenet(c.f("Z")?)) }
+            let r = cluster.cophenet_with(c.f("Z")?, c.f("Y")?)
+            .List([.Num(r.c), replay.vf(r.d)])
+        }
+        "maxdists" => replay.vf(cluster.maxdists(c.f("Z")?)),
+        "maxinconsts" => replay.vf(cluster.maxinconsts(c.f("Z")?, c.f("R")?)),
+        "maxRstat" => replay.vf(cluster.maxRstat(c.f("Z")?, c.f("R")?, c.int("i", 0)?.to_u64())),
+        "leaves_list" => replay.vi(cluster.leaves_list(c.f("Z")?)),
+        "to_tree" => {
+            let z = c.f("Z")?
+            let tree = known(move try { cluster.to_tree(z)? })?
+            node(tree, tree.len() - 1)
+        }
+        "pre_order" => {
+            let z = c.f("Z")?
+            let tree = known(move try { cluster.to_tree(z)? })?
+            let out = Vec.new<replay.Val>()
+            for x in cluster.pre_order(tree, c.int("id", 0)?.to_u64()) { out.push(.Int(x.to_i64())) }
+            .List(out)
+        }
+        "dendrogram" => drawing(c)?,
+        "contraction_marks" => {
+            let d = cluster.dendrogram(c.f("Z")?, p: c.int("p", 30)?, truncate_mode: .Lastp, show_contracted: true)
+            let out = Vec.new<replay.Val>()
+            for (x, y) in d.contraction_marks { out.push(numbers([x, y])) }
+            .List(out)
+        }
+        "sets" => sets(c)?,
+        _ => fail .Skip,
+    }
+}
+fn shorthand(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let y = c.f("y")?
+    replay.vf(known(move try {
+        match c.name {
+            "single" => cluster.single(y)?,
+            "complete" => cluster.complete(y)?,
+            "average" => cluster.average(y)?,
+            "weighted" => cluster.weighted(y)?,
+            "centroid" => cluster.centroid(y)?,
+            "median" => cluster.median(y)?,
+            _ => cluster.ward(y)?,
+        }
+    })?)
+}
+/// The deviation of a single distance is 0. scipy's is the root of a rounding error, because the compiler fuses one product with the sum and not the other.
+fn quiet(want: replay.Val) -> replay.Val fails { replay.Skip } {
+    let r = want.f()?
+    let out = r.data.clone()
+    for i in 0..r.shape[0] { if out[4 * i + 2] == 1.0 && out[4 * i + 1] <= 3e-8 * out[4 * i] { out[4 * i + 1] = 0.0 } }
+    replay.vf(nd.of(r.shape.clone(), out))
+}
+/// What scipy 1.18.1 makes of `cut_tree` with a list: cuts before the first merge get the points only in the first column, and zeros in the others.
+fn uncut(mine: replay.Val) -> replay.Val fails { replay.Skip } {
+    let g = mine.ints()?
+    let out = g.data.clone()
+    let m = g.shape[1]
+    for j in 1..m {
+        let whole = true
+        for i in 0..g.shape[0] { if g.data[i * m + j] != i.to_i64() { whole = false } }
+        if whole { for i in 0..g.shape[0] { out[i * m + j] = 0 } }
+    }
+    // The first column has the points when any cut is there, until its own cut takes the place.
+    replay.vi(nd.of(g.shape.clone(), out))
+}
+fn heights(z: replay.Val) -> replay.Val fails { replay.Skip } {
+    let a = z.f()?
+    let out = Vec.new<f64>()
+    for i in 0..a.shape[0] { out.push(a.data[4 * i + 2]) }
+    replay.vl(out)
+}
+fn whole_numbers(c: replay.Case) -> bool fails { replay.Skip } {
+    for x in c.f("y")?.data { if x != std.f64.floor(x) { return false } }
+    true
+}
+/// The reasons, with proofs, are in tools/rec/misc/BUGS.md.
+fn theirs(c: replay.Case, mine: replay.Val) -> Option<str> fails { replay.Skip } {
+    match c.name {
+        "cut_tree" => if replay.matches(uncut(mine)?, c.want) { .Some("zeros for a cut before the first merge") } else { .None },
+        "is_isomorphic" => if !mine.flags()?.data[0] && c.get("T1")?.ints()?.data.len() == 4 { .Some("compares only groups that are next to each other") } else { .None },
+        "linkage" => if c.text("method", "single")? == "ward" && whole_numbers(c)? && replay.matches(heights(mine)?, heights(c.want)?) { .Some("equal distances, told apart by rounding") } else { .None },
+        "kmeans2" => {
+            let shape = c.f("data")?.shape
+            if c.text("minit", "random")? == "random" && shape.len() == 2 && shape[1] > shape[0] { .Some("the signs of singular vectors are free") } else { .None }
+        }
+        _ => .None,
+    }
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    let mine = match try { answer(c)? } {
+        .Ok(v) => v,
+        .Err(_) => return .NotOffered,
+    }
+    let want = if c.name == "inconsistent" { quiet(c.want) ?? .None } else { c.want }
+    // Points in single precision make the two ways to a distance differ from the seventh digit on.
+    let l = if c.kind("obs") == "f4" { replay.Loose { rel: 1e-6 } } else { replay.Loose {} }
+    if replay.matches(mine, want, l) { return .Agrees }
+    if (theirs(c, mine) ?? .None) is .Some(why) { return .Theirs(why) }
+    .Differs(replay.difference(mine, want), "")
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

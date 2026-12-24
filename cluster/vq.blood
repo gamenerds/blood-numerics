@@ -1,0 +1,289 @@
+namespace cluster
+
+// Vector quantization: k-means and what belongs to it, after scipy.cluster.vq.
+
+/// Divides each column by its standard deviation. A column that has none stays as it is.
+pub fn whiten(obs: nd.Array<f64>) -> nd.Array<f64> requires obs.shape.len() > 0 && obs.shape[0] > 0 {
+    let by = obs.std_axis(0, 0).data
+    for i in 0..by.len() { if by[i] == 0.0 { by[i] = 1.0 } }
+    let out = obs.data.clone()
+    let w = by.len()
+    for i in 0..out.len() { out[i] /= by[i % w] }
+    nd.of(obs.shape.clone(), out)
+}
+
+pub struct Codes {
+    /// For each point the row of the nearest code.
+    pub code: nd.Array<i64>
+    pub dist: nd.Array<f64>
+}
+/// The nearest code for each point, by the euclidean distance.
+pub fn vq(obs: nd.Array<f64>, code_book: nd.Array<f64>) -> Codes requires obs.shape.len() == code_book.shape.len() {
+    let a = rows(obs)
+    let b = rows(code_book)
+    let n = a.shape[0]
+    let code = Vec.with_capacity<i64>(n)
+    let dist = Vec.with_capacity<f64>(n)
+    nearest(a.data, b.data, a.shape[1], mut code, mut dist)
+    Codes { code: nd.of([n], code), dist: nd.of([n], dist) }
+}
+@inline
+@overflow(wrap)
+priv fn apart(a: [f64], b: [f64], p: u64, q: u64, d: u64) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..d { sum += (a[p + j] - b[q + j]) * (a[p + j] - b[q + j]) }
+    sum
+}
+/// Fills the two empty lists. From five columns on, the squares come from a product of matrices, a few hundred points at a time, and only the distance to the winner is worked out from the coordinates.
+priv fn nearest(a: [f64], b: [f64], d: u64, mut code: Vec<i64>, mut dist: Vec<f64>) {
+    assert d > 0 && b.len() > 0 && a.len() % d == 0 && b.len() % d == 0
+    let n = a.len() / d
+    let k = b.len() / d
+    if d < 5 {
+        for i in 0..n {
+            let least = std.f64.INFINITY
+            let best: u64 = 0
+            for c in 0..k {
+                let s = apart(a, b, i * d, c * d, d)
+                if s < least {
+                    least = s
+                    best = c
+                }
+            }
+            code.push(best.to_i64())
+            dist.push(std.f64.sqrt(least))
+        }
+        return
+    }
+    let across = Vec.filled(b.len(), 0.0f64)
+    for c in 0..k { for j in 0..d { across[j * k + c] = b[c * d + j] } }
+    let own = Vec.with_capacity<f64>(k)
+    for c in 0..k { own.push(linalg.dot(b[c * d..(c + 1) * d], b[c * d..(c + 1) * d])) }
+    let block: u64 = 256
+    let from: u64 = 0
+    while from < n {
+        let m = if block < n - from { block } else { n - from }
+        let part = a[from * d..(from + m) * d]
+        let products = linalg.matmul(part, across, m, d, k)
+        for i in 0..m {
+            let least = std.f64.INFINITY
+            let best: u64 = 0
+            for c in 0..k {
+                let s = own[c] - 2.0 * products[i * k + c]
+                if s < least {
+                    least = s
+                    best = c
+                }
+            }
+            code.push(best.to_i64())
+            dist.push(std.f64.sqrt(apart(a, b, (from + i) * d, best * d, d)))
+        }
+        from += m
+    }
+}
+/// The mean of the points of each code, and how many points each has.
+priv fn means(a: [f64], code: [i64], d: u64, k: u64) -> (Vec<f64>, Vec<u64>) {
+    let sums = Vec.filled(k * d, 0.0f64)
+    let counts = Vec.filled(k, 0u64)
+    for i in 0..code.len() {
+        let c = code[i].to_u64()
+        counts[c] += 1
+        for j in 0..d { sums[c * d + j] += a[i * d + j] }
+    }
+    for c in 0..k { if counts[c] > 0 { for j in 0..d { sums[c * d + j] /= counts[c].to_f64() } } }
+    (sums, counts)
+}
+
+pub struct Kmeans {
+    /// How many random starts to try. The best is kept.
+    pub iter: u64 = 20
+    /// Stops when the mean distance changes by no more than this.
+    pub thresh: f64 = 1e-5
+}
+pub struct Book { pub codebook: nd.Array<f64>, pub distortion: f64 }
+
+priv fn mean(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v }
+    sum / x.len().to_f64()
+}
+/// Lloyd's steps from the given codes on. A code that loses all its points is dropped.
+pub fn kmeans_from(obs: nd.Array<f64>, guess: nd.Array<f64>, thresh: f64 = 1e-5) -> Book requires obs.shape.len() == guess.shape.len() && guess.data.len() > 0 && obs.data.len() > 0 {
+    let a = rows(obs)
+    let start = rows(guess)
+    let d = a.shape[1]
+    assert start.shape[1] == d
+    let book = start.data.clone()
+    let before = std.f64.INFINITY
+    let code = Vec.new<i64>()
+    let dist = Vec.new<f64>()
+    loop {
+        code.clear()
+        dist.clear()
+        nearest(a.data, book, d, mut code, mut dist)
+        let now = mean(dist)
+        let (sums, counts) = means(a.data, code, d, book.len() / d)
+        book.clear()
+        for c in 0..counts.len() { if counts[c] > 0 { for j in 0..d { book.push(sums[c * d + j]) } } }
+        let change = std.f64.abs(before - now)
+        before = now
+        if !(change > thresh) { break }
+    }
+    code.clear()
+    dist.clear()
+    nearest(a.data, book, d, mut code, mut dist)
+    let shape: Vec<u64> = if obs.shape.len() == 1 { [book.len()] } else { [book.len() / d, d] }
+    Book { codebook: nd.of(shape, book), distortion: mean(dist) }
+}
+/// The rows of `a` at the given places.
+priv fn picked(a: nd.Array<f64>, at: [u64]) -> Vec<f64> {
+    let d = a.shape[1]
+    let out = Vec.with_capacity<f64>(at.len() * d)
+    for i in at { for j in 0..d { out.push(a.data[i * d + j]) } }
+    out
+}
+priv fn like(x: nd.Array<f64>, move book: Vec<f64>, k: u64) -> nd.Array<f64> {
+    let d = if x.shape.len() == 1 { 1 } else { x.shape[1] }
+    let shape: Vec<u64> = if x.shape.len() == 1 { [k] } else { [k, d] }
+    nd.of(shape, book)
+}
+/// k-means from `iter` random picks of `k` points, and the best codes among them.
+pub fn kmeans(obs: nd.Array<f64>, k: u64, mut rng: nprand.Generator, o: Kmeans = Kmeans {}) -> Book requires o.iter > 0 && k > 0 && obs.data.len() > 0 && k <= obs.shape[0] {
+    let a = rows(obs)
+    let best = Book { codebook: nd.zeros([0]), distortion: std.f64.INFINITY }
+    for _ in 0..o.iter {
+        let start = like(obs, picked(a, rng.sample(a.shape[0], k)), k)
+        let now = kmeans_from(obs, start, o.thresh)
+        if now.distortion < best.distortion { best = now }
+    }
+    best
+}
+
+/// How `kmeans2` finds its first codes.
+pub enum Start {
+    /// Drawn from a normal distribution with the mean and the covariance of the points.
+    Random
+    /// Points picked at random.
+    Points
+    /// Arthur and Vassilvitskii's k-means++: each next point is picked with a chance that grows with the square of its distance to those before.
+    PlusPlus
+}
+/// What `kmeans2` does about a cluster without points.
+pub enum Missing {
+    /// Leaves its code where it was, and says so in `Groups.missing`.
+    Warn
+    /// Fails with `Error.Empty`.
+    Raise
+}
+pub struct Kmeans2 {
+    pub iter: u64 = 10
+    pub minit: Start = Start.Random
+    pub missing: Missing = Missing.Warn
+}
+pub struct Groups {
+    pub centroid: nd.Array<f64>
+    pub label: nd.Array<i64>
+    /// True when a cluster was without points at some step.
+    pub missing: bool
+}
+/// A fixed number of k-means steps from the given codes on.
+pub fn kmeans2_from(data: nd.Array<f64>, k: nd.Array<f64>, o: Kmeans2 = Kmeans2 {}) -> Groups fails { Error } requires o.iter > 0 && data.data.len() > 0 && k.data.len() > 0 && data.shape.len() == k.shape.len() {
+    let a = rows(data)
+    let start = rows(k)
+    let d = a.shape[1]
+    let nc = start.shape[0]
+    assert start.shape[1] == d
+    let book = start.data.clone()
+    let code = Vec.new<i64>()
+    let dist = Vec.new<f64>()
+    let missing = false
+    for _ in 0..o.iter {
+        code.clear()
+        dist.clear()
+        nearest(a.data, book, d, mut code, mut dist)
+        let (sums, counts) = means(a.data, code, d, nc)
+        for c in 0..nc {
+            if counts[c] > 0 { for j in 0..d { book[c * d + j] = sums[c * d + j] } } else {
+                if o.missing is .Raise { fail .Empty }
+                missing = true
+            }
+        }
+    }
+    Groups { centroid: like(data, book, nc), label: nd.of([code.len()], code), missing }
+}
+/// A fixed number of k-means steps from a random start.
+pub fn kmeans2(data: nd.Array<f64>, k: u64, mut rng: nprand.Generator, o: Kmeans2 = Kmeans2 {}) -> Groups fails { Error } requires k > 0 && data.data.len() > 0 {
+    let a = rows(data)
+    let start = match o.minit {
+        .Random => drawn(a, k, mut rng)?,
+        .Points => {
+            assert k <= a.shape[0]
+            picked(a, rng.sample(a.shape[0], k))
+        }
+        .PlusPlus => spread(a, k, mut rng),
+    }
+    kmeans2_from(data, like(data, start, k), o)?
+}
+priv fn solid<T>(move r: Result<T, linalg.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x,
+        .Err(_) => fail .Singular,
+    }
+}
+/// Rows that turn independent normal numbers into ones with the covariance of the points; there are as many rows as columns, or as points if those are fewer.
+fn turning(a: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let n = a.shape[0]
+    let d = a.shape[1]
+    if d > n {
+        let mu = a.mean_axis(0)
+        let (_, s, vh) = solid(move try { nd.svd(a.sub(mu))? })?
+        let by = std.f64.sqrt(n.to_f64() - 1.0)
+        let t = vh.data.clone()
+        for i in 0..n { for j in 0..d { t[i * d + j] *= s.data[i] / by } }
+        return t
+    }
+    let cov = nd.cov(a.t(), 1)
+    let l = solid(move try { linalg.cholesky(cov.data, d)? })?
+    let t = Vec.filled(d * d, 0.0f64)
+    for i in 0..d { for j in 0..d { t[j * d + i] = l[i * d + j] } }
+    t
+}
+priv fn drawn(a: nd.Array<f64>, k: u64, mut rng: nprand.Generator) -> Vec<f64> fails { Error } {
+    let d = a.shape[1]
+    let turn = turning(a)?
+    let r = turn.len() / d
+    let x = Vec.with_capacity<f64>(k * r)
+    for _ in 0..k * r { x.push(rng.standard_normal()) }
+    let out = linalg.matmul(x, turn, k, r, d)
+    let mu = a.mean_axis(0).data
+    for i in 0..out.len() { out[i] += mu[i % d] }
+    out
+}
+priv fn spread(a: nd.Array<f64>, k: u64, mut rng: nprand.Generator) -> Vec<f64> {
+    let n = a.shape[0]
+    let d = a.shape[1]
+    let least = Vec.filled(n, std.f64.INFINITY)
+    let next = rng.integers(0, n.to_i64()).to_u64()
+    let out = Vec.with_capacity<f64>(k * d)
+    for c in 0..k {
+        if c > 0 {
+            let total: f64 = 0.0
+            for i in 0..n {
+                let s = apart(a.data, out, i * d, (c - 1) * d, d)
+                if s < least[i] { least[i] = s }
+                total += least[i]
+            }
+            let r = rng.random()
+            let sum: f64 = 0.0
+            next = 0
+            // Equal points leave no distance to share out; then the first of them is as good as any.
+            for i in 0..n {
+                sum += least[i] / total
+                if !(sum < r) { break }
+                if i + 1 < n { next = i + 1 }
+            }
+        }
+        for j in 0..d { out.push(a.data[next * d + j]) }
+    }
+    out
+}
