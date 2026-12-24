@@ -1,0 +1,130 @@
+namespace stats_dist_check
+
+fn maybe(c: replay.Case, name: str) -> Option<f64> fails { replay.Skip } { if c.has(name) { .Some(c.num(name, 0.0)?) } else { .None } }
+fn numbers(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { if c.has(name) { c.f(name)?.data.clone() } else { [] } }
+fn fit_options(c: replay.Case) -> stats.Fit fails { replay.Skip } {
+    stats.Fit {
+        f0: maybe(c, "f0")?
+        f1: maybe(c, "f1")?
+        f2: maybe(c, "f2")?
+        f3: maybe(c, "f3")?
+        floc: maybe(c, "floc")?
+        fscale: maybe(c, "fscale")?
+        shapes: numbers(c, "guess")?
+        loc: maybe(c, "loc")?
+        scale: maybe(c, "scale")?
+        method: if c.text("method", "MLE")? == "MM" { .Mm } else { .Mle }
+        optimizer: if c.text("optimizer", "fmin")? == "powell" { .Powell } else { .Fmin }
+        superfit: c.flag("superfit", false)?
+    }
+}
+fn family_of(c: replay.Case) -> stats.Family fails { replay.Skip } {
+    stats.Family.named(c.text("dist", "")?) ?? fail .Skip
+}
+fn fit_data(c: replay.Case) -> stats.CensoredData fails { replay.Skip } {
+    if !c.has("c_uncensored") { return stats.CensoredData { uncensored: c.f("x")?.data.clone() } }
+    let d = stats.CensoredData { uncensored: c.f("c_uncensored")?.data.clone(), left: numbers(c, "c_left")?, right: numbers(c, "c_right")? }
+    let pairs = numbers(c, "c_interval")?
+    for i in 0..pairs.len() / 2 { d.interval.push((pairs[2 * i], pairs[2 * i + 1])) }
+    d
+}
+fn on_fit(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = family_of(c)?
+    if c.name == "fit.fit_loc_scale" {
+        let d = stats.continuous(f.name(), c.f("s")?.data.clone()) ?? fail .Skip
+        return pair(d.fit_loc_scale(c.f("x")?.data))
+    }
+    let data = fit_data(c)?
+    let o = fit_options(c)?
+    let r = try { if c.has("c_uncensored") { f.fit_censored(data, o)? } else { f.fit(data.uncensored, o)? } }
+    match r {
+        .Ok(d) => replay.vl(listed(d)),
+        .Err(e) => .Text("raises $e"),
+    }
+}
+fn listed(d: stats.Continuous) -> Vec<f64> {
+    let p: Vec<f64> = []
+    for i in 0..d.family.shapes() { p.push(d.shapes[i]) }
+    p.push(d.loc)
+    p.push(d.scale)
+    p
+}
+/// Formulas give SciPy's numbers. A search is over when the values at the corners of its simplex are 1e-4 apart, so there the likelihoods are
+/// compared, to ten times that; or to `spread`, by which SciPy's own answer moves when its start is moved by 1e-15.
+const SEARCHED: f64 = 1e-3
+fn judge_fit(c: replay.Case, got: replay.Val) -> replay.Verdict {
+    let same = replay.verdict(c, .Ok(got.clone()))
+    if same is .Agrees || c.name != "fit.fit" { return same }
+    let failed = if got is .Text(_) { true } else { false }
+    if c.want is .Text(t) {
+        if failed { return .Agrees }
+        // The start for truncnorm asks an integral that calls itself.
+        return if t == "raises RecursionError" { .Theirs("SciPy runs out of stack") } else { same }
+    }
+    let f = family_of(c) ?? return .NotOffered
+    let by_moments = (c.text("method", "MLE") ?? "") == "MM"
+    if failed { return if by_moments && f == .Pareto { .Theirs("the second moment, which does not exist, is a negative number for SciPy") } else { same } }
+    let data = fit_data(c) ?? return .NotOffered
+    let g = got.c() ?? return same
+    let w = c.want.c() ?? return same
+    let n = f.shapes()
+    if w.data.len() != n + 2 { return same }
+    let mine = member(f, g.data.map({ z => z.re }))
+    let theirs = member(f, w.data.map({ z => z.re }))
+    let free = n + 2
+    for k in ["f0", "f1", "f2", "f3", "floc", "fscale"] { if c.has(k) { free -= 1 } }
+    let a = if by_moments { moment_error(mine, data.uncensored, free) } else { unlikely(mine, data) }
+    let b = if by_moments { moment_error(theirs, data.uncensored, free) } else { unlikely(theirs, data) }
+    if std.f64.abs(a - b) <= std.f64.max(SEARCHED, c.num("spread", 0.0) ?? 0.0) { return .Agrees }
+    if !by_moments && endless(mine, theirs, data) { return .Agrees }
+    if a < b { return .Theirs("mine is more likely: $a against $b") }
+    .Differs("mine is less likely: $a against $b with ${listed(mine)}", "${listed(theirs)}")
+}
+/// Whether the likelihood has no largest value and both searches ran after it: to a scale of 0, or to an end of the support that touches a number
+/// where the density is infinite. How far they came is a matter of the last digit; the numbers that are not touched have to be as likely in both.
+fn endless(p: stats.Continuous, q: stats.Continuous, data: stats.CensoredData) -> bool {
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    for x in data.uncensored {
+        left = std.f64.min(left, x)
+        right = std.f64.max(right, x)
+    }
+    let wide = right - left
+    if p.scale < 1e-12 * wide && q.scale < 1e-12 * wide { return true }
+    let rest = stats.CensoredData { left: data.left.clone(), right: data.right.clone(), interval: data.interval.clone() }
+    let touched = false
+    for x in data.uncensored {
+        let near = false
+        for d in [p.clone(), q.clone()] {
+            let (a, b) = d.support()
+            if std.f64.min(std.f64.abs(x - a), std.f64.abs(x - b)) < 1e-9 * wide { near = true }
+        }
+        if near { touched = true } else { rest.uncensored.push(x) }
+    }
+    touched && std.f64.abs(unlikely(p, rest) - unlikely(q, rest)) <= SEARCHED * 10.0
+}
+fn member(f: stats.Family, p: [f64]) -> stats.Continuous {
+    let n = f.shapes()
+    let d = stats.continuous(f.name(), p[0..n].to_vec()) ?? stats.norm()
+    d.scaled(p[n], p[n + 1])
+}
+/// The negative logarithm of the likelihood, with what a search pays for each number that cannot be.
+fn unlikely(d: stats.Continuous, data: stats.CensoredData) -> f64 {
+    let logs: Vec<f64> = []
+    for x in data.uncensored { logs.push(d.logpdf(x)) }
+    for x in data.left { logs.push(d.logcdf(x)) }
+    for x in data.right { logs.push(d.logsf(x)) }
+    for (a, b) in data.interval { logs.push(std.f64.ln(std.f64.max(d.cdf(b) - d.cdf(a), d.sf(a) - d.sf(b)))) }
+    let sum: f64 = 0.0
+    for l in logs { sum -= if std.f64.is_finite(l) { l } else { -70978.0 } }
+    sum
+}
+fn moment_error(d: stats.Continuous, x: [f64], count: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 1..count + 1 {
+        let m: f64 = 0.0
+        for v in x { m += std.f64.pow(v, k.to_f64()) / x.len().to_f64() }
+        sum += std.f64.pow((m - d.moment(k)) / std.f64.max(std.f64.abs(m), 1e-8), 2.0)
+    }
+    sum
+}
