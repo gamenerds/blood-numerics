@@ -71,14 +71,55 @@ priv fn chi_nodes(v: f64, c: f64, from: f64, step: f64, f: f64 -> f64 from { f }
     let front = LN_2 + std.f64.ln(c * gamma_prefix(v / 2.0, v / 2.0))
     let root = std.f64.sqrt(v)
     let sum: f64 = 0.0
+    let before: f64 = 0.0
     let u = from
     loop {
         let e = c * std.f64.sinh(u)
         let w = front - v / 2.0 * (std.f64.expm1(2.0 * e) - 2.0 * e)
         if w < -760.0 { return sum }
-        sum += std.f64.exp(w) * std.f64.cosh(u) * f(root * std.f64.exp(e))
+        let t = std.f64.exp(w) * std.f64.cosh(u) * f(root * std.f64.exp(e))
+        sum += t
+        // the logarithm of the integrand is concave in s: past its top all is smaller
+        if t < before && t < 1e-20 * sum { return sum }
+        before = t
         u += step
     }
+}
+/// The mean of f(z) for a normal z, by the trapezium rule from 0 to both sides.
+priv fn normal_mean(f: f64 -> f64 from { f }) -> f64 {
+    let step: f64 = 0.5
+    let sum = normal_nodes(0.0, step, { z => f(z) }) + normal_nodes(-step, -step, { z => f(z) })
+    for _ in 0..12u64 {
+        let more = normal_nodes(step / 2.0, step, { z => f(z) }) + normal_nodes(-step / 2.0, -step, { z => f(z) })
+        step /= 2.0
+        let near = !(std.f64.abs(more - sum) > 1e-9 * sum + 1e-300)
+        sum += more
+        if near { return sum * step / ROOT_2PI }
+    }
+    NAN
+}
+priv fn normal_nodes(from: f64, step: f64, f: f64 -> f64 from { f }) -> f64 {
+    let sum: f64 = 0.0
+    let before: f64 = 0.0
+    let z = from
+    while std.f64.abs(z) < 39.0 {
+        let t = std.f64.exp(-0.5 * z * z) * f(z)
+        sum += t
+        if t < before && t < 1e-20 * sum { return sum }
+        before = t
+        z += step
+    }
+    sum
+}
+/// For a large delta and t > 0: the mean over the normal number above the line, where the sums would need about delta terms, or over the root of chi
+/// square below it if that is the narrower one.
+priv fn nct_large(v: f64, delta: f64, t: f64, upper: bool) -> f64 {
+    if delta * delta < v {
+        let a = t / std.f64.sqrt(v)
+        return chi_mean(v, { s => far_ndtr(if upper { delta - a * s } else { a * s - delta }) })
+    }
+    let a = v / t / t / 2.0
+    normal_mean({ z => if upper { gammainc(v / 2.0, a * sq(z + delta)) } else { gammaincc(v / 2.0, a * sq(z + delta)) } })
 }
 /// The chance of more than t for a negative delta.
 priv fn nct_far(v: f64, delta: f64, t: f64) -> f64 { chi_mean(v, { s => far_ndtr(delta - t / std.f64.sqrt(v) * s) }) }
@@ -101,13 +142,24 @@ priv fn nct_side(v: f64, delta0: f64, t0: f64, upper0: bool) -> f64 {
         return if upper { q } else { 1.0 - q }
     }
     if std.f64.abs(delta / (4.0 * v)) < EPS { return if upper { 1.0 - stdtr(v, t - delta) } else { stdtr(v, t - delta) } }
-    if delta < 0.0 {
-        let q = nct_far(v, delta, t)
-        return if upper { q } else { 1.0 - q }
-    }
     let x = 1.0 / (1.0 + v / t / t)
     let y = 1.0 / (1.0 + t / v * t)
     let d2 = delta * delta
+    if delta < 0.0 {
+        // the half steps take away most of what the whole ones give: only the integral has the digits if little is left
+        let q: f64 = 0.0
+        let least: f64 = 1e-4
+        if x < nc_beta_middle(0.5, v / 2.0, d2) {
+            q = 1.0 - (ndtr(-delta) + nct_lower(v, delta, x, y, nc_beta_lower(0.5, v / 2.0, d2, x, y, 0.0)) / 2.0)
+        } else {
+            let both = nc_beta_upper(0.5, v / 2.0, d2, x, y, 0.0)
+            q = nct_upper(v, delta, x, y, both) / 2.0
+            least *= both
+        }
+        if !(q > least) { q = nct_far(v, delta, t) }
+        return if upper { q } else { 1.0 - q }
+    }
+    if delta > 500.0 { return nct_large(v, delta, t, upper) }
     if x < nc_beta_middle(0.5, v / 2.0, d2) {
         let p = far_ndtr(-delta) + nct_lower(v, delta, x, y, nc_beta_lower(0.5, v / 2.0, d2, x, y, 0.0)) / 2.0
         return if upper { 1.0 - p } else { p }
@@ -124,7 +176,7 @@ pub fn nctdtr(df: f64, nc: f64, t: f64) -> f64 {
 }
 /// 1 - nctdtr without the loss.
 pub fn nct_sf(t: f64, df: f64, nc: f64) -> f64 { if nct_right(df, nc) && std.f64.is_finite(t) { nct_side(df, nc, t, true) } else { NAN } }
-priv fn nct_quantile(p0: f64, q0: f64, v: f64, delta: f64, steps: i64) -> f64 {
+priv fn nct_quantile(p0: f64, q0: f64, v: f64, delta: f64) -> f64 {
     let p = p0
     let q = q0
     if !nct_right(v, delta) || !(p >= 0.0 && p <= 1.0) { return NAN }
@@ -141,12 +193,12 @@ priv fn nct_quantile(p0: f64, q0: f64, v: f64, delta: f64, steps: i64) -> f64 {
     let s = if p < q { sgn(p - zero) } else { sgn(zero - q) }
     if s != sgn(guess) { guess = s }
     if s == 0.0 { return 0.0 }
-    middle_or_infinity(bracketed_root(guess, 2.0, true, .Bits, steps, { t => if p < q { nct_side(v, delta, t, false) - p } else { q - nct_side(v, delta, t, true) } }))
+    middle_or_infinity(bracketed_root(guess, 2.0, true, .Bits, 2000, { t => if p < q { nct_side(v, delta, t, false) - p } else { q - nct_side(v, delta, t, true) } }))
 }
 /// The t where `nctdtr(df, nc, t)` is p.
-pub fn nctdtrit(df: f64, nc: f64, p: f64) -> f64 { nct_quantile(p, 1.0 - p, df, nc, 400) }
+pub fn nctdtrit(df: f64, nc: f64, p: f64) -> f64 { nct_quantile(p, 1.0 - p, df, nc) }
 /// The t where `nct_sf(t, df, nc)` is p.
-pub fn nct_isf(p: f64, df: f64, nc: f64) -> f64 { nct_quantile(1.0 - p, p, df, nc, 200) }
+pub fn nct_isf(p: f64, df: f64, nc: f64) -> f64 { nct_quantile(1.0 - p, p, df, nc) }
 
 /// 1F1(a, b, z) for positive numbers, by its series.
 priv fn kummer_series(a: f64, b: f64, z: f64) -> f64 {
@@ -204,10 +256,17 @@ priv fn nct_pdf_integral(t: f64, v: f64, delta: f64) -> f64 {
 pub fn nct_pdf(t: f64, df: f64, nc: f64) -> f64 {
     if !nct_right(df, nc) || !std.f64.is_finite(t) { return NAN }
     if std.f64.is_infinite(df) { return std.f64.exp(-sq(t - nc) / 2.0) / ROOT_2PI }
+    // so far out the density is a power of t, and t * t may be too large
+    if std.f64.abs(t) > 1e100 { return nct_pdf(if t > 0.0 { 1e100 } else { -1e100 }, df, nc) * std.f64.pow(1e100 / std.f64.abs(t), df + 1.0) }
     let t2 = t * t
     if t2 < EPS { return delta_ratio(df / 2.0 + 0.5, 0.5) * std.f64.sqrt(df / std.f64.PI) * std.f64.exp(-nc * nc / 2.0) / 2.0 }
     if std.f64.abs(nc / (4.0 * df)) < EPS { return t_pdf(t - nc, df) }
     if t * nc < 0.0 { return nct_pdf_integral(t, df, nc) }
+    if std.f64.abs(nc) > 500.0 {
+        if nc * nc < df { return nct_pdf_integral(t, df, nc) }
+        let a = df / t2 / 2.0
+        return 2.0 * normal_mean({ z => igam_fac(df / 2.0, a * sq(z + std.f64.abs(nc))) }) / std.f64.abs(t)
+    }
     let r = t2 + df
     let z = nc * nc * t2 / (2.0 * r)
     if (std.f64.sqrt(z * (2.0 * (df + 1.0) + z)) + z) / 2.0 < 40.0 {
@@ -218,7 +277,7 @@ pub fn nct_pdf(t: f64, df: f64, nc: f64) -> f64 {
     let u = std.f64.abs(t)
     let x = t2 / r
     let y = df / r
-    nct_pdf_half(df, std.f64.abs(nc), x, y, nc_beta_pdf(0.5, df / 2.0, nc * nc, x, y)) * (df * u / (df * df + 2.0 * df * t2 + t2 * t2))
+    nct_pdf_half(df, std.f64.abs(nc), x, y, nc_beta_pdf(0.5, df / 2.0, nc * nc, x, y)) * (u / r) * y
 }
 /// The density of Student's t.
 priv fn t_pdf(t: f64, df: f64) -> f64 {
