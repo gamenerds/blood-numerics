@@ -1,0 +1,344 @@
+namespace sciio
+
+// Files that IDL saves its variables in. The layout is known from Craig Markwardt's description of it, which scipy follows as well.
+
+pub enum Idl {
+    /// Nothing: a pointer to nothing, or a variable without a value.
+    Null
+    /// A number, which has no axes, or an array of them.
+    Numbers(Numbers)
+    Text(str)
+    /// An array of texts, or of what pointers lead to.
+    List(IdlList)
+    Struct(IdlStruct)
+}
+pub struct IdlList { pub shape: Vec<u64>, pub items: Vec<Idl> }
+/// An array of structures; a single one has the shape `[1]`.
+pub struct IdlStruct {
+    pub shape: Vec<u64>
+    pub names: Vec<str>
+    /// For each structure the values of its fields.
+    pub rows: Vec<Vec<Idl>>
+}
+pub struct IdlVariable { pub name: str, pub value: Idl }
+pub fn IdlStruct.field(s: IdlStruct, row: u64, name: str) -> Option<Idl> {
+    for i in 0..s.names.len() { if s.names[i] == name { return .Some(s.rows[row][i].clone()) } }
+    .None
+}
+
+/// A value whose pointers are not followed yet.
+priv enum Raw {
+    Null
+    Numbers(Numbers)
+    Text(str)
+    Pointer(i64)
+    List(RawList)
+    Struct(RawStruct)
+}
+priv struct RawList { shape: Vec<u64>, items: Vec<Raw> }
+priv struct RawStruct { shape: Vec<u64>, names: Vec<str>, rows: Vec<Vec<Raw>> }
+
+priv struct ArrayHead { bytes: u64, count: u64, axes: i64, dims: Vec<i64> }
+priv struct Tag { name: str, code: i64, array: Option<ArrayHead>, inner: Option<StructHead>, is_array: bool, is_struct: bool }
+priv struct StructHead { name: str, tags: Vec<Tag> }
+/// The structures of a file by name; a later one may say only the name.
+priv struct Known { heads: Vec<StructHead> }
+
+priv fn Reader.align(mut r: Reader) { r.at = (r.at + 3) / 4 * 4 }
+priv fn Reader.text(mut r: Reader) -> str fails { Error } {
+    let n = r.i32()?
+    if n <= 0 { return "" }
+    let (from, to) = r.some(n.to_u64())
+    let t = latin(r.b[from..to])
+    r.align()
+    t
+}
+priv fn small_letters(t: str) -> str {
+    let out = ""
+    for c in t.chars() { out.push_char(std.text.Char(if (c >= 65 && c <= 90) || (c >= 0xc0 && c <= 0xde && c != 0xd7) { c + 32 } else { c })) }
+    out
+}
+priv fn whole_kind(code: i64) -> Option<Kind> {
+    match code {
+        1 => .Some(.U8),
+        2 => .Some(.I16),
+        3 => .Some(.I32),
+        4 => .Some(.F32),
+        5 => .Some(.F64),
+        6 => .Some(.C64),
+        9 => .Some(.C128),
+        12 => .Some(.U16),
+        13 => .Some(.U32),
+        14 => .Some(.I64),
+        15 => .Some(.U64),
+        _ => .None,
+    }
+}
+priv fn Reader.value(mut r: Reader, code: i64) -> Raw fails { Error } {
+    if code == 7 {
+        // The length stands there twice unless it is 0.
+        return .Text(if r.i32()? > 0 { r.text()? } else { "" })
+    }
+    if code == 10 || code == 11 { return .Pointer(r.i32()?) }
+    let kind = whole_kind(code) ?? fail .Unsupported("a value of the type $code of IDL")
+    if code == 1 && r.i32()? != 1 { fail .Bad("a byte that does not say its length") }
+    // Small numbers have four bytes: a byte is the first one, a short number the last two.
+    if kind.size() == 2 { let _ = r.skip(2)? }
+    let x = r.numbers(kind, 1)?
+    if code == 1 { let _ = r.skip(3)? }
+    .Numbers(x.reshaped([]))
+}
+priv fn ArrayHead.shape(h: ArrayHead, n: u64) -> Vec<u64> fails { Error } {
+    if h.axes <= 1 { return [n] }
+    let out = Vec.new<u64>()
+    let k: u64 = if h.axes.to_u64() < h.dims.len() { h.axes.to_u64() } else { h.dims.len() }
+    let total: u64 = 1
+    while k > 0 {
+        k -= 1
+        if h.dims[k] < 0 { fail .Bad("an axis with a negative length") }
+        out.push(h.dims[k].to_u64())
+        total = std.u64.saturating_mul(total, h.dims[k].to_u64())
+    }
+    if total != n { fail .Bad("an array whose numbers do not fill its axes") }
+    out
+}
+priv fn Reader.array(mut r: Reader, code: i64, h: ArrayHead) -> Raw fails { Error } {
+    if whole_kind(code) is .Some(kind) {
+        // The count of bytes stands there once more.
+        if code == 1 { let _ = r.i32()? }
+        let short = kind.size() == 2
+        let (from, to) = r.some(if short { std.u64.saturating_mul(h.bytes, 2) } else { h.bytes })
+        r.align()
+        let part = r.b[from..to]
+        if part.len() % kind.size() != 0 { fail .Short }
+        if short {
+            let small = Vec.with_capacity<u8>(part.len() / 2)
+            for i in 0..part.len() / 4 { small.push_bytes(part[4 * i + 2..4 * i + 4]) }
+            return .Numbers(numbers(small, kind, true).reshaped(h.shape(small.len() / 2)?))
+        }
+        let x = numbers(part, kind, true)
+        return .Numbers(x.reshaped(h.shape(x.len())?))
+    }
+    let items = Vec.new<Raw>()
+    for _ in 0..h.count { items.push(r.value(code)?) }
+    r.align()
+    .List(RawList { shape: h.shape(items.len())?, items })
+}
+priv fn Reader.structure(mut r: Reader, h: ArrayHead, s: StructHead) -> Raw fails { Error } {
+    if h.count > r.left() { fail .Short }
+    let names = Vec.new<str>()
+    for t in s.tags {
+        let name = small_letters(t.name)
+        if names.contains(name) { fail .Bad("two fields with the name $name") }
+        if !t.is_array && !t.is_struct && whole_kind(t.code) is .None && t.code != 7 && t.code != 8 && t.code != 10 && t.code != 11 { fail .Unsupported("a field of the type ${t.code} of IDL") }
+        names.push(name)
+    }
+    let rows = Vec.new<Vec<Raw>>()
+    for _ in 0..h.count {
+        let row = Vec.new<Raw>()
+        for t in s.tags {
+            row.push(if t.is_struct {
+                let inner = t.inner.clone() ?? fail .Bad("a structure without fields")
+                r.structure(t.array.clone() ?? fail .Bad("a structure without a size"), inner)?
+            } else if t.array is .Some(a) { r.array(t.code, a)? } else { r.value(t.code)? })
+        }
+        rows.push(row)
+    }
+    .Struct(RawStruct { shape: h.shape(h.count)?, names, rows })
+}
+
+priv fn Reader.array_head(mut r: Reader) -> ArrayHead fails { Error } {
+    let start = r.i32()?
+    if start != 8 && start != 18 { fail .Bad("the description of an array") }
+    let wide = start == 18
+    let _ = r.skip(if wide { 8 } else { 4 })?
+    let (bytes, count) = if wide { (r.bits(8)?, r.bits(8)?) } else {
+        let (n, m) = (r.i32()?, r.i32()?)
+        if n < 0 || m < 0 { fail .Bad("an array with a negative size") }
+        (n.to_u64(), m.to_u64())
+    }
+    let axes = r.i32()?
+    let _ = r.skip(8)?
+    let dims = Vec.new<i64>()
+    for _ in 0..if wide { 8 } else { r.i32()? } {
+        if wide && r.i32()? != 0 { fail .Bad("the description of an array") }
+        let n = r.i32()?
+        dims.push(n)
+    }
+    ArrayHead { bytes, count, axes, dims }
+}
+priv fn Reader.struct_head(mut r: Reader, mut known: Known, depth: u64) -> StructHead fails { Error } {
+    if depth > 100 { fail .Unsupported("structures that deep in each other") }
+    if r.i32()? != 9 { fail .Bad("the description of a structure") }
+    let name = r.text()?
+    let flags = r.i32()?
+    let count = r.i32()?
+    let _ = r.i32()?
+    if flags & 1 == 1 {
+        for h in known.heads { if h.name == name { return h.clone() } }
+        fail .Bad("a structure that was not described before: $name")
+    }
+    let tags = Vec.new<Tag>()
+    for _ in 0..count {
+        if r.i32()? == -1 { let _ = r.skip(8)? }
+        let code = r.i32()?
+        let is = r.i32()?
+        tags.push(Tag { name: "", code, array: .None, inner: .None, is_array: is & 4 == 4, is_struct: is & 32 == 32 })
+    }
+    for i in 0..tags.len() { tags[i].name = r.text()? }
+    for i in 0..tags.len() { if tags[i].is_array { tags[i].array = .Some(r.array_head()?) } }
+    for i in 0..tags.len() { if tags[i].is_struct { tags[i].inner = .Some(r.struct_head(mut known, depth + 1)?) } }
+    if flags & 6 != 0 {
+        // The class and those it comes from; their fields are among the tags already.
+        let _ = r.text()?
+        let above = r.i32()?
+        for _ in 0..above { let _ = r.text()? }
+        for _ in 0..above { let _ = r.struct_head(mut known, depth + 1)? }
+    }
+    let h = StructHead { name: name.clone(), tags }
+    for i in 0..known.heads.len() {
+        if known.heads[i].name == name {
+            known.heads[i] = h.clone()
+            return h
+        }
+    }
+    known.heads.push(h.clone())
+    h
+}
+/// The value of a variable, or of a place in the heap, up to the record that begins at `next`.
+priv fn Reader.variable(mut r: Reader, mut known: Known, next: u64) -> Raw fails { Error } {
+    let code = r.i32()?
+    let flags = r.i32()?
+    if flags & 2 == 2 { fail .Unsupported("system variables of IDL") }
+    let array: Option<ArrayHead> = if flags & 36 != 0 { .Some(r.array_head()?) } else { .None }
+    let inner: Option<StructHead> = if flags & 32 == 32 { .Some(r.struct_head(mut known, 0)?) } else { .None }
+    if code == 0 { if r.at == next { return .Null } else { fail .Bad("a variable without a type") } }
+    if r.i32()? != 7 { fail .Bad("the beginning of a value") }
+    let h = array ?? { return r.value(code)? }
+    if inner is .Some(s) { r.structure(h, s)? } else { r.array(code, h)? }
+}
+
+/// The heap, and how many values may still be taken from it.
+priv struct Heap { at: std.Map<i64, u64>, values: Vec<Raw>, left: u64 }
+/// The value with everything that its pointers lead to.
+priv fn Heap.follow(mut h: Heap, x: Raw, depth: u64) -> Idl fails { Error } {
+    if depth > 200 || h.left == 0 { fail .Unsupported("pointers that lead round in a ring") }
+    h.left -= 1
+    match x {
+        .Null => .Null,
+        .Numbers(a) => .Numbers(a.clone()),
+        .Text(t) => .Text(t.clone()),
+        .Pointer(i) => {
+            if h.at.lookup(i) is .Some(k) {
+                let there = h.values[k].clone()
+                h.follow(there, depth + 1)?
+            } else { .Null }
+        }
+        .List(l) => {
+            let items = Vec.with_capacity<Idl>(l.items.len())
+            for y in l.items { items.push(h.follow(y, depth + 1)?) }
+            .List(IdlList { shape: l.shape.clone(), items })
+        }
+        .Struct(s) => {
+            let rows = Vec.with_capacity<Vec<Idl>>(s.rows.len())
+            for row in s.rows {
+                let out = Vec.with_capacity<Idl>(row.len())
+                for y in row { out.push(h.follow(y, depth + 1)?) }
+                rows.push(out)
+            }
+            .Struct(IdlStruct { shape: s.shape.clone(), names: s.names.clone(), rows })
+        }
+    }
+}
+
+priv const END: i64 = 6
+/// The file with its records unpacked.
+priv fn expanded(b: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = ['S', 'R', 0, 4]
+    let r = Reader { b, at: 4, big: true }
+    loop {
+        let kind = r.bits(4)?
+        let next = r.bits(4)? | (r.bits(4)? << 32)
+        let more = r.bits(4)?
+        put_bits(mut out, kind, 4, true)
+        if kind.to_i64() == END {
+            put_bits(mut out, 0, 8, true)
+            break
+        }
+        if next < r.at { fail .Bad("a record that ends before it begins") }
+        let (from, to) = r.some(next - r.at)
+        let part = unpacked(b[from..to])?
+        let end = out.len() + 12 + part.len()
+        put_bits(mut out, end & 0xffffffff, 4, true)
+        put_bits(mut out, end >> 32, 4, true)
+        put_bits(mut out, more, 4, true)
+        out.push_bytes(part)
+    }
+    out
+}
+/// What zlib packed.
+priv fn unpacked(b: [u8]) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    match try { std.compress.deflate.inflate_zlib_consumed_into(b, std.compress.deflate.Options { max_out: 1 << 40, max_blocks: 1 << 40 }, mut out)? } {
+        .Ok(_) => out,
+        .Err(_) => fail .Bad("a packed part that cannot be unpacked"),
+    }
+}
+
+/// The variables of a file, their names in small letters. A pointer is what it leads to.
+pub fn readsav(file: [u8]) -> Vec<IdlVariable> fails { Error } {
+    if file.len() < 4 || file[0] != 'S' || file[1] != 'R' || file[2] != 0 || (file[3] != 4 && file[3] != 6) { fail .Bad("not a file of IDL") }
+    let b = if file[3] == 6 { expanded(file)? } else { file.to_vec() }
+    let r = Reader { b, at: 4, big: true }
+    let known = Known { heads: [] }
+    let heap = Heap { at: std.Map.new<i64, u64>(), values: [], left: 1 << 24 }
+    let names = Vec.new<str>()
+    let values = Vec.new<Raw>()
+    loop {
+        let from = r.at
+        let kind = r.i32()?
+        let next = r.bits(4)? | (r.bits(4)? << 32)
+        let _ = r.some(4)
+        match kind {
+            2 => {
+                let name = small_letters(r.text()?)
+                let x = r.variable(mut known, next)?
+                let at = names.len()
+                for i in 0..names.len() { if names[i] == name { at = i } }
+                if at < names.len() { values[at] = x } else {
+                    names.push(name)
+                    values.push(x)
+                }
+            }
+            16 => {
+                let i = r.i32()?
+                let _ = r.some(4)
+                let x = r.variable(mut known, next)?
+                heap.at.insert(i, heap.values.len())
+                heap.values.push(x)
+            }
+            // What follows is not kept, only read, so that damage shows: when and by whom the file was written, with what, its title, notes, and the places of the heap.
+            10 => {
+                let _ = r.some(1024)
+                for _ in 0..3 { let _ = r.text()? }
+            }
+            14 => {
+                let _ = r.i32()?
+                for _ in 0..3 { let _ = r.text()? }
+            }
+            13 => for _ in 0..3 { let _ = r.text()? },
+            15 => for _ in 0..r.i32()? { let _ = r.i32()? },
+            19 => { let _ = r.text()? }
+            20 => { let _ = r.value(7)? }
+            // A system variable.
+            3 => {}
+            END => break,
+            _ => fail .Unsupported("a record of the type $kind of IDL"),
+        }
+        if next <= from { fail .Bad("a record that ends before it begins") }
+        r.at = next
+    }
+    let out = Vec.new<IdlVariable>()
+    for i in 0..names.len() { out.push(IdlVariable { name: names[i].clone(), value: heap.follow(values[i], 0)? }) }
+    out
+}

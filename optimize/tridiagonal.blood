@@ -1,0 +1,256 @@
+namespace optimize
+
+// The least value of a quadratic with a tridiagonal matrix inside a sphere: Gould, Lucidi, Roma and Toint, "Solving the trust-region
+// subproblem using the Lanczos method" (1999), after Lenders's trlib.
+
+const EPS_4: f64 = 5.4774205922939014e-07
+const EPS_5: f64 = 1.4901161193847656e-08
+const EPS_75: f64 = 1.8189894035458565e-12
+
+/// L D L' of the tridiagonal matrix plus lam: D and the numbers below the ones of L. None when it is not positive definite.
+priv fn tri_factor(diag: [f64], off: [f64], lam: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    let n = diag.len()
+    let d = Vec.with_capacity<f64>(n)
+    let e = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let v = diag[i] + lam
+        if i > 0 {
+            let q = off[i - 1] / d[i - 1]
+            e.push(q)
+            v -= q * off[i - 1]
+        }
+        if v <= 0.0 { return .None }
+        d.push(v)
+    }
+    .Some((d, e))
+}
+priv fn tri_solve(f: (Vec<f64>, Vec<f64>), b: [f64]) -> Vec<f64> {
+    let n = b.len()
+    let x = b.to_vec()
+    for i in 1..n { x[i] -= x[i - 1] * f.1[i - 1] }
+    for i in 0..n { x[i] /= f.0[i] }
+    let i = n
+    while i > 1 {
+        i -= 1
+        x[i - 1] -= x[i] * f.1[i - 1]
+    }
+    x
+}
+priv fn tri_dot(diag: [f64], off: [f64], lam: f64, x: [f64]) -> Vec<f64> {
+    let n = x.len()
+    std.Vec.from_fn(n, { i =>
+        let v = (diag[i] + lam) * x[i]
+        if i > 0 { v += off[i - 1] * x[i - 1] }
+        if i + 1 < n { v += off[i] * x[i + 1] }
+        v
+    })
+}
+/// Makes a solution better by what is left over, as LAPACK's dptrfs.
+priv fn tri_refine(diag: [f64], off: [f64], lam: f64, f: (Vec<f64>, Vec<f64>), b: [f64], mut x: Vec<f64>) {
+    let n = b.len()
+    let last: f64 = 3.0
+    for turn in 0..6 {
+        let r = minus(b, tri_dot(diag, off, lam, x))
+        let worst: f64 = 0.0
+        for i in 0..n {
+            let size = std.f64.abs(b[i]) + std.f64.abs((diag[i] + lam) * x[i])
+            if i > 0 { size += std.f64.abs(off[i - 1] * x[i - 1]) }
+            if i + 1 < n { size += std.f64.abs(off[i] * x[i + 1]) }
+            worst = std.f64.max(worst, if size > 1e-290 { std.f64.abs(r[i]) / size } else { (std.f64.abs(r[i]) + 1e-290) / (size + 1e-290) })
+        }
+        if worst <= EPS / 2.0 || 2.0 * worst > last || turn == 5 { return }
+        add_times(mut x, 1.0, tri_solve(f, r))
+        last = worst
+    }
+}
+/// The least eigenvalue, by Newton's method on the last pivot, held in by the circles of Gershgorin.
+priv fn tri_leftmost(diag: [f64], off: [f64]) -> f64 {
+    let n = diag.len()
+    if n == 1 { return diag[0] }
+    let before = std.f64.abs(off[0])
+    let end = std.f64.abs(off[n - 2])
+    let low = std.f64.min(diag[0] - before, diag[n - 1] - end)
+    let up = std.f64.max(diag[0] + before, diag[n - 1] - end)
+    for i in 1..n - 1 {
+        let next = std.f64.abs(off[i])
+        low = std.f64.min(low, diag[i] - before - next)
+        up = std.f64.max(up, diag[i] + before + next)
+        before = next
+    }
+    let t = low + 0.1 * (up - low)
+    for _ in 0..1000 * n {
+        let pivot = diag[0] - t
+        let slope: f64 = -1.0
+        let below: u64 = if pivot < 0.0 { 1 } else { 0 }
+        let stopped = pivot == 0.0
+        let i: u64 = 1
+        while !stopped && i < n {
+            slope = -1.0 + off[i - 1] * off[i - 1] * slope / (pivot * pivot)
+            pivot = diag[i] - t - off[i - 1] * (off[i - 1] / pivot)
+            if pivot == 0.0 {
+                if below == 0 && i + 1 == n { return t }
+                stopped = true
+            }
+            if pivot < 0.0 {
+                below += 1
+                stopped = below > 1
+            }
+            i += 1
+        }
+        if below > 0 || stopped { up = t } else { low = t }
+        if stopped {
+            t = 0.5 * (low + up)
+            continue
+        }
+        let close = EPS_75 * std.f64.max(1.0, std.f64.max(std.f64.abs(low), std.f64.abs(up)))
+        if up - low <= close || std.f64.abs(pivot) <= EPS_75 { return t }
+        let step = -pivot / slope
+        if low <= t + step && t + step <= up {
+            if std.f64.abs(step) <= close { return t }
+            t += step
+        } else { t = 0.5 * (low + up) }
+    }
+    t
+}
+/// The eigenvector of the eigenvalue `lam`, by inverse iteration from a start without a pattern.
+priv fn tri_eigenvector(diag: [f64], off: [f64], lam: f64) -> Option<Vec<f64>> {
+    let n = diag.len()
+    let pert: f64 = 0.0
+    while pert <= 1.0 / EPS {
+        if tri_factor(diag, off, pert - lam) is .Some(f) {
+            let seed: u64 = 12345
+            let best = zeros(n)
+            let least = std.f64.INFINITY
+            for _ in 0..5 {
+                let v = zeros(n)
+                for i in 0..n {
+                    seed = (seed * 16807) % 2147483647
+                    v[i] = seed.to_f64() / 2147483647.0
+                }
+                v = scaled(v, 1.0 / norm2(v))
+                for _ in 0..10 {
+                    let next = tri_solve(f, v)
+                    let inverse = 1.0 / norm2(next)
+                    v = scaled(next, inverse)
+                    let off_by = std.f64.abs(inverse - pert)
+                    if off_by < least {
+                        least = off_by
+                        best = v.clone()
+                    }
+                    if off_by <= EPS_5 { return .Some(v) }
+                }
+            }
+            return .Some(best)
+        }
+        pert = if pert == 0.0 { EPS_4 * std.f64.max(1.0, -lam) } else { 10.0 * pert }
+    }
+    .None
+}
+/// The zeros of t^2 + b t + c, the smaller one first.
+priv fn two_zeros(c: f64, b: f64) -> (f64, f64) {
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if std.f64.abs(c) > EPS_75 * (b * b) {
+        let q = b * b - 4.0 * c
+        if std.f64.abs(q) <= EPS * b * (EPS * b) {
+            t1 = -0.5 * b
+            t2 = t1
+        } else if q < 0.0 { return (0.0, 0.0) } else {
+            let far = -0.5 * (b + std.f64.copysign(std.f64.sqrt(q), b))
+            t1 = std.f64.min(far, c / far)
+            t2 = std.f64.max(far, c / far)
+        }
+    } else if b < 0.0 { t2 = -b } else { t1 = -b }
+    if 2.0 * t1 + b != 0.0 { t1 -= ((t1 + b) * t1 + c) / (2.0 * t1 + b) }
+    if 2.0 * t2 + b != 0.0 { t2 -= ((t2 + b) * t2 + c) / (2.0 * t2 + b) }
+    (t1, t2)
+}
+
+@derive(Copy, Eq)
+enum TriEnd { Sphere, Inside, Close, Hard, Failed }
+struct TriMin { h: Vec<f64>, lam: f64, obj: f64, end: TriEnd }
+/// Whether the solution for `lam` reaches the sphere, and that solution.
+priv fn tri_long(diag: [f64], off: [f64], b: [f64], lam: f64, radius: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    let f = tri_factor(diag, off, lam) ?? return .None
+    let h = tri_solve(f, b)
+    if norm2(h) >= radius { .Some(f) } else { .None }
+}
+/// The least h'T h / 2 - b'h with a length of h up to `radius`. `guess` is the multiplier of a smaller problem of the same kind.
+fn tri_min(diag: [f64], off: [f64], b: [f64], radius: f64, guess: Option<f64>, itmax: u64) -> TriMin {
+    let n = diag.len()
+    let lam = guess ?? 0.0
+    let none = TriMin { h: zeros(n), lam: 0.0, obj: 0.0, end: .Failed }
+    let f: Option<(Vec<f64>, Vec<f64>)> = if guess.is_some() { tri_long(diag, off, b, lam, radius) } else { .None }
+    let leftmost: f64 = 0.0
+    if f.is_none() {
+        lam = 0.0
+        f = tri_factor(diag, off, 0.0)
+    }
+    if f.is_none() {
+        // the least multiplier for which the matrix is positive definite and the solution reaches the sphere
+        leftmost = tri_leftmost(diag, off)
+        let low = -EPS_5 * std.f64.abs(leftmost)
+        let up = 1.0 / EPS
+        let pert: f64 = 0.0
+        for _ in 0..50 {
+            lam = pert - leftmost
+            f = tri_factor(diag, off, lam)
+            if f is .Some(g) {
+                up = pert
+                if norm2(tri_solve(g, b)) >= radius { break }
+                pert = 0.5 * (low + up)
+            } else {
+                low = pert
+                pert = if up == 1.0 / EPS { if pert == 0.0 { (1.0 + std.f64.abs(leftmost)) * EPS_75 } else { 2.0 * pert } } else { 0.5 * (low + up) }
+            }
+        }
+        if f.is_none() {
+            lam = up - leftmost
+            f = tri_factor(diag, off, lam)
+        }
+    }
+    let g = f ?? return none
+    let h = tri_solve(g, b)
+    let size = norm2(h)
+    let end: TriEnd = .Sphere
+    let turn: u64 = 0
+    while size >= radius {
+        let w = scaled(h, 1.0 / size)
+        let sum = w[0] * w[0] / g.0[0]
+        for j in 1..n {
+            w[j] -= g.1[j - 1] * w[j - 1]
+            sum += w[j] * w[j] / g.0[j]
+        }
+        let step = (size - radius) / (radius * sum)
+        turn += 1
+        if lam + step == lam || std.f64.abs(step) <= 1e-11 * std.f64.max(1.0, std.f64.abs(lam)) {
+            end = .Close
+            break
+        }
+        if turn > itmax {
+            none.h = h
+            return none
+        }
+        lam += step
+        g = tri_factor(diag, off, lam) ?? return none
+        h = tri_solve(g, b)
+        tri_refine(diag, off, lam, g, b, mut h)
+        size = norm2(h)
+        if size - radius <= EPS * radius { break }
+    }
+    if std.f64.abs(radius - size) >= EPS_5 * radius {
+        if lam == 0.0 { end = .Inside } else {
+            // no multiplier alone reaches the sphere: go there along the eigenvector
+            let v = tri_eigenvector(diag, off, leftmost) ?? return none
+            let across = dot(h, v)
+            let (t1, t2) = two_zeros(size * size - radius * radius, 2.0 * across)
+            let k = leftmost * across - dot(v, b)
+            let t = if 0.5 * leftmost * t1 * t1 + k * t1 <= 0.5 * leftmost * t2 * t2 + k * t2 { t1 } else { t2 }
+            add_times(mut h, t, v)
+            end = .Hard
+        }
+    }
+    let w = tri_dot(diag, off, 0.0, h)
+    add_times(mut w, -2.0, b)
+    TriMin { obj: 0.5 * dot(h, w), h, lam, end }
+}

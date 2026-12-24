@@ -1,0 +1,187 @@
+namespace signal
+
+@derive(Copy, Eq) pub enum Remez {
+    /// The gain wanted in each band.
+    Bandpass
+    /// The gain times the frequency.
+    Differentiator
+    /// Odd symmetry: every frequency is turned by a quarter.
+    Hilbert
+}
+/// `weight` is how much the error counts in each band, `maxiter` how many exchanges are tried, `grid_density` how finely the bands are looked at.
+pub struct Equiripple { pub weight: Option<Vec<f64>> = .None, pub kind: Remez = .Bandpass, pub maxiter: u64 = 25, pub grid_density: u64 = 16, pub fs: f64 = 1.0 }
+
+/// The filter whose greatest weighted error in the bands is the least that can be (Parks and McClellan 1972): `bands` holds the ends of each band, `desired` one gain a band.
+pub fn remez(numtaps: u64, bands: [f64], desired: [f64], o: Equiripple = Equiripple {}) -> nd.Array<f64> fails { linalg.Error } requires numtaps > 1 && bands.len() > 0 && bands.len() == 2 * desired.len() {
+    let many = desired.len()
+    let weight = o.weight ?? std.Vec.filled(many, 1.0f64)
+    assert weight.len() == many
+    for i in 0..bands.len() { assert bands[i] >= 0.0 && bands[i] <= o.fs / 2.0 && (i == 0 || bands[i] >= bands[i - 1]) }
+    let odd = numtaps % 2 == 1
+    let turned = o.kind != Remez.Bandpass
+    // the response is a sum of so many cosines, times what the symmetry makes 0 at the ends
+    let n = numtaps / 2 + (if odd && !turned { 1 } else { 0 })
+    let step = 0.5 / (o.grid_density * n).to_f64()
+    let grid = Vec.new<f64>()
+    let want = Vec.new<f64>()
+    let count = Vec.new<f64>()
+    for k in 0..many {
+        let last = bands[2 * k + 1] / o.fs
+        let f = bands[2 * k] / o.fs
+        if k == 0 && turned && f < step { f = step }
+        let done = false
+        while !done {
+            let next = f + step
+            done = next > last
+            // the last place of a band is its end
+            if done { f = last }
+            let by_rate = o.kind == Remez.Differentiator
+            grid.push(f)
+            want.push(if by_rate { desired[k] * f } else { desired[k] })
+            count.push(if by_rate && desired[k] >= 0.0001 { weight[k] / f } else { weight[k] })
+            f = next
+        }
+    }
+    if turned == odd && grid[grid.len() - 1] > 0.5 - step { let _ = grid.pop() ?? 0.0 }
+    let size = grid.len()
+    if size < n + 1 { fail .NotConverged }
+    let x = Vec.with_capacity<f64>(size)
+    for i in 0..size {
+        let by = end_factor(grid[i], turned, odd)
+        want[i] = want[i] / by
+        count[i] = count[i] * by
+        x.push(std.f64.cos(2.0 * std.f64.PI * grid[i]))
+    }
+    let fit = exchange(x, want[0..size], count[0..size], n, o.maxiter)?
+    // the cosines by an inverse transform of the response at equal steps
+    let round = (2 * n - 1).to_f64()
+    let at = Vec.with_capacity<f64>(n)
+    for k in 0..n { at.push(fit.value(std.f64.cos(2.0 * std.f64.PI * k.to_f64() / round))) }
+    let a = std.Vec.filled(n + 2, 0.0f64)
+    for j in 0..n {
+        let sum: f64 = 0.0
+        for k in 1..n { sum += at[k] * std.f64.cos(2.0 * std.f64.PI * ((j * k) % (2 * n - 1)).to_f64() / round) }
+        a[j] = (2.0 * sum + at[0]) / round * (if j == 0 { 1.0 } else { 2.0 })
+    }
+    let h = std.Vec.filled(numtaps, 0.0f64)
+    let half = numtaps / 2
+    // h[half + i], from the product of the cosines and the end factor
+    for i in 0..n {
+        let y = if odd && !turned { if i == 0 { a[0] } else { 0.5 * a[i] } }
+        else if !turned { if i == 0 { 0.5 * a[0] + 0.25 * a[1] } else { 0.25 * (a[i] + a[i + 1]) } }
+        else if odd { if i == 0 { 0.5 * a[0] - 0.25 * a[2] } else { 0.25 * (a[i] - a[i + 2]) } }
+        else if i == 0 { 0.5 * a[0] - 0.25 * a[1] } else { 0.25 * (a[i] - a[i + 1]) }
+        let low = n - 1 - i
+        h[low] = y
+        h[numtaps - 1 - low] = if turned { -y } else { y }
+    }
+    if turned && odd { h[half] = 0.0 }
+    nd.list(h)
+}
+priv fn end_factor(f: f64, turned: bool, odd: bool) -> f64 {
+    if turned { if odd { std.f64.sin(2.0 * std.f64.PI * f) } else { std.f64.sin(std.f64.PI * f) } } else if odd { 1.0 } else { std.f64.cos(std.f64.PI * f) }
+}
+
+/// A polynomial by its values at some places, in the barycentric form.
+priv struct Bary { x: Vec<f64>, y: Vec<f64>, w: Vec<f64> }
+priv fn Bary.value(b: Bary, x: f64) -> f64 {
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    for i in 0..b.x.len() {
+        let d = x - b.x[i]
+        if d == 0.0 { return b.y[i] }
+        let q = b.w[i] / d
+        down += q
+        up += q * b.y[i]
+    }
+    up / down
+}
+/// 1 / the product of (x[k] - x[j]), all divided by the largest; by logarithms, since the products leave the range of f64.
+priv fn bary_weights(x: [f64]) -> Vec<f64> {
+    let logs = Vec.with_capacity<f64>(x.len())
+    let signs = Vec.with_capacity<f64>(x.len())
+    let most = -std.f64.INFINITY
+    for k in 0..x.len() {
+        let sum: f64 = 0.0
+        let sign: f64 = 1.0
+        for j in 0..x.len() {
+            if j == k { continue }
+            sum -= std.f64.ln(std.f64.abs(x[k] - x[j]))
+            if x[k] < x[j] { sign = -sign }
+        }
+        most = std.f64.max(most, sum)
+        logs.push(sum)
+        signs.push(sign)
+    }
+    let out = Vec.with_capacity<f64>(x.len())
+    for k in 0..x.len() { out.push(signs[k] * std.f64.exp(logs[k] - most)) }
+    out
+}
+/// The polynomial with n coefficients that misses `want` least at the places x: at n + 1 of them the weighted error is the same and changes its sign each time.
+priv fn exchange(x: [f64], want: [f64], weight: [f64], n: u64, maxiter: u64) -> Bary fails { linalg.Error } {
+    let size = x.len()
+    let at = Vec.with_capacity<u64>(n + 1)
+    for j in 0..n { at.push((j.to_f64() * ((size - 1).to_f64() / n.to_f64())).to_u64()) }
+    at.push(size - 1)
+    let wrong = std.Vec.filled(size, 0.0f64)
+    let before: f64 = -1.0
+    for _ in 0..maxiter {
+        let p = Vec.with_capacity<f64>(n + 1)
+        for i in at { p.push(x[i]) }
+        let w = bary_weights(p)
+        let up: f64 = 0.0
+        let down: f64 = 0.0
+        for j in 0..n + 1 {
+            up += w[j] * want[at[j]]
+            down += (if j % 2 == 0 { 1.0 } else { -1.0 }) * w[j] / weight[at[j]]
+        }
+        let level = up / down
+        let y = Vec.with_capacity<f64>(n + 1)
+        for j in 0..n + 1 { y.push(want[at[j]] - (if j % 2 == 0 { level } else { -level }) / weight[at[j]]) }
+        let fit = Bary { x: p, y, w }
+        let greatest: f64 = 0.0
+        for i in 0..size {
+            wrong[i] = (fit.value(x[i]) - want[i]) * weight[i]
+            greatest = std.f64.max(greatest, std.f64.abs(wrong[i]))
+        }
+        let size_of_level = std.f64.abs(level)
+        // the level can only rise until no place lies above it
+        if greatest <= size_of_level * (1.0 + 1e-10) || (size_of_level <= before * (1.0 + 1e-14) && greatest <= size_of_level * (1.0 + 1e-6)) { return fit }
+        before = size_of_level
+        let next = highest(wrong, at, size_of_level, n + 1)
+        if next.len() < n + 1 { fail .NotConverged }
+        if next == at { return fit }
+        at = next
+    }
+    fail .NotConverged
+}
+/// The top of each stretch in which the error keeps its sign, cut down to `many` of them that still take turns.
+priv fn highest(wrong: [f64], at: [u64], level: f64, many: u64) -> Vec<u64> {
+    let old = std.Vec.filled(wrong.len(), false)
+    for i in at { old[i] = true }
+    let out = Vec.new<u64>()
+    for i in 0..wrong.len() {
+        if !old[i] && std.f64.abs(wrong[i]) < level { continue }
+        let last = out.len()
+        if last > 0 && (wrong[out[last - 1]] > 0.0) == (wrong[i] > 0.0) {
+            if std.f64.abs(wrong[i]) > std.f64.abs(wrong[out[last - 1]]) { out[last - 1] = i }
+        } else { out.push(i) }
+    }
+    while out.len() > many {
+        let last = out.len() - 1
+        if out.len() == many + 1 {
+            let _ = out.remove_copy(if std.f64.abs(wrong[out[0]]) < std.f64.abs(wrong[out[last]]) { 0 } else { last }) ?? 0
+            break
+        }
+        // two neighbours have to go together
+        let least = std.f64.INFINITY
+        let pair: u64 = 0
+        for i in 0..last {
+            let top = std.f64.max(std.f64.abs(wrong[out[i]]), std.f64.abs(wrong[out[i + 1]]))
+            if top < least { least = top; pair = i }
+        }
+        let _ = out.remove_copy(pair) ?? 0
+        let _ = out.remove_copy(pair) ?? 0
+    }
+    out
+}

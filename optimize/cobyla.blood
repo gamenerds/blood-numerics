@@ -1,0 +1,600 @@
+namespace optimize
+
+// Constrained minimization without derivatives, by linear models on a simplex: M. J. D. Powell, "A direct search
+// optimization method that models the objective and constraint functions by linear interpolation" (1994), as done anew in
+// PRIMA by Z. Zhang.
+
+pub struct Cobyla {
+    /// The size of the first changes to the variables.
+    pub rhobeg: f64 = 1.0
+    /// The size of the last ones, which is about how exact x is.
+    pub tol: f64 = 1e-4
+    /// The most calls of the function.
+    pub maxiter: u64 = 1000
+    /// By how much a constraint may be broken; the square root of 2.2e-16 when absent.
+    pub catol: Option<f64> = .None
+    /// The search ends as soon as the function is this low.
+    pub f_target: f64 = std.f64.NEG_INFINITY
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+/// Larger values are taken for this one, so that the models stay finite.
+priv const HUGE_VALUE: f64 = 1e30
+priv const SMALL_RADIUS: i64 = 0
+priv const TARGET_REACHED: i64 = 1
+priv const CALLS_USED: i64 = 3
+priv const ROUNDS_USED: i64 = 20
+priv const X_NOT_FINITE: i64 = -1
+priv const DAMAGED: i64 = 7
+priv fn cobyla_message(status: i64) -> str {
+    let why = match status {
+        0 => "the trust region radius reaches its lower bound.",
+        1 => "the target function value is achieved.",
+        3 => "the objective function has been evaluated MAXFUN times.",
+        20 => "the maximal number of trust region iterations has been reached.",
+        -1 => "NaN or Inf occurs in x.",
+        _ => "rounding errors are becoming damaging.",
+    }
+    "Return from COBYLA because ${why}"
+}
+/// A value held between -1e30 and 1e30, for a constraint, or below 1e30, for the function.
+priv fn tamed(v: f64, least: f64) -> f64 { if std.f64.is_nan(v) { HUGE_VALUE } else { held(v, least, HUGE_VALUE) } }
+/// Whether x is lost in the rounding of numbers as large as `by`.
+priv fn minor(x: f64, by: f64) -> f64 {
+    let a = std.f64.abs(by) + 0.1 * std.f64.abs(x)
+    let b = std.f64.abs(by) + 0.2 * std.f64.abs(x)
+    if std.f64.abs(by) >= a || a >= b { 1.0 } else { 0.0 }
+}
+priv fn is_minor(x: f64, by: f64) -> bool { minor(x, by) == 1.0 }
+priv fn above_zero(a: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for v in a { out = std.f64.maximum(out, v) }
+    out
+}
+/// The constraints as c(x) <= 0: first those that are linear, a x - b, then the others.
+priv struct Below { a: Vec<Vec<f64>>, b: Vec<f64> }
+priv fn limits_below(cons: [Constraint], lb: [f64], ub: [f64], n: u64) -> Below {
+    let s = Below { a: Vec.new<Vec<f64>>(), b: Vec.new<f64>() }
+    let most = std.f64.MAX / 4.0
+    for i in 0..lb.len() { if lb[i] > -most { s.push(axis(n, i, -1.0), -lb[i]) } }
+    for i in 0..ub.len() { if ub[i] < most { s.push(axis(n, i, 1.0), ub[i]) } }
+    // -1 and 1 for the two sides of the equalities, 2 and 3 for the lower and upper limits
+    for side in 0..4 {
+        for c in cons {
+            if c.matrix is .Some(a) {
+                for i in 0..a.shape[0] {
+                    let low = each_or_one(c.lb, i)
+                    let high = each_or_one(c.ub, i)
+                    let row = a.data[i * n..(i + 1) * n].to_vec()
+                    let same = high <= low + 2.0 * EPS
+                    let sign: f64 = if side % 2 == 0 { -1.0 } else { 1.0 }
+                    if side < 2 && same { s.push(scaled(row, sign), sign * (low + high) / 2.0) }
+                    if side == 2 && !same && low > std.f64.NEG_INFINITY { s.push(scaled(row, sign), -low) }
+                    if side == 3 && !same && high < std.f64.INFINITY { s.push(row, high) }
+                }
+            }
+        }
+    }
+    s
+}
+priv fn axis(n: u64, i: u64, v: f64) -> Vec<f64> {
+    let out = zeros(n)
+    out[i] = v
+    out
+}
+priv fn Below.push(mut s: Below, a: [f64], b: f64) {
+    s.a.push(a.to_vec())
+    s.b.push(b)
+}
+/// The value and all constraints at x.
+priv fn Below.ask(s: Below, cons: [Constraint], x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Point {
+    let c = std.Vec.from_fn(s.b.len(), { i => dot(s.a[i], x) - s.b[i] })
+    let none = Vec.new<f64>()
+    let f = tamed(tell(.Value, x, mut none), -std.f64.MAX)
+    for i in 0..cons.len() {
+        if cons[i].matrix.is_some() { continue }
+        let y = cons[i].values(i, x, tell)
+        for k in 0..y.len() { if each_or_one(cons[i].lb, k) > std.f64.NEG_INFINITY { c.push(tamed(each_or_one(cons[i].lb, k) - y[k], -HUGE_VALUE)) } }
+        for k in 0..y.len() { if each_or_one(cons[i].ub, k) < std.f64.INFINITY { c.push(tamed(y[k] - each_or_one(cons[i].ub, k), -HUGE_VALUE)) } }
+    }
+    let worst = above_zero(c)
+    Point { x: x.to_vec(), f, c, worst }
+}
+priv struct Point {
+    x: Vec<f64>
+    f: f64
+    c: Vec<f64>
+    worst: f64
+}
+priv fn Point.better(a: Point, b: Point, ctol: f64) -> bool {
+    if a.f < b.f && a.worst <= b.worst || a.f <= b.f && a.worst < b.worst { return true }
+    a.f < std.f64.MAX && a.worst <= ctol && b.worst > std.f64.max(ctol, 10.0 * std.f64.max(EPS, std.f64.min(ctol, 0.01 * HUGE_VALUE)))
+}
+/// Keeps a point unless one that was kept before is as good in both ways, and drops those it beats.
+priv fn keep(mut all: Vec<Point>, p: Point, ctol: f64) {
+    for q in all { if q.better(p, ctol) || q.f <= p.f && q.worst <= p.worst { return } }
+    let left = Vec.new<Point>()
+    for q in all { if !p.better(q, ctol) { left.push(q.clone()) } }
+    left.push(p.clone())
+    all = left
+}
+/// The point to give back: the least function plus `weight` times what is over the tolerance, then the least violation.
+priv fn chosen_point(all: [Point], weight: f64, ctol: f64) -> u64 {
+    let over = std.Vec.from_fn(all.len(), { i => std.f64.max(all[i].worst - ctol, 0.0) })
+    let (usual, kept, low) = (false, false, false)
+    for p in all {
+        if p.f < HUGE_VALUE { low = true }
+        if p.worst < HUGE_VALUE { kept = true }
+        if p.f < HUGE_VALUE && p.worst < HUGE_VALUE { usual = true }
+    }
+    let fref = if usual || !kept && low { HUGE_VALUE } else { std.f64.MAX }
+    let least = std.f64.INFINITY
+    for i in 0..all.len() { if all[i].f < fref { least = std.f64.min(least, over[i]) } }
+    if least == std.f64.INFINITY { return all.len() - 1 }
+    let cref = std.f64.max(EPS, 2.0 * least)
+    let phi = std.Vec.from_fn(all.len(), { i => all[i].f + weight * over[i] })
+    let best = std.f64.INFINITY
+    for i in 0..all.len() { if all[i].f < fref && over[i] <= cref { best = std.f64.min(best, phi[i]) } }
+    cref = std.f64.INFINITY
+    for i in 0..all.len() { if all[i].f < fref && phi[i] <= best { cref = std.f64.min(cref, over[i]) } }
+    fref = std.f64.INFINITY
+    for i in 0..all.len() { if over[i] <= cref { fref = std.f64.min(fref, all[i].f) } }
+    let out = 0
+    let worst = std.f64.INFINITY
+    for i in 0..all.len() {
+        if all[i].f <= fref && all[i].worst < worst {
+            worst = all[i].worst
+            out = i
+        }
+    }
+    out
+}
+
+/// The corners: `pole` is a place, the other n are seen from it. The numbers of corner n are those of the pole.
+priv struct Corners {
+    n: u64
+    pole: Vec<f64>
+    /// one corner after the other
+    sim: Vec<f64>
+    /// the inverse of the matrix with the corners as columns, row after row
+    inv: Vec<f64>
+    f: Vec<f64>
+    worst: Vec<f64>
+    con: Vec<Vec<f64>>
+}
+priv fn Corners.at(s: Corners, j: u64) -> [f64] from s { s.sim[j * s.n..(j + 1) * s.n] }
+priv fn Corners.row(s: Corners, j: u64) -> [f64] from s { s.inv[j * s.n..(j + 1) * s.n] }
+priv fn Corners.inverse_of(s: Corners) -> Option<Vec<f64>> {
+    let r = try { linalg.inv(linalg.transposed(s.sim, s.n, s.n), s.n)? }
+    if r is .Ok(m) { .Some(m.clone()) } else { .None }
+}
+/// How far `inv` is from being the inverse.
+priv fn Corners.off(s: Corners, inv: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..s.n {
+        for j in 0..s.n {
+            let t = dot(inv[i * s.n..(i + 1) * s.n], s.at(j)) - (if i == j { 1.0 } else { 0.0 })
+            out = std.f64.maximum(out, std.f64.abs(t))
+        }
+    }
+    out
+}
+/// Works the inverse out anew when it has lost its digits; false when that does not help.
+priv fn Corners.mended(mut s: Corners) -> bool {
+    let off = s.off(s.inv)
+    if off > 0.1 || std.f64.is_nan(off) {
+        if s.inverse_of() is .Some(m) {
+            let other = s.off(m)
+            if other < off || std.f64.is_nan(off) && !std.f64.is_nan(other) {
+                s.inv = m.clone()
+                off = other
+            }
+        }
+    }
+    off <= 1.0
+}
+priv fn Corners.best(s: Corners, cpen: f64) -> u64 {
+    let n = s.n
+    let phi = std.Vec.from_fn(n + 1, { j => s.f[j] + cpen * s.worst[j] })
+    let least = std.f64.INFINITY
+    for v in phi { least = std.f64.min(least, v) }
+    let other = least < phi[n]
+    for j in 0..n { if s.worst[j] < s.worst[n] && phi[j] <= phi[n] { other = true } }
+    if !other { return n }
+    let out = n
+    let worst = std.f64.INFINITY
+    for j in 0..n + 1 {
+        if phi[j] <= least && s.worst[j] < worst {
+            worst = s.worst[j]
+            out = j
+        }
+    }
+    out
+}
+/// Makes the best corner the pole; false when rounding has done damage.
+priv fn Corners.new_pole(mut s: Corners, cpen: f64) -> bool {
+    let n = s.n
+    let j = s.best(cpen)
+    if j < n {
+        let to = s.at(j).to_vec()
+        s.pole = plus(s.pole, to)
+        for i in 0..n { s.sim[j * n + i] = 0.0 }
+        for k in 0..n { for i in 0..n { s.sim[k * n + i] -= to[i] } }
+        let sum = s.sum_of_rows()
+        for i in 0..n { s.inv[j * n + i] = -sum[i] }
+    }
+    if !s.mended() { return false }
+    if j < n {
+        let (f, w, c) = (s.f[j], s.worst[j], s.con[j].clone())
+        s.f[j] = s.f[n]
+        s.worst[j] = s.worst[n]
+        s.con[j] = s.con[n].clone()
+        s.f[n] = f
+        s.worst[n] = w
+        s.con[n] = c
+    }
+    true
+}
+priv fn Corners.sum_of_rows(s: Corners) -> Vec<f64> {
+    let out = zeros(s.n)
+    for j in 0..s.n { for i in 0..s.n { out[i] += s.inv[j * s.n + i] } }
+    out
+}
+/// Puts the point at pole + d in the place of corner `drop`.
+priv fn Corners.replace(mut s: Corners, drop: u64, p: Point, d: [f64], cpen: f64) -> bool {
+    let n = s.n
+    let along_d = std.Vec.from_fn(n, { j => dot(s.row(j), d) })
+    if drop < n {
+        for i in 0..n { s.sim[drop * n + i] = d[i] }
+        let row = scaled(s.row(drop), 1.0 / along_d[drop])
+        for j in 0..n { for i in 0..n { s.inv[j * n + i] = if j == drop { row[i] } else { s.inv[j * n + i] - along_d[j] * row[i] } } }
+    } else {
+        s.pole = plus(s.pole, d)
+        for k in 0..n { for i in 0..n { s.sim[k * n + i] -= d[i] } }
+        let by: f64 = 1.0
+        for v in along_d { by -= v }
+        let sum = scaled(s.sum_of_rows(), 1.0 / by)
+        for j in 0..n { for i in 0..n { s.inv[j * n + i] += along_d[j] * sum[i] } }
+    }
+    if !s.mended() { return false }
+    s.f[drop] = p.f
+    s.worst[drop] = p.worst
+    s.con[drop] = p.c.clone()
+    s.new_pole(cpen)
+}
+/// The slopes of the linear models: one row for each constraint, and that of the function at the end.
+priv fn Corners.models(s: Corners, linear: Below) -> Vec<Vec<f64>> {
+    let n = s.n
+    let out = linear.a.clone()
+    for c in linear.a.len()..s.con[n].len() {
+        let row = zeros(n)
+        for j in 0..n {
+            let t = s.con[j][c] - s.con[n][c]
+            for i in 0..n { row[i] += t * s.inv[j * n + i] }
+        }
+        out.push(row)
+    }
+    let g = zeros(n)
+    for j in 0..n {
+        let t = s.f[j] - s.f[n]
+        for i in 0..n { g[i] += t * s.inv[j * n + i] }
+    }
+    out.push(g)
+    out
+}
+/// The worst constraint of the models at pole + by * d.
+priv fn Corners.model_worst(s: Corners, a: [Vec<f64>], d: [f64], by: f64) -> f64 {
+    let out: f64 = 0.0
+    for c in 0..a.len() - 1 { out = std.f64.maximum(out, s.con[s.n][c] + by * dot(d, a[c])) }
+    out
+}
+priv fn Corners.sizes(s: Corners) -> Vec<f64> { std.Vec.from_fn(s.n, { j => dot(s.at(j), s.at(j)) }) }
+priv fn Corners.well_shaped(s: Corners, delta: f64) -> bool {
+    for v in s.sizes() { if !(v <= 4.0 * (delta * delta)) { return false } }
+    true
+}
+/// The range of the function by that of the constraints.
+priv fn Corners.scale_ratio(s: Corners) -> f64 {
+    let denom = std.f64.INFINITY
+    for c in 0..s.con[0].len() {
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for j in 0..s.n + 1 {
+            low = std.f64.min(low, -s.con[j][c])
+            high = std.f64.max(high, -s.con[j][c])
+        }
+        if low < 0.5 * high { denom = std.f64.min(denom, std.f64.max(high, 0.0) - low) }
+    }
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for v in s.f {
+        low = std.f64.min(low, v)
+        high = std.f64.max(high, v)
+    }
+    if denom < std.f64.INFINITY && low < high { (high - low) / denom } else { 0.0 }
+}
+/// The weight of the constraints, raised until the step of the models makes function plus weighted violation smaller.
+priv fn Corners.penalty(move s: Corners, linear: Below, move cpen: f64, delta: f64) -> f64 {
+    for _ in 0..s.n + 1 {
+        if !s.new_pole(cpen) { break }
+        let a = s.models(linear)
+        let d = simplex_step(a, s.con[s.n], delta)
+        let gain = -dot(d, a[a.len() - 1])
+        let relief = s.worst[s.n] - s.model_worst(a, d, 1.0)
+        if !(relief > 0.0 && gain < 0.0) { break }
+        cpen = std.f64.max(cpen, std.f64.min(-2.0 * gain / relief, std.f64.MAX))
+        if s.best(cpen) == s.n { break }
+    }
+    cpen
+}
+/// Which corner the point at pole + d should replace; n + 1 for none.
+priv fn Corners.to_drop(s: Corners, better: bool, d: [f64], delta: f64, rho: f64) -> u64 {
+    let n = s.n
+    let dist = if better { std.Vec.from_fn(n, { j =>
+        let t = minus(s.at(j), d)
+        dot(t, t)
+    }) } else { s.sizes() }
+    dist.push(if better { dot(d, d) } else { 0.0 })
+    let near = std.f64.max(rho, delta / 10.0)
+    let score = Vec.with_capacity<f64>(n + 1)
+    let left: f64 = 1.0
+    for j in 0..n {
+        let t = dot(s.row(j), d)
+        left -= t
+        score.push(std.f64.max(1.0, dist[j] / (near * near)) * std.f64.abs(t))
+    }
+    score.push(if better { std.f64.max(1.0, dist[n] / (near * near)) * std.f64.abs(left) } else { -1.0 })
+    let out = n + 1
+    let most: f64 = 0.0
+    for j in 0..n + 1 {
+        if score[j] > most {
+            most = score[j]
+            out = j
+        }
+    }
+    if better && out == n + 1 { return farthest(dist) }
+    out
+}
+priv fn farthest(dist: [f64]) -> u64 {
+    let out = 0
+    for j in 1..dist.len() { if dist[j] > dist[out] { out = j } }
+    out
+}
+/// A step of length `long` away from the side opposite to corner `j`, to the better of its two directions.
+priv fn Corners.shape_step(s: Corners, linear: Below, j: u64, long: f64, cpen: f64) -> Vec<f64> {
+    let d = scaled(s.row(j), long / norm2(s.row(j)))
+    let a = s.models(linear)
+    let up = dot(d, a[a.len() - 1])
+    if -up + cpen * s.model_worst(a, d, -1.0) < up + cpen * s.model_worst(a, d, 1.0) { return scaled(d, -1.0) }
+    d
+}
+/// The corner that already lies at x, if there is one.
+priv fn Corners.known(s: Corners, d: [f64], within: f64) -> Option<u64> {
+    let out = s.n
+    let least = dot(d, d)
+    let first = std.f64.INFINITY
+    for j in 0..s.n {
+        let t = minus(d, s.at(j))
+        let v = dot(t, t)
+        if v < first {
+            first = v
+            out = j
+        }
+    }
+    if least < first {
+        first = least
+        out = s.n
+    }
+    if first <= within * within { .Some(out) } else { .None }
+}
+
+fn cobyla(x0: [f64], cons: [Constraint], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Cobyla) -> OptimizeResult {
+    let n = x0.len()
+    let rhobeg = if o.rhobeg > 0.0 && std.f64.is_finite(o.rhobeg) { o.rhobeg } else { std.f64.max(10.0 * o.tol, 1.0) }
+    let rhoend = if o.tol > 0.0 && o.tol <= rhobeg { o.tol } else { std.f64.max(EPS, std.f64.min(0.1 * rhobeg, 1e-6)) }
+    let ctol = o.catol ?? 1.4901161193847656e-8
+    let weight: f64 = 1e8
+    let maxfun = std.num.max(o.maxiter, n + 2)
+    let linear = limits_below(cons, o.lb, o.ub, n)
+    let kept = Vec.new<Point>()
+    let s = Corners { n, pole: near_start(x0, cons, o.lb, o.ub), sim: zeros(n * n), inv: zeros(n * n), f: zeros(n + 1), worst: zeros(n + 1), con: Vec.new<Vec<f64>>() }
+    for i in 0..n {
+        s.sim[i * n + i] = rhobeg
+        s.inv[i * n + i] = 1.0 / rhobeg
+    }
+    let status = SMALL_RADIUS
+    let nf: u64 = 0
+    for k in 0..n + 1 {
+        let x = s.pole.clone()
+        if k > 0 { x[k - 1] += rhobeg }
+        let p = linear.ask(cons, x, tell)
+        nf += 1
+        if k == 0 { for _ in 0..n + 1 { s.con.push(p.c.clone()) } }
+        let j = if k == 0 { n } else { k - 1 }
+        s.f[j] = p.f
+        s.worst[j] = p.worst
+        s.con[j] = p.c.clone()
+        status = early_end(p, k, NO_LIMIT, ctol, o.f_target)
+        if status != SMALL_RADIUS { break }
+        if j < n && s.f[j] < s.f[n] {
+            s.f[j] = s.f[n]
+            s.worst[j] = s.worst[n]
+            s.con[j] = s.con[n].clone()
+            s.f[n] = p.f
+            s.worst[n] = p.worst
+            s.con[n] = p.c.clone()
+            s.pole = x
+            for i in 0..j + 1 { s.sim[i * n + j] = -rhobeg }
+        }
+    }
+    for j in 0..nf - 1 { keep(mut kept, Point { x: plus(s.pole, s.at(j)), f: s.f[j], c: s.con[j].clone(), worst: s.worst[j] }, ctol) }
+    keep(mut kept, Point { x: s.pole.clone(), f: s.f[n], c: s.con[n].clone(), worst: s.worst[n] }, ctol)
+    let cpen = EPS
+    if status == SMALL_RADIUS {
+        if s.inverse_of() is .Some(m) { s.inv = m.clone() }
+        status = s.search(linear, cons, mut kept, mut nf, mut cpen, rhobeg, rhoend, ctol, maxfun, o.f_target, tell)
+    }
+    let end = kept[chosen_point(kept, std.f64.max(cpen, weight), ctol)].clone()
+    let ok = end.worst <= ctol
+    let message = if ok { cobyla_message(status) } else { "Did not converge to a solution satisfying the constraints. See `maxcv` for the magnitude of the violation." }
+    OptimizeResult { x: end.x, fun: end.f, nfev: nf, status, message, success: ok && (status == SMALL_RADIUS || status == TARGET_REACHED), maxcv: end.worst }
+}
+priv fn early_end(p: Point, nf: u64, maxfun: u64, ctol: f64, target: f64) -> i64 {
+    if nf >= maxfun { return CALLS_USED }
+    if p.worst <= ctol && p.f <= target { return TARGET_REACHED }
+    if !all_finite(p.x) { return X_NOT_FINITE }
+    SMALL_RADIUS
+}
+priv fn Corners.search(mut s: Corners, linear: Below, cons: [Constraint], mut kept: Vec<Point>, mut nf: u64, mut cpen: f64, rhobeg: f64, rhoend: f64, ctol: f64, maxfun: u64, target: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> i64 {
+    let n = s.n
+    let (eta1, eta2, gamma1, gamma2, gamma3): (f64, f64, f64, f64, f64) = (0.1, 0.7, 0.5, 2.0, 1.5)
+    let rho = rhobeg
+    let delta = rhobeg
+    let ratio: f64 = -1.0
+    let drop = 0
+    let short = false
+    let d = zeros(n)
+    cpen = std.f64.max(EPS, std.f64.min(1000.0, s.scale_ratio()))
+    let status = ROUNDS_USED
+    for _ in 0..10 * maxfun {
+        cpen = s.clone().penalty(linear, cpen, delta)
+        if !s.new_pole(cpen) {
+            status = DAMAGED
+            break
+        }
+        let good_shape = s.well_shaped(delta)
+        let a = s.models(linear)
+        d = simplex_step(a, s.con[n], delta)
+        let long = std.f64.min(delta, norm2(d))
+        short = long <= 0.1 * rho
+        let hoped = -dot(d, a[a.len() - 1]) + cpen * (s.worst[n] - s.model_worst(a, d, 1.0))
+        let failed = !(hoped > 1e-6 * std.f64.min(cpen, 1.0) * rho)
+        if short || failed {
+            delta *= 0.1
+            if delta <= gamma3 * rho { delta = rho }
+        } else {
+            let p = s.point(linear, cons, d, rhoend, mut kept, mut nf, ctol, tell)
+            let gain = s.f[n] + cpen * s.worst[n] - (p.f + cpen * p.worst)
+            ratio = gain / hoped
+            delta = if ratio <= eta1 { gamma1 * long } else if ratio <= eta2 { std.f64.max(gamma1 * delta, long) } else { std.f64.max(gamma1 * delta, gamma2 * long) }
+            if delta <= gamma3 * rho { delta = rho }
+            drop = s.to_drop(gain > 0.0, d, delta, rho)
+            if drop <= n && !s.replace(drop, p, d, cpen) {
+                status = DAMAGED
+                break
+            }
+            let end = early_end(p, nf, maxfun, ctol, target)
+            if end != SMALL_RADIUS {
+                status = end
+                break
+            }
+        }
+        let bad = short || failed || ratio <= 0.0 || drop > n
+        if bad && !good_shape && !s.well_shaped(delta) {
+            let j = farthest(s.sizes())
+            d = s.shape_step(linear, j, delta / 2.0, cpen)
+            let p = s.point(linear, cons, d, rhoend, mut kept, mut nf, ctol, tell)
+            if !s.replace(j, p, d, cpen) {
+                status = DAMAGED
+                break
+            }
+            let end = early_end(p, nf, maxfun, ctol, target)
+            if end != SMALL_RADIUS {
+                status = end
+                break
+            }
+        }
+        if bad && good_shape && std.f64.max(delta, long) <= rho {
+            if rho <= rhoend {
+                status = SMALL_RADIUS
+                break
+            }
+            let by = rho / rhoend
+            let less = if by > 250.0 { 0.1 * rho } else if by <= 16.0 { rhoend } else { std.f64.sqrt(by) * rhoend }
+            delta = std.f64.max(0.5 * rho, less)
+            rho = less
+            cpen = std.f64.max(EPS, std.f64.min(cpen, s.scale_ratio()))
+            if !s.new_pole(cpen) {
+                status = DAMAGED
+                break
+            }
+        }
+    }
+    // the last step was too short to be tried, but may still be of use
+    if status == SMALL_RADIUS && short && norm2(d) > 1e-3 * rhoend && nf < maxfun {
+        keep(mut kept, linear.ask(cons, plus(s.pole, d), tell), ctol)
+        nf += 1
+    }
+    status
+}
+/// The point at pole + d, asked for unless a corner lies there.
+priv fn Corners.point(s: Corners, linear: Below, cons: [Constraint], d: [f64], rhoend: f64, mut kept: Vec<Point>, mut nf: u64, ctol: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Point {
+    let x = plus(s.pole, d)
+    if s.known(d, 1e-4 * rhoend) is .Some(j) { return Point { x, f: s.f[j], c: s.con[j].clone(), worst: s.worst[j] } }
+    let p = linear.ask(cons, x, tell)
+    nf += 1
+    keep(mut kept, p, ctol)
+    p
+}
+/// The start: the nearest place within the bounds and the linear constraints when there are no others.
+priv fn near_start(x0: [f64], cons: [Constraint], lb: [f64], ub: [f64]) -> Vec<f64> {
+    let n = x0.len()
+    let x = x0.to_vec()
+    for c in cons { if c.matrix.is_none() { return x } }
+    let same = Vec.new<Vec<f64>>()
+    let at = Vec.new<f64>()
+    let other = Constraint { lb: Vec.new<f64>(), ub: Vec.new<f64>() }
+    let rows = Vec.new<f64>()
+    let inside = true
+    let all_same = true
+    for i in 0..lb.len() { if x[i] < lb[i] || x[i] > ub[i] { inside = false } }
+    for c in cons {
+        if c.matrix is .Some(a) {
+            for i in 0..a.shape[0] {
+                let row = a.data[i * n..(i + 1) * n].to_vec()
+                let low = each_or_one(c.lb, i)
+                let high = each_or_one(c.ub, i)
+                let v = dot(row, x)
+                if !(std.f64.abs(high - low) <= EPS) { all_same = false }
+                if low == high {
+                    if v != low { inside = false }
+                    same.push(row)
+                    at.push(low)
+                } else {
+                    if v > high || low > v { inside = false }
+                    for t in row { rows.push(t) }
+                    other.lb.push(low)
+                    other.ub.push(high)
+                }
+            }
+        }
+    }
+    let free = true
+    for v in lb { if v > -1e20 { free = false } }
+    for v in ub { if v < 1e20 { free = false } }
+    if cons.len() == 0 {
+        for i in 0..lb.len() { x[i] = std.f64.min(std.f64.max(x[i], lb[i]), ub[i]) }
+        return x
+    }
+    let flat = Vec.new<f64>()
+    for r in same { for t in r { flat.push(t) } }
+    if all_same && free {
+        let m = same.len()
+        let left = std.Vec.from_fn(m, { i => at[i] - dot(same[i], x0) })
+        let r = try { shortest(flat, left, m, n, EPS * std.num.max(m, n).to_f64())? }
+        return if r is .Ok(step) { plus(x, step) } else { x }
+    }
+    if inside { return x }
+    let near = Vec.new<Constraint>()
+    if other.lb.len() > 0 {
+        other.matrix = .Some(nd.of([other.lb.len(), n], rows))
+        near.push(other)
+    }
+    if at.len() > 0 { near.push(Constraint { lb: at.clone(), ub: at.clone(), matrix: .Some(nd.of([at.len(), n], flat)) }) }
+    slsqp(x0, .Given, near, { (ask: Ask, p: [f64], mut out: Vec<f64>) -> f64 =>
+        let d = minus(p, x0)
+        if ask == .Value { return dot(d, d) / 2.0 }
+        copy_to(mut out, d)
+        0.0
+    }, Slsqp { lb: lb.to_vec(), ub: ub.to_vec() }).x
+}

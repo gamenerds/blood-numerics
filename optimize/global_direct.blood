@@ -1,0 +1,242 @@
+namespace optimize
+
+pub struct Direct {
+    /// By how much of its size the best value has to be bettered for a box to be worth dividing; below 0 the share is adjusted on the way.
+    pub eps: f64 = 1e-4
+    /// The search ends after the round in which this many calls are passed; 1000 for each variable when not given.
+    pub maxfun: Option<u64> = .None
+    pub maxiter: u64 = 1000
+    /// Boxes are told apart by their longest side only, and one of each size is divided: better with few local minima.
+    pub locally_biased: bool = true
+    /// The least value, when it is known; the search ends within a share of `f_min_rtol` of it.
+    pub f_min: f64 = std.f64.NEG_INFINITY
+    pub f_min_rtol: f64 = 1e-4
+    /// The search ends when the box around the best point has at most this share of the whole.
+    pub vol_tol: f64 = 1e-16
+    /// The same for half its diagonal, or with `locally_biased` for its longest side, of a whole that is 1 long.
+    pub len_tol: f64 = 1e-6
+}
+priv const NOBODY: u64 = 18446744073709551615
+
+/// Boxes that fill the unit cube, each known by its centre. Boxes of one level stand in a list from the lowest value up.
+priv struct Boxes {
+    n: u64
+    biased: bool
+    low: Vec<f64>
+    width: Vec<f64>
+    centre: Vec<f64>
+    /// How many times each side was cut to a third.
+    cuts: Vec<u64>
+    value: Vec<f64>
+    /// The next box of the list, and the first of each level.
+    next: Vec<u64>
+    first: Vec<u64>
+    /// The size of the boxes of each level.
+    size: Vec<f64>
+    best: u64 = 0
+}
+
+/// The least value of `f` in a box that is divided into ever smaller ones where a low value may be, without chance (D. R. Jones,
+/// C. D. Perttunen and B. E. Stuckman, "Lipschitzian optimization without the Lipschitz constant", Journal of Optimization Theory and
+/// Applications 79, 1993; J. M. Gablonsky and C. T. Kelley, "A locally-biased form of the DIRECT algorithm", Journal of Global
+/// Optimization 21, 2001).
+pub fn direct(f: [f64] -> f64 from {}, bounds: [(f64, f64)], o: Direct = Direct {}) -> OptimizeResult { direct_watched(f, { x => {} }, bounds, o) }
+/// The same where `each` is given the best point after every round.
+pub fn direct_watched(f: [f64] -> f64 from {}, each: [f64] -> () from {}, bounds: [(f64, f64)], o: Direct = Direct {}) -> OptimizeResult {
+    let n = bounds.len()
+    assert n > 0
+    for share in [o.f_min_rtol, o.vol_tol, o.len_tol] { assert share >= 0.0 && share <= 1.0 }
+    let (low, high) = split_box(bounds)
+    let b = Boxes {
+        n, biased: o.locally_biased, width: Vec.from_fn(n, { i => high[i] - low[i] }), low, centre: std.Vec.filled(n, 0.5), cuts: std.Vec.filled(n, 0u64),
+        value: [], next: [NOBODY], first: [], size: [],
+    }
+    b.value.push(f(b.place(0)))
+    b.divide(0, f)
+    let maxfun = o.maxfun ?? (1000 * n)
+    assert maxfun > 0 && o.maxiter > 0
+    let least = if o.f_min == 0.0 { 1.0 } else { std.f64.abs(o.f_min) }
+    let eps = std.f64.abs(o.eps)
+    let round: u64 = 2
+    let (status, message): (i64, str) = (2, "Number of iterations is larger than maxiter=${o.maxiter}")
+    while round < o.maxiter {
+        for i in b.worth_dividing(eps) {
+            b.unlink(i)
+            b.divide(i, f)
+        }
+        let lowest = b.value[b.best]
+        if o.vol_tol > 0.0 && cut(1.0, b.level(b.best, false)) <= o.vol_tol {
+            status = 4
+            message = "The volume of the hyperrectangle containing the lowest function value found is below vol_tol=${o.vol_tol}"
+            break
+        }
+        if o.len_tol > 0.0 && b.size_of(b.level(b.best, b.biased)) <= o.len_tol {
+            status = 5
+            message = "The side length measure of the hyperrectangle containing the lowest function value found is below len_tol=${o.len_tol}"
+            break
+        }
+        if (lowest - o.f_min) / least <= o.f_min_rtol {
+            status = 3
+            message = "The best function value found is within a relative error=${o.f_min_rtol} of the (known) global optimum f_min"
+            break
+        }
+        if o.eps < 0.0 { eps = std.f64.max(1e-4 * std.f64.abs(lowest), -o.eps) }
+        // 2/3 of 3/2 in whole numbers, as the original counts
+        if b.value.len() > 2 * (maxfun + maxfun / 2) / 3 {
+            status = 1
+            message = "Number of function evaluations done is larger than maxfun=$maxfun"
+            break
+        }
+        each(b.place(b.best))
+        round += 1
+    }
+    // Rounded as SciPy does it, which differs from the place the function saw in the last bit
+    let x = Vec.from_fn(n, { j => std.f64.fma(b.centre[b.best * n + j], b.width[j], b.low[j] / b.width[j] * b.width[j]) })
+    OptimizeResult { x, fun: b.value[b.best], nit: round, nfev: b.value.len(), success: status > 2, status, message }
+}
+/// A number cut to a third k times.
+priv fn cut(x: f64, k: u64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..std.num.min(k, 700u64) { p *= 3.0 }
+    x / p
+}
+priv fn Boxes.place(b: Boxes, i: u64) -> Vec<f64> { Vec.from_fn(b.n, { j => (b.centre[i * b.n + j] + b.low[j] / b.width[j]) * b.width[j] }) }
+priv fn Boxes.least_cuts(b: Boxes, i: u64) -> u64 {
+    let out = b.cuts[i * b.n]
+    for j in 1..b.n { out = std.num.min(out, b.cuts[i * b.n + j]) }
+    out
+}
+/// A number that grows as boxes get smaller: how often the longest side was cut, or else how often all sides were.
+priv fn Boxes.level(b: Boxes, i: u64, biased: bool) -> u64 {
+    let k = b.least_cuts(i)
+    if biased { return k }
+    let same: u64 = 0
+    for j in 0..b.n { if b.cuts[i * b.n + j] == b.cuts[i * b.n] { same += 1 } }
+    if k == b.cuts[i * b.n] { k * b.n + b.n - same } else { k * b.n + same }
+}
+/// The longest side of the boxes of a level, or else half their diagonal.
+priv fn Boxes.size_of(b: Boxes, level: u64) -> f64 {
+    if b.biased { return cut(1.0, level) }
+    let (n, j) = (b.n.to_f64(), (level % b.n).to_f64())
+    cut(std.f64.sqrt(n - j + j / 9.0) * 0.5, level / b.n)
+}
+/// The boxes that can hold the least value: of each level the lowest, unless a larger box is as low, or no rate of change its neighbours
+/// allow lets it better the least value by enough.
+priv fn Boxes.worth_dividing(b: Boxes, eps: f64) -> Vec<u64> {
+    let levels: Vec<u64> = []
+    for k in 0..b.first.len() { if b.first[k] != NOBODY { levels.push(k) } }
+    let lowest = b.value[b.best]
+    let wanted = std.f64.min(lowest - eps * std.f64.abs(lowest), lowest)
+    let kept = std.Vec.filled(levels.len(), true)
+    for back in 0..levels.len() {
+        let j = levels.len() - 1 - back
+        let size = b.size[levels[j]]
+        let fj = b.value[b.first[levels[j]]]
+        let (below, above): (f64, f64) = (0.0, std.f64.INFINITY)
+        for i in 0..levels.len() {
+            if i == j || !kept[i] { continue }
+            let rate = (b.value[b.first[levels[i]]] - fj) / (b.size[levels[i]] - size)
+            if rate <= 0.0 {
+                kept[j] = false
+                break
+            }
+            if i < j && rate < above { above = rate }
+            if i > j && rate > below { below = rate }
+        }
+        // SciPy's rule: a box above the hull is divided too, which costs calls and finds more
+        if below <= above && fj - above * size > wanted { kept[j] = false }
+    }
+    let out: Vec<u64> = []
+    for j in 0..levels.len() { if kept[j] { out.push(b.first[levels[j]]) } }
+    if b.biased { return out }
+    for j in 0..out.len() {
+        let i = b.next[out[j]]
+        while i != NOBODY && b.value[i] - b.value[out[j]] <= 1e-13 {
+            out.push(i)
+            i = b.next[i]
+        }
+    }
+    out
+}
+priv fn Boxes.unlink(mut b: Boxes, i: u64) {
+    let k = b.level(i, b.biased)
+    if b.first[k] == i {
+        b.first[k] = b.next[i]
+        return
+    }
+    let at = b.first[k]
+    while b.next[at] != i { at = b.next[at] }
+    b.next[at] = b.next[i]
+}
+/// Puts a box into the list of its level, behind those of the same value.
+priv fn Boxes.link(mut b: Boxes, i: u64) {
+    let k = b.level(i, b.biased)
+    while b.first.len() <= k {
+        b.size.push(b.size_of(b.first.len()))
+        b.first.push(NOBODY)
+    }
+    let at = b.first[k]
+    if at == NOBODY || b.value[i] < b.value[at] {
+        b.next[i] = at
+        b.first[k] = i
+        return
+    }
+    b.follow(at, i)
+}
+priv fn Boxes.follow(mut b: Boxes, from: u64, i: u64) {
+    let at = from
+    while b.next[at] != NOBODY && !(b.value[i] < b.value[b.next[at]]) { at = b.next[at] }
+    b.next[i] = b.next[at]
+    b.next[at] = i
+}
+/// Cuts a box to thirds along each of its longest sides, first along those with the lowest values next to the centre, so that these get
+/// the largest boxes.
+priv fn Boxes.divide(mut b: Boxes, i: u64, f: [f64] -> f64 from {}) {
+    let n = b.n
+    let least = b.least_cuts(i)
+    let step = cut(1.0, least + 1)
+    let start = b.value.len()
+    let sides: Vec<u64> = []
+    for j in 0..n { if b.cuts[i * n + j] == least { sides.push(j) } }
+    for j in sides {
+        for side in [step, -step] {
+            for k in 0..n {
+                b.centre.push(b.centre[i * n + k] + (if k == j { side } else { 0.0 }))
+                b.cuts.push(b.cuts[i * n + k])
+            }
+            b.next.push(NOBODY)
+        }
+    }
+    for k in start..b.next.len() { b.value.push(f(b.place(k))) }
+    for k in start..b.next.len() { if b.value[k] < b.value[b.best] { b.best = k } }
+    let lower = Vec.from_fn(sides.len(), { s => if b.value[start + 2 * s + 1] <= b.value[start + 2 * s] { b.value[start + 2 * s + 1] } else { b.value[start + 2 * s] } })
+    let order: Vec<u64> = []
+    for s in 0..sides.len() {
+        let at = order.len()
+        order.push(s)
+        while at > 0 && lower[order[at - 1]] > lower[s] {
+            order.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    for a in 0..order.len() {
+        let j = sides[order[a]]
+        b.cuts[i * n + j] = least + 1
+        for later in a..order.len() { for side in 0u64..2 { b.cuts[(start + 2 * order[later] + side) * n + j] = least + 1 } }
+    }
+    for s in 0..sides.len() {
+        let (one, two) = (start + 2 * s, start + 2 * s + 1)
+        if b.value[two] < b.value[one] {
+            b.link(two)
+            b.link(one)
+        } else {
+            b.link(one)
+            let after = b.next[one]
+            if b.first[b.level(one, b.biased)] == one && after != NOBODY && !(b.value[after] < b.value[two]) {
+                b.next[one] = two
+                b.next[two] = after
+            } else { b.link(two) }
+        }
+    }
+    b.link(i)
+}

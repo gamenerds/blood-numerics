@@ -1,0 +1,248 @@
+namespace signal
+
+priv fn odd_window(size: [u64], rank: u64) -> nd.Array<bool> {
+    let out = Vec.with_capacity<u64>(rank)
+    assert size.len() == 1 || size.len() == rank
+    for d in 0..rank { out.push(size[if size.len() == 1 { 0 } else { d }]) }
+    for n in out { assert n % 2 == 1 }
+    nd.full(out, true)
+}
+priv fn three() -> Vec<u64> { [3] }
+/// Each number becomes the one at place `rank` when the numbers around it that `domain` marks are put in order; outside there are zeros.
+pub fn order_filter(a: nd.Array<f64>, domain: nd.Array<bool>, rank: i64) -> nd.Array<f64> {
+    for n in domain.shape { assert n % 2 == 1 }
+    if a.shape.len() == 1 && domain.data.all({ x => x }) && !a.data.any({ x => std.f64.is_nan(x) }) { return nd.list(ranked_row(a.data, domain.data.len(), rank)) }
+    ndimage.rank_filter(a, rank, domain, mode: .Constant)
+}
+/// `order_filter` for one row and a window of n numbers, which stay in order while the window moves: one goes out, one comes in.
+priv fn ranked_row(x: [f64], n: u64, rank: i64) -> Vec<f64> {
+    assert rank < n.to_i64() && rank >= -n.to_i64()
+    let place = remainder(rank, n.to_i64()).to_u64()
+    let half = n / 2
+    let sorted = std.Vec.filled(n, 0.0f64)
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() + half {
+        let comes = if i < x.len() { x[i] } else { 0.0 }
+        let goes = if i >= n { x[i - n] } else { 0.0 }
+        // from the place of the one that goes, the others move up to make room for the new one
+        let at: u64 = 0
+        while sorted[at] != goes { at += 1 }
+        while at + 1 < n && sorted[at + 1] < comes {
+            sorted[at] = sorted[at + 1]
+            at += 1
+        }
+        while at > 0 && sorted[at - 1] > comes {
+            sorted[at] = sorted[at - 1]
+            at -= 1
+        }
+        sorted[at] = comes
+        if i >= half { out.push(sorted[place]) }
+    }
+    out
+}
+/// The middle number of a window of odd size, one size for all dimensions or one for each.
+pub fn medfilt(a: nd.Array<f64>, kernel_size: Vec<u64> = three()) -> nd.Array<f64> {
+    let window = odd_window(kernel_size, a.shape.len())
+    order_filter(a, window, (window.data.len() / 2).to_i64())
+}
+pub fn medfilt2d(a: nd.Array<f64>, kernel_size: Vec<u64> = three()) -> nd.Array<f64> requires a.shape.len() == 2 { medfilt(a, kernel_size) }
+/// Less noise where little happens (Wiener): `noise` is its power; without it the mean of the variances around all places.
+pub fn wiener(im: nd.Array<f64>, mysize: Vec<u64> = three(), noise: Option<f64> = .None) -> nd.Array<f64> {
+    let shape = Vec.new<u64>()
+    for d in 0..im.shape.len() { shape.push(mysize[if mysize.len() == 1 { 0 } else { d }]) }
+    let window = nd.ones(shape)
+    let size = window.data.len().to_f64()
+    let mean = correlate(im, window, mode: .Same).with(.Div, size)
+    let spread = correlate(im.square(), window, mode: .Same).with(.Div, size).sub(mean.square())
+    let level = noise ?? spread.mean()
+    let out = mean.clone()
+    for i in 0..out.data.len() { if !(spread.data[i] < level) { out.data[i] += (im.data[i] - mean.data[i]) * (1.0 - level / spread.data[i]) } }
+    out
+}
+/// Filters the rows with `hrow` and the columns with `hcol`, both of odd length; beyond the ends the picture is mirrored.
+pub fn sepfir2d<T: Sample + Copy>(input: nd.Array<T>, hrow: [T], hcol: [T]) -> nd.Array<T> requires input.shape.len() == 2 && hrow.len() % 2 == 1 && hcol.len() % 2 == 1 {
+    mirrored_filter(mirrored_filter(input, hrow, 1), hcol, 0)
+}
+priv fn mirrored_filter<T: Sample + Copy>(x: nd.Array<T>, h: [T], axis: i64) -> nd.Array<T> {
+    let l = lanes_of(x, axis)
+    let n = l.cols
+    let half = h.len() / 2
+    let taps = reversed(h)
+    let wide = std.Vec.filled(n + 2 * half, Sample.nil<T>())
+    let out = std.Vec.filled(l.rows.len(), Sample.nil<T>())
+    for r in 0..lane_count(l) {
+        let row = l.rows[r * n..(r + 1) * n]
+        for i in 0..wide.len() { wide[i] = extended(row, i.to_i64() - half.to_i64(), .Symmetric, 0.0) }
+        Sample.slide(mut out[r * n..(r + 1) * n], wide, taps)
+    }
+    put_back(l, out, n, axis)
+}
+
+/// `deriv` is which derivative is wanted, `delta` the step between two numbers, `pos` the place in the window, the middle if it is not given.
+/// `dot` puts the numbers in the order for a sum of products in place of a convolution.
+pub struct SavgolCoeffs { pub deriv: u64 = 0, pub delta: f64 = 1.0, pub pos: Option<f64> = .None, pub dot: bool = false }
+/// The filter that fits a polynomial of degree `polyorder` to a window and reads it at one place (Savitzky and Golay 1964).
+pub fn savgol_coeffs(window_length: u64, polyorder: u64, o: SavgolCoeffs = SavgolCoeffs {}) -> nd.Array<f64> fails { linalg.Error } requires polyorder < window_length {
+    let n = window_length
+    let pos = o.pos ?? (n.to_f64() - 1.0) / 2.0
+    assert pos >= 0.0 && pos < n.to_f64()
+    if o.deriv > polyorder { return nd.zeros([n]) }
+    // the window from -1 to 1 keeps the powers small
+    let wide = std.f64.max(1.0, n.to_f64() / 2.0)
+    let a = nd.zeros([polyorder + 1, n])
+    for i in 0..n {
+        let x = ((if o.dot { i.to_f64() } else { (n - 1 - i).to_f64() }) - pos) / wide
+        let y: f64 = 1.0
+        for k in 0..polyorder + 1 {
+            a.data[k * n + i] = y
+            y *= x
+        }
+    }
+    let want = nd.zeros([polyorder + 1])
+    want.data[o.deriv] = 1.0
+    for i in 1..o.deriv + 1 { want.data[o.deriv] *= i.to_f64() / (o.delta * wide) }
+    nd.lstsq(a, want, .Some(std.f64.EPSILON))?.x
+}
+/// What stands beyond the ends of a signal for `savgol_filter`.
+@derive(Copy, Eq) pub enum Ending {
+    /// Nothing: a polynomial through the last window gives the numbers at the ends.
+    Interp
+    Mirror
+    Constant
+    Nearest
+    Wrap
+}
+pub struct Savgol { pub deriv: u64 = 0, pub delta: f64 = 1.0, pub axis: i64 = -1, pub mode: Ending = .Interp, pub cval: f64 = 0.0 }
+pub fn savgol_filter(x: nd.Array<f64>, window_length: u64, polyorder: u64, o: Savgol = Savgol {}) -> nd.Array<f64> fails { linalg.Error } {
+    let taps = savgol_coeffs(window_length, polyorder, deriv: o.deriv, delta: o.delta)?
+    if o.mode != Ending.Interp {
+        return match o.mode {
+            .Mirror => ndimage.convolve1d(x, taps.data, o.axis, mode: .Mirror),
+            .Nearest => ndimage.convolve1d(x, taps.data, o.axis, mode: .Nearest),
+            .Wrap => ndimage.convolve1d(x, taps.data, o.axis, mode: .Wrap),
+            _ => ndimage.convolve1d(x, taps.data, o.axis, mode: .Constant, cval: o.cval),
+        }
+    }
+    let n = x.shape[nd.axis_of(o.axis, x.shape.len())]
+    assert window_length <= n
+    let y = ndimage.convolve1d(x, taps.data, o.axis, mode: .Constant)
+    let half = window_length / 2
+    if half == 0 { return y }
+    let l = lanes_of(x, o.axis)
+    let out = lanes_of(y, o.axis)
+    // what each place at the front and at the back takes from the window there
+    let front = Vec.new<f64>()
+    let back = Vec.new<f64>()
+    for i in 0..half {
+        front.append_copy(savgol_coeffs(window_length, polyorder, deriv: o.deriv, delta: o.delta, pos: .Some(i.to_f64()), dot: true)?.data)
+        back.append_copy(savgol_coeffs(window_length, polyorder, deriv: o.deriv, delta: o.delta, pos: .Some((window_length - half + i).to_f64()), dot: true)?.data)
+    }
+    for r in 0..lane_count(l) {
+        let row = l.rows[r * n..(r + 1) * n]
+        for i in 0..half {
+            out.rows[r * n + i] = linalg.dot(row[0..window_length], front[i * window_length..(i + 1) * window_length])
+            out.rows[r * n + n - half + i] = linalg.dot(row[n - window_length..n], back[i * window_length..(i + 1) * window_length])
+        }
+    }
+    put_back(l, out.rows, n, o.axis)
+}
+
+/// `lamb` weighs smoothness against closeness; without it the one that makes the data most likely is taken (REML).
+/// `weights` say how far each number is to be trusted; one with weight 0 may be missing (nan).
+pub struct Whittaker { pub lamb: Option<f64> = .None, pub order: u64 = 2, pub weights: Option<Vec<f64>> = .None }
+/// `unstable`: the equations were too badly scaled to solve, and x is the polynomial that the answer goes to for a large lamb.
+pub struct Smoothed { pub x: nd.Array<f64>, pub lamb: f64, pub unstable: bool }
+/// The x that makes |signal - x|^2 + lamb |differences of x|^2 least (Whittaker 1923, Henderson 1924).
+pub fn whittaker_henderson(signal: [f64], o: Whittaker = Whittaker {}) -> Smoothed fails { linalg.Error } requires o.order > 0 && signal.len() > o.order {
+    let y = signal.to_vec()
+    if o.weights is .Some(w) { assert w.len() == y.len() }
+    for i in 0..y.len() {
+        if std.f64.is_finite(y[i]) { continue }
+        assert if o.weights is .Some(w) { w[i] == 0.0 } else { false }
+        y[i] = 0.0
+    }
+    let weights = o.weights ?? Vec.new<f64>()
+    let lamb = if o.lamb is .Some(given) { given } else { std.f64.exp(least_near(-10.0, 10.0) { t => -reml(std.f64.exp(t), y, o.order, weights) }?) }
+    assert lamb >= 0.0
+    if lamb == 0.0 { return Smoothed { x: nd.list(y), lamb, unstable: false } }
+    let (x, _, unstable) = penalised(y, lamb, o.order, weights)
+    Smoothed { x: nd.list(x), lamb, unstable }
+}
+/// The solution, the logarithm of the determinant, and whether a polynomial had to stand in.
+priv fn penalised(y: [f64], lamb: f64, order: u64, weights: [f64]) -> (Vec<f64>, f64, bool) {
+    let n = y.len()
+    let p = order
+    // the differences of this order have the binomial numbers with changing signs
+    let d = Vec.with_capacity<f64>(p + 1)
+    for k in 0..p + 1 { d.push(choose(p, k) * (if (p - k) % 2 == 0 { 1.0 } else { -1.0 })) }
+    let band = std.Vec.filled(n * (p + 1), 0.0f64)
+    for r in 0..n - p { for i in 0..p + 1 { for j in 0..i + 1 { band[(r + i) * (p + 1) + i - j] += lamb * d[i] * d[j] } } }
+    let flat = true
+    for i in 0..n {
+        let w = if weights.len() == 0 { 1.0 } else { weights[i] }
+        if band[i * (p + 1)] != band[i * (p + 1)] + 8.0 * w { flat = false }
+    }
+    if weights.len() == 0 { flat = lamb * std.f64.EPSILON > 8.0 }
+    if flat { return (polynomial_through(y, order, weights), (n - p).to_f64() * std.f64.ln(lamb) + difference_logdet(order, n), false) }
+    // the error of solving, as a share, against that of the polynomial, which goes with the least eigenvalue of the differences
+    let trust: f64 = 0.0
+    for w in weights { trust += w / n.to_f64() }
+    if weights.len() == 0 { trust = 1.0 }
+    let solving = lamb * std.f64.pow(4.0, p.to_f64()) * std.f64.EPSILON / trust
+    let leaving = trust / (lamb * std.f64.pow(std.f64.PI / n.to_f64(), 2.0 * p.to_f64()))
+    if solving > 0.1 && leaving < solving { return (polynomial_through(y, order, weights), (n - p).to_f64() * std.f64.ln(lamb) + difference_logdet(order, n), true) }
+    let x = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let w = if weights.len() == 0 { 1.0 } else { weights[i] }
+        band[i * (p + 1)] += w
+        x.push(w * y[i])
+    }
+    // Cholesky in the band: band[i, k] becomes L[i, i - k]
+    let sum: f64 = 0.0
+    for i in 0..n {
+        for back in 0..p + 1 {
+            let k = p - back
+            if k > i { continue }
+            let v = band[i * (p + 1) + k]
+            for m in k + 1..p + 1 { if m <= i { v -= band[i * (p + 1) + m] * band[(i - k) * (p + 1) + m - k] } }
+            if k > 0 { band[i * (p + 1) + k] = v / band[(i - k) * (p + 1)] } else {
+                if !(v > 0.0) { return (polynomial_through(y, order, weights), (n - p).to_f64() * std.f64.ln(lamb) + difference_logdet(order, n), true) }
+                sum += std.f64.ln(v)
+                band[i * (p + 1)] = std.f64.sqrt(v)
+            }
+        }
+    }
+    for i in 0..n {
+        for k in 1..std.num.min(p, i) + 1 { x[i] -= band[i * (p + 1) + k] * x[i - k] }
+        x[i] /= band[i * (p + 1)]
+    }
+    for back in 1..n + 1 {
+        let i = n - back
+        for k in 1..std.num.min(p, n - 1 - i) + 1 { x[i] -= band[(i + k) * (p + 1) + k] * x[i + k] }
+        x[i] /= band[i * (p + 1)]
+    }
+    (x, sum, false)
+}
+/// The polynomial of degree `order` - 1 that fits best.
+priv fn polynomial_through(y: [f64], order: u64, weights: [f64]) -> Vec<f64> {
+    let x = nd.linspace(-1.0, 1.0, y.len())
+    let w = if weights.len() == 0 { nd.ones([y.len()]) } else { nd.list(weights) }
+    let fit = nd.Family.Power.fit_weighted(x, nd.list(y), w, order - 1) ?? nd.zeros([order])
+    nd.Family.Power.val(x, fit.data).data.clone()
+}
+/// The logarithm of the product of the eigenvalues, without those that are 0, of D' D for the differences D of this order.
+priv fn difference_logdet(order: u64, n: u64) -> f64 {
+    if order == 1 { return std.f64.ln(n.to_f64()) }
+    let out = std.f64.ln(choose(2 * order, order))
+    for i in 1..order + 1 { out += std.f64.ln(choose(n + i - 1, 2 * i - 1) / choose(2 * i, i)) }
+    out
+}
+/// How likely the data are under this lamb, without what the polynomial part explains (S. Biessy, "Whittaker-Henderson smoothing revisited", 2023).
+priv fn reml(lamb: f64, y: [f64], order: u64, weights: [f64]) -> f64 {
+    let (x, logdet, _) = penalised(y, lamb, order, weights)
+    let r: f64 = 0.0
+    for i in 0..y.len() { r += (if weights.len() == 0 { 1.0 } else { weights[i] }) * (y[i] - x[i]) * (y[i] - x[i]) }
+    for d in nd.list(x).diff(order, 0).data { r += lamb * d * d }
+    let free = (y.len() - order).to_f64()
+    -0.5 * (free * (1.0 + std.f64.ln(r / free)) - free * std.f64.ln(lamb) - difference_logdet(order, y.len()) + logdet)
+}

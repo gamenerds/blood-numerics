@@ -1,0 +1,530 @@
+namespace optimize
+
+// Minimization with constraints inside a sphere of trust: R. Byrd, M. Hribar and J. Nocedal, "An interior point algorithm for
+// large-scale nonlinear programming" (1999), and M. Lalee, J. Nocedal and T. Plantenga, "On the implementation of an
+// algorithm for large-scale equality constrained optimization" (1998).
+
+pub struct TrustConstr {
+    /// The search ends when the slope of the Lagrangian and the violation of the constraints are smaller than this,
+    pub gtol: f64 = 1e-8
+    /// or the sphere,
+    pub xtol: f64 = 1e-8
+    /// that with inequalities only once their barrier has become smaller than this.
+    pub barrier_tol: f64 = 1e-8
+    pub maxiter: u64 = 1000
+    pub finite_diff_rel_step: Vec<f64> = []
+    pub initial_constr_penalty: f64 = 1.0
+    pub initial_tr_radius: f64 = 1.0
+    pub initial_barrier_parameter: f64 = 0.1
+    pub initial_barrier_tolerance: f64 = 0.1
+    pub factorization_method: Factorization = .Qr
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+    /// The bounds that must hold at every place that is tried; one for all or one for each variable. Empty is none.
+    pub keep_feasible: Vec<bool> = []
+}
+/// More about the end of a search by trust-constr. The lists have one entry for each constraint, and one for the bounds.
+pub struct ConstrInfo {
+    pub optimality: f64 = 0.0
+    pub constr_violation: f64 = 0.0
+    pub lagrangian_grad: Vec<f64> = []
+    pub constr: Vec<Vec<f64>> = []
+    pub jac: Vec<nd.Array<f64>> = []
+    /// the multipliers
+    pub v: Vec<Vec<f64>> = []
+    pub constr_nfev: Vec<u64> = []
+    pub constr_njev: Vec<u64> = []
+    pub constr_nhev: Vec<u64> = []
+    pub cg_niter: u64 = 0
+    /// Why the last conjugate gradients stopped: 0 not run, 1 all steps used, 2 the edge of the sphere, 3 negative curvature, 4 converged.
+    pub cg_stop_cond: u64 = 0
+    pub tr_radius: f64 = 0.0
+    pub constr_penalty: f64 = 0.0
+    /// 0 without inequalities
+    pub barrier_parameter: f64 = 0.0
+    pub barrier_tolerance: f64 = 0.0
+}
+priv fn trust_constr_message(status: i64) -> str {
+    match status {
+        0 => "The maximum number of function evaluations is exceeded.",
+        1 => "`gtol` termination condition is satisfied.",
+        2 => "`xtol` termination condition is satisfied.",
+        4 => "Constraint violation exceeds 'gtol'",
+        _ => "The derivatives of the constraints are not finite numbers.",
+    }
+}
+@derive(Copy, Eq)
+priv enum Source { Function, Matrix, Bounds }
+/// A constraint at the last place asked for.
+priv struct Watched {
+    i: u64
+    source: Source
+    m: u64 = 0
+    lb: Vec<f64>
+    ub: Vec<f64>
+    keep: Vec<bool>
+    x: Vec<f64>
+    f: Vec<f64>
+    j: Vec<f64>
+    v: Vec<f64> = []
+    /// before the last move, for the update of the second derivatives
+    x_before: Vec<f64> = []
+    j_before: Vec<f64> = []
+    has_f: bool = false
+    has_j: bool = false
+    has_h: bool = false
+    nfev: u64 = 0
+    njev: u64 = 0
+    nhev: u64 = 0
+    con: Constraint
+    diff: Difference
+    hess: HessFrom
+    update: HessianUpdate
+    /// what the products with the Hessian need: the matrix, or the place, the multipliers and their product with the Jacobian
+    h: Vec<f64> = []
+    h_x: Vec<f64> = []
+    h_v: Vec<f64> = []
+    h_g: Vec<f64> = []
+}
+priv fn Watched.know_f(mut s: Watched, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if s.has_f { return }
+    s.f = match s.source {
+        .Bounds => s.x.clone(),
+        _ => s.con.values(s.i, s.x, tell),
+    }
+    s.nfev += 1
+    s.has_f = true
+}
+priv fn Watched.know_j(mut s: Watched, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if s.has_j || s.source != .Function { return }
+    if s.con.jac == .Given {
+        s.j = s.con.slopes(s.i, s.x, s.diff, tell)
+        s.njev += 1
+    } else {
+        s.know_f(tell)
+        let i = s.i
+        s.j = approx_derivative_at(s.x, s.f, { p =>
+            let out = Vec.new<f64>()
+            tell(.Con(i), p, mut out)
+            out
+        }, s.diff).data
+        s.nfev += s.x.len() * s.diff.method.calls()
+    }
+    assert s.j.len() == s.m * s.x.len()
+    s.has_j = true
+}
+priv fn Watched.pull(s: Watched, v: [f64]) -> Vec<f64> { rows_added(s.j, v, s.m, s.x.len()) }
+/// Takes the last move into the matrix that is built up on the way.
+priv fn Watched.learn(mut s: Watched, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    s.know_j(tell)
+    if s.x_before.len() > 0 { s.update.update(minus(s.x, s.x_before), minus(s.pull(s.v), rows_added(s.j_before, s.v, s.m, s.x.len()))) }
+    s.has_h = true
+}
+priv fn Watched.move_to(mut s: Watched, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if same(x, s.x) { return }
+    let learns = s.source == .Function && s.hess == .Update
+    if learns {
+        s.know_j(tell)
+        s.x_before = s.x.clone()
+        s.j_before = s.j.clone()
+    }
+    copy_to(mut s.x, x)
+    s.has_f = false
+    s.has_j = false
+    s.has_h = false
+    if learns { s.learn(tell) }
+}
+/// Makes the products with the sum of the Hessians, each times its number of v, ready for x.
+priv fn Watched.hessian(mut s: Watched, x: [f64], v: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if !same(v, s.v) {
+        s.v = v.to_vec()
+        s.has_h = false
+    }
+    s.move_to(x, tell)
+    if s.source != .Function || s.has_h { return }
+    match s.hess {
+        .Update => s.learn(tell),
+        .Given => {
+            s.h = v.to_vec()
+            tell(.ConHess(s.i), x, mut s.h)
+            assert s.h.len() == x.len() * x.len()
+            s.nhev += 1
+        }
+        _ => {
+            s.know_j(tell)
+            s.h_x = x.to_vec()
+            s.h_v = v.to_vec()
+            s.h_g = s.pull(v)
+        }
+    }
+    s.has_h = true
+}
+priv fn Watched.product(mut s: Watched, p: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let n = p.len()
+    if s.source != .Function { return zeros(n) }
+    match s.hess {
+        .Update => s.update.dot(p),
+        .Given => linalg.matvec(s.h, p, n, n),
+        _ => {
+            let calls: u64 = 0
+            let (i, m) = (s.i, s.m)
+            let v = s.h_v.clone()
+            let out = approx_product(s.h_x, s.h_g, p, { x =>
+                let j = Vec.new<f64>()
+                tell(.ConJac(i), x, mut j)
+                calls += 1
+                rows_added(j, v, m, n)
+            }, if s.hess == .TwoPoint { .TwoPoint } else { .ThreePoint }, if s.con.finite_diff_rel_step.len() == 1 { .Some(s.con.finite_diff_rel_step[0]) } else { .None })
+            s.njev += calls
+            out
+        }
+    }
+}
+/// The constraints as equalities 0 = sign (value - limit) and inequalities 0 >= sign (value - limit), these with slacks s >= 0 that a
+/// barrier keeps above 0. The place is z = (x, s).
+priv struct Interior {
+    n: u64
+    fun: Fun
+    cons: Vec<Watched>
+    equal: Vec<Row>
+    more: Vec<Row>
+    /// the inequalities that must never be broken
+    strict: Vec<bool>
+    /// where the function may be asked for
+    lb: Vec<f64>
+    ub: Vec<f64>
+    barrier: f64
+    tolerance: f64
+    /// the second derivatives by the slacks, and what those of the function need
+    slack_bend: Vec<f64> = []
+    h: Vec<f64> = []
+    h_x: Vec<f64> = []
+    h_g: Vec<f64> = []
+    o: TrustConstr
+    info: ConstrInfo
+    end: OptimizeResult
+    first: bool = true
+}
+/// The function with the barrier, and the constraints with their slacks. A slack of a strict inequality follows it.
+priv fn Interior.value(mut s: Interior, mut z: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> (f64, Vec<f64>) {
+    let n = s.n
+    let x = z[0..n].to_vec()
+    let c = zeros(s.equal.len() + s.more.len())
+    let allowed = true
+    for i in 0..s.lb.len() { if x[i] < s.lb[i] || x[i] > s.ub[i] { allowed = false } }
+    let f = std.f64.INFINITY
+    if allowed {
+        for i in 0..s.cons.len() {
+            s.cons[i].move_to(x, tell)
+            s.cons[i].know_f(tell)
+        }
+        for i in 0..c.len() {
+            let r = if i < s.equal.len() { s.equal[i] } else { s.more[i - s.equal.len()] }
+            c[i] = r.sign * (s.cons[r.con].f[r.value] - r.limit)
+            if i >= s.equal.len() && s.strict[i - s.equal.len()] && c[i] >= 0.0 { allowed = false }
+        }
+        if allowed { f = s.fun.value(x, tell) }
+    }
+    let logs: f64 = 0.0
+    for i in 0..s.more.len() {
+        if s.strict[i] { z[n + i] = -c[s.equal.len() + i] }
+        logs += if z[n + i] > 0.0 { std.f64.ln(z[n + i]) } else { std.f64.NEG_INFINITY }
+        c[s.equal.len() + i] += z[n + i]
+    }
+    (if s.more.len() == 0 { f } else { f - s.barrier * logs }, c)
+}
+/// The gradient, and the derivatives of the constraints by x and by the slacks, which are scaled by themselves.
+priv fn Interior.slopes(mut s: Interior, z: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> (Vec<f64>, Vec<f64>) {
+    let n = s.n
+    let wide = z.len()
+    s.fun.grad(z[0..n], tell)
+    let g = s.fun.g.clone()
+    for _ in s.more { g.push(-s.barrier) }
+    for i in 0..s.cons.len() {
+        s.cons[i].move_to(z[0..n], tell)
+        s.cons[i].know_j(tell)
+    }
+    let a = zeros((s.equal.len() + s.more.len()) * wide)
+    for i in 0..s.equal.len() + s.more.len() {
+        let r = if i < s.equal.len() { s.equal[i] } else { s.more[i - s.equal.len()] }
+        for j in 0..n { a[i * wide + j] = r.sign * s.cons[r.con].j[r.value * n + j] }
+        if i >= s.equal.len() { a[i * wide + n + i - s.equal.len()] = z[n + i - s.equal.len()] }
+    }
+    (g, a)
+}
+/// Makes the products with the Hessian of the Lagrangian ready for z and the multipliers v.
+priv fn Interior.hessian(mut s: Interior, z: [f64], v: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    let x = z[0..s.n]
+    s.fun.move_to(x, tell)
+    match s.fun.hess {
+        .Given => {
+            s.fun.know_h(tell)
+            s.h = s.fun.h.clone()
+        }
+        .Update => s.fun.know_g(tell),
+        .Product => {
+            if !s.fun.has_h { s.fun.nhev += 1 }
+            s.fun.has_h = true
+            s.h_x = x.to_vec()
+        }
+        _ => {
+            s.fun.know_g(tell)
+            s.h_x = x.to_vec()
+            s.h_g = s.fun.g.clone()
+        }
+    }
+    let own = Vec.new<Vec<f64>>()
+    for c in s.cons { own.push(zeros(c.m)) }
+    for i in 0..v.len() {
+        let r = if i < s.equal.len() { s.equal[i] } else { s.more[i - s.equal.len()] }
+        own[r.con][r.value] += r.sign * v[i]
+    }
+    for i in 0..s.cons.len() { s.cons[i].hessian(x, own[i], tell) }
+    s.slack_bend = std.Vec.from_fn(s.more.len(), { i =>
+        let w = v[s.equal.len() + i]
+        if w > 0.0 { w * z[s.n + i] } else { s.barrier }
+    })
+}
+priv fn Interior.product(mut s: Interior, p: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let d = p[0..s.n].to_vec()
+    let out = s.own_product(d, tell)
+    for i in 0..s.cons.len() {
+        let t = s.cons[i].product(d, tell)
+        out = plus(out, t)
+    }
+    for i in 0..s.more.len() { out.push(s.slack_bend[i] * p[s.n + i]) }
+    out
+}
+/// The Hessian of the function alone times d.
+priv fn Interior.own_product(mut s: Interior, d: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let n = s.n
+    match s.fun.hess {
+        .Given => linalg.matvec(s.h, d, n, n),
+        .Update => s.fun.update.dot(d),
+        .Product => {
+            let t = d.to_vec()
+            tell(.HessProd, s.h_x, mut t)
+            assert t.len() == n
+            t
+        }
+        how => {
+            let calls: u64 = 0
+            let t = approx_product(s.h_x, s.h_g, d, { x =>
+                let g = Vec.new<f64>()
+                tell(.Grad, x, mut g)
+                calls += 1
+                g
+            }, if how == .TwoPoint { .TwoPoint } else { .ThreePoint }, if s.o.finite_diff_rel_step.len() == 1 { .Some(s.o.finite_diff_rel_step[0]) } else { .None })
+            s.fun.ngev += calls
+            t
+        }
+    }
+}
+/// Writes down where the search is and tells whether it is over.
+priv fn Interior.over(mut s: Interior, z: [f64], failed: bool, radius: f64, penalty: f64, cg: CgEnd) -> bool {
+    s.end.nit += 1
+    s.end.nfev = s.fun.nfev
+    s.end.njev = s.fun.ngev
+    s.end.nhev = s.fun.nhev
+    s.info.constr_nfev = std.Vec.from_fn(s.cons.len(), { i => if s.cons[i].source == .Function { s.cons[i].nfev } else { 0 } })
+    s.info.constr_njev = std.Vec.from_fn(s.cons.len(), { i => s.cons[i].njev })
+    s.info.constr_nhev = std.Vec.from_fn(s.cons.len(), { i => s.cons[i].nhev })
+    if !failed {
+        s.end.x = z[0..s.n].to_vec()
+        s.end.fun = s.fun.f
+        s.end.jac = s.fun.g.clone()
+        s.info.constr.clear()
+        s.info.jac.clear()
+        s.info.v.clear()
+        s.info.lagrangian_grad = s.fun.g.clone()
+        s.info.constr_violation = 0.0
+        for c in s.cons {
+            s.info.constr.push(c.f.clone())
+            s.info.jac.push(nd.of([c.m, s.n], c.j.clone()))
+            s.info.v.push(c.v.clone())
+            s.info.lagrangian_grad = plus(s.info.lagrangian_grad, c.pull(c.v))
+            for k in 0..c.m { s.info.constr_violation = std.f64.maximum(s.info.constr_violation, std.f64.maximum(c.lb[k] - c.f[k], c.f[k] - c.ub[k])) }
+        }
+        s.info.optimality = norm_inf(s.info.lagrangian_grad)
+    }
+    s.info.tr_radius = radius
+    s.info.constr_penalty = penalty
+    s.info.cg_niter += cg.steps
+    s.info.cg_stop_cond = cg.cond
+    if s.more.len() > 0 {
+        s.info.barrier_parameter = s.barrier
+        s.info.barrier_tolerance = s.tolerance
+    }
+    if s.info.optimality < s.o.gtol && s.info.constr_violation < s.o.gtol {
+        s.end.status = 1
+    } else if radius < s.o.xtol && (s.more.len() == 0 || s.barrier < s.o.barrier_tol) {
+        s.end.status = 2
+    } else if s.end.nit >= s.o.maxiter {
+        s.end.status = 0
+    } else {
+        return false
+    }
+    true
+}
+/// Sequential quadratic programming for the function with the barrier and equalities alone; true when the whole search is over,
+/// false when only this barrier is done with.
+priv fn Interior.sqp(mut s: Interior, mut z: Vec<f64>, radius0: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> bool fails { Error } {
+    let n = s.n
+    let wide = z.len()
+    let m = s.equal.len() + s.more.len()
+    let small: f64 = 1e-8
+    let lb = std.Vec.from_fn(wide, { i => if i < n { std.f64.NEG_INFINITY } else { -0.995 } })
+    let ub = std.Vec.filled(wide, std.f64.INFINITY)
+    let radius = radius0
+    let penalty = s.o.initial_constr_penalty
+    let (f, b) = s.value(mut z, tell)
+    let (g, a) = s.slopes(z, tell)
+    let p = projector(a, m, wide, s.o.factorization_method)?
+    let v = scaled(p.multipliers(g), -1.0)
+    s.hessian(z, v, tell)
+    let optimality = norm_inf(plus(g, p.apply_turned(v)))
+    let violation = norm_inf(b)
+    let failed = false
+    let cg = CgEnd { steps: 0, cond: 0 }
+    loop {
+        if s.over(z, failed, radius, penalty, cg) { return true }
+        if s.more.len() > 0 && (optimality < s.tolerance && violation < s.tolerance || radius < s.o.xtol) { return false }
+        let first = normal_step(p, b, 0.8 * radius, scaled(lb, 0.5), scaled(ub, 0.5))
+        let slope = plus(s.product(first, tell), g)
+        let (then, end) = projected_cg(p, slope, std.f64.sqrt(radius * radius - dot(first, first)), minus(lb, first), minus(ub, first), { d => s.product(d, tell) })
+        cg = end
+        let d = plus(first, then)
+        let model = 0.5 * dot(s.product(d, tell), d) + dot(g, d)
+        let relief = larger(1e-16, norm2(b) - norm2(plus(p.apply(d), b)))
+        let penalty_before = penalty
+        if model > 0.0 { penalty = larger(penalty, model / ((1.0 - 0.3) * relief)) }
+        let hoped = -model + penalty * relief
+        let merit = f + penalty * norm2(b)
+        let next = s.moved(z, d)
+        let (f_next, b_next) = s.value(mut next, tell)
+        let ratio = (merit - (f_next + penalty * norm2(b_next))) / hoped
+        let long = norm2(d)
+        if ratio < small && norm2(first) <= 0.1 * norm2(then) {
+            // one more step towards the constraints as they are there
+            let y = scaled(p.shortest_to(b_next), -1.0)
+            let (t, met) = box_end(d, y, lb, ub)
+            let other = s.moved(z, along(d, t, y))
+            let (f_other, b_other) = s.value(mut other, tell)
+            let ratio_other = (merit - (f_other + penalty * norm2(b_other))) / hoped
+            if met && ratio_other >= small {
+                next = other
+                f_next = f_other
+                b_next = b_other
+                ratio = ratio_other
+            }
+        }
+        if ratio >= 0.9 {
+            radius = larger(7.0 * long, radius)
+        } else if ratio >= 0.3 {
+            radius = larger(2.0 * long, radius)
+        } else if ratio < small {
+            let less = (1.0 - small) / (1.0 - ratio) * long
+            radius = if less >= 0.5 * radius { 0.5 * radius } else if less >= 0.1 * radius { less } else { 0.1 * radius }
+        }
+        failed = !(ratio >= small)
+        if failed {
+            penalty = penalty_before
+            continue
+        }
+        z = next
+        f = f_next
+        b = b_next
+        let (g_next, a_next) = s.slopes(z, tell)
+        g = g_next
+        p = projector(a_next, m, wide, s.o.factorization_method)?
+        v = scaled(p.multipliers(g), -1.0)
+        s.hessian(z, v, tell)
+        optimality = norm_inf(plus(g, p.apply_turned(v)))
+        violation = norm_inf(b)
+    }
+}
+/// z + d, with the slacks' part of d by shares of the slacks.
+priv fn Interior.moved(s: Interior, z: [f64], d: [f64]) -> Vec<f64> { std.Vec.from_fn(z.len(), { i => z[i] + (if i < s.n { d[i] } else { z[i] * d[i] }) }) }
+priv fn Interior.search(mut s: Interior, mut z: Vec<f64>, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) fails { Error } {
+    let radius = s.o.initial_tr_radius
+    while !s.sqp(mut z, radius, tell)? {
+        radius = std.f64.max(s.o.initial_tr_radius, 5.0 * s.info.tr_radius)
+        s.barrier *= 0.2
+        s.tolerance *= 0.2
+    }
+}
+priv fn watched(i: u64, con: Constraint, source: Source, x0: [f64], lb: [f64], ub: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Watched {
+    let n = x0.len()
+    let diff = differences(if con.jac == .Absolute { .TwoPoint } else { con.jac }, Vec.new<f64>(), con.finite_diff_rel_step, lb.to_vec(), ub.to_vec())
+    let s = Watched { i, source, lb: Vec.new<f64>(), ub: Vec.new<f64>(), keep: Vec.new<bool>(), x: x0.to_vec(), f: Vec.new<f64>(), j: Vec.new<f64>(), con: con.clone(), diff, hess: con.hess.kind(), update: con.hess.strategy(n) }
+    s.know_f(tell)
+    s.m = s.f.len()
+    s.v = zeros(s.m)
+    if source == .Bounds { s.j = linalg.identity(n) } else if con.matrix is .Some(a) { s.j = a.data.clone() } else { s.know_j(tell) }
+    for k in 0..s.m {
+        s.lb.push(each_or_one(con.lb, k))
+        s.ub.push(each_or_one(con.ub, k))
+        let keep = if con.keep_feasible.len() == 0 { false } else if con.keep_feasible.len() == 1 { con.keep_feasible[0] } else { con.keep_feasible[k] }
+        assert !keep || s.lb[k] == s.ub[k] || !(s.f[k] < s.lb[k] || s.f[k] > s.ub[k])
+        s.keep.push(keep)
+    }
+    if source == .Function && s.hess != .Update { s.hessian(x0, s.v.clone(), tell) }
+    s
+}
+fn trust_constr(x0: [f64], jac: Jac, hess: Hess, cons: [Constraint], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: TrustConstr) -> OptimizeResult {
+    let n = x0.len()
+    let bounds = Constraint { lb: Vec.new<f64>(), ub: Vec.new<f64>(), keep_feasible: o.keep_feasible.clone() }
+    // the bounds themselves are allowed, so the limits are the numbers next to them
+    for i in 0..o.lb.len() {
+        bounds.lb.push(if std.f64.is_finite(o.lb[i]) { next_after(o.lb[i], std.f64.NEG_INFINITY) } else { o.lb[i] })
+        bounds.ub.push(if std.f64.is_finite(o.ub[i]) { next_after(o.ub[i], std.f64.INFINITY) } else { o.ub[i] })
+    }
+    let (lb, ub) = (Vec.new<f64>(), Vec.new<f64>())
+    let any = false
+    for k in o.keep_feasible { any = any || k }
+    if any {
+        for i in 0..o.lb.len() {
+            let keep = if o.keep_feasible.len() == 1 { true } else { o.keep_feasible[i] }
+            lb.push(if keep { bounds.lb[i] } else { std.f64.NEG_INFINITY })
+            ub.push(if keep { bounds.ub[i] } else { std.f64.INFINITY })
+        }
+    }
+    let way: Jac = if jac == .Absolute { .TwoPoint } else { jac }
+    let bend: Hess = if hess is .Unknown { .Update(HessianUpdate {}) } else { hess.clone() }
+    assert way == .Given || !(bend is .TwoPoint || bend is .ThreePoint)
+    let fun = Fun.new(x0, way, differences(way, Vec.new<f64>(), o.finite_diff_rel_step, lb, ub), bend, tell)
+    if fun.hess == .Product {
+        fun.nhev = 1
+        fun.has_h = true
+    }
+    let all = Vec.new<Watched>()
+    for i in 0..cons.len() { all.push(watched(i, cons[i], if cons[i].matrix.is_some() { .Matrix } else { .Function }, x0, lb, ub, tell)) }
+    if o.lb.len() > 0 { all.push(watched(0, bounds, .Bounds, x0, lb, ub, tell)) }
+    let s = Interior { n, fun, cons: all, equal: Vec.new<Row>(), more: Vec.new<Row>(), strict: Vec.new<bool>(), lb, ub, barrier: o.initial_barrier_parameter, tolerance: o.initial_barrier_tolerance, o: o.clone(), info: ConstrInfo {}, end: OptimizeResult { x: x0.to_vec(), fun: 0.0, success: false, status: 0, message: "" } }
+    for con in 0..s.cons.len() {
+        let c = s.cons[con].clone()
+        for value in 0..c.m { if c.lb[value] == c.ub[value] { s.equal.push(Row { con, value, limit: c.lb[value], sign: 1.0 }) } }
+        // one-sided limits first, then both sides of the intervals
+        for part in 0..4 {
+            for value in 0..c.m {
+                let (low, high) = (c.lb[value] > std.f64.NEG_INFINITY, c.ub[value] < std.f64.INFINITY)
+                if c.lb[value] == c.ub[value] || (part < 2) == (low && high) { continue }
+                let upper = part % 2 == 0
+                if !(if upper { high } else { low }) { continue }
+                s.more.push(Row { con, value, limit: if upper { c.ub[value] } else { c.lb[value] }, sign: if upper { 1.0 } else { -1.0 } })
+                s.strict.push(c.keep[value])
+            }
+        }
+    }
+    let z = x0.to_vec()
+    for r in s.more { z.push(std.f64.maximum(-1.5 * (r.sign * (s.cons[r.con].f[r.value] - r.limit)), 1.0)) }
+    let r = try { s.search(mut z, tell)? }
+    let end = s.end.clone()
+    if !(r is .Ok(_)) { end.status = -1 }
+    if end.status > 0 && s.info.constr_violation > o.gtol { end.status = 4 }
+    end.success = end.status == 1 || end.status == 2
+    end.message = trust_constr_message(end.status)
+    end.maxcv = s.info.constr_violation
+    end.constr_info = .Some(s.info.clone())
+    end
+}

@@ -1,0 +1,241 @@
+namespace optimize
+
+// The null space and the row space of a matrix of constraints, and the steps that keep to them inside a sphere and a box:
+// Nocedal and Wright, "Numerical Optimization", chapter 16, and N. Gould, M. Hribar and J. Nocedal, "On the solution of
+// equality constrained quadratic programming problems arising in optimization" (2001).
+
+/// How the matrix of the constraints is taken apart.
+@derive(Copy, Eq, Show)
+pub enum Factorization {
+    /// Fast; the singular values take over when rows depend on each other.
+    Qr
+    Svd
+}
+struct Projector {
+    m: u64
+    n: u64
+    a: Vec<f64>
+    size: f64
+    svd: bool = false
+    /// orthogonal rows that span the rows of `a`
+    q: Vec<f64> = []
+    /// a' = q' r, or the vectors u of a = u' s q
+    r: Vec<f64> = []
+    s: Vec<f64> = []
+}
+priv const NO_SIZE: f64 = 1e-15
+priv const RIGHT_ANGLE: f64 = 1e-12
+fn projector(a: [f64], m: u64, n: u64, how: Factorization) -> Projector fails { Error } {
+    let p = Projector { m, n, a: a.to_vec(), size: norm2(a) }
+    if m == 0 { return p }
+    if !all_finite(a) { fail .NotFinite }
+    if how == .Qr && m <= n {
+        let f = linalg.qr(linalg.transposed(a, m, n), n, m, false)
+        let least = std.f64.INFINITY
+        for i in 0..m { least = std.f64.min(least, std.f64.abs(f.r[i * m + i])) }
+        if least >= NO_SIZE {
+            p.q = linalg.transposed(f.q, n, m)
+            p.r = f.r.clone()
+            return p
+        }
+    }
+    let r = try { linalg.svd(a, m, n)? }
+    if r is .Ok(f) {
+        p.svd = true
+        for k in 0..f.few {
+            if !(f.values[k] > NO_SIZE) { continue }
+            p.s.push(f.values[k])
+            for v in f.v[k * n..(k + 1) * n] { p.q.push(v) }
+            for v in f.u[k * m..(k + 1) * m] { p.r.push(v) }
+        }
+    } else {
+        fail .NoConvergence
+    }
+    p
+}
+fn Projector.apply(p: Projector, x: [f64]) -> Vec<f64> { linalg.matvec(p.a, x, p.m, p.n) }
+fn Projector.apply_turned(p: Projector, y: [f64]) -> Vec<f64> { rows_added(p.a, y, p.m, p.n) }
+/// The y that makes a'y - x least.
+fn Projector.multipliers(p: Projector, x: [f64]) -> Vec<f64> {
+    let m = p.m
+    if m == 0 { return [] }
+    let k = p.q.len() / p.n
+    let y = linalg.matvec(p.q, x, k, p.n)
+    if p.svd {
+        for i in 0..k { y[i] /= p.s[i] }
+        return rows_added(p.r, y, k, m)
+    }
+    for back in 0..m {
+        let i = m - 1 - back
+        let t = y[i]
+        for j in i + 1..m { t -= p.r[i * m + j] * y[j] }
+        y[i] = t / p.r[i * m + i]
+    }
+    y
+}
+/// The shortest x with a x = y.
+fn Projector.shortest_to(p: Projector, y: [f64]) -> Vec<f64> {
+    let m = p.m
+    if m == 0 { return zeros(p.n) }
+    let k = p.q.len() / p.n
+    if p.svd {
+        let t = linalg.matvec(p.r, y, k, m)
+        for i in 0..k { t[i] /= p.s[i] }
+        return rows_added(p.q, t, k, p.n)
+    }
+    let t = y.to_vec()
+    for i in 0..m {
+        t[i] /= p.r[i * m + i]
+        for j in i + 1..m { t[j] -= p.r[i * m + j] * t[i] }
+    }
+    rows_added(p.q, t, m, p.n)
+}
+/// The part of x that a does not see.
+fn Projector.null_part(p: Projector, x: [f64]) -> Vec<f64> {
+    if p.m == 0 { return x.to_vec() }
+    let z = minus(x, p.apply_turned(p.multipliers(x)))
+    for _ in 0..3 {
+        let long = norm2(z)
+        if long == 0.0 || p.size == 0.0 || !(norm2(p.apply(z)) / (p.size * long) > RIGHT_ANGLE) { break }
+        z = minus(z, p.apply_turned(p.multipliers(z)))
+    }
+    z
+}
+
+/// The part of the line z + t d inside a sphere or a box: from, to, and whether there is any.
+priv struct Inside { from: f64, to: f64, any: bool }
+priv fn in_sphere(z: [f64], d: [f64], radius: f64, whole: bool) -> Inside {
+    let none = Inside { from: 0.0, to: 0.0, any: false }
+    if norm2(d) == 0.0 { return none }
+    if radius == std.f64.INFINITY { return if whole { Inside { from: std.f64.NEG_INFINITY, to: std.f64.INFINITY, any: true } } else { Inside { from: 0.0, to: 1.0, any: true } } }
+    let a = dot(d, d)
+    let b = 2.0 * dot(z, d)
+    let c = dot(z, z) - radius * radius
+    let under = b * b - 4.0 * a * c
+    if under < 0.0 { return none }
+    let t = b + std.f64.copysign(std.f64.sqrt(under), b)
+    let one = -t / (2.0 * a)
+    let two = -2.0 * c / t
+    within_step(smaller(one, two), larger(one, two), true, whole)
+}
+/// Only the part between t = 0 and t = 1 unless the whole line counts.
+priv fn within_step(from: f64, to: f64, any: bool, whole: bool) -> Inside {
+    if whole { return Inside { from, to, any } }
+    if to < 0.0 || from > 1.0 { return Inside { from: 0.0, to: 0.0, any: false } }
+    Inside { from: larger(0.0, from), to: smaller(1.0, to), any }
+}
+priv fn in_box(z: [f64], d: [f64], lb: [f64], ub: [f64], whole: bool) -> Inside {
+    let none = Inside { from: 0.0, to: 0.0, any: false }
+    if norm2(d) == 0.0 { return none }
+    let from = std.f64.NEG_INFINITY
+    let to = std.f64.INFINITY
+    for i in 0..z.len() {
+        if d[i] == 0.0 {
+            if z[i] < lb[i] || z[i] > ub[i] { return none }
+            continue
+        }
+        let low = (lb[i] - z[i]) / d[i]
+        let high = (ub[i] - z[i]) / d[i]
+        from = std.f64.max(from, std.f64.min(low, high))
+        to = std.f64.min(to, std.f64.max(low, high))
+    }
+    within_step(from, to, from <= to, whole)
+}
+/// How far along d the box goes, at most 1, and whether the line meets it at all.
+fn box_end(z: [f64], d: [f64], lb: [f64], ub: [f64]) -> (f64, bool) {
+    let t = in_box(z, d, lb, ub, false)
+    (t.to, t.any)
+}
+priv fn in_both(z: [f64], d: [f64], lb: [f64], ub: [f64], radius: f64, whole: bool) -> Inside {
+    let b = in_box(z, d, lb, ub, whole)
+    let s = in_sphere(z, d, radius, whole)
+    let from = std.f64.max(b.from, s.from)
+    let to = std.f64.min(b.to, s.to)
+    Inside { from, to, any: b.any && s.any && from <= to }
+}
+priv fn inside_box(x: [f64], lb: [f64], ub: [f64]) -> bool {
+    for i in 0..x.len() { if !(lb[i] <= x[i] && x[i] <= ub[i]) { return false } }
+    true
+}
+priv fn into_box(x: [f64], lb: [f64], ub: [f64]) -> Vec<f64> {
+    let out = x.to_vec()
+    clip_to(mut out, lb, ub)
+    out
+}
+/// The dogleg step that makes a x + b small inside a sphere and a box.
+fn normal_step(p: Projector, b: [f64], radius: f64, lb: [f64], ub: [f64]) -> Vec<f64> {
+    let newton = scaled(p.shortest_to(b), -1.0)
+    if inside_box(newton, lb, ub) && norm2(newton) <= radius { return newton }
+    let g = p.apply_turned(b)
+    let ag = p.apply(g)
+    let cauchy = scaled(g, -dot(g, g) / dot(ag, ag))
+    let origin = zeros(p.n)
+    let rest = minus(newton, cauchy)
+    let far = in_both(cauchy, rest, lb, ub, radius, false)
+    let one = if far.any { along(cauchy, far.to, rest) } else { scaled(cauchy, in_both(origin, cauchy, lb, ub, radius, false).to) }
+    let two = scaled(newton, in_both(origin, newton, lb, ub, radius, false).to)
+    if norm2(plus(p.apply(one), b)) < norm2(plus(p.apply(two), b)) { one } else { two }
+}
+/// How the conjugate gradients ended: the steps taken, and 1 for all steps used, 2 for the edge of the sphere, 3 for a
+/// direction of negative curvature, 4 for a small enough gradient.
+@derive(Copy)
+struct CgEnd { steps: u64, cond: u64 }
+/// Conjugate gradients for c'x + x'Hx/2 in the null space, inside a sphere and a box; `bend` gives H v.
+fn projected_cg(p: Projector, c: [f64], radius: f64, lb: [f64], ub: [f64], bend: [f64] -> Vec<f64> from {}) -> (Vec<f64>, CgEnd) {
+    let close: f64 = 1e-25
+    let x = zeros(p.n)
+    let r = p.null_part(c)
+    let g = p.null_part(r)
+    let d = scaled(g, -1.0)
+    let turned = bend(d)
+    let size = dot(g, g)
+    if radius < close { return (x, CgEnd { steps: 0, cond: 2 }) }
+    let tol = std.f64.max(std.f64.min(0.01 * std.f64.sqrt(size), 0.1 * size), close)
+    let most = if p.n > p.m { p.n - p.m } else { 0 }
+    let cond: u64 = 1
+    let outside: u64 = 0
+    let last_inside = zeros(p.n)
+    let steps: u64 = 0
+    for _ in 0..most {
+        if size < tol {
+            cond = 4
+            break
+        }
+        steps += 1
+        let curve = dot(turned, d)
+        if curve <= 0.0 {
+            let far = in_both(x, d, lb, ub, radius, true)
+            if far.any { x = along(x, far.to, d) }
+            x = into_box(x, lb, ub)
+            cond = 3
+            break
+        }
+        let by = size / curve
+        let next = along(x, by, d)
+        if norm2(next) >= radius {
+            let far = in_both(x, scaled(d, by), lb, ub, radius, false)
+            if far.any { x = along(x, far.to * by, d) }
+            x = into_box(x, lb, ub)
+            cond = 2
+            break
+        }
+        if inside_box(next, lb, ub) { outside = 0 } else {
+            outside += 1
+            let far = in_both(x, scaled(d, by), lb, ub, radius, false)
+            if far.any {
+                last_inside = into_box(along(x, far.to * by, d), lb, ub)
+                outside = 0
+            }
+        }
+        if outside > most { break }
+        g = p.null_part(along(r, by, turned))
+        let next_size = dot(g, g)
+        d = along(scaled(g, -1.0), next_size / size, d)
+        x = next
+        r = g.clone()
+        size = next_size
+        turned = bend(d)
+    }
+    if !inside_box(x, lb, ub) { x = last_inside }
+    (x, CgEnd { steps, cond })
+}

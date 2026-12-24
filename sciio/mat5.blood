@@ -1,0 +1,458 @@
+namespace sciio
+
+// Reading MAT files of version 5: elements with a tag that says their type and length, which hold further elements for cells and structures. The layout is in "MAT-File Format" by The MathWorks.
+
+priv const MATRIX: u64 = 14
+priv const COMPRESSED: u64 = 15
+priv const UTF8: u64 = 16
+priv const CELL: u64 = 1
+priv const STRUCT: u64 = 2
+priv const OBJECT: u64 = 3
+priv const CHAR_ARRAY: u64 = 4
+priv const SPARSE: u64 = 5
+priv const DOUBLE: u64 = 6
+priv const FUNCTION: u64 = 16
+priv const OPAQUE: u64 = 17
+priv fn number_kind(code: u64) -> Option<Kind> {
+    match code {
+        1 => .Some(.I8),
+        2 | 16 => .Some(.U8),
+        3 => .Some(.I16),
+        4 | 17 => .Some(.U16),
+        5 => .Some(.I32),
+        6 | 18 => .Some(.U32),
+        7 => .Some(.F32),
+        9 => .Some(.F64),
+        12 => .Some(.I64),
+        13 => .Some(.U64),
+        _ => .None,
+    }
+}
+/// The kind of the numbers of a class in Matlab.
+priv fn class_kind(class: u64) -> Option<Kind> {
+    match class {
+        6 => .Some(.F64),
+        7 => .Some(.F32),
+        8 => .Some(.I8),
+        9 => .Some(.U8),
+        10 => .Some(.I16),
+        11 => .Some(.U16),
+        12 => .Some(.I32),
+        13 => .Some(.U32),
+        14 => .Some(.I64),
+        15 => .Some(.U64),
+        _ => .None,
+    }
+}
+priv fn class_name(class: u64) -> str {
+    match class {
+        CELL => "cell",
+        STRUCT => "struct",
+        OBJECT => "object",
+        CHAR_ARRAY => "char",
+        SPARSE => "sparse",
+        DOUBLE => "double",
+        7 => "single",
+        FUNCTION => "function",
+        OPAQUE => "opaque",
+        _ => if class_kind(class) is .Some(k) { k.name() } else { "unknown" },
+    }
+}
+
+/// The type of the next element and where its bytes are. Up to four bytes stand in the tag itself.
+priv fn Reader.element(mut r: Reader) -> (u64, u64, u64) fails { Error } {
+    let first = r.bits(4)?
+    let short = first >> 16
+    if short > 0 {
+        if short > 4 { fail .Bad("a short element with more than four bytes") }
+        let at = r.skip(4)?
+        return (first & 0xffff, at, at + short)
+    }
+    let n = r.bits(4)?
+    let at = r.skip(n)?
+    r.at += (8 - n % 8) % 8
+    (first, at, at + n)
+}
+priv fn Reader.values(mut r: Reader, truths: Option<u64>) -> Numbers fails { Error } {
+    let (code, from, to) = r.element()?
+    let kind = number_kind(code) ?? fail .Bad("numbers of a type that is not known")
+    // Truth values of a sparse matrix are bytes, whatever the tag says.
+    if truths is .Some(n) && kind.size() != 1 && to - from == n {
+        let a = Vec.with_capacity<bool>(n)
+        for x in r.b[from..to] { a.push(x != 0) }
+        return Numbers { kind: .U8, a: .Bool(nd.of([n], a)) }
+    }
+    numbers(r.b[from..to], kind, r.big)
+}
+/// Whole numbers of 32 bits, no more than `most` bytes.
+priv fn Reader.wholes(mut r: Reader, most: u64) -> Vec<i64> fails { Error } {
+    let (code, from, to) = r.element()?
+    if code != 5 && code != 6 { fail .Bad("whole numbers of another type") }
+    if to - from > most { fail .Bad("too many whole numbers") }
+    let out = Vec.new<i64>()
+    for i in 0..(to - from) / 4 {
+        let x = signed(bits(r.b, from + 4 * i, 4, r.big), 4)
+        if x < 0 && code == 6 { fail .Bad("a whole number that is too large") }
+        out.push(x)
+    }
+    out
+}
+priv fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { Error } {
+    let (code, from, to) = r.element()?
+    if code != 1 && code != UTF8 { fail .Bad("a name of another type") }
+    let out = r.b[from..to].to_vec()
+    if code == UTF8 { for c in out { if c > 127 { fail .Bad("a name that is not in ASCII") } } }
+    out
+}
+/// The text up to the first zero.
+priv fn c_text(b: [u8]) -> str fails { Error } {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    match try { std.text.from_utf8_slice(b[0..n])? } {
+        .Ok(t) => t,
+        .Err(_) => fail .Bad("a name that is not in UTF-8"),
+    }
+}
+
+priv struct Head5 { name: str, class: u64, dims: Vec<u64>, complex: bool, global: bool, logical: bool }
+priv fn Reader.head5(mut r: Reader) -> Head5 fails { Error } {
+    let _ = r.skip(8)?
+    let flags = r.bits(4)?
+    let _ = r.skip(4)?
+    let class = flags & 255
+    let dims = Vec.new<u64>()
+    if class != OPAQUE {
+        for n in r.wholes(128)? {
+            if n < 0 { fail .Bad("an axis with a negative length") }
+            dims.push(n.to_u64())
+        }
+    }
+    let name = latin(r.bytes()?)
+    Head5 { name, class, dims, complex: flags >> 11 & 1 == 1, global: flags >> 10 & 1 == 1, logical: flags >> 9 & 1 == 1 }
+}
+priv fn Head5.count(h: Head5) -> u64 {
+    let n: u64 = 1
+    for d in h.dims { if d == 0 { return 0 } }
+    for d in h.dims { n = std.u64.saturating_mul(n, d) }
+    n
+}
+/// Two arrays of numbers as real and imaginary parts.
+fn joined(re: Numbers, im: Numbers) -> Numbers {
+    let (x, y) = (re.a.to_f64(), im.a.to_f64())
+    let single = re.kind is .F32
+    Numbers { kind: if single { .C64 } else { .C128 }, a: .Complex(x.zip(y) { a, b => fourier.complex(a, b) }) }
+}
+priv fn Reader.full(mut r: Reader, h: Head5, o: LoadMat) -> Numbers fails { Error } {
+    let x = r.values(.None)?
+    if h.complex {
+        let y = r.values(.None)?
+        if y.len() != x.len() { fail .Bad("a matrix with fewer imaginary than real parts") }
+        x = joined(x, y)
+    }
+    if x.len() != h.count() { fail .Bad("a matrix whose numbers do not fill it") }
+    if o.mat_dtype {
+        if h.logical && !h.complex { x = Numbers { kind: .U8, a: .Bool(x.a.to_f64().map { y => y != 0.0 }) } } else {
+            let kind = class_kind(h.class) ?? Kind.F64
+            x = x.recast(if !h.complex { kind } else if kind is .F32 { .C64 } else { .C128 })
+        }
+    }
+    x.from_columns(h.dims)
+}
+priv fn Reader.sparse5(mut r: Reader, h: Head5) -> Coo fails { Error } {
+    if h.dims.len() < 2 { fail .Bad("a sparse matrix without two axes") }
+    let places = r.values(.None)?.a.to_f64().data
+    let starts = r.values(.None)?.a.to_f64().data
+    let (rows, cols) = (h.dims[0], h.dims[1])
+    if starts.len() < cols + 1 || starts[0] != 0.0 { fail .Bad("a sparse matrix without its columns") }
+    let last = starts[cols]
+    if !(last >= 0.0 && last <= places.len().to_f64()) { fail .Bad("a sparse matrix without its entries") }
+    let n = last.to_u64()
+    let data = r.values(if h.logical && !h.complex { .Some(n) } else { .None })?
+    if h.complex {
+        let y = r.values(.None)?
+        if y.len() != data.len() { fail .Bad("a matrix with fewer imaginary than real parts") }
+        data = joined(data, y)
+    }
+    if data.len() < n { fail .Bad("a sparse matrix without its entries") }
+    let row = Vec.with_capacity<i64>(n)
+    let col = Vec.with_capacity<i64>(n)
+    for j in 0..cols {
+        let (from, to) = (starts[j], starts[j + 1])
+        if !(to >= from && to <= last) { fail .Bad("columns that go backwards") }
+        for k in from.to_u64()..to.to_u64() {
+            let i = places[k]
+            if !(i >= 0.0 && i < rows.to_f64()) { fail .Bad("an entry outside the matrix") }
+            row.push(i.to_i64())
+            col.push(j.to_i64())
+        }
+    }
+    let kept: nd.Any = match data.a {
+        .F64(v) => .F64(nd.of([n], v.data[0..n].to_vec())),
+        .I64(v) => .I64(nd.of([n], v.data[0..n].to_vec())),
+        .Bool(v) => .Bool(nd.of([n], v.data[0..n].to_vec())),
+        .Complex(v) => .Complex(nd.of([n], v.data[0..n].to_vec())),
+    }
+    Coo { shape: (rows, cols), row, col, data: Numbers { kind: data.kind.clone(), a: kept } }
+}
+
+priv const UNKNOWN: u32 = 0xfffd
+/// Letters of 16 bits, of which two may make one.
+priv fn utf16(b: [u8], big: bool) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let c = bits(b, i, 2, big).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < b.len() {
+            let d = bits(b, i, 2, big).to_u32()
+            if d >= 0xdc00 && d < 0xe000 {
+                i += 2
+                c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00)
+            }
+        }
+        out.push(if c >= 0xd800 && c < 0xe000 { UNKNOWN } else { c })
+    }
+    if i < b.len() { out.push(UNKNOWN) }
+    out
+}
+priv fn utf8(b: [u8]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(b.len())
+    for c in std.text.from_utf8_lossy(b).chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+priv fn Reader.chars(mut r: Reader, h: Head5, o: LoadMat) -> MatChars fails { Error } {
+    let n = h.count()
+    if h.dims.len() == 0 { fail .Bad("letters without axes") }
+    let (code, from, to) = r.element()?
+    let b = r.b[from..to]
+    let letters = Vec.new<u32>()
+    if b.len() == 0 {
+        // A file that says nothing of the letters has spaces.
+        if n > 1 << 30 { fail .Short }
+        letters = Vec.filled(n, 32u32)
+    } else {
+        match code {
+            4 => match o.uint16_codec {
+                .Utf16 => { letters = utf16(b, r.big) }
+                _ => {
+                    if b.len() / 2 < n { fail .Short }
+                    let low = Vec.with_capacity<u8>(n)
+                    for i in 0..n { low.push((bits(b, 2 * i, 2, r.big) & 255).to_u8()) }
+                    if o.uint16_codec is .Latin1 { for c in low { letters.push(c.to_u32()) } } else { letters = utf8(low) }
+                }
+            },
+            1 | 2 => for c in b { letters.push(if c < 128 { c.to_u32() } else { UNKNOWN }) },
+            UTF8 => { letters = utf8(b) }
+            17 => { letters = utf16(b, r.big) }
+            18 => {
+                for i in 0..b.len() / 4 {
+                    let c = bits(b, 4 * i, 4, r.big)
+                    letters.push(if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { UNKNOWN } else { c.to_u32() })
+                }
+                if b.len() % 4 != 0 { letters.push(UNKNOWN) }
+            }
+            _ => fail .Bad("letters of a type that is not known"),
+        }
+    }
+    if letters.len() < n { fail .Short }
+    chars_of(letters, h.dims, o.chars_as_strings)
+}
+
+priv fn Reader.fields(mut r: Reader, h: Head5, o: LoadMat, depth: u64) -> MatStruct fails { Error } {
+    let length = r.wholes(4)?
+    if length.len() != 1 || length[0] < 1 { fail .Bad("the length of the names of fields") }
+    let step = length[0].to_u64()
+    let all = r.bytes()?
+    let plain = Vec.new<str>()
+    let names = Vec.new<str>()
+    let again = Vec.new<u64>()
+    for i in 0..all.len() / step {
+        let name = c_text(all[i * step..])?
+        // A name that comes again gets a number, as in scipy.
+        let shown = name.clone()
+        for j in 0..i {
+            if plain[j] == name {
+                again[j] += 1
+                shown = "_${again[j]}_$name"
+                break
+            }
+        }
+        if names.contains(shown) { fail .Bad("two fields with the name $shown") }
+        plain.push(name)
+        names.push(shown)
+        again.push(0)
+    }
+    let rows = Vec.new<Vec<Mat>>()
+    if names.len() > 0 {
+        for _ in 0..h.count() {
+            let row = Vec.new<Mat>()
+            for _ in names { row.push(r.inner(o, depth)?) }
+            rows.push(row)
+        }
+    }
+    let shape = if o.squeeze_me { squeezed_shape(h.dims) } else { h.dims.clone() }
+    MatStruct { shape, names, rows: if rows.len() > 0 { by_rows(h.dims, rows) } else { rows } }
+}
+/// A matrix inside another one.
+priv fn Reader.inner(mut r: Reader, o: LoadMat, depth: u64) -> Mat fails { Error } {
+    if depth > 200 { fail .Unsupported("cells that deep in each other") }
+    if r.bits(4)? != MATRIX { fail .Bad("something that is not a matrix") }
+    if r.bits(4)? == 0 { return .Numbers(reals(nd.of(if o.squeeze_me { [0u64].to_vec() } else { [1u64, 0].to_vec() }, []))) }
+    let h = r.head5()?
+    r.value5(h, o, depth + 1)?
+}
+priv fn Reader.value5(mut r: Reader, h: Head5, o: LoadMat, depth: u64) -> Mat fails { Error } {
+    match h.class {
+        SPARSE => .Sparse(r.sparse5(h)?),
+        CHAR_ARRAY => {
+            let c = r.chars(h, o)?
+            .Chars(if o.squeeze_me { c.squeezed() } else { c })
+        }
+        CELL => {
+            let items = Vec.new<Mat>()
+            for _ in 0..h.count() { items.push(r.inner(o, depth)?) }
+            if o.squeeze_me && items.len() == 1 { return items[0].clone() }
+            .Cell(MatCell { shape: if o.squeeze_me { squeezed_shape(h.dims) } else { h.dims.clone() }, items: by_rows(h.dims, items) })
+        }
+        STRUCT => .Struct(r.fields(h, o, depth)?),
+        OBJECT => {
+            let class = latin(r.bytes()?)
+            .Object(MatObject { class, fields: r.fields(h, o, depth)? })
+        }
+        FUNCTION => .Function(Box.new(r.inner(o, depth)?)),
+        OPAQUE => {
+            let type_system = c_text(r.bytes()?)?
+            let class = c_text(r.bytes()?)?
+            .Opaque(MatOpaque { type_system, class, metadata: Box.new(r.inner(o, depth)?) })
+        }
+        _ => {
+            if class_kind(h.class) is .None { fail .Bad("a class of matrix") }
+            let x = r.full(h, o)?
+            .Numbers(if o.squeeze_me { x.squeezed() } else { x })
+        }
+    }
+}
+
+/// What a packed element holds, up to `most` bytes, and whether that is all of it. The end may be missing.
+priv fn packed(b: [u8], most: u64) -> (Vec<u8>, bool) fails { Error } {
+    let out = Vec.new<u8>()
+    match try { std.compress.deflate.inflate_zlib_prefix_into(b, std.compress.deflate.Options { max_out: most, max_blocks: 1 << 40 }, mut out)? } {
+        .Ok(.PrefixReached { .. }) => (out, false),
+        .Ok(_) => (out, true),
+        .Err(_) => fail .Bad("a packed matrix that cannot be unpacked"),
+    }
+}
+/// The type of a variable and where its bytes are.
+priv fn Reader.variable5(mut r: Reader) -> (u64, u64, u64) fails { Error } {
+    let code = r.bits(4)?
+    let n = r.bits(4)?
+    if n == 0 { fail .Bad("a variable without bytes") }
+    if code != MATRIX && code != COMPRESSED { fail .Bad("something that is not a matrix") }
+    (code, r.at, r.at + n)
+}
+/// The names still to be read, without `name`; whether it is one of them.
+fn wanted_next(mut wanted: Option<Vec<str>>, name: str) -> bool {
+    if wanted is .Some(names) {
+        let rest = Vec.new<str>()
+        let found = false
+        for w in names { if w == name && !found { found = true } else { rest.push(w.clone()) } }
+        wanted = .Some(rest)
+        found
+    } else { true }
+}
+fn MatFile.set(mut f: MatFile, name: str, move value: Mat) {
+    for i in 0..f.variables.len() {
+        if f.variables[i].name == name {
+            f.variables[i].value = value
+            return
+        }
+    }
+    f.variables.push(MatVariable { name: name.clone(), value })
+}
+priv const WORKSPACE: str = "__function_workspace__"
+priv fn head_of(b: [u8], o: LoadMat) -> Reader from { b } { Reader { b, at: 128, big: o.big ?? !(b[126] == 'I' && b[127] == 'M') } }
+fn load5(b: [u8], o: LoadMat) -> MatFile fails { Error } {
+    let r = head_of(b, o)
+    let version = bits(b, 124, 2, r.big)
+    let from: u64 = 0
+    let to: u64 = 116
+    while from < to && (b[from] == 0 || b[from] == 32 || b[from] == 9 || b[from] == 10) { from += 1 }
+    while to > from && (b[to - 1] == 0 || b[to - 1] == 32 || b[to - 1] == 9 || b[to - 1] == 10) { to -= 1 }
+    let out = MatFile { header: latin(b[from..to]), version: "${version >> 8}.${version & 255}", globals: [], variables: [] }
+    let wanted = o.variable_names.clone()
+    while r.at < b.len() {
+        let (code, at, end) = r.variable5()?
+        let unpacked = Vec.new<u8>()
+        let inside = Reader { b, at, big: r.big }
+        if code == COMPRESSED {
+            let there = if end < b.len() { end } else { b.len() }
+            unpacked = packed(b[at..there], 1 << 40)?.0
+            let first = Reader { b: unpacked, at: 0, big: r.big }
+            if first.bits(4)? != MATRIX { fail .Bad("something that is not a matrix") }
+            inside = Reader { b: unpacked, at: 8, big: r.big }
+        }
+        let h = inside.head5()?
+        let name = if h.name == "" { WORKSPACE } else { h.name.clone() }
+        if wanted_next(mut wanted, name) {
+            // The workspace of functions is bytes that Matlab alone can read.
+            let value = inside.value5(h, if h.name == "" { LoadMat { chars_as_strings: false, uint16_codec: o.uint16_codec.clone() } } else { o.clone() }, 0)?
+            if code == COMPRESSED && o.verify_compressed_data_integrity && (inside.at < unpacked.len() || end > b.len()) { fail .Bad("a packed matrix with more in it than its size says") }
+            out.set(name, value)
+            if h.global { out.globals.push(name) }
+            if wanted is .Some(names) && names.len() == 0 { break }
+        }
+        r.at = end
+    }
+    out
+}
+fn list5(b: [u8], o: LoadMat) -> Vec<MatInfo> fails { Error } {
+    let r = head_of(b, o)
+    let out = Vec.new<MatInfo>()
+    while r.at < b.len() {
+        let (code, at, end) = r.variable5()?
+        let h = if code == COMPRESSED {
+            // The first bytes have the name, unless it is a very long one. A short element is unpacked
+            // to its end, where its checksum tells whether it is damaged.
+            let there = if end < b.len() { end } else { b.len() }
+            let most: u64 = if there - at <= 131072 { 1 << 40 } else { 4096 }
+            loop {
+                let (part, all) = packed(b[at..there], most)?
+                let inside = Reader { b: part, at: 0, big: r.big }
+                if inside.bits(4)? != MATRIX { fail .Bad("something that is not a matrix") }
+                let _ = inside.skip(4)?
+                match try { inside.head5()? } {
+                    .Ok(h) => break h,
+                    .Err(e) => if all || !(e is .Short) { fail e },
+                }
+                most *= 64
+            }
+        } else {
+            let inside = Reader { b, at, big: r.big }
+            inside.head5()?
+        }
+        let shape = h.dims.clone()
+        if h.class == CHAR_ARRAY && o.chars_as_strings { shape.truncate(if shape.len() > 0 { shape.len() - 1 } else { 0 }) }
+        if o.squeeze_me { shape = long_axes(shape) }
+        out.push(MatInfo { name: if h.name == "" { WORKSPACE } else { h.name.clone() }, shape, class: if h.logical { "logical" } else { class_name(h.class) } })
+        r.at = end
+    }
+    out
+}
+/// A file of version 5 as files with one variable each, with their names.
+pub fn varmats_from_mat(b: [u8]) -> Vec<(str, Vec<u8>)> fails { Error } {
+    if matfile_version(b)?.0 != 1 { fail .Unsupported("taking apart a file that is not of version 5") }
+    let r = head_of(b, LoadMat {})
+    let out = Vec.new<(str, Vec<u8>)>()
+    for v in list5(b, LoadMat {})? {
+        let from = r.at
+        let (_, _, end) = r.variable5()?
+        r.at = if end < b.len() { end } else { b.len() }
+        let one = b[0..128].to_vec()
+        one.push_bytes(b[from..r.at])
+        out.push((if v.name == WORKSPACE { "" } else { v.name.clone() }, one))
+    }
+    out
+}

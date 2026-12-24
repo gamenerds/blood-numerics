@@ -1,0 +1,112 @@
+namespace optimize_lp_check
+
+/// The numbers of an argument in a list; empty without it.
+fn numbers(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { if c.has(name) { c.f(name)?.data.clone() } else { [] } }
+fn whole_number(c: replay.Case, name: str, other: u64) -> u64 fails { replay.Skip } { if c.has(name) { c.num(name, 0.0)?.to_u64() } else { other } }
+fn box(c: replay.Case, name: str = "bounds") -> Vec<(f64, f64)> fails { replay.Skip } {
+    let b = c.f(name)?.data
+    Vec.from_fn(b.len() / 2, { i => (b[2 * i], b[2 * i + 1]) })
+}
+fn vn(n: u64) -> replay.Val { .Int(n.to_i64()) }
+/// Agreement of an answer given in parts: closely, or within what SciPy's own answer moves (`moves`, one number for each part) when the
+/// functions it is given move by their last digit. A count or a word that is infinite there is one that it does not hold still itself.
+fn judge_parts(c: replay.Case, r: Result<replay.Val, replay.Skip>, names: [str]) -> replay.Verdict {
+    let got = if r is .Ok(v) { v.clone() } else { return .NotOffered }
+    let moves = numbers(c, "moves") ?? []
+    let (.List(g), .List(w)) = (got, c.want.clone()) else { return .Differs("no parts", "") }
+    if g.len() != w.len() { return .Differs("${g.len()} parts", "${w.len()}") }
+    let out: Vec<str> = []
+    // where the last digit decides how many steps there are, it decides too which of the limits ends them
+    let steps_vary = false
+    for i in 0..moves.len() { if names[i] == "nit" || names[i] == "nfev" { steps_vary = steps_vary || moves[i] == std.f64.INFINITY } }
+    for i in 0..w.len() {
+        if names[i] == "message" && steps_vary { continue }
+        if replay.matches(g[i], w[i]) || (i < moves.len() && (moves[i] == std.f64.INFINITY || replay.matches(g[i], w[i], replay.Loose { abs: 100.0 * moves[i] }))) { continue }
+        out.push("${names[i]} ${g[i].brief()} for ${w[i].brief()}")
+    }
+    if out.len() == 0 { .Agrees } else { .Differs(std.text.join(out, ", "), "") }
+}
+priv fn strategy(name: str) -> optimize.DeStrategy {
+    match name {
+        "best1bin" => .Best1Bin,
+        "best1exp" => .Best1Exp,
+        "rand1bin" => .Rand1Bin,
+        "rand1exp" => .Rand1Exp,
+        "rand2bin" => .Rand2Bin,
+        "rand2exp" => .Rand2Exp,
+        "randtobest1bin" => .RandToBest1Bin,
+        "randtobest1exp" => .RandToBest1Exp,
+        "currenttobest1bin" => .CurrentToBest1Bin,
+        "currenttobest1exp" => .CurrentToBest1Exp,
+        "best2bin" => .Best2Bin,
+        "best2exp" => .Best2Exp,
+        _ => .Custom,
+    }
+}
+/// The strategy of SciPy's example: best1bin written out.
+priv fn written_out(i: u64, population: nd.Array<f64>, mut g: nprand.Generator) -> Vec<f64> {
+    let d = population.shape[1]
+    let x = population.data[i * d..(i + 1) * d].to_vec()
+    let fill = g.integers(0, d.to_i64()).to_u64()
+    let some = Vec.from_fn(population.shape[0], { k => k })
+    g.shuffle(mut some)
+    let others = some.filter { k => k != i }
+    let (a, b) = (others[0], others[1])
+    for j in 0..d {
+        let mixed = population.data[j] + 0.8 * (population.data[a * d + j] - population.data[b * d + j])
+        if g.random() < 0.7 || j == fill { x[j] = mixed }
+    }
+    x
+}
+fn judge_evolution(c: replay.Case) -> replay.Verdict {
+    judge_parts(c, try { evolution(c)? }, ["x", "fun", "nit", "nfev", "success", "message", "population", "energies", "jac", "constr"])
+}
+priv fn evolution(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let o = optimize.DifferentialEvolution {
+        maxiter: whole_number(c, "maxiter", 1000)?, popsize: whole_number(c, "popsize", 15)?, tol: c.num("tol", 0.01)?, atol: c.num("atol", 0.0)?,
+        recombination: c.num("recombination", 0.7)?, strategy: strategy(c.text("strategy", "best1bin")?), polish: c.flag("polish", true)?,
+        immediate: c.text("updating", "immediate")? == "immediate", con_lb: numbers(c, "con_lb")?, con_ub: numbers(c, "con_ub")?,
+    }
+    o.vectorized = c.flag("vectorized", false)?
+    if c.has("mutation") { o.mutation = numbers(c, "mutation")? }
+    if c.has("maxfun") { o.maxfun = .Some(whole_number(c, "maxfun", 0)?) }
+    if c.has("x0") { o.x0 = .Some(numbers(c, "x0")?) }
+    if c.has("integrality") { o.integrality = numbers(c, "integrality")?.map { x => x != 0.0 } }
+    let init = c.get("init")?
+    if init is .Text(t) {
+        o.init = match t {
+            "random" => .Random,
+            "sobol" => .Sobol(first_child(whole_number(c, "seed", 0)?)),
+            "halton" => .Halton(first_child(whole_number(c, "seed", 0)?)),
+            _ => .LatinHypercube,
+        }
+    } else { o.init = .Given(init.f()?) }
+    let rng = generator(c.get("rng")?)?
+    let bounds = box(c)?
+    let con = if c.has("con") { tape(c, "con")? } else { Tape.nothing() }
+    let end = whole_number(c, "stop_after", 0)?
+    let r = if o.vectorized || end > 0 || o.strategy == .Custom {
+        let r = optimize.differential_evolution_with(
+            { x => f.each(x) }, { x => con.all(x) }, { (i: u64, p: nd.Array<f64>, mut g: nprand.Generator) -> Vec<f64> => written_out(i, p, mut g) }, { s => s.nit == end }, bounds, mut rng, o,
+        )
+        r
+    } else if o.con_lb.len() > 0 {
+        optimize.differential_evolution_constrained({ x => f.one(x) }, { x => con.all(x) }, bounds, mut rng, o)
+    } else {
+        optimize.differential_evolution({ x => f.one(x) }, bounds, mut rng, o)
+    }
+    let message = std.text.split(r.message, ", MAXCV")[0].clone()
+    // after polishing under constraints SciPy's `jac` holds the slopes of the constraints, ours always that of the function
+    let slope = if o.con_lb.len() > 0 { replay.vl([]) } else { replay.vl(r.jac) }
+    .List([replay.vl(r.x), .Num(r.fun), vn(r.nit), vn(r.nfev), .Flag(r.success), .Text(message), replay.vf(r.population), replay.vl(r.population_energies), slope, replay.vl(r.constr)])
+}
+/// The value at the point in each row.
+priv fn Tape.each(t: Tape, x: nd.Array<f64>) -> Vec<f64> {
+    let d = x.shape[1]
+    Vec.from_fn(x.shape[0], { i => t.one(x.data[i * d..(i + 1) * d]) })
+}
+priv fn first_child(seed: u64) -> nprand.SeedSequence {
+    let s = nprand.SeedSequence.new([seed.to_u32()])
+    s.spawn(1)[0].clone()
+}

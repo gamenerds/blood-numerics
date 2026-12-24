@@ -1,0 +1,330 @@
+namespace cluster
+
+// Trees of clusters, after scipy.cluster.hierarchy. A linkage has a row for each merge: the two clusters, their distance and the count of points in the new one. Points are the clusters 0 to n - 1, and row i makes cluster n + i.
+
+/// How far a new cluster is from the others.
+pub enum Method {
+    /// The nearest two points.
+    Single
+    /// The farthest two points.
+    Complete
+    /// The mean over all pairs (UPGMA).
+    Average
+    /// The mean of the distances of the two parts (WPGMA).
+    Weighted
+    /// The distance of the centres (UPGMC).
+    Centroid
+    /// Like the centroid, but the new centre is halfway between the two old ones (WPGMC).
+    Median
+    /// The growth of the variance within the clusters.
+    Ward
+}
+@inline
+priv fn merged(m: Method, dx: f64, dy: f64, dxy: f64, nx: f64, ny: f64, n: f64) -> f64 {
+    match m {
+        .Single => if dy < dx { dy } else { dx },
+        .Complete => if dy > dx { dy } else { dx },
+        .Average => (nx * dx + ny * dy) / (nx + ny),
+        .Weighted => 0.5 * (dx + dy),
+        .Centroid => std.f64.sqrt(((nx * dx * dx + ny * dy * dy) - nx * ny * dxy * dxy / (nx + ny)) / (nx + ny)),
+        .Median => std.f64.sqrt(0.5 * (dx * dx + dy * dy) - 0.25 * dxy * dxy),
+        .Ward => {
+            let t = 1.0 / (nx + ny + n)
+            std.f64.sqrt((n + nx) * t * dx * dx + (n + ny) * t * dy * dy - n * t * dxy * dxy)
+        }
+    }
+}
+/// Where the distance of `i` and `j` is in a list of all pairs.
+@inline
+@overflow(wrap)
+fn pair_at(n: u64, i: u64, j: u64) -> u64 { if i < j { n * i - i * (i + 1) / 2 + (j - i - 1) } else { n * j - j * (j + 1) / 2 + (i - j - 1) } }
+
+pub struct Linkage {
+    pub method: Method = Method.Single
+    /// Only for points; `Centroid`, `Median` and `Ward` need the euclidean one.
+    pub metric: spatial.Metric = spatial.Metric.Euclidean
+    /// Turns the branches so that neighbouring leaves are near each other.
+    pub optimal_ordering: bool = false
+}
+/// The distances of all pairs: `y` itself when it is flat, else those of its rows.
+fn distances(y: nd.Array<f64>, metric: spatial.Metric) -> nd.Array<f64> fails { Error } requires y.shape.len() == 1 || y.shape.len() == 2 {
+    let d = if y.shape.len() == 2 { spatial.pdist(y, metric) } else { nd.of(y.shape.clone(), y.data.clone()) }
+    for x in d.data { if !std.f64.is_finite(x) { fail .NotFinite } }
+    d
+}
+/// Merges the two nearest clusters until one is left. `y` has the distances of all pairs, as `spatial.pdist` gives them, or the points as rows.
+pub fn linkage(y: nd.Array<f64>, o: Linkage = Linkage {}) -> nd.Array<f64> fails { Error } {
+    let centred = o.method is .Centroid || o.method is .Median || o.method is .Ward
+    assert y.shape.len() == 1 || !centred || o.metric is .Euclidean
+    let d = distances(y, o.metric)?
+    let n = spatial.num_obs_y(d)
+    let z = match o.method {
+        .Single => spanning(d.data, n),
+        .Centroid => by_heap(d.data.clone(), n, o.method)?,
+        .Median => by_heap(d.data.clone(), n, o.method)?,
+        _ => by_chain(d.data.clone(), n, o.method),
+    }
+    let out = nd.of([n - 1, 4], z)
+    if o.optimal_ordering { turned(out, d) } else { out }
+}
+pub fn single(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y)? }
+pub fn complete(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Complete)? }
+pub fn average(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Average)? }
+pub fn weighted(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Weighted)? }
+pub fn centroid(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Centroid)? }
+pub fn median(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Median)? }
+pub fn ward(y: nd.Array<f64>) -> nd.Array<f64> fails { Error } { linkage(y, method: Method.Ward)? }
+
+/// Prim's minimum spanning tree; its edges by length are the merges of single linkage.
+@overflow(wrap)
+priv fn spanning(d: [f64], n: u64) -> Vec<f64> {
+    let z = Vec.with_capacity<f64>(4 * n)
+    let near = Vec.filled(n, std.f64.INFINITY)
+    // The points outside the tree, in order.
+    let out = Vec.with_capacity<u64>(n)
+    for i in 1..n { out.push(i) }
+    let x: u64 = 0
+    while out.len() > 0 {
+        let least = std.f64.INFINITY
+        let at: u64 = 0
+        for s in 0..out.len() {
+            let i = out[s]
+            let e = d[pair_at(n, x, i)]
+            if near[i] > e { near[i] = e }
+            if near[i] < least {
+                least = near[i]
+                at = s
+            }
+        }
+        let y = without(mut out, at)
+        z.push(x.to_f64())
+        z.push(y.to_f64())
+        z.push(least)
+        z.push(0.0)
+        x = y
+    }
+    labelled(z, n)
+}
+/// Sorts the merges by distance and names the clusters by the row that makes them.
+priv fn labelled(z: [f64], n: u64) -> Vec<f64> {
+    let heights = Vec.with_capacity<f64>(n)
+    for i in 0..n - 1 { heights.push(z[4 * i + 2]) }
+    let order = nd.argsort_f64(nd.of([heights.len()], heights))
+    let sets = DisjointSet.new(n)
+    let name = Vec.with_capacity<u64>(n)
+    for i in 0..n { name.push(i) }
+    let out = Vec.with_capacity<f64>(4 * n)
+    for i in 0..n - 1 {
+        let r = order.data[i].to_u64()
+        let a = sets.find(z[4 * r].to_u64())
+        let b = sets.find(z[4 * r + 1].to_u64())
+        let (p, q) = if name[a] < name[b] { (name[a], name[b]) } else { (name[b], name[a]) }
+        sets.merge(a, b)
+        let root = sets.find(a)
+        name[root] = n + i
+        out.push(p.to_f64())
+        out.push(q.to_f64())
+        out.push(z[4 * r + 2])
+        out.push(sets.subset_size(root).to_f64())
+    }
+    out
+}
+/// Follows nearest neighbours until two clusters are nearest to each other, and merges them (Murtagh's nearest-neighbour chain). Right for methods where a merge never brings a cluster nearer to a third.
+@overflow(wrap)
+priv fn by_chain(move d: Vec<f64>, n: u64, m: Method) -> Vec<f64> {
+    let z = Vec.with_capacity<f64>(4 * n)
+    let size = Vec.filled(n, 1.0f64)
+    // The clusters that are left, in order.
+    let left = Vec.with_capacity<u64>(n)
+    for i in 0..n { left.push(i) }
+    let chain = Vec.with_capacity<u64>(n)
+    for _ in 1..n {
+        if chain.len() == 0 { chain.push(left[0]) }
+        let x: u64 = 0
+        let y: u64 = 0
+        let least: f64 = 0.0
+        loop {
+            x = chain[chain.len() - 1]
+            least = std.f64.INFINITY
+            let before = n
+            if chain.len() > 1 {
+                before = chain[chain.len() - 2]
+                y = before
+                least = d[pair_at(n, x, y)]
+            }
+            for i in left {
+                if i != x {
+                    let e = d[pair_at(n, x, i)]
+                    if e < least {
+                        least = e
+                        y = i
+                    }
+                }
+            }
+            if y == before { break }
+            chain.push(y)
+        }
+        popped(mut chain)
+        popped(mut chain)
+        if x > y {
+            let t = x
+            x = y
+            y = t
+        }
+        let nx = size[x]
+        let ny = size[y]
+        z.push(x.to_f64())
+        z.push(y.to_f64())
+        z.push(least)
+        z.push(nx + ny)
+        size[y] = nx + ny
+        let gone: u64 = 0
+        for s in 0..left.len() {
+            let i = left[s]
+            if i == x { gone = s } else if i != y {
+                let at = pair_at(n, i, y)
+                d[at] = merged(m, d[pair_at(n, i, x)], d[at], least, nx, ny, size[i])
+            }
+        }
+        without(mut left, gone)
+    }
+    labelled(z, n)
+}
+
+/// A binary heap of numbers, whose keys are their first places.
+priv struct Heap { place: Vec<u64>, key: Vec<u64>, value: Vec<f64> }
+priv fn Heap.new(values: [f64]) -> Heap {
+    let place = Vec.with_capacity<u64>(values.len())
+    for i in 0..values.len() { place.push(i) }
+    let h = Heap { place: place.clone(), key: place, value: values.to_vec() }
+    let i = values.len() / 2
+    while i > 0 {
+        i -= 1
+        h.sink(i)
+    }
+    h
+}
+priv fn Heap.swap(mut h: Heap, i: u64, j: u64) {
+    let v = h.value[i]
+    h.value[i] = h.value[j]
+    h.value[j] = v
+    let a = h.key[i]
+    let b = h.key[j]
+    h.key[i] = b
+    h.key[j] = a
+    h.place[a] = j
+    h.place[b] = i
+}
+priv fn Heap.sink(mut h: Heap, from: u64) {
+    let i = from
+    loop {
+        let c = 2 * i + 1
+        if c >= h.value.len() { break }
+        if c + 1 < h.value.len() && h.value[c + 1] < h.value[c] { c += 1 }
+        if !(h.value[i] > h.value[c]) { break }
+        h.swap(i, c)
+        i = c
+    }
+}
+priv fn Heap.drop_least(mut h: Heap) {
+    h.swap(0, h.value.len() - 1)
+    popped(mut h.value)
+    h.sink(0)
+}
+priv fn Heap.change(mut h: Heap, key: u64, to: f64) {
+    let i = h.place[key]
+    let old = h.value[i]
+    h.value[i] = to
+    if to < old {
+        while i > 0 && h.value[(i - 1) / 2] > h.value[i] {
+            h.swap(i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+    } else { h.sink(i) }
+}
+/// The nearest cluster after `x`.
+@overflow(wrap)
+priv fn next_nearest(n: u64, d: [f64], size: [f64], x: u64) -> (u64, f64) fails { Error } {
+    let least = std.f64.INFINITY
+    let y = n
+    let at = pair_at(n, x, x + 1)
+    for i in x + 1..n {
+        let e = d[at]
+        if size[i] != 0.0 && e < least {
+            least = e
+            y = i
+        }
+        at += 1
+    }
+    if y == n { fail .NotFinite }
+    (y, least)
+}
+/// Müllner's generic algorithm: a heap keeps for each cluster a lower bound of the distance to the nearest one after it. Needed where a merge can bring clusters nearer.
+@overflow(wrap)
+priv fn by_heap(move d: Vec<f64>, n: u64, m: Method) -> Vec<f64> fails { Error } {
+    let z = Vec.with_capacity<f64>(4 * n)
+    let size = Vec.filled(n, 1.0f64)
+    let name = Vec.with_capacity<u64>(n)
+    for i in 0..n { name.push(i) }
+    let near = Vec.with_capacity<u64>(n)
+    let least = Vec.with_capacity<f64>(n)
+    for x in 0..n - 1 {
+        let (y, e) = next_nearest(n, d, size, x)?
+        near.push(y)
+        least.push(e)
+    }
+    let heap = Heap.new(least)
+    for k in 0..n - 1 {
+        let x: u64 = 0
+        let y: u64 = 0
+        let e: f64 = 0.0
+        for _ in 0..n - k {
+            x = heap.key[0]
+            e = heap.value[0]
+            y = near[x]
+            if e == d[pair_at(n, x, y)] { break }
+            let (to, f) = next_nearest(n, d, size, x)?
+            y = to
+            e = f
+            near[x] = y
+            least[x] = e
+            heap.change(x, e)
+        }
+        heap.drop_least()
+        let (p, q) = if name[x] > name[y] { (name[y], name[x]) } else { (name[x], name[y]) }
+        let nx = size[x]
+        let ny = size[y]
+        z.push(p.to_f64())
+        z.push(q.to_f64())
+        z.push(e)
+        z.push(nx + ny)
+        size[x] = 0.0
+        size[y] = nx + ny
+        name[y] = n + k
+        for i in 0..n {
+            if size[i] == 0.0 || i == y { continue }
+            let at = pair_at(n, i, y)
+            d[at] = merged(m, d[pair_at(n, i, x)], d[at], e, nx, ny, size[i])
+        }
+        for i in 0..x { if size[i] > 0.0 && near[i] == x { near[i] = y } }
+        for i in 0..y {
+            if size[i] == 0.0 { continue }
+            let f = d[pair_at(n, i, y)]
+            if f < least[i] {
+                near[i] = y
+                least[i] = f
+                heap.change(i, f)
+            }
+        }
+        // The last cluster has none after it.
+        let after = false
+        for i in y + 1..n { if size[i] > 0.0 { after = true } }
+        if after {
+            let (to, f) = next_nearest(n, d, size, y)?
+            near[y] = to
+            least[y] = f
+            heap.change(y, f)
+        }
+    }
+    z
+}

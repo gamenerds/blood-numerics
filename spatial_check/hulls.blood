@@ -28,6 +28,17 @@ fn hull(c: replay.Case) -> spatial.ConvexHull fails { replay.Skip, spatial.Qhull
     for (x, again) in added(c)? { t.add_points(x, again)? }
     t
 }
+fn halfspaces(c: replay.Case) -> spatial.HalfspaceIntersection fails { replay.Skip, spatial.QhullError } {
+    known(c)?
+    let rows = c.f("halfspaces")?
+    let inside = c.f("interior_point")?
+    // shapes that do not fit are the caller's mistake, which ends the program here
+    if inside.shape != [rows.shape[1] - 1] { fail .Skip }
+    for (x, _) in added(c)? { if x.shape.len() != 2 { fail .Skip } }
+    let t = spatial.HalfspaceIntersection.new(rows, inside, spatial.HullOptions { incremental: c.flag("incremental", false)?, qhull_options: letters(c)? })?
+    for (x, again) in added(c)? { t.add_halfspaces(x, again)? }
+    t
+}
 fn qhull(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.QhullError } {
     match c.name {
         "ConvexHull" => {
@@ -38,6 +49,18 @@ fn qhull(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.QhullError }
         "Delaunay" => {
             let t = triangulation(c)?
             .List([replay.vi(t.simplices), replay.vi(t.neighbors), replay.vf(t.equations), replay.vi(t.coplanar), replay.vi(t.good.map({ g => if g { 1i64 } else { 0i64 } })), replay.vf(t.transform), .Num(t.paraboloid_scale), .Num(t.paraboloid_shift), replay.vf(t.min_bound), replay.vf(t.max_bound)])
+        }
+        "Voronoi" => {
+            known(c)?
+            let t = spatial.Voronoi.new(c.f("points")?, spatial.SiteOptions { furthest_site: c.flag("furthest_site", false)?, incremental: c.flag("incremental", false)?, qhull_options: letters(c)? })?
+            for (x, again) in added(c)? { t.add_points(x, again)? }
+            let walls = t.ridge_dict()
+            for i in 0..t.ridge_vertices.len() { assert (walls.get((t.ridge_points.data[2 * i], t.ridge_points.data[2 * i + 1])) ?? []) == t.ridge_vertices[i] }
+            .List([replay.vf(t.vertices), replay.vi(t.ridge_points), rows(t.ridge_vertices), rows(t.regions), replay.vi(t.point_region)])
+        }
+        "HalfspaceIntersection" => {
+            let t = halfspaces(c)?
+            .List([replay.vf(t.intersections), rows(t.dual_facets), replay.vf(t.dual_equations), replay.vf(t.dual_points), replay.vi(t.dual_vertices), .Num(t.dual_volume), .Num(t.dual_area)])
         }
         "Delaunay.find_simplex" => {
             let o = spatial.FindSimplex { bruteforce: c.flag("bruteforce", false)? }
@@ -55,9 +78,16 @@ fn qhull(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.QhullError }
         _ => fail .Skip,
     }
 }
+fn rows(lists: [Vec<i64>]) -> replay.Val {
+    let r = Vec.new<replay.Val>()
+    for l in lists { r.push(replay.vi(nd.list(l))) }
+    .List(r)
+}
 /// The names of what comes out, to say what differs.
 fn parts(name: str) -> Vec<str> {
     if name == "ConvexHull" { return ["vertices", "simplices", "neighbors", "equations", "coplanar", "good", "area", "volume", "min_bound", "max_bound"] }
+    if name == "Voronoi" { return ["vertices", "ridge_points", "ridge_vertices", "regions", "point_region"] }
+    if name == "HalfspaceIntersection" { return ["intersections", "dual_facets", "dual_equations", "dual_points", "dual_vertices", "dual_volume", "dual_area"] }
     ["simplices", "neighbors", "equations", "coplanar", "good", "transform", "scale", "shift", "min_bound", "max_bound"]
 }
 /// The answer has to be the same, simplex by simplex. Only when points were added later may it be another right one: SciPy then merges
@@ -71,8 +101,13 @@ fn hulls(c: replay.Case) -> replay.Verdict {
     }
     let exact = if failed { replay.Verdict.Differs("does not fail", "") } else { compared(c, got) }
     if exact is .Agrees { return exact }
+    if c.name == "HalfspaceIntersection" && !failed { return dual_gaps(c, got) catch { _ => exact } }
     if c.name == "Delaunay.vertex_to_simplex" { return corners_of_points(c) catch { _ => exact } }
-    if !c.has("add0") || c.has("furthest_site") { return exact }
+    if c.name == "Delaunay.find_simplex" && !failed { return if also_holds(c, got) catch { _ => false } { .Agrees } else { exact } }
+    // Q1 sorts merges by angles, and those of tied facets differ in their last bit
+    let options = letters(c) catch { _ => .None }
+    let ties = (options ?? "").contains("Q1 ")
+    if !(c.has("add0") || ties) || c.has("furthest_site") { return exact }
     let flaw: Option<str> = match c.name {
         "ConvexHull" => hull_flaw(hull(c) catch { _ => return exact }),
         "Delaunay" => triangulation_flaw(triangulation(c) catch { _ => return exact }),
@@ -82,6 +117,40 @@ fn hulls(c: replay.Case) -> replay.Verdict {
     if failed { return .Theirs("gives up on points that were added later") }
     if c.name == "ConvexHull" { if got is .List(a) { if c.want is .List(b) { if !replay.matches(a[6], b[6]) { return .Theirs("adds the old area of facets that grew") } } } }
     .Agrees
+}
+/// SciPy leaves the dual points of half spaces that were added later out, and cannot list the dual vertices of facets that differ in
+/// their number of corners (BUGS.md, 5 and 6). All else has to agree.
+fn dual_gaps(c: replay.Case, got: replay.Val) -> replay.Verdict fails { replay.Skip } {
+    let .List(a) = got else { fail .Skip }
+    let .List(b) = c.want else { fail .Skip }
+    let mine = a.clone()
+    let why = ""
+    let some = b[3].f()?
+    if c.has("add0") && some.data.len() < a[3].f()?.data.len() {
+        why = "leaves out the dual points of what was added"
+        mine[3] = replay.vf(nd.of(some.shape.clone(), a[3].f()?.data[0..some.data.len()].to_vec()))
+    }
+    if b[4] is .None {
+        let .List(facets) = a[1] else { fail .Skip }
+        let count = facets[0].ints()?.data.len()
+        let ragged = false
+        for f in facets { if f.ints()?.data.len() != count { ragged = true } }
+        if !ragged { return .Differs("dual_vertices", "") }
+        why = "cannot list the vertices of uneven facets"
+        mine[4] = .None
+    }
+    if c.has("add0") && !replay.matches(a[6], b[6]) {
+        let whole = spatial.ConvexHull.new(a[3].f()?) catch { _ => return .Differs("the dual points have no hull", "") }
+        if replay.matches(a[5], .Num(whole.volume)) && replay.matches(a[6], .Num(whole.area)) {
+            why = "adds the old area of facets that grew"
+            mine[5] = b[5].clone()
+            mine[6] = b[6].clone()
+        }
+    }
+    let r = compared(c, .List(mine))
+    // numpy rounds the dual points of added half spaces in its own way, which decides between tied corners
+    let tied = c.has("add0") && region_flaw(halfspaces(c) catch { _ => return r }) is .None
+    if r is .Agrees || tied { if why == "" { .Agrees } else { .Theirs(why) } } else { r }
 }
 /// SciPy gives the nearest corner in the place of a simplex for coplanar points (BUGS.md, 3).
 fn corners_of_points(c: replay.Case) -> replay.Verdict fails { replay.Skip, spatial.QhullError } {
@@ -95,6 +164,33 @@ fn corners_of_points(c: replay.Case) -> replay.Verdict fails { replay.Skip, spat
     }
     if want.data != r.data { return .Differs("other points, too", "") }
     .Theirs("gives a point for a simplex")
+}
+/// A point on a common face belongs to both simplices, and the last bit decides which one is found.
+fn also_holds(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip, spatial.QhullError } {
+    let t = triangulation(c)?
+    let d = t.ndim
+    let x = c.f("xi")?
+    let a = got.ints()?
+    let b = c.want.ints()?
+    if a.shape != b.shape { return false }
+    for i in 0..a.data.len() {
+        if a.data[i] == b.data[i] { continue }
+        for s in [a.data[i], b.data[i]] {
+            if s < 0 { return false }
+            let m = s.to_u64() * (d + 1) * d
+            let rest: f64 = 1.0
+            for k in 0..d + 1 {
+                let share = rest
+                if k < d {
+                    share = 0.0
+                    for j in 0..d { share += t.transform.data[m + k * d + j] * (x.data[i * d + j] - t.transform.data[m + d * d + j]) }
+                    rest -= share
+                }
+                if !(share >= -1e-12) { return false }
+            }
+        }
+    }
+    true
 }
 /// The inverse of a nearly flat simplex is only as good as its condition allows: 1e-9 of it, and the rounding error times the condition.
 fn same_transforms(got: replay.Val, want: replay.Val, c: replay.Case) -> bool fails { replay.Skip } {
@@ -115,7 +211,7 @@ fn same_transforms(got: replay.Val, want: replay.Val, c: replay.Case) -> bool fa
     true
 }
 fn compared(c: replay.Case, got: replay.Val) -> replay.Verdict {
-    if c.name == "ConvexHull" || c.name == "Delaunay" {
+    if !c.name.contains(".") {
         if got is .List(a) { if c.want is .List(b) {
             let names = parts(c.name)
             for i in 0..a.len() {

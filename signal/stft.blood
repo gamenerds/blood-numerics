@@ -1,0 +1,391 @@
+namespace signal
+
+/// What the window of a `ShortTimeFFT` is brought to: `Magnitude` shows the height of a wave, `Psd` its power by frequency, and with `Unitary` (only for
+/// `from_win_equals_dual`) the transform keeps the energy.
+@derive(Copy, Eq) pub enum Scaling { None, Magnitude, Psd, Unitary }
+/// The transform of a signal piece by piece: a window of `win` moves on by `hop` numbers, and the piece p has its middle at the number p hop.
+pub struct ShortTimeFFT<T> {
+    pub win: Vec<T>
+    pub hop: u64
+    pub fs: f64
+    pub fft_mode: FftMode
+    /// The length of the transform; the window is filled up with zeros.
+    pub mfft: u64
+    pub scaling: Scaling
+    /// Which number of a piece has the phase 0, counted from its middle; with .None it is the first.
+    pub phase_shift: Option<i64>
+    dual: Option<Vec<T>>
+}
+pub struct ShortTime<T> { pub fft_mode: FftMode = .Onesided, pub mfft: Option<u64> = .None, pub dual_win: Option<Vec<T>> = .None, pub scale_to: Scaling = .None, pub phase_shift: Option<i64> = .Some(0) }
+priv fn plain_short_time<T>() -> ShortTime<T> { ShortTime {} }
+pub fn ShortTimeFFT.new<T: Sample + Copy>(win: [T], hop: u64, fs: f64, o: ShortTime<T> = plain_short_time()) -> ShortTimeFFT<T> requires win.len() > 0 && hop > 0 && fs > 0.0 {
+    let mfft = o.mfft ?? win.len()
+    assert mfft >= win.len() && !(is_half(o.fft_mode) && Sample.is_complex<T>())
+    assert o.scale_to != Scaling.Unitary && !(o.fft_mode == FftMode.Onesided2X && o.scale_to == Scaling.None)
+    if o.phase_shift is .Some(s) { assert std.num.max(s, -s) < mfft.to_i64() }
+    if o.dual_win is .Some(d) { assert d.len() == win.len() }
+    let s = ShortTimeFFT { win: win.to_vec(), hop, fs, fft_mode: o.fft_mode, mfft, scaling: Scaling.None, phase_shift: o.phase_shift, dual: o.dual_win.clone() }
+    if o.scale_to != Scaling.None { s.scale_to(o.scale_to) }
+    s
+}
+/// With the window for the way back; the one for the way there is made to fit.
+pub fn ShortTimeFFT.from_dual<T: Sample + Copy>(dual_win: [T], hop: u64, fs: f64, o: ShortTime<T> = plain_short_time()) -> ShortTimeFFT<T> fails { linalg.Error } {
+    let p = ShortTime<T> { fft_mode: o.fft_mode, mfft: o.mfft, dual_win: .Some(dual_win.to_vec()), scale_to: o.scale_to, phase_shift: o.phase_shift }
+    ShortTimeFFT.new(canonical_dual(dual_win, hop)?, hop, fs, p)
+}
+pub fn ShortTimeFFT.from_window(window: Window, fs: f64, nperseg: u64, noverlap: u64, symmetric_win: bool = false, o: ShortTime<f64> = plain_short_time()) -> ShortTimeFFT<f64> requires noverlap < nperseg {
+    ShortTimeFFT.new(get_window(window, nperseg, !symmetric_win).data, nperseg - noverlap, fs, o)
+}
+/// The nearest to `desired_win` that serves both ways. Fails where it leaves a place of the signal out.
+pub fn ShortTimeFFT.from_win_equals_dual<T: Sample + Copy>(desired_win: [T], hop: u64, fs: f64, o: ShortTime<T> = plain_short_time()) -> ShortTimeFFT<T> fails { linalg.Error } requires hop > 0 && hop <= desired_win.len() {
+    let m = desired_win.len()
+    let by = if o.scale_to == Scaling.Unitary { std.f64.sqrt((o.mfft ?? m).to_f64()) } else { 1.0 }
+    let least: f64 = 0.0
+    for v in desired_win { least = std.f64.max(least, 1e-15 * Sample.size(v)) }
+    let win = desired_win.to_vec()
+    let dual = desired_win.to_vec()
+    for k in 0..hop {
+        let sum: f64 = 0.0
+        let i = k
+        while i < m {
+            sum += Sample.size(desired_win[i]) * Sample.size(desired_win[i])
+            i += hop
+        }
+        let long = std.f64.sqrt(sum)
+        if !(long > least) { fail .Singular }
+        i = k
+        while i < m {
+            win[i] = Sample.grown(desired_win[i], 1.0 / long / by)
+            dual[i] = Sample.grown(desired_win[i], 1.0 / long * by)
+            i += hop
+        }
+    }
+    let unitary = o.scale_to == Scaling.Unitary
+    let s = ShortTimeFFT.new(win, hop, fs, ShortTime<T> { fft_mode: if unitary && o.fft_mode == FftMode.Onesided2X { .Onesided } else { o.fft_mode }, mfft: o.mfft, dual_win: .Some(dual), scale_to: if unitary { .None } else { o.scale_to }, phase_shift: o.phase_shift })
+    if unitary {
+        s.scaling = .Unitary
+        s.fft_mode = o.fft_mode
+    }
+    s
+}
+priv fn power_of<T: Sample + Copy>(w: [T]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(w.len())
+    for v in w {
+        let z = Sample.wide(v)
+        out.push(z.re * z.re + z.im * z.im)
+    }
+    out
+}
+/// The sum of what lies a whole number of hops away, at each place: without what is asked for by `win` itself this is the frame operator.
+priv fn frame_sum<T: Sample + Copy>(x: [T], hop: u64) -> Vec<T> {
+    let out = x.to_vec()
+    let k = hop
+    while k < x.len() {
+        for i in k..x.len() { out[i] = Sample.plus(out[i], x[i - k]) }
+        for i in 0..x.len() - k { out[i] = Sample.plus(out[i], x[i + k]) }
+        k += hop
+    }
+    out
+}
+priv fn canonical_dual<T: Sample + Copy>(win: [T], hop: u64) -> Vec<T> fails { linalg.Error } requires win.len() > 0 && hop > 0 {
+    if hop > win.len() { fail .Singular }
+    let sums = frame_sum(power_of(win), hop)
+    let most: f64 = 0.0
+    for v in sums { most = std.f64.max(most, v) }
+    let out = Vec.with_capacity<T>(win.len())
+    for i in 0..win.len() {
+        if !(sums[i] >= 1e-15 * most) || sums[i] == 0.0 { fail .Singular }
+        out.push(Sample.grown(win[i], 1.0 / sums[i]))
+    }
+    out
+}
+/// A window for the way back and what the wish was multiplied with.
+pub struct DualWindow<T> { pub win: Vec<T>, pub alpha: T }
+/// Of all windows that bring a transform with `win` back, the nearest to `desired_dual`, or to a flat one; with `scaled` to any multiple of it.
+/// Fails when there is none, or no multiple can be told.
+pub fn closest_STFT_dual_window<T: Sample + Copy>(win: [T], hop: u64, desired_dual: Option<Vec<T>> = .None, scaled: bool = true) -> DualWindow<T> fails { linalg.Error } requires hop > 0 && hop <= win.len() {
+    let wish = if desired_dual is .Some(d) { d.clone() } else { std.Vec.filled(win.len(), Sample.real<T>(1.0)) }
+    assert wish.len() == win.len()
+    let dual = canonical_dual(win, hop)?
+    let both = Vec.with_capacity<T>(win.len())
+    for i in 0..win.len() { both.push(Sample.times(Sample.mirror(win[i]), wish[i])) }
+    let sums = frame_sum(both, hop)
+    let near = Vec.with_capacity<T>(win.len())
+    for i in 0..win.len() { near.push(Sample.times(dual[i], sums[i])) }
+    let alpha: T = Sample.real(1.0)
+    if scaled {
+        let top: T = Sample.nil()
+        let bottom: f64 = 0.0
+        for i in 0..win.len() {
+            top = Sample.plus(top, Sample.times(Sample.mirror(near[i]), dual[i]))
+            bottom += Sample.size(near[i]) * Sample.size(near[i])
+        }
+        if !(Sample.size(top) > 0.0 && bottom > 1e-15) { fail .Singular }
+        alpha = Sample.grown(top, 1.0 / bottom)
+    }
+    let out = Vec.with_capacity<T>(win.len())
+    for i in 0..win.len() { out.push(Sample.plus(dual[i], Sample.times(alpha, Sample.minus(wish[i], near[i])))) }
+    DualWindow { win: out, alpha }
+}
+
+/// Multiplies the window so that the transform shows heights or powers.
+pub fn ShortTimeFFT.scale_to<T: Sample + Copy>(mut s: ShortTimeFFT<T>, to: Scaling) requires to == Scaling.Magnitude || to == Scaling.Psd {
+    if s.scaling == to { return }
+    let by = if to == Scaling.Psd { s.fac_psd() } else { s.fac_magnitude() }
+    for i in 0..s.win.len() { s.win[i] = Sample.grown(s.win[i], by) }
+    if s.dual is .Some(d) {
+        let other = d.clone()
+        for i in 0..other.len() { other[i] = Sample.grown(other[i], 1.0 / by) }
+        s.dual = .Some(other)
+    }
+    s.scaling = to
+}
+/// What the window has to be multiplied with for heights.
+pub fn ShortTimeFFT.fac_magnitude<T: Sample + Copy>(s: ShortTimeFFT<T>) -> f64 { if s.scaling == Scaling.Magnitude { 1.0 } else { 1.0 / Sample.size(total(s.win)) } }
+/// What the window has to be multiplied with for powers by frequency.
+pub fn ShortTimeFFT.fac_psd<T: Sample + Copy>(s: ShortTimeFFT<T>) -> f64 {
+    if s.scaling == Scaling.Psd { return 1.0 }
+    let sum: f64 = 0.0
+    for v in power_of(s.win) { sum += v }
+    1.0 / std.f64.sqrt(sum * s.fs)
+}
+/// The time from one number to the next.
+pub fn ShortTimeFFT.T<T>(s: ShortTimeFFT<T>) -> f64 { 1.0 / s.fs }
+pub fn ShortTimeFFT.m_num<T>(s: ShortTimeFFT<T>) -> u64 { s.win.len() }
+/// The middle of the window.
+pub fn ShortTimeFFT.m_num_mid<T>(s: ShortTimeFFT<T>) -> u64 { s.win.len() / 2 }
+pub fn ShortTimeFFT.delta_t<T>(s: ShortTimeFFT<T>) -> f64 { s.hop.to_f64() / s.fs }
+pub fn ShortTimeFFT.delta_f<T>(s: ShortTimeFFT<T>) -> f64 { s.fs / s.mfft.to_f64() }
+pub fn ShortTimeFFT.onesided_fft<T>(s: ShortTimeFFT<T>) -> bool { is_half(s.fft_mode) }
+pub fn ShortTimeFFT.f_pts<T>(s: ShortTimeFFT<T>) -> u64 { if s.onesided_fft() { s.mfft / 2 + 1 } else { s.mfft } }
+/// The frequencies of the rows.
+pub fn ShortTimeFFT.f<T>(s: ShortTimeFFT<T>) -> nd.Array<f64> {
+    match s.fft_mode {
+        .Onesided | .Onesided2X => nd.rfftfreq(s.mfft, 1.0 / s.fs),
+        .Twosided => nd.fftfreq(s.mfft, 1.0 / s.fs),
+        .Centered => nd.fftshift(nd.fftfreq(s.mfft, 1.0 / s.fs), [0]),
+    }
+}
+/// The window for the way back. Fails when there is none.
+pub fn ShortTimeFFT.dual_win<T: Sample + Copy>(s: ShortTimeFFT<T>) -> Vec<T> fails { linalg.Error } { if s.dual is .Some(d) { d.clone() } else { canonical_dual(s.win, s.hop)? } }
+pub fn ShortTimeFFT.invertible<T: Sample + Copy>(s: ShortTimeFFT<T>) -> bool {
+    let d: Result<Vec<T>, linalg.Error> = try { s.dual_win()? }
+    d is .Ok(_)
+}
+
+priv fn all_zero(x: [f64]) -> bool {
+    for v in x { if v != 0.0 { return false } }
+    true
+}
+/// The first place that the first piece with something in it touches, and the number of that piece.
+priv fn first_piece<T: Sample + Copy>(s: ShortTimeFFT<T>) -> (i64, i64) {
+    let power = power_of(s.win)
+    let m = s.m_num().to_i64()
+    let hop = s.hop.to_i64()
+    let from = -s.m_num_mid().to_i64()
+    let p: i64 = 0
+    loop {
+        // a piece before is left out when the last -next numbers of the window are 0
+        let next = from - hop
+        if next + m <= 0 || all_zero(power[(m + next).to_u64()..]) { return (from, p) }
+        from = next
+        p -= 1
+    }
+}
+/// The first place that a piece touches.
+pub fn ShortTimeFFT.k_min<T: Sample + Copy>(s: ShortTimeFFT<T>) -> i64 { first_piece(s).0 }
+/// The number of the first piece.
+pub fn ShortTimeFFT.p_min<T: Sample + Copy>(s: ShortTimeFFT<T>) -> i64 { first_piece(s).1 }
+priv fn last_piece<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64) -> (i64, i64) requires n >= s.win.len() - s.win.len() / 2 {
+    let power = power_of(s.win)
+    let q = (n / s.hop).to_i64()
+    let hop = s.hop.to_i64()
+    let from = q * hop - s.m_num_mid().to_i64()
+    let end = n.to_i64()
+    loop {
+        let next = from + hop
+        if next >= end || all_zero(power[0..std.num.min(end - next, power.len().to_i64()).to_u64()]) { return (from + s.m_num().to_i64(), q + 1) }
+        from = next
+        q += 1
+    }
+}
+/// The place after the last that a piece touches, for a signal of n numbers.
+pub fn ShortTimeFFT.k_max<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64) -> i64 { last_piece(s, n).0 }
+/// The number after that of the last piece.
+pub fn ShortTimeFFT.p_max<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64) -> i64 { last_piece(s, n).1 }
+/// How many pieces there are.
+pub fn ShortTimeFFT.p_num<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64) -> u64 { (s.p_max(n) - s.p_min()).to_u64() }
+/// The first place, and the first piece, that nothing before the signal changes.
+pub fn ShortTimeFFT.lower_border_end<T: Sample + Copy>(s: ShortTimeFFT<T>) -> (i64, i64) {
+    let power = power_of(s.win)
+    let first: u64 = 0
+    while first < power.len() && power[first] == 0.0 { first += 1 }
+    let hop = s.hop.to_i64()
+    let k = first.to_i64() - s.m_num_mid().to_i64()
+    let q: i64 = 0
+    while k <= hop {
+        if k + hop >= 0 { return (k + s.m_num().to_i64(), q + 1) }
+        k += hop
+        q += 1
+    }
+    (0, std.num.max(s.p_min(), 0))
+}
+/// The first place, and the first piece, that what comes after a signal of n numbers changes.
+pub fn ShortTimeFFT.upper_border_begin<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64) -> (i64, i64) requires n >= s.win.len() - s.win.len() / 2 {
+    let power = power_of(s.win)
+    let m = s.m_num().to_i64()
+    let mid = s.m_num_mid().to_i64()
+    let hop = s.hop.to_i64()
+    let end = n.to_i64()
+    let q = end / hop + 1
+    loop {
+        let k = q * hop + m - mid
+        if k <= end || all_zero(power[std.num.max(m - (k - end), 0).to_u64()..]) { return ((q + 1) * hop - mid, q + 1) }
+        q -= 1
+    }
+}
+/// The pieces from p0 up to p1 as numbers: all of them where nothing is given.
+pub fn ShortTimeFFT.p_range<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64, p0: Option<i64> = .None, p1: Option<i64> = .None) -> (i64, i64) {
+    let most = s.p_max(n)
+    let least = s.p_min()
+    let a = p0 ?? least
+    let b = p1 ?? most
+    assert least <= a && a < b && b <= most
+    (a, b)
+}
+/// The times of the pieces.
+pub fn ShortTimeFFT.t<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64, p0: Option<i64> = .None, p1: Option<i64> = .None, k_offset: i64 = 0) -> nd.Array<f64> requires n > 0 {
+    let (a, b) = s.p_range(n, p0, p1)
+    nd.range(a, b, 1).map { p => p.to_f64() * s.delta_t() + k_offset.to_f64() / s.fs }
+}
+/// The place nearest to k where a piece has its middle, at or before k, or with `left: false` at or after it.
+pub fn ShortTimeFFT.nearest_k_p<T>(s: ShortTimeFFT<T>, k: i64, left: bool = true) -> i64 {
+    let hop = s.hop.to_i64()
+    let over = remainder(k, hop)
+    if over == 0 { k } else if left { k - over } else { k - over + hop }
+}
+@derive(Copy, Eq) pub enum AxesSeq { Tf, Ft }
+/// The first and the last time and frequency for a picture of the transform; with `center_bins` each number has its place in the middle of its cell. Not for `Twosided`.
+pub fn ShortTimeFFT.extent<T: Sample + Copy>(s: ShortTimeFFT<T>, n: u64, axes_seq: AxesSeq = .Tf, center_bins: bool = false) -> (f64, f64, f64, f64) requires s.fft_mode != FftMode.Twosided {
+    let half = (s.mfft / 2).to_i64()
+    let (q0, q1) = if s.onesided_fft() { (0i64, half + 1) } else { (-half, half + (s.mfft % 2).to_i64()) }
+    let back = if center_bins { 0.5 } else { 0.0 }
+    let t0 = s.delta_t() * (s.p_min().to_f64() - back)
+    let t1 = s.delta_t() * (s.p_max(n).to_f64() - back)
+    let f0 = s.delta_f() * (q0.to_f64() - back)
+    let f1 = s.delta_f() * (q1.to_f64() - back)
+    if axes_seq == AxesSeq.Tf { (t0, t1, f0, f1) } else { (f0, f1, t0, t1) }
+}
+
+/// The pieces p0 up to p1 of a signal that begins `k_offset` numbers earlier.
+pub struct Slices { pub p0: Option<i64> = .None, pub p1: Option<i64> = .None, pub k_offset: i64 = 0, pub padding: Beyond = .Zeros, pub axis: i64 = -1 }
+priv fn turn_of<T>(s: ShortTimeFFT<T>) -> u64 {
+    let .Some(shift) = s.phase_shift else { return 0 }
+    remainder(shift + s.m_num_mid().to_i64(), s.m_num().to_i64()).to_u64()
+}
+priv fn doubling<T>(s: ShortTimeFFT<T>) -> f64 { if s.scaling == Scaling.Psd { std.f64.sqrt(2.0) } else { 2.0 } }
+priv fn transform_of<T>(s: ShortTimeFFT<T>) -> Transform { Transform { mfft: s.mfft, turned: turn_of(s), mode: s.fft_mode, twice: doubling(s) } }
+priv fn pieces_of<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, l: Lanes<X>, o: Slices) -> (Vec<X>, u64) {
+    let (a, b) = s.p_range(l.cols, o.p0, o.p1)
+    let count = (b - a).to_u64()
+    (pieces(l.rows, l.cols, s.m_num(), s.hop, a * s.hop.to_i64() - s.m_num_mid().to_i64() + o.k_offset, count, o.padding), count)
+}
+/// The transform: the frequencies stand where the signal stood, and the times come last.
+pub fn ShortTimeFFT.stft<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, x: nd.Array<X>, o: Slices = Slices {}) -> nd.Array<fourier.Complex> { s.stft_detrend(x, .None, o) }
+/// With the mean, or the straight line that fits best, taken from each piece first.
+pub fn ShortTimeFFT.stft_detrend<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, x: nd.Array<X>, detr: Option<Trend>, o: Slices = Slices {}) -> nd.Array<fourier.Complex> {
+    let l = lanes_of(x, o.axis)
+    let (parts, count) = pieces_of(s, l, o)
+    level_all(mut parts, s.m_num(), detr)
+    stood(l, transforms(parts, s.win, transform_of(s)), s.f_pts(), count, o.axis)
+}
+/// With each piece changed by f before the window comes over it.
+pub fn ShortTimeFFT.stft_by<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, x: nd.Array<X>, o: Slices, f: [X] -> Vec<X> from {}) -> nd.Array<fourier.Complex> {
+    let l = lanes_of(x, o.axis)
+    let (parts, count) = pieces_of(s, l, o)
+    let m = s.m_num()
+    let changed = Vec.with_capacity<X>(parts.len())
+    for r in 0..parts.len() / m {
+        let y = f(parts[r * m..(r + 1) * m])
+        assert y.len() == m
+        changed.append_move(y)
+    }
+    stood(l, transforms(changed, s.win, transform_of(s)), s.f_pts(), count, o.axis)
+}
+/// The squares of the sizes of the transform.
+pub fn ShortTimeFFT.spectrogram<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, x: nd.Array<X>, detr: Option<Trend> = .None, o: Slices = Slices {}) -> nd.Array<f64> { s.stft_detrend(x, detr, o).map { z => z.re * z.re + z.im * z.im } }
+/// The transform of x times the conjugate of that of y.
+pub fn ShortTimeFFT.cross_spectrogram<T: Sample + Copy, X: Sample + Copy>(s: ShortTimeFFT<T>, x: nd.Array<X>, y: nd.Array<X>, detr: Option<Trend> = .None, o: Slices = Slices {}) -> nd.Array<fourier.Complex> {
+    s.stft_detrend(x, detr, o).zip(s.stft_detrend(y, detr, o)) { a, b => a.mul(conj(b)) }
+}
+
+/// The numbers from k0 up to k1 of the signal, and where the frequencies and the times stand.
+pub struct Istft { pub k0: i64 = 0, pub k1: Option<i64> = .None, pub f_axis: i64 = -2, pub t_axis: i64 = -1 }
+/// The real signal back from the half of its spectra. Fails when the window lets no way back.
+pub fn ShortTimeFFT.istft(s: ShortTimeFFT<f64>, sx: nd.Array<fourier.Complex>, o: Istft = Istft {}) -> nd.Array<f64> fails { linalg.Error } requires is_half(s.fft_mode) {
+    let halves = back_to_pieces(sx, o.f_axis, o.t_axis)
+    let data = halves.data.clone()
+    if s.fft_mode == FftMode.Onesided2X { twice_inside(mut data, s.mfft, 1.0 / doubling(s)) }
+    let parts = nd.irfft(nd.of([data.len() / s.f_pts(), s.f_pts()], data), n: .Some(s.mfft))
+    laid_together(s, parts.data, s.dual_win()?, halves.shape, sx.shape.len(), o)
+}
+/// The signal back from its spectra with all frequencies.
+pub fn ShortTimeFFT.istft_complex<T: Sample + Copy>(s: ShortTimeFFT<T>, sx: nd.Array<fourier.Complex>, o: Istft = Istft {}) -> nd.Array<fourier.Complex> fails { linalg.Error } requires !is_half(s.fft_mode) {
+    let whole = back_to_pieces(sx, o.f_axis, o.t_axis)
+    let rows = nd.of([whole.data.len() / s.mfft, s.mfft], whole.data.clone())
+    let parts = nd.ifft(if s.fft_mode == FftMode.Centered { nd.ifftshift(rows, [-1]) } else { rows })
+    let dual = Vec.with_capacity<fourier.Complex>(s.m_num())
+    for v in s.dual_win()? { dual.push(Sample.wide(v)) }
+    laid_together(s, parts.data, dual, whole.shape, sx.shape.len(), o)
+}
+/// The times before the frequencies, both last.
+priv fn back_to_pieces(sx: nd.Array<fourier.Complex>, f_axis: i64, t_axis: i64) -> nd.Array<fourier.Complex> {
+    let rank = sx.shape.len()
+    assert rank >= 2
+    let f = nd.axis_of(f_axis, rank)
+    let t = nd.axis_of(t_axis, rank)
+    assert f != t
+    let order = Vec.with_capacity<i64>(rank)
+    for i in 0..rank { if i != f && i != t { order.push(i.to_i64()) } }
+    order.push(t.to_i64())
+    order.push(f.to_i64())
+    sx.transpose(order)
+}
+/// Adds up the pieces, `mfft` numbers each, under the window for the way back.
+priv fn laid_together<T: Sample + Copy, V: Sample + Copy>(s: ShortTimeFFT<T>, parts: [V], dual: [V], shape: [u64], rank: u64, o: Istft) -> nd.Array<V> {
+    let count = shape[shape.len() - 2]
+    assert shape[shape.len() - 1] == s.f_pts()
+    let m = s.m_num()
+    let mid = s.m_num_mid().to_i64()
+    let hop = s.hop.to_i64()
+    let least = m - s.m_num_mid()
+    assert count >= s.p_num(least)
+    let first = s.p_min()
+    let last = count.to_i64() + first
+    let end = (last - 1) * hop + m.to_i64() - mid
+    let k1 = o.k1 ?? end
+    assert s.k_min() <= o.k0 && o.k0 < k1 && k1 <= end && k1 - o.k0 >= least.to_i64()
+    let q0 = (o.k0 - remainder(o.k0, hop)) / hop + if o.k0 >= 0 { first } else { 0 }
+    let q1 = std.num.min(s.p_max(k1.to_u64()), last)
+    let n = (k1 - o.k0).to_u64()
+    let turned = turn_of(s)
+    let at = Vec.with_capacity<u64>(m)
+    for i in 0..m { at.push((i + s.mfft - turned) % s.mfft) }
+    let rows = parts.len() / (count * s.mfft)
+    let out = std.Vec.filled(rows * n, Sample.nil<V>())
+    for r in 0..rows {
+        for q in std.num.max(q0, first)..q1 {
+            let part = parts[(r * count + (q - first).to_u64()) * s.mfft..(r * count + (q - first).to_u64() + 1) * s.mfft]
+            let from = q * hop - mid - o.k0
+            for i in std.num.max(-from, 0)..std.num.min(m.to_i64(), n.to_i64() - from) {
+                let to = r * n + (from + i).to_u64()
+                out[to] = Sample.plus(out[to], Sample.times(part[at[i.to_u64()]], dual[i.to_u64()]))
+            }
+        }
+    }
+    let whole = shape[0..shape.len() - 2].to_vec()
+    whole.push(n)
+    let f = nd.axis_of(o.f_axis, rank)
+    let t = nd.axis_of(o.t_axis, rank)
+    nd.of(whole, out).moveaxis(-1, (if f < rank - 1 { f } else { t }).to_i64())
+}

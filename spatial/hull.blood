@@ -171,3 +171,96 @@ fn Hull.add_points(mut h: Hull, points: [f64]) fails { QhullError } {
     h.split_done = false
     h.find_good()
 }
+
+/// The corners of the region where `normal . x + offset <= 0` holds for all given half spaces.
+///
+/// They are found as the facets of the hull of the dual points `-normal / (normal . interior_point + offset)`.
+pub struct HalfspaceIntersection {
+    /// Rows of a normal and an offset.
+    pub halfspaces: nd.Array<f64>
+    pub interior_point: nd.Array<f64>
+    /// One corner for each facet of the dual hull; inf where the region is not bounded.
+    pub intersections: nd.Array<f64>
+    pub dual_points: nd.Array<f64>
+    /// The half spaces that meet in each corner.
+    pub dual_facets: Vec<Vec<i64>>
+    pub dual_equations: nd.Array<f64>
+    /// The half spaces that bound the region, in rising order.
+    pub dual_vertices: nd.Array<i64>
+    pub dual_area: f64
+    pub dual_volume: f64
+    pub ndim: u64
+    pub nineq: u64
+    priv o: HullOptions
+    priv hull: Option<Hull>
+}
+/// `interior_point` has to lie strictly inside all half spaces; `optimize.linprog` can find one.
+pub fn HalfspaceIntersection.new(halfspaces: nd.Array<f64>, interior_point: nd.Array<f64>, o: HullOptions = HullOptions {}) -> HalfspaceIntersection fails { QhullError } requires interior_point.shape.len() == 1 {
+    let dim = fit_points(halfspaces)? - 1
+    assert dim == interior_point.shape[0]
+    let text = o.qhull_options ?? if dim >= 5 { "Qx" } else { "" }
+    let r = Options {}
+    r.read(text)?
+    if o.incremental { fit_for_more(text)? }
+    if o.incremental && r.split { r.own_normals = true }
+    let dual = dual_points(halfspaces, interior_point)?
+    if dim < 2 { fail .Options }
+    halfspaces_of(halfspaces, interior_point, Hull.build(dual, dim, move r)?, o)?
+}
+/// Adds half spaces to an intersection that was built with `incremental`; `restart` builds it anew from all.
+pub fn HalfspaceIntersection.add_halfspaces(mut t: HalfspaceIntersection, halfspaces: nd.Array<f64>, restart: bool = false) fails { QhullError } requires halfspaces.shape.len() == 2 && halfspaces.shape[1] == t.ndim + 1 {
+    let dual = dual_points(halfspaces, t.interior_point)?
+    let all = nd.concat([t.halfspaces.clone(), halfspaces.clone()], 0)
+    if restart {
+        t = HalfspaceIntersection.new(all, t.interior_point, t.o)?
+        return
+    }
+    if halfspaces.shape[0] == 0 { return }
+    assert t.o.incremental
+    let .Some(h) = std.mem.replace(mut t.hull, .None) else { fail .Closed }
+    h.add_points(dual)?
+    t = halfspaces_of(all, t.interior_point, move h, t.o)?
+}
+/// Lets go of what `add_halfspaces` needs.
+pub fn HalfspaceIntersection.close(mut t: HalfspaceIntersection) { t.hull = .None }
+
+priv fn dual_points(halfspaces: nd.Array<f64>, inside: nd.Array<f64>) -> Vec<f64> fails { QhullError } {
+    let d = inside.shape[0]
+    let r = Vec.with_capacity<f64>(halfspaces.shape[0] * d)
+    for i in 0..halfspaces.shape[0] {
+        let row = halfspaces.data[i * (d + 1)..(i + 1) * (d + 1)]
+        // blocks of four are rounded twice and the rest once, as in Qhull built for arm64: the last bit decides between tied corners
+        let dist = row[d]
+        for k in 0..d { dist = if k < d / 4 * 4 { dist + row[k] * inside.data[k] } else { std.f64.fma(row[k], inside.data[k], dist) } }
+        if !(dist < 0.0) { fail .Outside }
+        for k in 0..d { r.push(row[k] / -dist) }
+    }
+    r
+}
+priv fn halfspaces_of(halfspaces: nd.Array<f64>, inside: nd.Array<f64>, move hull: Hull, o: HullOptions) -> HalfspaceIntersection fails { QhullError } {
+    let h = move hull
+    let d = h.dim
+    let facets = Vec.new<Vec<i64>>()
+    let used = Vec.new<i64>()
+    let planes = Vec.new<f64>()
+    let corners = Vec.new<f64>()
+    for f in h.from_facet(h.facet_list) {
+        let r = Vec.with_capacity<i64>(d)
+        for v in h.facets[f].vertices {
+            r.push(h.vertices[v].point.to_i64())
+            used.push(h.vertices[v].point.to_i64())
+        }
+        facets.push(r)
+        let plane = h.planes[f * (d + 1)..(f + 1) * (d + 1)]
+        for x in plane { planes.push(x) }
+        for k in 0..d { corners.push(plane[k] / -plane[d] + inside.data[k]) }
+    }
+    h.measure()?
+    let n = facets.len()
+    let (area, volume) = (h.total_area, h.total_volume)
+    HalfspaceIntersection {
+        halfspaces: halfspaces.clone(), interior_point: inside.clone(), intersections: nd.of([n, d], corners), dual_points: nd.of([h.total, d], h.points.clone()),
+        dual_facets: facets, dual_equations: nd.of([n, d + 1], planes), dual_vertices: nd.unique(nd.list(used)), dual_area: area, dual_volume: volume,
+        ndim: d, nineq: halfspaces.shape[0], o: o.clone(), hull: if o.incremental { .Some(move h) } else { .None },
+    }
+}

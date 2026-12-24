@@ -1,0 +1,171 @@
+namespace cluster
+
+// What a drawing of a tree needs.
+
+pub enum Truncate {
+    Off
+    /// Only the last `p` clusters that are made.
+    Lastp
+    /// No more than `p` levels from the root.
+    Level
+}
+/// Which of two branches is on the left.
+pub enum Side { AsGiven, Ascending, Descending }
+pub struct Dendrogram {
+    pub p: i64 = 30
+    pub truncate_mode: Truncate = Truncate.Off
+    /// Merges below this distance are coloured by their branch. Without it, 0.7 of the largest distance.
+    pub color_threshold: Option<f64> = .None
+    /// The names of the points; without them their numbers.
+    pub labels: Vec<str> = []
+    /// Orders two branches by their count of points.
+    pub count_sort: Side = Side.AsGiven
+    /// Orders two branches by the distance of their last merge.
+    pub distance_sort: Side = Side.AsGiven
+    /// Writes the count of points under a branch that is cut off.
+    pub show_leaf_counts: bool = true
+    /// Lists the merges in the branches that are cut off.
+    pub show_contracted: bool = false
+    /// The colours of the branches, in turn.
+    pub palette: Vec<str> = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"]
+    pub above_threshold_color: str = "C0"
+}
+pub struct Drawing {
+    /// For each merge the places of the four corners of its bracket across the leaves, ten to a leaf.
+    pub icoord: Vec<[f64; 4]>
+    /// The distances of these corners.
+    pub dcoord: Vec<[f64; 4]>
+    /// The names of the leaves from left to right.
+    pub ivl: Vec<str>
+    /// The clusters that the leaves are.
+    pub leaves: Vec<i64>
+    pub color_list: Vec<str>
+    /// The colour of the bracket above each leaf. Empty for a leaf without one.
+    pub leaves_color_list: Vec<str>
+    /// The merges in the branches that are cut off: place and distance.
+    pub contraction_marks: Vec<(f64, f64)>
+}
+/// The brackets, leaves and colours of a drawing of the tree.
+pub fn dendrogram(z: nd.Array<f64>, o: Dendrogram = Dendrogram {}) -> Drawing { dendrogram_by(z, o, { _ => .None }, { _ => .None }) }
+
+/// A bracket whose left branch is done waits here for the right one.
+priv struct Open { row: u64, level: i64, left_done: bool, x: f64, height: f64, width: f64, from: f64, right: u64, color: str }
+
+/// The same, with names for the leaves and colours for the merges by the number of the cluster. `None` leaves the usual one.
+pub fn dendrogram_by(z: nd.Array<f64>, o: Dendrogram, leaf_label: |u64| -> Option<str> from {}, link_color: |u64| -> Option<str> from {}) -> Drawing {
+    assert is_valid_linkage(z)
+    let n = z.shape[0] + 1
+    assert o.labels.len() == 0 || o.labels.len() == n
+    assert o.palette.len() > 0
+    let threshold = if o.color_threshold is .Some(t) { t } else {
+        let top = z.data[2]
+        for i in 0..n - 1 { if z.data[4 * i + 2] > top { top = z.data[4 * i + 2] } }
+        top * 0.7
+    }
+    let p = o.p
+    if o.truncate_mode is .Lastp && (p > n.to_i64() || p == 0) { p = n.to_i64() }
+    if o.truncate_mode is .Level && p <= 0 { p = std.i64.MAX }
+    let out = Drawing { icoord: [], dcoord: [], ivl: [], leaves: [], color_list: [], leaves_color_list: [], contraction_marks: [] }
+    let color: u64 = 0
+    let coloured = false
+    let open = Vec.new<Open>()
+    let c = 2 * n - 2
+    let level: i64 = 0
+    let from: f64 = 0.0
+    loop {
+        // Down to the next leaf on the left.
+        loop {
+            // scipy draws the first merge of all even below the last level.
+            let cut = match o.truncate_mode {
+                .Off => false,
+                .Lastp => c >= n && 2 * n.to_i64() - p > c.to_i64(),
+                .Level => c > n && level > p,
+            }
+            if cut || c < n { break }
+            let a = child(z, c - n, 0)
+            let b = child(z, c - n, 1)
+            let swap = match o.count_sort {
+                .Ascending => count_at(z, a) > count_at(z, b),
+                .Descending => !(count_at(z, a) > count_at(z, b)),
+                .AsGiven => match o.distance_sort {
+                    .Ascending => height_at(z, a) > height_at(z, b),
+                    .Descending => !(height_at(z, a) > height_at(z, b)),
+                    .AsGiven => false,
+                },
+            }
+            open.push(Open { row: c - n, level, left_done: false, x: 0.0, height: 0.0, width: 0.0, from, right: if swap { a } else { b }, color: "" })
+            c = if swap { b } else { a }
+            level += 1
+        }
+        out.leaves.push(c.to_i64())
+        let usual = if c >= n { if o.show_leaf_counts { "(${z.data[4 * (c - n) + 3].to_i64()})" } else { "" } } else if o.labels.len() > 0 { o.labels[c].clone() } else { "$c" }
+        out.ivl.push(leaf_label(c) ?? usual)
+        if c >= n && o.show_contracted { marks(z, c, from + 5.0, mut out.contraction_marks) }
+        let x = from + 5.0
+        let width: f64 = 10.0
+        let height: f64 = 0.0
+        // Up while right branches are done.
+        loop {
+            if open.len() == 0 {
+                out.leaves_color_list = under(out)
+                return out
+            }
+            let last = open.len() - 1
+            let h = z.data[4 * open[last].row + 2]
+            if !open[last].left_done {
+                let above = h >= threshold || threshold <= 0.0
+                if above {
+                    if coloured { color = (color + 1) % o.palette.len() }
+                    open[last].color = o.above_threshold_color.clone()
+                } else { open[last].color = o.palette[color].clone() }
+                coloured = !above
+                open[last].left_done = true
+                open[last].x = x
+                open[last].height = height
+                open[last].width = width
+                from = open[last].from + width
+                c = open[last].right
+                level = open[last].level + 1
+                break
+            }
+            let left = open[last].x
+            out.icoord.push([left, left, x, x])
+            out.dcoord.push([open[last].height, h, h, height])
+            out.color_list.push(link_color(open[last].row + n) ?? open[last].color.clone())
+            x = (left + x) / 2.0
+            width += open[last].width
+            height = h
+            let _ = popped(mut open)
+        }
+    }
+}
+priv fn count_at(z: nd.Array<f64>, c: u64) -> f64 {
+    let n = z.shape[0] + 1
+    if c < n { 1.0 } else { z.data[4 * (c - n) + 3] }
+}
+priv fn height_at(z: nd.Array<f64>, c: u64) -> f64 {
+    let n = z.shape[0] + 1
+    if c < n { 0.0 } else { z.data[4 * (c - n) + 2] }
+}
+/// The merges below a cluster, each before its left and then its right branch.
+priv fn marks(z: nd.Array<f64>, top: u64, x: f64, mut out: Vec<(f64, f64)>) {
+    let n = z.shape[0] + 1
+    let todo: Vec<u64> = [child(z, top - n, 1), child(z, top - n, 0)]
+    while popped(mut todo) is .Some(c) {
+        if c < n { continue }
+        out.push((x, z.data[4 * (c - n) + 2]))
+        todo.push(child(z, c - n, 1))
+        todo.push(child(z, c - n, 0))
+    }
+}
+/// The colour of the bracket that ends at each leaf. Leaves are at 5, 15, 25 and so on.
+priv fn under(d: Drawing) -> Vec<str> {
+    let out = Vec.filled(d.leaves.len(), "")
+    for i in 0..d.icoord.len() {
+        for j in 0..4 {
+            let x = d.icoord[i][j]
+            if d.dcoord[i][j] == 0.0 && x % 5.0 == 0.0 && x % 2.0 == 1.0 { out[((x.to_u64()) - 5) / 10] = d.color_list[i].clone() }
+        }
+    }
+    out
+}

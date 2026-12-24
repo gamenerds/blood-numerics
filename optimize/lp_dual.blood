@@ -134,6 +134,7 @@ priv fn LpSimplex.set_lacks(mut s: LpSimplex) { for i in 0..s.m { s.set_lack(i) 
 priv fn LpSimplex.set_lack(mut s: LpSimplex, i: u64) {
     let x = lp_outside(s.bx[i], s.bl[i], s.bh[i])
     s.lack[i] = if x > s.tol { x * x } else { 0.0 }
+    s.lead_old[i / 64] = true
 }
 /// Pivots until the basic variables are within their bounds.
 priv fn LpSimplex.dual_loop(mut s: LpSimplex, boxed: bool) -> LpEnd {
@@ -147,12 +148,17 @@ priv fn LpSimplex.dual_loop(mut s: LpSimplex, boxed: bool) -> LpEnd {
         if s.correct() > 0 && !boxed { return .NoDual }
         s.compute_x()
         s.set_lacks()
-        for j in banned { if s.at[j] != LP_NONE { s.lack[s.at[j]] = 0.0 } }
+        for j in banned {
+            if s.at[j] == LP_NONE { continue }
+            s.lack[s.at[j]] = 0.0
+            s.lead_old[s.at[j] / 64] = true
+        }
         if !boxed && s.cutoff < std.f64.INFINITY && s.beyond_cutoff() { return .Cutoff }
         let was_fresh = true
         let pause: Pause = .Go
         while pause == .Go {
-            if s.over_limit() is .Some(end) { return end }
+            // without rows there is nothing to step through
+            if s.m > 0 { if s.over_limit() is .Some(end) { return end } }
             pause = s.dual_step()
             if pause == .Go { was_fresh = false }
         }
@@ -179,16 +185,27 @@ priv fn LpSimplex.dual_loop(mut s: LpSimplex, boxed: bool) -> LpEnd {
         if failures > 20 { return .Trouble }
     }
 }
-priv fn LpSimplex.best_row(s: LpSimplex) -> u64 {
-    let best = LP_NONE
-    let most: f64 = 0.0
+priv fn LpSimplex.best_row(mut s: LpSimplex) -> u64 {
     let lack = s.lack.view_of()
     let weight = s.weight.view_of()
-    for i in 0..lack.len() {
-        let x = lack[i]
-        if x > most * weight[i] {
-            most = x / weight[i]
-            best = i
+    let best = LP_NONE
+    let most: f64 = 0.0
+    for b in 0..s.lead.len() {
+        if s.lead_old[b] {
+            s.lead_old[b] = false
+            let (top, at) = (0.0f64, b * 64)
+            for i in b * 64..std.num.min(s.m, b * 64 + 64) {
+                if lack[i] > top * weight[i] {
+                    top = lack[i] / weight[i]
+                    at = i
+                }
+            }
+            s.lead[b] = (top, at)
+        }
+        let (top, at) = s.lead[b]
+        if top > most {
+            most = top
+            best = at
         }
     }
     best
@@ -203,6 +220,7 @@ priv fn LpSimplex.dual_step(mut s: LpSimplex) -> Pause {
         s.solve_line(row)
         let old = s.weight[row]
         s.weight[row] = s.row_ep.square()
+        s.lead_old[row / 64] = true
         if old >= 0.25 * s.weight[row] { break }
     }
     let below = s.bx[row] < s.bl[row]

@@ -1,0 +1,642 @@
+namespace optimize
+
+// Constrained minimization without derivatives, by quadratic models inside a sphere of trust: COBYQA by T. M. Ragonneau
+// and Z. Zhang, "Model-Based Derivative-Free Optimization Methods and Software" (2022).
+
+pub struct Cobyqa {
+    /// The most calls of the function; 500 for each variable when absent.
+    pub maxfev: Option<u64> = .None
+    /// The most rounds; 1000 for each variable when absent.
+    pub maxiter: Option<u64> = .None
+    /// The search ends as soon as the function is this low where the constraints hold.
+    pub f_target: f64 = std.f64.NEG_INFINITY
+    /// By how much a constraint may be broken.
+    pub feasibility_tol: f64 = 1e-8
+    /// The size of the first changes to the variables.
+    pub initial_tr_radius: f64 = 1.0
+    /// The size of the last ones, which is about how exact x is.
+    pub final_tr_radius: f64 = 1e-6
+    /// Lets every variable run from -1 to 1; only when all have two bounds.
+    pub scale: bool = false
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+/// Larger values are taken for this one.
+priv const BARRIER: f64 = 1267650600228229401496703205376.0
+priv const RADIUS_REACHED: i64 = 0
+priv const TARGET_FOUND: i64 = 1
+priv const NO_CALLS_LEFT: i64 = 5
+priv const NO_ROUNDS_LEFT: i64 = 6
+priv const NO_ALGEBRA: i64 = -2
+priv const GOING_ON: i64 = 100
+priv fn cobyqa_message(status: i64) -> str {
+    match status {
+        0 => "The lower bound for the trust-region radius has been reached",
+        1 => "The target objective function value has been reached",
+        2 => "All variables are fixed by the bound constraints",
+        5 => "The maximum number of function evaluations has been exceeded",
+        6 => "The maximum number of iterations has been exceeded",
+        _ => "A linear algebra error occurred",
+    }
+}
+/// What lies within rounding of numbers as large as these.
+fn rounding_of(a: [f64], b: [f64]) -> f64 {
+    let size: f64 = 1.0
+    for v in a { if std.f64.is_finite(v) { size = std.f64.max(size, std.f64.abs(v)) } }
+    for v in b { if std.f64.is_finite(v) { size = std.f64.max(size, std.f64.abs(v)) } }
+    10.0 * EPS * std.num.max(std.num.max(a.len(), b.len()), 1).to_f64() * size
+}
+/// A place with what is known there: the function, then the limits as over <= 0 and off = 0, without those of matrices.
+priv struct Seen {
+    x: Vec<f64>
+    f: f64
+    over: Vec<f64>
+    off: Vec<f64>
+    /// the largest violation and the length of all of them
+    worst: f64
+    broken: f64
+}
+/// The problem in the variables of the search, x = shift + factor * y.
+priv struct Task {
+    n: u64
+    /// a y <= b, e y = d
+    a: Vec<f64>
+    b: Vec<f64>
+    e: Vec<f64>
+    d: Vec<f64>
+    lb: Vec<f64>
+    ub: Vec<f64>
+    real_lb: Vec<f64>
+    real_ub: Vec<f64>
+    factor: Vec<f64>
+    shift: Vec<f64>
+    kept: Vec<Seen>
+    calls: u64
+}
+/// Which values of a constraint are equalities.
+priv fn Constraint.tight(c: Constraint, count: u64) -> Vec<bool> {
+    let lb = std.Vec.from_fn(count, { i => each_or_one(c.lb, i) })
+    let ub = std.Vec.from_fn(count, { i => each_or_one(c.ub, i) })
+    let tol = rounding_of(lb, ub)
+    std.Vec.from_fn(count, { i => std.f64.abs(ub[i] - lb[i]) <= tol })
+}
+priv fn new_task(n: u64, cons: [Constraint], o: Cobyqa) -> Task {
+    let t = Task { n, a: [], b: [], e: [], d: [], lb: o.lb.clone(), ub: o.ub.clone(), real_lb: [], real_ub: [], factor: std.Vec.filled(n, 1.0f64), shift: zeros(n), kept: Vec.new<Seen>(), calls: 0 }
+    if t.lb.len() == 0 {
+        t.lb = std.Vec.filled(n, std.f64.NEG_INFINITY)
+        t.ub = std.Vec.filled(n, std.f64.INFINITY)
+    }
+    t.real_lb = t.lb.clone()
+    t.real_ub = t.ub.clone()
+    for c in cons {
+        if c.matrix is .Some(m) {
+            let tight = c.tight(m.shape[0])
+            for side in 0..3 {
+                for i in 0..m.shape[0] {
+                    let row = m.data[i * n..(i + 1) * n]
+                    let (low, high) = (each_or_one(c.lb, i), each_or_one(c.ub, i))
+                    if side == 0 && tight[i] {
+                        for v in row { t.e.push(v) }
+                        t.d.push(0.5 * (low + high))
+                    }
+                    if side == 1 && !tight[i] && std.f64.is_finite(high) {
+                        for v in row { t.a.push(v) }
+                        t.b.push(high)
+                    }
+                    if side == 2 && !tight[i] && std.f64.is_finite(low) {
+                        for v in row { t.a.push(-v) }
+                        t.b.push(-low)
+                    }
+                }
+            }
+        }
+    }
+    if o.scale && all_finite(t.lb) && all_finite(t.ub) {
+        t.factor = scaled(minus(t.ub, t.lb), 0.5)
+        t.shift = scaled(plus(t.ub, t.lb), 0.5)
+        t.b = minus(t.b, linalg.matvec(t.a, t.shift, t.b.len(), n))
+        t.d = minus(t.d, linalg.matvec(t.e, t.shift, t.d.len(), n))
+        for i in 0..t.a.len() { t.a[i] *= t.factor[i % n] }
+        for i in 0..t.e.len() { t.e[i] *= t.factor[i % n] }
+        t.lb = std.Vec.filled(n, -1.0f64)
+        t.ub = std.Vec.filled(n, 1.0f64)
+    }
+    t
+}
+priv fn Task.real(t: Task, y: [f64]) -> Vec<f64> { std.Vec.from_fn(t.n, { i => held(y[i] * t.factor[i] + t.shift[i], t.real_lb[i], t.real_ub[i]) }) }
+priv fn Task.over_a(t: Task, y: [f64]) -> Vec<f64> { minus(linalg.matvec(t.a, y, t.b.len(), t.n), t.b) }
+priv fn Task.off_e(t: Task, y: [f64]) -> Vec<f64> { minus(linalg.matvec(t.e, y, t.d.len(), t.n), t.d) }
+priv fn kept_down(a: [f64]) -> Vec<f64> { std.Vec.from_fn(a.len(), { i => if std.f64.is_nan(a[i]) { BARRIER } else { std.f64.max(std.f64.min(a[i], BARRIER), -BARRIER) } }) }
+priv fn Task.ask(mut t: Task, y: [f64], cons: [Constraint], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Seen {
+    let x = t.real(y)
+    let none = Vec.new<f64>()
+    let f = tell(.Value, x, mut none)
+    t.calls += 1
+    let s = Seen { x: y.to_vec(), f, over: Vec.new<f64>(), off: Vec.new<f64>(), worst: 0.0, broken: 0.0 }
+    for i in 0..cons.len() {
+        let c = cons[i]
+        if c.matrix.is_some() { continue }
+        let v = c.values(i, x, tell)
+        let tight = c.tight(v.len())
+        for k in 0..v.len() { if !tight[k] && each_or_one(c.lb, k) > std.f64.NEG_INFINITY { s.over.push(each_or_one(c.lb, k) - v[k]) } }
+        for k in 0..v.len() { if !tight[k] && each_or_one(c.ub, k) < std.f64.INFINITY { s.over.push(v[k] - each_or_one(c.ub, k)) } }
+        for k in 0..v.len() { if tight[k] { s.off.push(v[k] - 0.5 * (each_or_one(c.lb, k) + each_or_one(c.ub, k))) } }
+    }
+    t.weigh(mut s)
+    t.keep(s)
+    s.f = kept_down([f])[0]
+    s.over = kept_down(s.over)
+    s.off = kept_down(s.off)
+    s
+}
+/// Works out how far the place breaks the constraints.
+priv fn Task.weigh(t: Task, mut s: Seen) {
+    let sum: f64 = 0.0
+    s.worst = 0.0
+    for part in [t.over_a(s.x), s.over.clone()] {
+        for v in part {
+            let w = std.f64.maximum(v, 0.0)
+            s.worst = std.f64.maximum(s.worst, w)
+            sum += w * w
+        }
+    }
+    for part in [t.off_e(s.x), s.off.clone()] {
+        for v in part {
+            s.worst = std.f64.maximum(s.worst, std.f64.abs(v))
+            sum += v * v
+        }
+    }
+    s.broken = std.f64.sqrt(sum)
+}
+/// Keeps a place unless a kept one is as good in both ways, and drops those it beats.
+priv fn Task.keep(mut t: Task, s: Seen) {
+    let (no_f, no_worst) = (std.f64.is_nan(s.f), std.f64.is_nan(s.worst))
+    if no_f && no_worst && t.kept.len() > 0 { return }
+    for q in t.kept {
+        let (f_gone, worst_gone) = (std.f64.is_nan(q.f), std.f64.is_nan(q.worst))
+        let better = if no_f { f_gone && s.worst < q.worst || worst_gone } else if no_worst { worst_gone && s.f < q.f || f_gone } else { s.f < q.f || s.worst < q.worst || f_gone || worst_gone }
+        if !better { return }
+    }
+    let left = Vec.new<Seen>()
+    for q in t.kept {
+        let (f_gone, worst_gone) = (std.f64.is_nan(q.f), std.f64.is_nan(q.worst))
+        let beaten = if no_f { f_gone } else if no_worst { worst_gone } else { f_gone || worst_gone || s.f <= q.f && s.worst <= q.worst }
+        if !beaten { left.push(q.clone()) }
+    }
+    left.push(s.clone())
+    t.kept = left
+}
+/// The last of the places with the least number, by `first`, then by `then`.
+priv fn last_least(first: [f64], then: [f64]) -> Option<u64> {
+    let out: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for v in first { least = std.f64.min(least, v) }
+    let next = std.f64.INFINITY
+    for i in 0..first.len() { if first[i] <= least { next = std.f64.min(next, then[i]) } }
+    for i in 0..first.len() { if first[i] <= least && !(then[i] > next) { out = .Some(i) } }
+    out
+}
+priv fn Task.best(t: Task, penalty: f64, tol: f64) -> Seen {
+    let hidden = std.f64.NAN
+    let worst = std.Vec.from_fn(t.kept.len(), { i => t.kept[i].worst })
+    let inside = std.Vec.from_fn(t.kept.len(), { i => if t.kept[i].worst <= tol { t.kept[i].f } else { hidden } })
+    let any_inside = false
+    let any_known = false
+    let last_inside = 0
+    for i in 0..worst.len() {
+        if worst[i] <= tol {
+            any_inside = true
+            last_inside = i
+        }
+        if std.f64.is_finite(worst[i]) { any_known = true }
+    }
+    let i = if any_inside {
+        last_least(inside, worst) ?? last_inside
+    } else if any_known {
+        let merit = std.Vec.from_fn(worst.len(), { i => if std.f64.is_finite(worst[i]) { t.kept[i].f + penalty * worst[i] } else { hidden } })
+        last_least(merit, worst) ?? (last_least(worst, worst) ?? 0)
+    } else {
+        let f = std.Vec.from_fn(worst.len(), { i => t.kept[i].f })
+        last_least(f, std.Vec.filled(f.len(), 0.0f64)) ?? worst.len() - 1
+    }
+    t.kept[i].clone()
+}
+
+/// The search: the models of all functions, the best node, the multipliers and the two radii.
+priv struct Pilot {
+    nodes: Nodes
+    seen: Vec<Seen>
+    f: Surrogate
+    over: Vec<Surrogate>
+    off: Vec<Surrogate>
+    best: u64
+    penalty: f64
+    cost_a: Vec<f64>
+    cost_e: Vec<f64>
+    cost_over: Vec<f64>
+    cost_off: Vec<f64>
+    radius: f64
+    resolution: f64
+    /// their second derivatives together, weighed by the multipliers
+    bend: Surrogate
+}
+priv fn models_of(mut nodes: Nodes, seen: [Seen], off: bool) -> Vec<Surrogate> fails { Error } {
+    let out = Vec.new<Surrogate>()
+    let count = if off { seen[0].off.len() } else { seen[0].over.len() }
+    for i in 0..count { out.push(nodes.fit(std.Vec.from_fn(seen.len(), { k => if off { seen[k].off[i] } else { seen[k].over[i] } }))?) }
+    out
+}
+priv fn Pilot.reset(mut s: Pilot) fails { Error } {
+    s.f = s.nodes.fit(std.Vec.from_fn(s.seen.len(), { k => s.seen[k].f }))?
+    s.over = models_of(mut s.nodes, s.seen, false)?
+    s.off = models_of(mut s.nodes, s.seen, true)?
+}
+priv fn Pilot.x(s: Pilot) -> Vec<f64> { s.nodes.point(s.best) }
+priv fn Pilot.merit(s: Pilot, f: f64, broken: f64) -> f64 { if s.penalty > 0.0 { f + s.penalty * broken } else { f } }
+priv fn Pilot.set_radius(mut s: Pilot, r: f64) { s.radius = if r <= 1.4 * s.resolution { s.resolution } else { r } }
+priv fn Pilot.find_best(mut s: Pilot) {
+    let best = s.best
+    let m = s.merit(s.seen[best].f, s.seen[best].broken)
+    let tol = 10.0 * EPS * s.nodes.count.to_f64() * std.f64.max(std.f64.abs(m), 1.0)
+    for k in 0..s.seen.len() {
+        if k == s.best { continue }
+        let v = s.merit(s.seen[k].f, s.seen[k].broken)
+        if v < m || v < m + tol && s.seen[k].worst < s.seen[best].worst {
+            best = k
+            m = v
+        }
+    }
+    s.best = best
+}
+/// The limits as seen from the best node, all of them linear.
+priv fn Pilot.limits_at(s: Pilot, t: Task) -> StepLimits {
+    let x = s.x()
+    let l = StepLimits { lb: minus(t.lb, x), ub: minus(t.ub, x), a: t.a.clone(), b: scaled(t.over_a(x), -1.0), e: t.e.clone(), d: scaled(t.off_e(x), -1.0) }
+    for q in s.over {
+        for v in q.slope(s.nodes, x) { l.a.push(v) }
+        l.b.push(-q.value(s.nodes, x))
+    }
+    for q in s.off {
+        for v in q.slope(s.nodes, x) { l.e.push(v) }
+        l.d.push(-q.value(s.nodes, x))
+    }
+    l
+}
+priv fn StepLimits.hold_zero(mut l: StepLimits) {
+    for i in 0..l.lb.len() {
+        l.lb[i] = std.f64.min(l.lb[i], 0.0)
+        l.ub[i] = std.f64.max(l.ub[i], 0.0)
+    }
+}
+/// The multipliers that leave the least of the slope of the function at x.
+priv fn Pilot.find_multipliers(mut s: Pilot, t: Task, x: [f64]) fails { Error } {
+    let n = t.n
+    if t.b.len() + t.d.len() + s.over.len() + s.off.len() > 0 {
+        let rows = Vec.new<f64>()
+        for i in 0..n { if t.lb[i] >= x[i] { for v in axis(n, i, -1.0) { rows.push(v) } } }
+        for i in 0..n { if t.ub[i] <= x[i] { for v in axis(n, i, 1.0) { rows.push(v) } } }
+        let bounds = rows.len() / n
+        let on_a = Vec.new<u64>()
+        let at = linalg.matvec(t.a, x, t.b.len(), n)
+        for i in 0..t.b.len() {
+            if !(at[i] >= t.b[i]) { continue }
+            on_a.push(i)
+            for v in t.a[i * n..(i + 1) * n] { rows.push(v) }
+        }
+        let on_over = Vec.new<u64>()
+        for i in 0..s.over.len() {
+            if !(s.seen[s.best].over[i] >= 0.0) { continue }
+            on_over.push(i)
+            for v in s.over[i].slope(s.nodes, x) { rows.push(v) }
+        }
+        let signed = rows.len() / n
+        for v in t.e { rows.push(v) }
+        for q in s.off { for v in q.slope(s.nodes, x) { rows.push(v) } }
+        let m = rows.len() / n
+        let y = zeros(m)
+        if m > 0 {
+            let lb = std.Vec.from_fn(m, { i => if i < signed { 0.0 } else { std.f64.NEG_INFINITY } })
+            let a = nd.of([n, m], linalg.transposed(rows, m, n))
+            y = lsq_linear(a, scaled(s.f.slope(s.nodes, x), -1.0), LsqLinear { lb, ub: [std.f64.INFINITY], method: .Bvls })?.x.clone()
+        }
+        s.cost_a = zeros(t.b.len())
+        s.cost_over = zeros(s.over.len())
+        for i in 0..on_a.len() { s.cost_a[on_a[i]] = y[bounds + i] }
+        for i in 0..on_over.len() { s.cost_over[on_over[i]] = y[bounds + on_a.len() + i] }
+        s.cost_e = y[signed..signed + t.d.len()].to_vec()
+        s.cost_off = y[signed + t.d.len()..].to_vec()
+    }
+}
+/// Adds up the second derivatives for the next steps.
+priv fn Pilot.sum_bends(mut s: Pilot) {
+    let q = s.f.clone()
+    for i in 0..s.over.len() { q.add_bend(s.cost_over[i], s.over[i]) }
+    for i in 0..s.off.len() { q.add_bend(s.cost_off[i], s.off[i]) }
+    s.bend = q
+}
+/// Which node to give up: the one farthest off, or, for a new place, the one whose loss keeps the equations best. And how far off it is.
+priv fn Pilot.to_leave(mut s: Pilot, x: Option<Vec<f64>>) -> (u64, f64) fails { Error } {
+    let far = std.Vec.from_fn(s.nodes.count, { k =>
+        let d = minus(s.nodes.row(k), s.nodes.row(s.best))
+        dot(d, d)
+    })
+    let score = far.clone()
+    if x is .Some(p) {
+        let grown = s.nodes.determinants(p)?
+        let near = std.f64.max(0.1 * s.radius, s.resolution)
+        for k in 0..score.len() {
+            let w = std.f64.max(1.0, far[k] / (near * near))
+            score[k] = (if k == s.best { -1.0 } else { w * w * w }) * std.f64.abs(grown[k])
+        }
+    }
+    let out: u64 = 0
+    for k in 1..score.len() { if score[k] > score[out] { out = k } }
+    (out, std.f64.sqrt(far[out]))
+}
+/// Puts a new place where node k was; tells whether the equations were ill-conditioned.
+priv fn Pilot.exchange(mut s: Pilot, k: u64, p: Seen) -> bool fails { Error } {
+    let off_f = p.f - s.f.value(s.nodes, p.x)
+    let off_over = std.Vec.from_fn(s.over.len(), { i => p.over[i] - s.over[i].value(s.nodes, p.x) })
+    let off_off = std.Vec.from_fn(s.off.len(), { i => p.off[i] - s.off[i].value(s.nodes, p.x) })
+    let old = s.nodes.row(k).to_vec()
+    s.seen[k] = p.clone()
+    s.nodes.put(k, p.x)
+    let ill = s.f.update(mut s.nodes, k, old, off_f)?
+    for i in 0..s.over.len() { s.over[i].update(mut s.nodes, k, old, off_over[i])? }
+    for i in 0..s.off.len() { s.off[i].update(mut s.nodes, k, old, off_off[i])? }
+    ill
+}
+priv fn Pilot.shift_base(mut s: Pilot) {
+    let x = s.x()
+    s.f.shift(s.nodes, x)
+    for i in 0..s.over.len() { s.over[i].shift(s.nodes, x) }
+    for i in 0..s.off.len() { s.off[i].shift(s.nodes, x) }
+    s.nodes.shift(x)
+}
+/// A step towards the constraints and one along them.
+priv fn Pilot.next_step(mut s: Pilot, t: Task) -> (Vec<f64>, Vec<f64>) {
+    let l = s.limits_at(t)
+    l.hold_zero()
+    let free = l.b.len() + l.d.len() == 0
+    let first = if free { zeros(t.n) } else { step_to_limits(l, 0.8 * s.radius) }
+    let radius = std.f64.sqrt(s.radius * s.radius - dot(first, first))
+    // from the bounds themselves, which 0 may miss by the rounding of x
+    let x = s.x()
+    l.lb = minus(minus(t.lb, x), first)
+    l.ub = minus(minus(t.ub, x), first)
+    l.hold_zero()
+    let reached = linalg.matvec(l.a, first, l.b.len(), t.n)
+    for i in 0..l.b.len() { l.b[i] = std.f64.max(l.b[i] - reached[i], 0.0) }
+    let g = plus(s.f.slope(s.nodes, x), s.bend.bend(s.nodes, first))
+    let then = if free { step_in_bounds(g, l, radius, { v => s.bend.bend(s.nodes, v) }) } else { step_in_limits(g, l, radius, { v => s.bend.bend(s.nodes, v) }) }
+    (first, then)
+}
+priv fn Pilot.model_change(s: Pilot, step: [f64]) -> f64 { dot(step, along(s.f.slope(s.nodes, s.x()), 0.5, s.bend.bend(s.nodes, step))) }
+/// Raises the weight of the constraints until the step is worth it; false when another node is the best with the new one.
+priv fn Pilot.raise_penalty(mut s: Pilot, t: Task, step: [f64]) -> bool {
+    let l = s.limits_at(t)
+    let relief = std.f64.max(norm2(l.broken(zeros(t.n))) - norm2(l.broken(step)), 0.0)
+    let change = s.model_change(step)
+    let least = std.f64.sqrt(dot(s.cost_a, s.cost_a) + dot(s.cost_e, s.cost_e) + dot(s.cost_over, s.cost_over) + dot(s.cost_off, s.cost_off))
+    if relief > TINY * std.f64.abs(change) { least = std.f64.max(least, change / relief) }
+    let before = s.best
+    if s.penalty <= 1.5 * least {
+        s.penalty = std.f64.max(2.0 * least, 1.0)
+        s.find_best()
+    }
+    s.best == before
+}
+priv fn Pilot.lower_penalty(mut s: Pilot, t: Task) {
+    let all = Vec.new<Vec<f64>>()
+    for p in s.seen {
+        let row = t.over_a(p.x)
+        for v in p.over { row.push(v) }
+        for v in t.off_e(p.x) { row.push(v) }
+        for v in p.off { row.push(v) }
+        all.push(row)
+    }
+    let signed = t.b.len() + s.over.len()
+    let nearest = std.f64.INFINITY
+    for i in 0..all[0].len() {
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for row in all {
+            low = std.f64.min(low, row[i])
+            high = std.f64.max(high, row[i])
+        }
+        if low < 2.0 * high { nearest = std.f64.min(nearest, high - std.f64.min(0.0, low)) }
+        if i >= signed && -high < -2.0 * low { nearest = std.f64.min(nearest, -low - std.f64.min(0.0, -high)) }
+    }
+    if nearest == std.f64.INFINITY {
+        s.penalty = std.f64.min(s.penalty, 0.0)
+    } else {
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for p in s.seen {
+            low = std.f64.min(low, p.f)
+            high = std.f64.max(high, p.f)
+        }
+        if nearest > TINY * (high - low) { s.penalty = std.f64.min(s.penalty, (high - low) / nearest) }
+    }
+    s.find_best()
+}
+/// The gain of a step by what the models hoped for.
+priv fn Pilot.ratio(s: Pilot, step: [f64], p: Seen) -> f64 {
+    let at = s.seen[s.best]
+    let gain = s.merit(at.f, at.broken) - s.merit(p.f, p.broken)
+    // with the true constraints at both places, as COBYQA has it, not those of the models
+    let hoped = s.merit(0.0, at.broken) - s.merit(s.model_change(step), p.broken)
+    if std.f64.abs(hoped) > TINY * std.f64.abs(gain) { gain / std.f64.abs(hoped) } else { -1.0 }
+}
+/// A step to a place that makes the equations better when node k goes there.
+priv fn Pilot.geometry_step(mut s: Pilot, t: Task, k: u64) -> Vec<f64> fails { Error } {
+    let x = s.x()
+    let only = s.nodes.fit(axis(s.nodes.count, k, 1.0))?
+    let g = only.slope(s.nodes, x)
+    let real = s.limits_at(t)
+    let l = real.clone()
+    l.hold_zero()
+    let step = far_along_gradient(g, l, s.radius, { v => only.curve(s.nodes, v) })
+    let grown = s.nodes.determinants(plus(x, step))?[k]
+    let places = Vec.new<Vec<f64>>()
+    for j in 1..s.nodes.count { places.push(minus(s.nodes.row(if j == s.best { 0 } else { j }), s.nodes.row(s.best))) }
+    let other = far_along_lines(g, l, s.radius, places, { v => only.curve(s.nodes, v) })
+    let grown_other = s.nodes.determinants(plus(x, other))?[k]
+    if std.f64.abs(grown_other) > std.f64.abs(grown) {
+        step = other
+        grown = grown_other
+    }
+    if l.b.len() + l.d.len() == 0 { return step }
+    let tol = rounding_of(real.lb, real.ub)
+    let tol_b = rounding_of(l.b, [])
+    let free_low = std.Vec.from_fn(t.n, { i => real.lb[i] <= -tol })
+    let free_high = std.Vec.from_fn(t.n, { i => real.ub[i] >= tol })
+    let free_a = std.Vec.from_fn(l.b.len(), { i => l.b[i] >= tol_b })
+    let space = l.space(free_low, free_high, free_a)
+    let part = space.part(g)
+    let long = norm2(part)
+    if space.held_back() == 0 || space.held_back() == t.n || !(long > TINY * s.radius) { return step }
+    other = scaled(part, s.radius / long)
+    if only.curve(s.nodes, other) < 0.0 { other = scaled(other, -1.0) }
+    let speed = linalg.matvec(l.a, other, l.b.len(), t.n)
+    let worst: f64 = 0.0
+    let moved: f64 = 0.0
+    for i in 0..t.n {
+        worst = std.f64.max(worst, std.f64.max(real.lb[i] - other[i], other[i] - real.ub[i]))
+        if !free_low[i] || !free_high[i] { moved = std.f64.max(moved, std.f64.abs(other[i])) }
+    }
+    for i in 0..l.b.len() {
+        worst = std.f64.max(worst, speed[i] - l.b[i])
+        if !free_a[i] { moved = std.f64.max(moved, std.f64.abs(speed[i])) }
+    }
+    for v in minus(linalg.matvec(l.e, other, l.d.len(), t.n), l.d) { worst = std.f64.max(worst, std.f64.abs(v)) }
+    if worst <= std.f64.min(10.0 * moved, 0.01 * norm2(other)) && std.f64.abs(s.nodes.determinants(plus(x, other))?[k]) >= 0.1 * std.f64.abs(grown) {
+        step = clipped_to(other, real)
+    }
+    step
+}
+priv fn clipped_to(step: [f64], l: StepLimits) -> Vec<f64> {
+    let out = step.to_vec()
+    clip_to(mut out, l.lb, l.ub)
+    out
+}
+
+fn cobyqa(x0: [f64], cons: [Constraint], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Cobyqa) -> OptimizeResult {
+    assert o.initial_tr_radius > 0.0 && o.final_tr_radius >= 0.0 && o.initial_tr_radius >= o.final_tr_radius
+    let n = x0.len()
+    let t = new_task(n, cons, o)
+    let start = std.Vec.from_fn(n, { i => (held(x0[i], t.real_lb[i], t.real_ub[i]) - t.shift[i]) / t.factor[i] })
+    let penalty: f64 = 0.0
+    let nit = 0
+    let r = try { cobyqa_search(mut t, start, cons, mut penalty, mut nit, tell, o)? }
+    let status = if r is .Ok(v) { v } else { NO_ALGEBRA }
+    let end = t.best(penalty, o.feasibility_tol)
+    let known = std.f64.is_finite(end.f) && std.f64.is_finite(end.worst)
+    let success = known && (status == TARGET_FOUND || status == RADIUS_REACHED && end.worst <= o.feasibility_tol)
+    OptimizeResult { x: t.real(end.x), fun: end.f, nit, nfev: t.calls, status, success, message: cobyqa_message(status), maxcv: end.worst }
+}
+priv fn cobyqa_search(mut t: Task, start: [f64], cons: [Constraint], mut penalty: f64, mut nit: u64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Cobyqa) -> i64 fails { Error } {
+    let maxfev = o.maxfev ?? 500 * t.n
+    let maxiter = o.maxiter ?? 1000 * t.n
+    let (radius, last_radius) = (o.initial_tr_radius, o.final_tr_radius)
+    let widest = std.f64.INFINITY
+    for i in 0..t.n { widest = std.f64.min(widest, 0.5 * (t.ub[i] - t.lb[i])) }
+    if radius > widest {
+        radius = widest
+        last_radius = std.f64.min(last_radius, widest)
+    }
+    let nodes = nodes_around(start, t.lb, t.ub, radius)
+    let seen = Vec.new<Seen>()
+    for k in 0..nodes.count {
+        if k >= maxfev { return NO_ROUNDS_LEFT }
+        let p = t.ask(nodes.point(k), cons, tell)
+        if p.f <= o.f_target && p.worst <= o.feasibility_tol { return TARGET_FOUND }
+        seen.push(p)
+    }
+    let (over, off) = (seen[0].over.len(), seen[0].off.len())
+    let none = Surrogate { c: 0.0, g: [], w: [], h: [] }
+    let s = Pilot { nodes, seen, f: none.clone(), over: [], off: [], best: 0, penalty: 0.0, cost_a: zeros(t.b.len()), cost_e: zeros(t.d.len()), cost_over: zeros(over), cost_off: zeros(off), radius, resolution: radius, bend: none }
+    s.reset()?
+    s.find_best()
+    s.find_multipliers(t, s.x())?
+    s.sum_bends()
+    let status = GOING_ON
+    let (short_steps, very_short, poor): (u64, u64, u64) = (0, 0, 0)
+    while status == GOING_ON {
+        if nit >= maxiter { return NO_ROUNDS_LEFT }
+        nit += 1
+        if norm2(minus(s.x(), s.nodes.base)) >= 10.0 * s.radius {
+            s.shift_base()
+            s.sum_bends()
+        }
+        let radius_before = s.radius
+        let (first, then) = s.next_step(t)
+        let step = plus(first, then)
+        let long = norm2(step)
+        let finer = false
+        let mend = false
+        let leave = 0
+        if long <= 0.5 * s.resolution {
+            s.set_radius(s.radius * 0.1)
+            if radius_before > s.resolution {
+                short_steps = 0
+                very_short = 0
+            } else {
+                short_steps += 1
+                very_short = if long > 0.1 * s.resolution { 0 } else { very_short + 1 }
+            }
+            finer = short_steps >= 5 || very_short >= 3
+            if finer {
+                short_steps = 0
+                very_short = 0
+            } else {
+                let (k, far) = s.to_leave(.None)?
+                leave = k
+                mend = far > std.f64.max(s.radius, 2.0 * s.resolution)
+            }
+        } else {
+            let same_best = s.raise_penalty(t, step)
+            penalty = s.penalty
+            if same_best {
+                if t.calls >= maxfev { return NO_CALLS_LEFT }
+                let x = s.x()
+                let p = t.ask(plus(x, step), cons, tell)
+                if p.f <= o.f_target && p.worst <= o.feasibility_tol { return TARGET_FOUND }
+                let at = s.seen[s.best].clone()
+                if over + off > 0 && s.merit(p.f, p.broken) > s.merit(at.f, at.broken) && norm2(first) > 0.8 * 0.8 * s.radius {
+                    let l = s.limits_at(t)
+                    l.hold_zero()
+                    let more = step_to_limits(l, long)
+                    if norm2(more) > 0.0 {
+                        step = plus(step, more)
+                        if t.calls >= maxfev { return NO_CALLS_LEFT }
+                        p = t.ask(plus(x, step), cons, tell)
+                        if p.f <= o.f_target && p.worst <= o.feasibility_tol { return TARGET_FOUND }
+                    }
+                }
+                let ratio = s.ratio(step, p)
+                let place = s.to_leave(.Some(plus(x, step)))?
+                let ill = s.exchange(place.0, p)?
+                s.find_best()
+                long = norm2(step)
+                s.set_radius(if ratio <= 0.1 { 0.5 * s.radius } else if ratio <= 0.7 { std.f64.max(0.5 * s.radius, long) } else { std.f64.min(1.4142135623730951 * s.radius, std.f64.max(0.5 * s.radius, 2.0 * long)) })
+                if s.radius <= s.resolution {
+                    if ratio >= 0.01 {
+                        poor = 0
+                    } else {
+                        poor += 1
+                        let fresh = s.nodes.fit(std.Vec.from_fn(s.seen.len(), { k => s.seen[k].f }))?
+                        if norm2(s.f.slope(s.nodes, s.x())) < 10.0 * norm2(fresh.slope(s.nodes, s.x())) { poor = 0 }
+                        if poor >= 3 {
+                            s.reset()?
+                            poor = 0
+                        }
+                    }
+                }
+                s.find_multipliers(t, plus(s.x(), step))?
+                s.sum_bends()
+                let (k, far) = s.to_leave(.None)?
+                leave = k
+                mend = ill || ratio <= 0.1 && far > std.f64.max(s.radius, 2.0 * s.resolution)
+                finer = radius_before <= s.resolution && ratio <= 0.1 && !mend
+            }
+        }
+        if finer {
+            if s.resolution <= last_radius { return RADIUS_REACHED }
+            s.resolution = if 250.0 * last_radius < s.resolution { 0.1 * s.resolution } else if 16.0 * last_radius < s.resolution { std.f64.sqrt(s.resolution * last_radius) } else { last_radius }
+            s.radius = std.f64.max(0.5 * s.radius, s.resolution)
+            s.lower_penalty(t)
+            penalty = s.penalty
+        }
+        if mend {
+            let step = s.geometry_step(t, leave)?
+            if t.calls >= maxfev { return NO_CALLS_LEFT }
+            let p = t.ask(plus(s.x(), step), cons, tell)
+            if p.f <= o.f_target && p.worst <= o.feasibility_tol { return TARGET_FOUND }
+            s.exchange(leave, p)?
+            s.find_best()
+            s.sum_bends()
+        }
+    }
+    status
+}
