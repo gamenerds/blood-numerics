@@ -47,7 +47,7 @@ fn Discrete.law(d: Discrete, ask: Ask, x: f64) -> f64 {
         }
         .Ppf => d.search(x, false),
         .Isf => d.search(x, true),
-        .Moment => d.sum_over(d.low(), d.high(), Expect { maxcount: 1000000 }, { k => std.f64.pow(k, x) }),
+        .Moment => d.sum_over(d.low(), d.high(), Expect {}, 0.0, { k => std.f64.pow(k, x) }),
         .Entropy => d.entropy_by_sum(),
         .Mean | .Var | .Skew | .Kurtosis => from_moments(ask, { q => d.own(q, 0.0) }, { n => d.law(.Moment, n) }),
         .Low => 0.0,
@@ -124,37 +124,29 @@ fn Discrete.search(d: Discrete, q: f64, above: bool) -> f64 {
     }
     yes
 }
-fn Discrete.entropy_by_sum(d: Discrete) -> f64 { walked(d.low(), d.high(), d.law(.Ppf, 0.5), Expect {}, { k => special.entr(d.law(.Pdf, k)) }) }
-/// The sum of f(k) times the chance of k, from the median outwards.
-fn Discrete.sum_over(d: Discrete, lb: f64, ub: f64, o: Expect, f: f64 -> f64 from { f }) -> f64 { walked(lb, ub, d.law(.Ppf, 0.5), o, { k => f(k) * d.law(.Pdf, k) }) }
-fn walked(lb: f64, ub: f64, from: f64, o: Expect, f: f64 -> f64 from { f }) -> f64 {
-    if !(ub >= lb) { return 0.0 }
-    let piece = o.chunksize.to_f64()
-    if ub - lb <= piece { return sum_up(f, lb, ub) }
-    let x0 = std.f64.min(std.f64.max(from, lb), ub)
-    let count: f64 = 0.0
-    let sum: f64 = 0.0
-    let x = x0
-    while x < ub + 1.0 {
-        let n = std.f64.min(piece, ub + 1.0 - x)
-        let part = sum_up(f, x, x + n - 1.0)
-        count += n
-        sum += part
-        x += n
-        if std.f64.abs(part) < o.tolerance * n { break }
-        if count > o.maxcount.to_f64() { return sum }
-    }
-    x = x0 - 1.0
-    while x > lb - 1.0 {
-        let n = std.f64.min(piece, x - (lb - 1.0))
-        let last = x
-        let part = sum_up({ i => f(last - i) }, 0.0, n - 1.0)
-        count += n
-        sum += part
-        x -= n
-        if std.f64.abs(part) < o.tolerance * n || count > o.maxcount.to_f64() { break }
-    }
-    sum
+fn Discrete.entropy_by_sum(d: Discrete) -> f64 {
+    sum_of_terms(d.low(), d.high(), [d.centre()], Expect {}, false, { k =>
+        let p = d.law(.Pdf, k)
+        Term { plain: 0.0, weighed: special.entr(p), density: p }
+    })
+}
+/// A place among the values: the mean where there is a formula for it, or else the median.
+fn Discrete.centre(d: Discrete) -> f64 {
+    let mean = d.own(.Mean, 0.0) ?? std.f64.INFINITY
+    if std.f64.is_finite(mean) { mean } else { d.law(.Ppf, 0.5) }
+}
+/// How probable k is, for a sum. The pmf of poisson is, like SciPy's, a difference of large logarithms; as the density of a chi-square it keeps its digits.
+fn Discrete.chance(d: Discrete, front: Option<f64>, k: f64) -> f64 {
+    if d.family == .Poisson && d.shapes[0] > 100.0 { return 2.0 * special.ncx2_pdf(2.0 * d.shapes[0], 2.0 * (k + 1.0), 0.0) }
+    if front is .Some(c) { std.f64.exp(c + d.law(.Body, k)) } else { d.law(.Pdf, k) }
+}
+/// The sum of f(k) times the chance of k from lb to ub, where f is asked about 0 in the place `origin`.
+fn Discrete.sum_over(d: Discrete, lb: f64, ub: f64, o: Expect, origin: f64, f: f64 -> f64 from { f }) -> f64 {
+    let a = std.f64.max(std.f64.ceil(lb), d.low())
+    let b = std.f64.min(std.f64.floor(ub), d.high())
+    // The first part of a chance is one for all places.
+    let front = d.own(.Front, 0.0)
+    sum_of_terms(a, b, [d.centre(), origin], o, a == d.low() && b == d.high(), { k => term(f(k), d.chance(front, k)) })
 }
 @inline
 fn unit(p: f64) -> f64 { if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p } }
@@ -212,14 +204,19 @@ pub fn Discrete.moment(d: Discrete, order: u64) -> f64 {
     if !d.valid() { return std.f64.NAN }
     moved_moment(order, d.loc, 1.0, { n => d.standard_moment(n) })
 }
-fn Discrete.standard_moment(d: Discrete, order: u64) -> f64 { moment_by({ q => d.own(q, 0.0) }, order, { n => d.law(.Moment, n) }) }
+fn Discrete.standard_moment(d: Discrete, order: u64) -> f64 {
+    // The formulas of boltzmann cancel for a small parameter.
+    if d.family == .Boltzmann && d.shapes[0] < 0.1 { return d.sum_over(d.low(), d.high(), Expect {}, 0.0, { k => std.f64.pow(k, order.to_f64()) }) }
+    moment_by({ q => d.own(q, 0.0) }, order, { n => d.law(.Moment, n) })
+}
 /// The mean of f(X).
 pub fn Discrete.expect(d: Discrete, f: f64 -> f64 from { f }, o: Expect = Expect {}) -> f64 {
+    if !d.good() { return std.f64.NAN }
     let lb = if o.lb is .Some(b) { b - d.loc } else { d.low() }
     let ub = if o.ub is .Some(b) { b - d.loc } else { d.high() }
     let loc = d.loc
-    let sum = if d.family.anywhere() { d.sum_places(lb, ub, { k => f(k + loc) }) } else { d.sum_over(lb, ub, o, { k => f(k + loc) }) }
-    if o.conditional { sum / (d.held(.Sf, lb - 1.0) - d.held(.Sf, ub)) } else { sum }
+    let sum = if d.family.anywhere() { d.sum_places(lb, ub, { k => f(k + loc) }) } else { d.sum_over(lb, ub, o, 0.0 - loc, { k => f(k + loc) }) }
+    if !o.conditional { sum } else if d.family.anywhere() { sum / d.sum_places(lb, ub, { k => 1.0 }) } else { sum / (d.held(.Sf, lb - 1.0) - d.held(.Sf, ub)) }
 }
 /// The sum over the places of `rv_discrete` between two bounds.
 fn Discrete.sum_places(d: Discrete, lb: f64, ub: f64, f: f64 -> f64 from { f }) -> f64 {

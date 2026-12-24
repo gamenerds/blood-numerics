@@ -100,19 +100,6 @@ fn Continuous.too_far(d: Continuous, x: f64, q: f64, above: bool) -> f64 { if ab
 fn root_between(a: f64, b: f64, f: f64 -> f64 from {}) -> f64 {
     try { optimize.brentq(a, b, f, optimize.RootOptions { xtol: std.f64.MIN_POSITIVE, maxiter: 3000 })?.root } catch { _ => std.f64.NAN }
 }
-fn Continuous.moment_by_quad(d: Continuous, order: f64) -> f64 {
-    if d.family.by_density() { return integrate.quad({ x => std.f64.pow(x, order) * d.held(.Pdf, x) }, d.low(), d.high()).value }
-    integrate.quad({ q => std.f64.pow(d.held(.Ppf, q), order) }, 0.0, 1.0).value
-}
-fn Continuous.entropy_by_quad(d: Continuous) -> f64 {
-    let low = d.low()
-    let high = d.high()
-    let h = integrate.quad({ x => special.entr(d.law(.Pdf, x)) }, low, high).value
-    if !std.f64.is_nan(h) { return h }
-    if low == -std.f64.INFINITY { low = d.held(.Ppf, 1e-10) }
-    if high == std.f64.INFINITY { high = d.held(.Ppf, 1.0 - 1e-10) }
-    integrate.quad({ x => special.entr(d.law(.Pdf, x)) }, low, high).value
-}
 /// Mean, variance, skewness or kurtosis out of moments about 0, where the family has no formula.
 fn Continuous.by_moments(d: Continuous, ask: Ask) -> f64 { from_moments(ask, { q => d.own(q, 0.0) }, { n => d.law(.Moment, n) }) }
 fn from_moments(ask: Ask, own: Ask -> Option<f64> from { own }, moment: f64 -> f64 from { moment }) -> f64 {
@@ -123,7 +110,10 @@ fn from_moments(ask: Ask, own: Ask -> Option<f64> from { own }, moment: f64 -> f
     let var = given ?? moment(2.0) - mean * mean
     if ask == .Skew { return ((-mean * mean - 3.0 * var) * mean + moment(3.0)) / std.f64.pow(var, 1.5) }
     let third = if own(.Skew) is .Some(s) { s * std.f64.pow(var, 1.5) } else { (-mean * mean - 3.0 * var) * mean + moment(3.0) }
-    (((-mean * mean - 6.0 * var) * mean - 4.0 * third) * mean + moment(4.0)) / (var * var) - 3.0
+    let fourth = moment(4.0)
+    // Without an end the fourth moment outweighs all that is taken off it.
+    if fourth == std.f64.INFINITY && std.f64.is_finite(var) { return fourth }
+    (((-mean * mean - 6.0 * var) * mean - 4.0 * third) * mean + fourth) / (var * var) - 3.0
 }
 
 /// Whether the distribution has a density at x.
@@ -190,7 +180,11 @@ pub fn Continuous.moment(d: Continuous, order: u64) -> f64 {
     moved_moment(order, d.loc, d.scale, { n => d.standard_moment(n) })
 }
 fn Continuous.standard_moment(d: Continuous, order: u64) -> f64 {
-    moment_by({ q => d.own(q, 0.0) }, order, { n => d.law(.Moment, n) })
+    // The mean 0 of its symmetry is none for tukeylambda with long tails.
+    if d.family == .Tukeylambda && order.to_f64() * d.shapes[0] <= -1.0 { return d.moment_by_quad(order.to_f64()) }
+    let m = moment_by({ q => d.own(q, 0.0) }, order, { n => d.law(.Moment, n) })
+    // The formulas say only that there is none. The integral tells an infinite one, and its sign, from one that does not exist.
+    if std.f64.is_finite(m) { m } else { d.moment_by_quad(order.to_f64()) }
 }
 /// The moment about 0 of a whole order: by its own formula, or else out of mean, variance, skewness and kurtosis where there are formulas for them.
 fn moment_by(own: Ask -> Option<f64> from { own }, order: u64, moment: f64 -> f64 from { moment }) -> f64 {
@@ -223,24 +217,6 @@ fn moved_moment(order: u64, loc: f64, scale: f64, moment: u64 -> f64 from { mome
     let sum: f64 = 0.0
     for k in 0..order { sum += choose(order, k) * std.f64.pow(by, k.to_f64()) * moment(k) }
     (sum + std.f64.pow(by, n) * last) * std.f64.pow(loc, n)
-}
-/// The mean of f(X), by quadrature over the lower tail, the body and the upper tail.
-pub fn Continuous.expect(d: Continuous, f: f64 -> f64 from { f }, o: Expect = Expect {}) -> f64 {
-    // The density of an angle goes on for ever; the mean is that over one turn.
-    let round = d.family is .Vonmises
-    let lb = o.lb ?? d.loc + (if round { -std.f64.PI } else { d.low() }) * d.scale
-    let ub = o.ub ?? d.loc + (if round { std.f64.PI } else { d.high() }) * d.scale
-    let first = d.cdf(lb)
-    let share = d.cdf(ub) - first
-    let c = d.origin() + d.law(.Ppf, first + share * 0.05) * d.scale
-    let e = d.origin() + d.law(.Ppf, first + share * 0.95) * d.scale
-    let sum = d.expect_between(lb, c, o.quad, f) + d.expect_between(c, e, o.quad, f) + d.expect_between(e, ub, o.quad, f)
-    if o.conditional { sum / share } else { sum }
-}
-fn Continuous.expect_between(d: Continuous, a: f64, b: f64, q: integrate.Quad, f: f64 -> f64 from { f }) -> f64 {
-    // An infinite density is no hindrance at an end.
-    if a < d.loc && d.loc < b && d.pdf(d.loc) == std.f64.INFINITY { return d.expect_between(a, d.loc, q, f) + d.expect_between(d.loc, b, q, f) }
-    integrate.quad({ x => f(x) * d.pdf(x) }, a, b, q).value
 }
 /// The negative logarithm of the likelihood of `x`: infinite when a value lies outside of the support.
 pub fn Continuous.nnlf(d: Continuous, x: [f64]) -> f64 {
