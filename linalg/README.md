@@ -12,6 +12,20 @@ let e = linalg.eigh(a, 2)?                    // e.values, and e.rows: vector i 
 
 [`nd`](../nd) offers the same on arrays, for complex numbers too, and for stacks of matrices.
 
+## What to know
+
+- The size of the numbers does not matter between 1e-300 and 1e300. Beyond that, digits get lost.
+- `det` of a large matrix leaves the range of `f64` early, as in numpy. `slogdet` does not.
+- A matrix without an inverse fails with `Error.Singular` when a pivot is exactly 0. If rounding leaves a tiny pivot instead, the answer is very large numbers. `cond` tells.
+- With nan or infinity in the matrix, `eig` and `svd` fail with `Error.NotConverged`; the others give nan.
+- Not here: complex numbers and stacks (see `nd`), and what `scipy.linalg` has beyond numpy (see [`scilinalg`](../scilinalg)).
+
+## How it was checked
+
+29,512 calls against numpy 2.5.5: 14 kinds of matrices (random, symmetric, missing rank, Hilbert, Jordan blocks, rows of very different size and others) of 0 to 20 rows, each at 11 sizes of the numbers from 2^-1040 to 2^1022. `eigh`, `eig`, `svd` and `qr` also ran on 11 kinds at every number of rows from 2 to 241. The recordings of numpy's own tests run through `nd`, see [`nd`](../nd).
+
+## Speed
+
 It uses one core. Milliseconds, the best of 14, against numpy with Apple's matrix library:
 
 | | Blood | [`accel`](../accel) | numpy |
