@@ -1,0 +1,543 @@
+namespace sparselinalg
+
+// The implicitly restarted Arnoldi method: D. C. Sorensen, SIAM J. Matrix Anal. Appl. 13 (1992), as ARPACK does it (R. B. Lehoucq, D. C. Sorensen
+// and C. Yang, "ARPACK Users' Guide", SIAM 1998): with its start, its rules for an end and its choice of shifts, so that the answer for a loose
+// tolerance is ARPACK's too.
+
+/// Which eigenvalues: those of largest or smallest magnitude, real part (or value, of a symmetric matrix) or imaginary part.
+@derive(Copy)
+pub enum Which {
+    LM
+    SM
+    LR
+    SR
+    LI
+    SI
+    /// The largest values, of a symmetric matrix.
+    LA
+    /// The smallest values.
+    SA
+    /// Half of them from each end, of a symmetric matrix.
+    BE
+}
+@derive(Copy)
+enum Shape {
+    Symmetric
+    General
+}
+/// OP V = V H + resid e^H, with the columns of V one after the other and V^H B V = 1. `held` is B resid and `rnorm` its length in B.
+struct Basis<T> { n: u64, m: u64, shape: Shape, general: bool, v: Vec<T>, h: Vec<T>, resid: Vec<T>, held: Vec<T>, rnorm: f64, chance: Signs }
+
+/// H of the first few steps has numbers only where they may be: two diagonals that are alike for a symmetric matrix.
+fn Basis.new<T: Number + Copy>(n: u64, m: u64, shape: Shape, general: bool, seed: u64) -> Basis<T> {
+    Basis { n, m, shape, general, v: zeros_of<T>(n * m), h: zeros_of<T>(m * m), resid: zeros_of<T>(n), held: zeros_of<T>(n), rnorm: 0.0, chance: Signs { state: seed } }
+}
+/// B resid and its length.
+fn Basis.measure<T: Number + Copy>(mut s: Basis<T>, b: [T] -> Vec<T> from { b }) {
+    if s.general {
+        s.held = owned(b(s.resid))
+        s.rnorm = std.f64.sqrt(Number.inner(s.resid, s.held).size())
+    } else {
+        s.held = owned(s.resid)
+        s.rnorm = length(s.resid)
+    }
+}
+/// Takes the parts along the first k columns out of the residual and gives them.
+fn Basis.square_off<T: Number + Copy>(mut s: Basis<T>, k: u64) -> Vec<T> {
+    let parts = Vec.with_capacity<T>(k)
+    for j in 0..k { parts.push(Number.inner(s.v[j * s.n..(j + 1) * s.n], s.held)) }
+    take_columns(mut s.resid, s.v, s.n, parts)
+    parts
+}
+/// y -= V parts
+fn take_columns<T: Number + Copy>(mut y: [T], v: [T], n: u64, parts: [T]) { for j in 0..parts.len() { Number.add_scaled(mut y, neg(parts[j]), v[j * n..(j + 1) * n]) } }
+
+/// A new residual: the one that is there or, without `given`, one by chance, put into the range of OP the first time, and square to k columns.
+/// False when nothing is left of it.
+fn Basis.start<T: Number + Copy>(mut s: Basis<T>, op: ([T], [T]) -> Vec<T> from { op }, b: [T] -> Vec<T> from { b }, given: bool, first: bool, k: u64) -> bool {
+    if !given { s.resid = Signs.list(mut s.chance, s.n) }
+    if first {
+        let x = owned(s.resid)
+        let bx = if s.general { owned(b(x)) } else { owned(x) }
+        s.resid = owned(op(x, bx))
+    }
+    Basis.measure(mut s, { x => b(x) })
+    if k == 0 { return true }
+    for _ in 0..5 {
+        let before = s.rnorm
+        let _ = Basis.square_off(mut s, k)
+        Basis.measure(mut s, { x => b(x) })
+        if s.rnorm > HALF_ROOT * before { return true }
+    }
+    s.resid = zeros_of<T>(s.n)
+    s.rnorm = 0.0
+    false
+}
+const HALF_ROOT: f64 = 0.7071067811865476
+/// Steps k to end - 1. False when no new direction can be found.
+fn Basis.extend<T: Number + Copy>(mut s: Basis<T>, op: ([T], [T]) -> Vec<T> from { op }, b: [T] -> Vec<T> from { b }, k: u64, end: u64) -> bool {
+    let (n, m) = (s.n, s.m)
+    for j in k..end {
+        let beta = s.rnorm
+        let fresh = !(beta > 0.0)
+        if fresh {
+            // the space so far is one that OP does not leave: on with another direction
+            beta = 0.0
+            let found = false
+            for t in 0u64..3 { if !found { found = Basis.start(mut s, { x, bx => op(x, bx) }, { x => b(x) }, false, t == 0, j) } }
+            if !found { return false }
+        }
+        let x = owned(s.resid)
+        let size = Number.of<T>(s.rnorm)
+        for i in 0..n { x[i] = x[i].over(size) }
+        for i in 0..n { s.v[j * n + i] = x[i].own() }
+        let bx = Vec.new<T>()
+        if s.general {
+            bx = owned(s.held)
+            for i in 0..n { bx[i] = bx[i].over(size) }
+        } else { bx = owned(x) }
+        s.resid = owned(op(x, bx))
+        Basis.measure(mut s, { y => b(y) })
+        let before = s.rnorm
+        let parts = Basis.square_off(mut s, j + 1)
+        Basis.measure(mut s, { y => b(y) })
+        if !(s.rnorm > HALF_ROOT * before) {
+            // much of it is gone, and with it the rest is no longer square to V
+            for again in 0u64..2 {
+                before = s.rnorm
+                let more = Basis.square_off(mut s, j + 1)
+                for i in 0..j + 1 { parts[i] = parts[i].plus(more[i]) }
+                Basis.measure(mut s, { y => b(y) })
+                if s.rnorm > HALF_ROOT * before { break }
+                if again == 1 {
+                    s.resid = zeros_of<T>(n)
+                    s.held = zeros_of<T>(n)
+                    s.rnorm = 0.0
+                }
+            }
+        }
+        for i in 0..m { s.h[j * m + i] = zero<T>() }
+        if j > 0 { s.h[(j - 1) * m + j] = Number.of(beta) }
+        match s.shape {
+            .Symmetric => {
+                s.h[j * m + j] = Number.of(parts[j].re())
+                if j > 0 { s.h[j * m + j - 1] = Number.of(beta) }
+            },
+            .General => for i in 0..j + 1 { s.h[j * m + i] = parts[i].own() },
+        }
+    }
+    if s.shape is .General {
+        let from = if k > 0 { k - 1 } else { 0 }
+        for i in from..end - 1 { if s.h[i * m + i + 1].size() <= Basis.nothing(s, i, end) { s.h[i * m + i + 1] = zero<T>() } }
+    }
+    true
+}
+/// A number below the diagonal between i and i + 1 of this size or less counts as 0; H has `k` columns.
+fn Basis.nothing<T: Number + Copy>(s: Basis<T>, i: u64, k: u64) -> f64 {
+    let m = s.m
+    let near = s.h[i * m + i].rough() + s.h[(i + 1) * m + i + 1].rough()
+    if near == 0.0 {
+        for j in 0..k {
+            let sum: f64 = 0.0
+            for r in 0..std.num.min(j + 2, k) { sum += s.h[j * m + r].size() }
+            near = std.f64.max(near, sum)
+        }
+    }
+    let floor = if s.shape is .General { std.f64.MIN_POSITIVE * (s.n.to_f64() / std.f64.EPSILON) } else { 0.0 }
+    std.f64.max(floor, std.f64.EPSILON * near)
+}
+
+/// QR steps with these shifts on H, which is full, and on V: what is left are `keep` steps as if begun with a better vector. Gives how many
+/// are left: one more when only one of two conjugate shifts was given.
+@overflow(wrap)
+fn Basis.restart<T: Number + Copy>(mut s: Basis<T>, keep: u64, shifts: [fourier.Complex]) -> u64 {
+    let m = s.m
+    let keep = keep
+    let q = zeros_of<T>(m * m)
+    for i in 0..m { q[i * m + i] = Number.of(1.0) }
+    let whole = zero<T>().is_complex()
+    let jj: u64 = 0
+    while jj < shifts.len() {
+        let shift = shifts[jj]
+        let two = !whole && shift.im != 0.0
+        if two && jj + 1 == shifts.len() {
+            keep += 1
+            break
+        }
+        let from: u64 = 0
+        while from + 1 < m {
+            let last = from
+            while last + 1 < m {
+                if std.f64.abs(s.h[last * m + last + 1].re()) <= Basis.nothing(s, last, m - jj) {
+                    s.h[last * m + last + 1] = zero<T>()
+                    break
+                }
+                last += 1
+            }
+            if last == from || from >= keep { from += 1 } else if two && last == from + 1 { from += 2 } else {
+                if two { chase_two(mut s.h, mut q, m, from, last, shift) } else { chase(mut s.h, mut q, m, from, last, Number.pair(shift.re, shift.im), jj) }
+                from = last + 1
+            }
+        }
+        jj += if two { 2 } else { 1 }
+    }
+    // the numbers below the diagonal become real and not less than 0
+    for j in 0..std.num.min(keep, m - 1) {
+        let x = s.h[j * m + j + 1].own()
+        if x.re() < 0.0 || x.im() != 0.0 {
+            let t = x.over(Number.of(x.size()))
+            for c in j..m { s.h[c * m + j + 1] = s.h[c * m + j + 1].by(t.conj()) }
+            for r in 0..std.num.min(j + 3, m) { s.h[(j + 1) * m + r] = s.h[(j + 1) * m + r].by(t) }
+            for r in 0..m { q[(j + 1) * m + r] = q[(j + 1) * m + r].by(t) }
+            s.h[j * m + j + 1] = Number.of(s.h[j * m + j + 1].re())
+        }
+    }
+    for i in 0..std.num.min(keep, m - 1) { if s.h[i * m + i + 1].re() <= Basis.nothing(s, i, keep) { s.h[i * m + i + 1] = zero<T>() } }
+    if s.shape is .Symmetric {
+        for j in 0..m {
+            for i in 0..m { if i > j + 1 || i + 1 < j { s.h[j * m + i] = zero<T>() } }
+            if j > 0 { s.h[j * m + j - 1] = s.h[(j - 1) * m + j].own() }
+        }
+    }
+    let beta = if keep < m { s.h[(keep - 1) * m + keep].own() } else { zero<T>() }
+    let on = beta.re() > 0.0
+    s.v = turned_basis(s.v, s.n, q, m, if on { keep + 1 } else { keep })
+    while s.v.len() < s.n * m { s.v.push(zero<T>()) }
+    let part = q[(keep - 1) * m + m - 1].own()
+    scale_all(mut s.resid, part)
+    if on { Number.add_scaled(mut s.resid, beta, s.v[keep * s.n..(keep + 1) * s.n]) }
+    keep
+}
+/// The first `cols` columns of V Q, a few rows at a time, so that they stay near.
+@overflow(wrap)
+fn turned_basis<T: Number + Copy>(v: [T], n: u64, q: [T], m: u64, cols: u64) -> Vec<T> {
+    let out = zeros_of<T>(n * cols)
+    let step: u64 = 128
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + step, n)
+        for j in 0..cols {
+            let part = zeros_of<T>(to - from)
+            for k in 0..m {
+                let by = q[j * m + k].own()
+                if !is_zero(by) { Number.add_scaled(mut part, by, v[k * n + from..k * n + to]) }
+            }
+            for i in from..to { out[j * n + i] = part[i - from].own() }
+        }
+        from = to
+    }
+    out
+}
+/// One step with one shift on the block from..=last of H.
+@overflow(wrap)
+fn chase<T: Number + Copy>(mut h: [T], mut q: [T], m: u64, from: u64, last: u64, shift: T, done: u64) {
+    let f = h[from * m + from].minus(shift)
+    let g = h[from * m + from + 1].own()
+    for i in from..last {
+        let (c, s, r) = givens(f, g)
+        if i > from {
+            h[(i - 1) * m + i] = r
+            h[(i - 1) * m + i + 1] = zero<T>()
+        }
+        for k in i..m {
+            let (x, y) = (h[k * m + i].own(), h[k * m + i + 1].own())
+            h[k * m + i] = x.grow(c).plus(s.by(y))
+            h[k * m + i + 1] = y.grow(c).minus(s.conj().by(x))
+        }
+        turn_right(mut h, m, i, std.num.min(i + 2, last) + 1, c, s)
+        turn_right(mut q, m, i, std.num.min(i + done + 2, m), c, s)
+        if i + 1 < last {
+            f = h[i * m + i + 1].own()
+            g = h[i * m + i + 2].own()
+        }
+    }
+}
+@overflow(wrap)
+fn turn_right<T: Number + Copy>(mut a: [T], m: u64, i: u64, rows: u64, c: f64, s: T) {
+    for r in 0..rows {
+        let (x, y) = (a[i * m + r].own(), a[(i + 1) * m + r].own())
+        a[i * m + r] = x.grow(c).plus(s.conj().by(y))
+        a[(i + 1) * m + r] = y.grow(c).minus(s.by(x))
+    }
+}
+/// One step with two conjugate shifts in real numbers: a bulge of three.
+@overflow(wrap)
+fn chase_two<T: Number + Copy>(mut h: [T], mut q: [T], m: u64, from: u64, last: u64, shift: fourier.Complex) {
+    let at = from * m + from
+    let (h11, h21, h12, h22, h32) = (h[at].re(), h[at + 1].re(), h[at + m].re(), h[at + m + 1].re(), h[at + m + 2].re())
+    let s = 2.0 * shift.re
+    let t = std.f64.hypot(shift.re, shift.im)
+    let (u0, u1, u2) = ((h11 * (h11 - s) + t * t) / h21 + h12, h11 + h22 - s, h32)
+    for i in from..last {
+        let three = last - i >= 2
+        if !three { u2 = 0.0 }
+        // the mirror that sends u to a multiple of (1, 0, 0)
+        let far = std.f64.hypot(u1, u2)
+        let (beta, tau): (f64, f64) = (u0, 0.0)
+        let (w1, w2): (f64, f64) = (0.0, 0.0)
+        if far != 0.0 {
+            let long = std.f64.hypot(u0, far)
+            beta = if u0 >= 0.0 { -long } else { long }
+            tau = (beta - u0) / beta
+            w1 = u1 / (u0 - beta)
+            w2 = u2 / (u0 - beta)
+        }
+        if i > from {
+            h[(i - 1) * m + i] = Number.of(beta)
+            h[(i - 1) * m + i + 1] = zero<T>()
+            if three { h[(i - 1) * m + i + 2] = zero<T>() }
+        }
+        for k in i..m {
+            let p = k * m + i
+            let sum = tau * (h[p].re() + w1 * h[p + 1].re() + (if three { w2 * h[p + 2].re() } else { 0.0 }))
+            h[p] = Number.of(h[p].re() - sum)
+            h[p + 1] = Number.of(h[p + 1].re() - sum * w1)
+            if three { h[p + 2] = Number.of(h[p + 2].re() - sum * w2) }
+        }
+        mirror_right(mut h, m, i, std.num.min(i + 3, last) + 1, three, tau, w1, w2)
+        mirror_right(mut q, m, i, m, three, tau, w1, w2)
+        if i + 1 < last {
+            u0 = h[i * m + i + 1].re()
+            u1 = h[i * m + i + 2].re()
+            if i + 2 < last { u2 = h[i * m + i + 3].re() }
+        }
+    }
+}
+@overflow(wrap)
+fn mirror_right<T: Number + Copy>(mut a: [T], m: u64, i: u64, rows: u64, three: bool, tau: f64, w1: f64, w2: f64) {
+    for r in 0..rows {
+        let p = i * m + r
+        let sum = tau * (a[p].re() + w1 * a[p + m].re() + (if three { w2 * a[p + 2 * m].re() } else { 0.0 }))
+        a[p] = Number.of(a[p].re() - sum)
+        a[p + m] = Number.of(a[p + m].re() - sum * w1)
+        if three { a[p + 2 * m] = Number.of(a[p + 2 * m].re() - sum * w2) }
+    }
+}
+
+/// Eigenvalues of OP, or the estimates so far, and how far each may be off.
+/// `signed` for a complex matrix, whose imaginary parts are ranked with their signs; those of a real one come in pairs.
+struct Ritz { signed: bool, values: Vec<fourier.Complex>, bounds: Vec<f64> }
+/// The order in which Shell's sort leaves these: rising, or falling.
+fn shell_order(key: [f64], falling: bool) -> Vec<u64> {
+    let n = key.len()
+    let at = Vec.with_capacity<u64>(n)
+    for i in 0..n { at.push(i) }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let pos = i
+            while pos >= gap {
+                let (x, y) = (key[at[pos - gap]], key[at[pos]])
+                if !(if falling { x < y } else { x > y }) { break }
+                let t = at[pos]
+                at[pos] = at[pos - gap]
+                at[pos - gap] = t
+                pos -= gap
+            }
+        }
+        gap /= 2
+    }
+    at
+}
+/// The first `n` in another order.
+fn Ritz.reorder(mut r: Ritz, at: [u64]) {
+    let (values, bounds) = (r.values.clone(), r.bounds.clone())
+    for i in 0..at.len() {
+        r.values[i] = values[at[i]]
+        r.bounds[i] = bounds[at[i]]
+    }
+}
+fn key_of(x: fourier.Complex, which: Which, signed: bool) -> f64 {
+    match which {
+        .LM | .SM => std.f64.hypot(x.re, x.im),
+        .LI | .SI => if signed { x.im } else { std.f64.abs(x.im) },
+        _ => x.re,
+    }
+}
+fn is_small(which: Which) -> bool { which is .SM | .SR | .SI | .SA }
+/// The first n so that those `which` asks for come last.
+fn Ritz.sort(mut r: Ritz, n: u64, which: Which) {
+    let key = Vec.with_capacity<f64>(n)
+    for i in 0..n { key.push(key_of(r.values[i], which, r.signed)) }
+    Ritz.reorder(mut r, shell_order(key, is_small(which)))
+}
+fn Ritz.swap(mut r: Ritz, i: u64, j: u64) {
+    let (x, y) = (r.values[i], r.bounds[i])
+    r.values[i] = r.values[j]
+    r.bounds[i] = r.bounds[j]
+    r.values[j] = x
+    r.bounds[j] = y
+}
+/// The wanted `keep` come last, the shifts before them, those with the largest bounds first if `ranked`. For real matrices two conjugate values
+/// are not parted: gives how many are kept.
+fn Ritz.choose(mut r: Ritz, keep: u64, which: Which, pairs: bool, ranked: bool) -> u64 {
+    let n = r.values.len()
+    let keep = keep
+    let drop = n - keep
+    if which is .BE {
+        Ritz.sort(mut r, n, .LA)
+        if keep > 1 { for i in 0..std.num.min(keep / 2, drop) { Ritz.swap(mut r, i, std.num.max(keep / 2, drop) + i) } }
+    } else {
+        if pairs {
+            let before: Which = match which {
+                .LM => .LR,
+                .SM => .SR,
+                .LR | .LI => .LM,
+                _ => .SM,
+            }
+            Ritz.sort(mut r, n, before)
+        }
+        Ritz.sort(mut r, n, which)
+    }
+    if pairs && drop > 0 {
+        let (x, y) = (r.values[drop], r.values[drop - 1])
+        if x.re - y.re == 0.0 && x.im + y.im == 0.0 {
+            drop -= 1
+            keep += 1
+        }
+    }
+    if ranked { Ritz.reorder(mut r, shell_order(r.bounds[0..drop], true)) }
+    keep
+}
+const EPS23: f64 = 3.666852862501036e-11
+fn wide(x: fourier.Complex) -> f64 { std.f64.max(EPS23, std.f64.hypot(x.re, x.im)) }
+
+/// `values` and the columns of `y`, both in the order of the small matrix, of those that have converged; `ending` are the same values in the order
+/// of the last sort. `code` is 0, or 1 after too many rounds, or ARPACK's number for another failure.
+struct Found { code: i64, rounds: u64, values: Vec<fourier.Complex>, y: Vec<Vec<fourier.Complex>>, ending: Vec<fourier.Complex> }
+
+/// Eigenvalues and vectors, of length 1, of H.
+fn Basis.small<T: Number + nd.Field + nd.Num + Copy>(s: Basis<T>) -> Option<(Vec<fourier.Complex>, Vec<Vec<fourier.Complex>>)> {
+    let m = s.m
+    let vectors = Vec.with_capacity<Vec<fourier.Complex>>(m)
+    if s.shape is .Symmetric {
+        let d = Vec.with_capacity<f64>(m)
+        let e = Vec.with_capacity<f64>(m)
+        for i in 0..m {
+            d.push(Number.re(s.h[i * m + i]))
+            if i + 1 < m { e.push(Number.re(s.h[i * m + i + 1])) }
+        }
+        let z = linalg.identity(m)
+        if !turn_diagonal(mut d, mut e, mut z, m) { return .None }
+        let values = Vec.with_capacity<fourier.Complex>(m)
+        for j in 0..m {
+            values.push(fourier.complex(d[j], 0.0))
+            let y = Vec.with_capacity<fourier.Complex>(m)
+            for i in 0..m { y.push(fourier.complex(z[j * m + i], 0.0)) }
+            vectors.push(y)
+        }
+        return .Some((values, vectors))
+    }
+    let rows = Vec.with_capacity<T>(m * m)
+    for i in 0..m { for j in 0..m { rows.push(Number.own(s.h[j * m + i])) } }
+    let (values, y) = nd.Field.eig_of(rows, m) ?? return .None
+    for j in 0..m {
+        let col = Vec.with_capacity<fourier.Complex>(m)
+        for i in 0..m { col.push(y[i * m + j]) }
+        vectors.push(col)
+    }
+    .Some((values, vectors))
+}
+/// `k` eigenvalues of OP from a basis of `s.m` directions. The start is in `s.resid` when `given`.
+fn Basis.run<T: Number + nd.Field + nd.Num + Copy>(mut s: Basis<T>, op: ([T], [T]) -> Vec<T> from { op }, b: [T] -> Vec<T> from { b }, given: bool, k: u64, which: Which, tol: f64, maxiter: u64) -> Found {
+    let m = s.m
+    let pairs = s.shape is .General && !Number.is_complex(zero<T>())
+    let _ = Basis.start(mut s, { x, bx => op(x, bx) }, { x => b(x) }, given, true, 0)
+    if s.rnorm == 0.0 { return Found.none(-9, 0) }
+    if !Basis.extend(mut s, { x, bx => op(x, bx) }, { x => b(x) }, 0, k) { return Found.none(-9999, 0) }
+    let keep = k
+    let round: u64 = 0
+    while true {
+        round += 1
+        if !Basis.extend(mut s, { x, bx => op(x, bx) }, { x => b(x) }, keep, m) { return Found.none(-9999, round) }
+        let (values, y) = Basis.small(s) ?? return Found.none(-8, round)
+        let bounds = Vec.with_capacity<f64>(m)
+        for j in 0..m { bounds.push(s.rnorm * std.f64.hypot(y[j][m - 1].re, y[j][m - 1].im)) }
+        let r = Ritz { signed: s.shape is .General && !pairs, values: values.clone(), bounds: bounds.clone() }
+        keep = Ritz.choose(mut r, k, which, pairs, true)
+        let wanted = keep
+        let drop = m - keep
+        let good: u64 = 0
+        for i in drop..m { if r.bounds[i] <= tol * wide(r.values[i]) { good += 1 } }
+        // a shift that is an eigenvalue already is kept
+        for i in 0..m - wanted {
+            if r.bounds[i] == 0.0 {
+                drop -= 1
+                keep += 1
+            }
+        }
+        if good >= wanted || round > maxiter || drop == 0 {
+            let code: i64 = if good >= wanted { 0 } else if round > maxiter && drop > 0 { 1 } else { 3 }
+            return Found.of(values, bounds, y, r, good, wanted, k, which, pairs, tol, code, round)
+        }
+        let before = keep
+        keep += std.num.min(good, drop / 2)
+        if keep == 1 && m >= 6 { keep = m / 2 } else if keep == 1 && m > (if s.shape is .Symmetric { 2 } else { 3 }) { keep = 2 }
+        if pairs { keep = std.num.min(keep, m - 2) }
+        if before < keep { keep = Ritz.choose(mut r, keep, which, pairs, true) }
+        keep = Basis.restart(mut s, keep, r.values[0..m - keep])
+        Basis.measure(mut s, { x => b(x) })
+    }
+    Found.none(-9999, round)
+}
+fn Found.none(code: i64, rounds: u64) -> Found { Found { code, rounds, values: [], y: [], ending: [] } }
+/// The `good` best of the wanted values. `r` has them as `choose` left them.
+fn Found.of(values: [fourier.Complex], bounds: [f64], y: [Vec<fourier.Complex>], r: Ritz, good: u64, wanted: u64, k: u64, which: Which, pairs: bool, tol: f64, code: i64, rounds: u64) -> Found {
+    let m = values.len()
+    // without vectors: the wanted first, the most exact of them first, and then as `which` would sort them
+    let last = Ritz { signed: r.signed, values: r.values.clone(), bounds: r.bounds.clone() }
+    if which is .BE {
+        Ritz.sort(mut last, m, .SA)
+        let half = k / 2
+        if k > 1 { for i in 0..std.num.min(half, m - k) { Ritz.swap(mut last, k - half + i, m - std.num.min(half, m - k) + i) } }
+    } else {
+        let other: Which = match which {
+            .LM => .SM,
+            .SM => .LM,
+            .LR => .SR,
+            .SR => .LR,
+            .LI => .SI,
+            .SI => .LI,
+            .LA => .SA,
+            _ => .LA,
+        }
+        if pairs {
+            let first: Which = match which {
+                .LM => .SR,
+                .SM => .LR,
+                .LR | .LI => .SM,
+                _ => .LM,
+            }
+            Ritz.sort(mut last, m, first)
+        }
+        Ritz.sort(mut last, m, other)
+    }
+    let share = Vec.with_capacity<f64>(wanted)
+    for i in 0..wanted { share.push(last.bounds[i] / wide(last.values[i])) }
+    Ritz.reorder(mut last, shell_order(share, false))
+    Ritz.sort(mut last, good, if which is .BE { .LA } else { which })
+    // with vectors: by the order of the small matrix
+    let index = Vec.with_capacity<f64>(m)
+    for i in 0..m { index.push(i.to_f64()) }
+    let again = Ritz { signed: r.signed, values: values.to_vec(), bounds: index }
+    let _ = Ritz.choose(mut again, k, which, pairs, false)
+    let chosen = std.Vec.filled(m, false)
+    let count: u64 = 0
+    for back in 1..m + 1 {
+        let i = m - back
+        let j = again.bounds[i].to_u64()
+        if count < good && bounds[j] <= tol * wide(again.values[i]) {
+            chosen[j] = true
+            count += 1
+        }
+    }
+    if count != good { return Found.none(if pairs { -15 } else { -17 }, rounds) }
+    let out = Found { code, rounds, values: [], y: [], ending: last.values[0..good].to_vec() }
+    for j in 0..m {
+        if chosen[j] {
+            out.values.push(values[j])
+            out.y.push(y[j].clone())
+        }
+    }
+    out
+}

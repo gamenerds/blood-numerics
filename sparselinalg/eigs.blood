@@ -1,0 +1,271 @@
+namespace sparselinalg
+
+// A few eigenvalues and vectors of a large matrix.
+
+pub enum ArpackError {
+    /// The rounds are used up. `values` and the columns of `vectors` are those that were found.
+    NoConvergence { rounds: u64, values: Vec<fourier.Complex>, vectors: nd.Array<fourier.Complex> }
+    /// ARPACK's number for what went wrong: -9 for a start that OP makes 0, -8 for the eigenvalues of the small matrix, 3 when no shift is left and
+    /// `ncv` should be larger, -9999 when the basis could not be built.
+    Failed { code: i64 }
+}
+/// How the values near `sigma` are made the large ones, for a symmetric A.
+@derive(Copy)
+pub enum Mode {
+    /// A x = w M x through (A - sigma M)^-1 M.
+    Normal
+    /// A x = w M x through (A - sigma M)^-1 A, for A without eigenvalues below 0 and any symmetric M.
+    Buckling
+    /// A x = w M x through (A - sigma M)^-1 (A + sigma M).
+    Cayley
+}
+/// The `k` eigenvalues `which` asks for, or, with `sigma`, of 1 / (w - sigma), so that `LM` means the ones next to `sigma`. `m` is M in A x = w M x,
+/// `v0` where to start (else by `seed`), `ncv` how many directions are held (2 k + 1 or 20), `maxiter` how often the basis is begun anew (10 n), `tol` how
+/// far from an eigenvalue the values may be, as a share of them (0 for rounding). Without `vectors` only the values are found.
+pub struct Eigsh<T> { pub k: u64 = 6, pub m: Option<sparse.Csr<T>> = .None, pub sigma: Option<f64> = .None, pub which: Which = .LM, pub v0: Option<Vec<T>> = .None, pub ncv: Option<u64> = .None, pub maxiter: Option<u64> = .None, pub tol: f64 = 0.0, pub mode: Mode = .Normal, pub vectors: bool = true, pub seed: u64 = 0 }
+/// `w` rises, unless there are no vectors; column i of `v` goes with w[i].
+pub struct Eigh<T> { pub w: Vec<f64>, pub v: nd.Array<T> }
+/// Which part of (A - sigma M)^-1 a real A is given with a complex `sigma`.
+@derive(Copy)
+pub enum Part {
+    Real
+    Imaginary
+}
+/// As `Eigsh`, for any square matrix; `part` is asked for when A is real and `sigma` is not.
+pub struct Eigs<T> { pub k: u64 = 6, pub m: Option<sparse.Csr<T>> = .None, pub sigma: Option<fourier.Complex> = .None, pub which: Which = .LM, pub v0: Option<Vec<T>> = .None, pub ncv: Option<u64> = .None, pub maxiter: Option<u64> = .None, pub tol: f64 = 0.0, pub part: Part = .Real, pub vectors: bool = true, pub seed: u64 = 0 }
+/// Column i of `v` goes with w[i].
+pub struct Eig { pub w: Vec<fourier.Complex>, pub v: nd.Array<fourier.Complex> }
+
+/// a - sigma m, or a - sigma 1.
+fn shifted<T: Number + Copy>(a: sparse.Csr<T>, m: Option<sparse.Csr<T>>, sigma: T) -> sparse.Csr<T> {
+    let one = Number.of<T>(1.0)
+    if is_zero(sigma) { return a.clone() }
+    if m is Some(b) { sum_of(a, one, b, neg(sigma)) } else { sum_of(a, one, eye(a.rows), neg(sigma)) }
+}
+/// Eigenvalues and vectors of a symmetric matrix, or of a complex one that is its own transposed conjugate.
+pub fn eigsh<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, o: Eigsh<T>) -> Eigh<T> fails { ArpackError, linalg.Error } {
+    let n = a.rows
+    assert a.cols == n && (o.m is None || (o.m ?? a).rows == n && (o.m ?? a).cols == n)
+    let general = o.m is Some(_)
+    let mass = o.m ?? sparse.Csr { rows: 0, cols: 0, indptr: [0], indices: [], data: [] }
+    if o.sigma is None && !general { return eigsh_with(n, { x => times(a, x) }, { x => owned(x) }, { x => owned(x) }, false, o)? }
+    let near = splu(if o.sigma is Some(at) { shifted(a, o.m, Number.of(at)) } else { mass })?
+    eigsh_with(n, { x => times(a, x) }, { x => if general { times(mass, x) } else { owned(x) } }, { x => near.solve(x) }, general, o)?
+}
+/// `a` gives A x, `m` gives M x, `inverse` M^-1 x without `sigma` and (A - sigma M)^-1 x with it. Without M, `general` is false and `m` not called.
+pub fn eigsh_with<T: Number + nd.Field + nd.Num + Copy>(n: u64, a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, inverse: [T] -> Vec<T> from { inverse }, general: bool, o: Eigsh<T>) -> Eigh<T> fails { ArpackError } {
+    let k = o.k
+    if zero<T>().is_complex() {
+        assert o.mode is .Normal && !(o.which is .BE)
+        let which: Which = match o.which {
+            .LA => .LR,
+            .SA => .SR,
+            other => other,
+        }
+        let sigma: Option<fourier.Complex> = if o.sigma is Some(x) { .Some(fourier.complex(x, 0.0)) } else { .None }
+        let v0: Option<Vec<T>> = if o.v0 is Some(v) { .Some(owned(v)) } else { .None }
+        let e = eigs_with(n, { x => a(x) }, { x => m(x) }, { x => inverse(x) }, general, Eigs { k, sigma, which, v0, ncv: o.ncv, maxiter: o.maxiter, tol: o.tol, vectors: o.vectors, seed: o.seed })?
+        let (w, v) = (Vec.with_capacity<f64>(e.w.len()), Vec.with_capacity<T>(e.v.data.len()))
+        for x in e.w { w.push(x.re) }
+        for x in e.v.data { v.push(Number.pair(x.re, x.im)) }
+        return Eigh { w, v: nd.of(e.v.shape, v) }
+    }
+    assert k > 0 && k < n && !(o.which is .LI | .SI | .LR | .SR) && !(k == 1 && o.which is .BE)
+    let ncv = std.num.min(o.ncv ?? std.num.max(2 * k + 1, 20), n)
+    assert ncv > k
+    let sigma = o.sigma ?? 0.0
+    let near = o.sigma is Some(_)
+    let buckling = near && o.mode is .Buckling
+    let cayley = near && o.mode is .Cayley
+    let s = Basis.new<T>(n, ncv, .Symmetric, general || buckling, o.seed)
+    let given = o.v0 is Some(_)
+    if o.v0 is Some(v) {
+        assert v.len() == n
+        s.resid = owned(v)
+    }
+    let tol = if o.tol > 0.0 { o.tol } else { std.f64.EPSILON }
+    let maxiter = o.maxiter ?? 10 * n
+    assert maxiter > 0
+    let f = if buckling { Basis.run(mut s, { x, bx => inverse(bx) }, { x => a(x) }, given, k, o.which, tol, maxiter) } else { Basis.run(mut s, { x, bx =>
+        if !near { if general { inverse(a(x)) } else { a(x) } } else if cayley {
+            let y = owned(a(x))
+            Number.add_scaled(mut y, Number.of(sigma), bx)
+            inverse(y)
+        } else { inverse(bx) }
+    }, { x => m(x) }, given, k, o.which, tol, maxiter) }
+    if f.code != 0 && f.code != 1 { fail ArpackError.Failed { code: f.code } }
+    let order = Vec.new<u64>()
+    let w = Vec.new<f64>()
+    let v = nd.of([n, 0], Vec.new<T>())
+    if o.vectors || f.code == 1 {
+        // how much of the last residual makes each vector better
+        let part = Vec.new<f64>()
+        for j in 0..f.values.len() {
+            let theta = f.values[j].re
+            let last = f.y[j][ncv - 1].re
+            w.push(unshifted(theta, sigma, near, o.mode))
+            part.push(if !near { 0.0 } else if buckling { last / (theta - 1.0) } else { last / theta })
+        }
+        order = nd.order_of(w)
+        let cols = Vec.with_capacity<T>(ncv * w.len())
+        for j in order { for x in f.y[j] { cols.push(Number.of(x.re)) } }
+        let z = turned_basis(s.v, n, cols, ncv, w.len())
+        if near { for j in 0..w.len() { Number.add_scaled(mut z[j * n..(j + 1) * n], Number.of(part[order[j]]), s.resid) } }
+        v = nd.of([n, w.len()], by_rows(z, n))
+        let sorted = Vec.with_capacity<f64>(w.len())
+        for j in order { sorted.push(w[j]) }
+        w = sorted
+    } else {
+        for x in f.ending { w.push(unshifted(x.re, sigma, near, o.mode)) }
+        if near { w = nd.sorted(w) }
+    }
+    if f.code == 1 {
+        let (values, vectors) = (Vec.new<fourier.Complex>(), Vec.with_capacity<fourier.Complex>(v.data.len()))
+        for x in w { values.push(fourier.complex(x, 0.0)) }
+        for x in v.data { vectors.push(fourier.complex(Number.re(x), 0.0)) }
+        fail ArpackError.NoConvergence { rounds: f.rounds, values, vectors: nd.of(v.shape, vectors) }
+    }
+    Eigh { w, v }
+}
+fn unshifted(theta: f64, sigma: f64, near: bool, mode: Mode) -> f64 {
+    if !near { return theta }
+    match mode {
+        .Normal => 1.0 / theta + sigma,
+        .Buckling => sigma * theta / (theta - 1.0),
+        .Cayley => sigma * (theta + 1.0) / (theta - 1.0),
+    }
+}
+/// From columns one after the other to rows one after the other.
+@overflow(wrap)
+fn by_rows<T: Number + Copy>(z: [T], n: u64) -> Vec<T> {
+    let k = if n > 0 { z.len() / n } else { 0 }
+    let out = Vec.with_capacity<T>(z.len())
+    for i in 0..n { for j in 0..k { out.push(z[j * n + i].own()) } }
+    out
+}
+
+/// Eigenvalues and vectors of any square matrix.
+pub fn eigs<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, o: Eigs<T>) -> Eig fails { ArpackError, linalg.Error } {
+    let n = a.rows
+    assert a.cols == n && (o.m is None || (o.m ?? a).rows == n && (o.m ?? a).cols == n)
+    let general = o.m is Some(_)
+    let mass = o.m ?? sparse.Csr { rows: 0, cols: 0, indptr: [0], indices: [], data: [] }
+    if o.sigma is None && !general { return eigs_with(n, { x => times(a, x) }, { x => owned(x) }, { x => owned(x) }, false, o)? }
+    if o.sigma is Some(at) {
+        if at.im != 0.0 && !zero<T>().is_complex() {
+            // real numbers in, a complex factorization, and one part of what comes out
+            let wide_m: Option<sparse.Csr<fourier.Complex>> = if o.m is Some(b) { .Some(widened(b)) } else { .None }
+            let near = splu(shifted(widened(a), wide_m, at))?
+            let real = o.part is .Real
+            return eigs_with(n, { x => times(a, x) }, { x => if general { times(mass, x) } else { owned(x) } }, { x => one_part(near.solve(all_complex(x)), real) }, general, o)?
+        }
+    }
+    let near = splu(if o.sigma is Some(at) { shifted(a, o.m, Number.pair(at.re, at.im)) } else { mass })?
+    eigs_with(n, { x => times(a, x) }, { x => if general { times(mass, x) } else { owned(x) } }, { x => near.solve(x) }, general, o)?
+}
+fn all_complex<T: Number + Copy>(x: [T]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for v in x { out.push(fourier.complex(v.re(), v.im())) }
+    out
+}
+fn one_part<T: Number + Copy>(x: [fourier.Complex], real: bool) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    for v in x { out.push(Number.of(if real { v.re } else { v.im })) }
+    out
+}
+fn widened<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<fourier.Complex> { sparse.Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data: all_complex(a.data) } }
+/// As `eigsh_with`. For a real A and a complex `sigma`, `inverse` gives the real or the imaginary part of (A - sigma M)^-1 x, as `part` says.
+pub fn eigs_with<T: Number + nd.Field + nd.Num + Copy>(n: u64, a: [T] -> Vec<T> from { a }, m: [T] -> Vec<T> from { m }, inverse: [T] -> Vec<T> from { inverse }, general: bool, o: Eigs<T>) -> Eig fails { ArpackError } {
+    let k = o.k
+    let whole = zero<T>().is_complex()
+    assert k > 0 && k + 1 < n && !(o.which is .LA | .SA | .BE)
+    let ncv = std.num.min(o.ncv ?? std.num.max(2 * k + 1, 20), n)
+    assert ncv > k + 1
+    let near = o.sigma is Some(_)
+    let sigma = o.sigma ?? fourier.complex(0.0, 0.0)
+    // the parts of a complex inverse do not say which w they came from
+    let blind = near && !whole && sigma.im != 0.0
+    assert !(o.part is .Imaginary) || blind
+    let s = Basis.new<T>(n, ncv, .General, general, o.seed)
+    let given = o.v0 is Some(_)
+    if o.v0 is Some(v) {
+        assert v.len() == n
+        s.resid = owned(v)
+    }
+    let maxiter = o.maxiter ?? 10 * n
+    assert maxiter > 0
+    let tol = if o.tol > 0.0 { o.tol } else { std.f64.EPSILON }
+    let f = Basis.run(mut s, { x, bx => if near { inverse(bx) } else if general { inverse(a(x)) } else { a(x) } }, { x => m(x) }, given, k, o.which, tol, maxiter)
+    if f.code != 0 && f.code != 1 { fail ArpackError.Failed { code: f.code } }
+    let w = Vec.new<fourier.Complex>()
+    let v = Vec.new<fourier.Complex>()
+    let count = f.values.len()
+    if o.vectors || blind || f.code == 1 {
+        let (re, im) = (Vec.with_capacity<T>(ncv * count), Vec.with_capacity<T>(ncv * count))
+        for y in f.y {
+            for x in y {
+                re.push(if whole { Number.pair(x.re, x.im) } else { Number.of(x.re) })
+                if !whole { im.push(Number.of(x.im)) }
+            }
+        }
+        let z = all_complex(turned_basis(s.v, n, re, ncv, count))
+        if !whole {
+            let other = turned_basis(s.v, n, im, ncv, count)
+            for i in 0..z.len() { z[i] = fourier.complex(z[i].re, Number.re(other[i])) }
+        }
+        for j in 0..count {
+            let theta = f.values[j]
+            if near && !blind && (theta.re != 0.0 || theta.im != 0.0) { Number.add_scaled(mut z[j * n..(j + 1) * n], nd.c_div(f.y[j][ncv - 1], theta), all_complex(s.resid)) }
+            if blind {
+                // x^H A x, as x^H M x is 1
+                let (re, im) = (one_part<T>(z[j * n..(j + 1) * n], true), one_part<T>(z[j * n..(j + 1) * n], false))
+                let (p, q) = (owned(a(re)), owned(a(im)))
+                w.push(fourier.complex(Number.re(Number.inner(re, p)) + Number.re(Number.inner(im, q)), Number.re(Number.inner(re, q)) - Number.re(Number.inner(im, p))))
+            } else { w.push(unshifted_c(theta, sigma, near)) }
+        }
+        v = z
+    } else { for x in f.ending { w.push(unshifted_c(x, sigma, near)) } }
+    // the conjugate of the last value may have come as one too many
+    if count > k {
+        let key = Vec.with_capacity<f64>(count)
+        for x in w { key.push(key_of(if near { nd.c_div(fourier.complex(1.0, 0.0), x.sub(sigma)) } else { x }, o.which, whole)) }
+        let order = nd.order_of(key)
+        if is_small(o.which) { order.truncate(k) } else {
+            order.reverse()
+            order.truncate(k)
+        }
+        let (w2, v2) = (Vec.new<fourier.Complex>(), Vec.new<fourier.Complex>())
+        for j in order {
+            w2.push(w[j])
+            if v.len() > 0 { for i in 0..n { v2.push(v[j * n + i]) } }
+        }
+        w = w2
+        v = v2
+    }
+    let vectors = if o.vectors || f.code == 1 { nd.of([n, w.len()], by_rows(v, n)) } else { nd.of([n, 0], Vec.new<fourier.Complex>()) }
+    if f.code == 1 { fail ArpackError.NoConvergence { rounds: f.rounds, values: w, vectors } }
+    Eig { w, v: vectors }
+}
+fn unshifted_c(theta: fourier.Complex, sigma: fourier.Complex, near: bool) -> fourier.Complex { if near { nd.c_div(fourier.complex(1.0, 0.0), theta).add(sigma) } else { theta } }
+test "eigenvalues of a line" {
+    // -u'' on a line of 100 points
+    let a = scaled(LaplacianNd { grid_shape: [100], boundary_conditions: .Dirichlet }.tosparse(), -1.0)
+    let all = Vec.new<f64>()
+    for k in 0u64..100 { all.push(2.0 - 2.0 * std.f64.cos(3.141592653589793 * (k + 1).to_f64() / 101.0)) }
+    let top = eigsh(a, Eigsh { k: 4 })?
+    for i in 0u64..4 { assert std.f64.abs(top.w[i] - all[96 + i]) < 1e-12 }
+    let low = eigsh(a, Eigsh { k: 4, sigma: .Some(0.0) })?
+    for i in 0u64..4 { assert std.f64.abs(low.w[i] - all[i]) < 1e-12 }
+    let ends = eigsh(a, Eigsh { k: 4, which: .BE, maxiter: .Some(5000) })?
+    for i in 0u64..4 { assert std.f64.abs(ends.w[i] - all[if i < 2 { i } else { 96 + i }]) < 1e-12 }
+    let any = eigs(a, Eigs { k: 3, which: .LR })?
+    assert any.w.len() == 3
+    for i in 0u64..3 {
+        for r in 0u64..100 {
+            let s = any.v.data[r * 3 + i].scale(2.0 - any.w[i].re)
+            if r > 0 { s = s.sub(any.v.data[(r - 1) * 3 + i]) }
+            if r < 99 { s = s.sub(any.v.data[(r + 1) * 3 + i]) }
+            assert std.f64.hypot(s.re, s.im) < 1e-10
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace sparselinalg_check
+
+fn which_of(c: replay.Case, other: str) -> sparselinalg.Which fails { replay.Skip } {
+    match c.text("which", other)? {
+        "LM" => .LM,
+        "SM" => .SM,
+        "LR" => .LR,
+        "SR" => .SR,
+        "LI" => .LI,
+        "SI" => .SI,
+        "LA" => .LA,
+        "SA" => .SA,
+        "BE" => .BE,
+        _ => fail .Skip,
+    }
+}
+/// Of a pair (values, vectors), or of the values alone.
+fn values_and_vectors(want: replay.Val) -> (Vec<fourier.Complex>, Option<nd.Array<fourier.Complex>>) fails { replay.Skip } {
+    if want is .List(l) { return (l[0].c()?.data.clone(), .Some(l[1].c()?)) }
+    (want.c()?.data.clone(), .None)
+}
+fn far(x: fourier.Complex) -> f64 { std.f64.hypot(x.re, x.im) }
+fn column(v: nd.Array<fourier.Complex>, j: u64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(v.shape[0])
+    for i in 0..v.shape[0] { out.push(v.data[i * v.shape[1] + j]) }
+    out
+}
+/// |A v - w M v|
+fn misses(a: sparse.Csr<fourier.Complex>, m: sparse.Csr<fourier.Complex>, w: fourier.Complex, v: [fourier.Complex]) -> f64 {
+    let (p, q) = (sparselinalg.times(a, v), sparselinalg.times(m, v))
+    for i in 0..p.len() { p[i] = p[i].sub(q[i].mul(w)) }
+    sparselinalg.length(p)
+}
+/// What an eigenvalue is chosen by.
+struct Rank { which: sparselinalg.Which, near: bool, sigma: fourier.Complex }
+/// Two eigenvalues with the same rank, such as conjugate ones, of which only one is asked for: chance decides.
+fn tied(r: Rank, x: fourier.Complex, y: fourier.Complex, share: f64, least: f64) -> bool {
+    let key = Vec.new<f64>()
+    for w in [x, y] {
+        let z = if r.near { nd.c_div(fourier.complex(1.0, 0.0), w.sub(r.sigma)) } else { w }
+        key.push(match r.which {
+            .LM | .SM => far(z),
+            .LI | .SI => std.f64.abs(z.im),
+            _ => z.re,
+        })
+    }
+    std.f64.abs(key[0] - key[1]) <= share * std.f64.abs(key[0]) + (if r.near { 0.0 } else { least })
+}
+/// Eigenvalues in any order, one of ours for each of scipy's as near as `share` of it or `least`. An eigenvector is one with any factor, and any
+/// combination of two is one when their values are alike, so each of ours has to be as good an answer of A v = w M v as the worst of scipy's (times
+/// ten, or `least`), and as long.
+fn same_pairs(w: [fourier.Complex], v: nd.Array<fourier.Complex>, want: replay.Val, a: sparse.Csr<fourier.Complex>, m: sparse.Csr<fourier.Complex>, rank: Rank, share: f64, least: f64) -> replay.Verdict fails { replay.Skip } {
+    let (theirs, vectors) = values_and_vectors(want)?
+    if theirs.len() != w.len() { return .Differs("$(w.len()) values, not $(theirs.len())", "") }
+    let used = std.Vec.filled(w.len(), false)
+    for x in theirs {
+        let best = w.len()
+        for j in 0..w.len() { if !used[j] && (best == w.len() || far(w[j].sub(x)) < far(w[best].sub(x))) { best = j } }
+        let gap = far(w[best].sub(x))
+        if !(gap <= share * far(x) + least) && !tied(rank, w[best], x, share, least) { return .Differs("$(w[best].re) $(w[best].im)i, $gap from $(x.re) $(x.im)i, least $least", "") }
+        used[best] = true
+    }
+    if vectors is Some(z) {
+        if z.shape != v.shape { return .Differs("shape", "") }
+        let (worst, long, short): (f64, f64, f64) = (0.0, 0.0, std.f64.INFINITY)
+        for j in 0..theirs.len() {
+            let x = column(z, j)
+            worst = std.f64.max(worst, misses(a, m, theirs[j], x))
+            long = std.f64.max(long, sparselinalg.length(x))
+            short = std.f64.min(short, sparselinalg.length(x))
+        }
+        for j in 0..w.len() {
+            let x = column(v, j)
+            let off = misses(a, m, w[j], x)
+            let size = sparselinalg.length(x)
+            if !(off <= std.f64.max(10.0 * worst, least * long)) { return .Differs("vector $j misses by $off, scipy's by $worst, least $least", "") }
+            // with M the length depends on the direction, which is free among values that are alike
+            if m.data.len() == m.rows && !(size <= long * (1.0 + 1e-6) + 10.0 * worst && size >= short * (1.0 - 1e-6) - 10.0 * worst) { return .Differs("vector $j is $size long, not $short to $long", "") }
+        }
+    }
+    .Agrees
+}
+fn all_complex<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<fourier.Complex> {
+    let data = Vec.with_capacity<fourier.Complex>(a.data.len())
+    for x in a.data { data.push(fourier.complex(x.re(), x.im())) }
+    sparse.Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data }
+}
+fn eigen<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    c.only(["A", "k", "M", "sigma", "which", "v0", "ncv", "maxiter", "tol", "return_eigenvectors", "Minv", "OPinv", "OPpart", "mode", "rng"])?
+    let a = csr<T>(c.get("A")?)?
+    let (n, k) = (a.rows, c.int("k", 6)?.to_u64())
+    let general = c.has("M")
+    let mass = if general { csr<T>(c.get("M")?)? } else { sparselinalg.eye<T>(n) }
+    let m: Option<sparse.Csr<T>> = if general { .Some(mass.clone()) } else { .None }
+    let (ac, mc) = (all_complex(a), all_complex(mass))
+    let v0: Option<Vec<T>> = if c.has("v0") { .Some(list<T>(c.get("v0")?)?) } else { .None }
+    let (ncv, maxiter, tol, vectors) = (limit(c, "ncv")?, limit(c, "maxiter")?, c.num("tol", 0.0)?, c.flag("return_eigenvectors", true)?)
+    let seed = 1u64
+    // one test gives as A a function that looks for eigenvalues itself and is not linear: scipy's own answer is none of the matrix written down
+    if is_operator(c.get("A")?) && !general && !has_complex(c.get("A")?) {
+        let (x, z) = values_and_vectors(c.want)?
+        if z is Some(v) { if misses(ac, mc, x[0], column(v, 0)) > 0.05 * sparselinalg.norm(a) { return .Theirs("A is not linear") } }
+    }
+    // how much rounding moves the eigenvalues of A with M: a hundred thousand last digits of |A|, and from a start by chance as far as `tol` lets them be
+    let least = 1e-11 * sparselinalg.norm(a) / (if general { std.f64.min(1.0, sparselinalg.norm(mass) / std.f64.sqrt(n.to_f64())) } else { 1.0 })
+    let share = std.f64.max(1e-9, 10.0 * tol)
+    let sigma = if c.has("sigma") { c.get("sigma")?.c()?.data[0] } else { fourier.complex(0.0, 0.0) }
+    let near = c.has("sigma")
+    let real = c.text("OPpart", "r")? == "r" || c.text("OPpart", "r")? == "R"
+    let given = if c.has("Minv") { "Minv" } else if c.has("OPinv") { "OPinv" } else { "" }
+    let forms = given == "" && !is_operator(c.get("A")?) && (!general || !is_operator(c.get("M")?))
+    let inverse = if given != "" { csr<fourier.Complex>(c.get(given)?)? } else { sparselinalg.eye<fourier.Complex>(n) }
+    // without a given inverse: the one of the matrix
+    let lu: Option<sparselinalg.SuperLU<fourier.Complex>> = if forms || given != "" || !near && !general { .None } else { .Some(sparselinalg.splu(if near { sparselinalg.sum_of(ac, fourier.complex(1.0, 0.0), mc, sigma.scale(-1.0)) } else { mc }) ?? return .Differs("singular", "")) }
+    if c.name == "eigsh" {
+        if k >= n { fail .Skip }
+        let mode: sparselinalg.Mode = match c.text("mode", "normal")? {
+            "buckling" => .Buckling,
+            "cayley" => .Cayley,
+            _ => .Normal,
+        }
+        let at: Option<f64> = if near { .Some(sigma.re) } else { .None }
+        let o = sparselinalg.Eigsh { k, m, sigma: at, which: which_of(c, "LM")?, v0, ncv, maxiter, tol, mode, vectors, seed }
+        let e = if forms { sparselinalg.eigsh(a, o) ?? return .Differs("no answer", "") } else { sparselinalg.eigsh_with<T>(n, { x => apply(a, x) }, { x => apply(mass, x) }, { x => solved_part<T>(inverse, lu, x, true) }, general, o) ?? return .Differs("no answer", "") }
+        let w = Vec.new<fourier.Complex>()
+        for x in e.w { w.push(fourier.complex(x, 0.0)) }
+        return same_pairs(w, nd.of(e.v.shape, full_complex(e.v.data)), c.want, ac, mc, Rank { which: o.which, near, sigma }, share, least)?
+    }
+    if k + 1 >= n { fail .Skip }
+    let at: Option<fourier.Complex> = if near { .Some(sigma) } else { .None }
+    let o = sparselinalg.Eigs { k, m, sigma: at, which: which_of(c, "LM")?, v0, ncv, maxiter, tol, part: if real { .Real } else { .Imaginary }, vectors, seed }
+    let e = if forms { sparselinalg.eigs(a, o) ?? return .Differs("no answer", "") } else { sparselinalg.eigs_with<T>(n, { x => apply(a, x) }, { x => apply(mass, x) }, { x => solved_part<T>(inverse, lu, x, real) }, general, o) ?? return .Differs("no answer", "") }
+    same_pairs(e.w, e.v, c.want, ac, mc, Rank { which: o.which, near, sigma }, share, least)?
+}
+fn full_complex<T: sparselinalg.Number + Copy>(x: [T]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for v in x { out.push(fourier.complex(v.re(), v.im())) }
+    out
+}
+fn solved_part<T: sparselinalg.Number + Copy>(inverse: sparse.Csr<fourier.Complex>, lu: Option<sparselinalg.SuperLU<fourier.Complex>>, x: [T], real: bool) -> Vec<T> {
+    let z = full_complex(x)
+    let y = if lu is Some(f) { f.solve(z) } else { sparselinalg.times(inverse, z) }
+    let out = Vec.with_capacity<T>(x.len())
+    for v in y { out.push(if real { sparselinalg.Number.pair(v.re, v.im) } else { sparselinalg.Number.of(v.im) }) }
+    out
+}
