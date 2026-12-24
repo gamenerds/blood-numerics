@@ -13,7 +13,7 @@ let ilu = sparselinalg.spilu(a)?
 let z = sparselinalg.gmres_with({ v => sparselinalg.times(a, v) }, { r => ilu.solve(r) }, b, sparselinalg.Gmres { rtol: 1e-10 })
 let e = sparselinalg.eigsh(a, sparselinalg.Eigsh { k: 4, sigma: .Some(0.0) })?   // e.w and e.v, next to 0
 let s = sparselinalg.svds(a, sparselinalg.Svds { k: 3 })?               // s.u, s.s and s.vh
-let h = sparselinalg.expm_multiply(sparselinalg.scaled(a, -0.1), b)     // exp(-0.1 a) b
+let h = sparselinalg.expm_multiply(sparselinalg.scaled(a, -0.1), b)?    // exp(-0.1 a) b
 ```
 
 What is here:
@@ -28,26 +28,41 @@ What is here:
 - There is no `LinearOperator`. A call that ends in `_with` takes functions in place of matrices: `cg_with`, `eigsh_with`, `svds_with`. A preconditioner is a matrix in the options or a function in `_with`.
 - Right sides are lists. A call that ends in `_all` takes an array with a right side in each column, and `spsolve_sparse` a sparse one.
 - Options are fields of a struct, and words are enums: `Eigs { which: .LR }`, `Ilu { milu: .Smilu1 }`. `drop_rule` is the four fields `basic`, `quota`, `dynamic` and `interpolate`.
-- A singular matrix fails with `linalg.Error`; `spsolve` of scipy warns and gives nan. When `eigs`, `eigsh` or `svds` run out of rounds, they fail with `ArpackError.NoConvergence`, which holds what was found.
+- A singular matrix fails with `linalg.Error`; `spsolve` of scipy warns and gives nan. `splu` and `spsolve` call a matrix singular when a pivot is exactly 0, `inv` also when rounding leaves no digit of the answer. When `eigs`, `eigsh` or `svds` run out of rounds, they fail with `ArpackError.NoConvergence`, which holds what was found.
 - The solvers never fail: `info` or `istop` tells how they ended. `lobpcg` has the field `converged`.
+- `info` 0 is true: when a solver believes that it is done, b - A x is measured, and it goes on or ends with another `info` where that is too large. scipy's can say 0 for an x that is far off, above all when A is singular. For `maxiter` 0, `info` is 0 only if the start is good enough.
+- With nan in b, x is nan and `info` is not 0.
+- `minres` ends with `info` -1 for a preconditioner with eigenvalues below 0, and with `check` -2 or -3 for a matrix that is not its own transposed conjugate, where scipy raises an error.
+- `tfqmr` puts the preconditioner to the right of A. scipy's order of the two solves another equation unless they commute.
+- `svds` with `.Lobpcg` goes on until the values are there, where scipy stops after 20 rounds with what it has. That takes longer. With a `maxiter` that is not enough it fails.
+- `expm` and `expm_multiply` fail with `linalg.Error.NotConverged` where scipy raises an error or never comes back: for numbers that are not finite, and for a matrix so large that no digit is left or that it takes more than ten million products.
 - `norm(a, .One)` is of the whole matrix, `norm_axis` of each row or column, and `norm_two` is the largest singular value.
-- `expm_multiply_times` gives the answer for several times. `gcrotmk` and `lgmres` give the directions to keep for the next call as `kept`.
+- `expm_multiply_times` gives the answer for several times. It is right for a `start` far from 0 too, where scipy's loses digits. `gcrotmk` and `lgmres` give the directions to keep for the next call as `kept`.
 - Random starts come from `seed`, so an answer is the same each time, but the numbers are not those of scipy.
 - `svds` with `.Propack` runs from the shorter side of the matrix.
+
+## The range of numbers
+
+`eigs`, `eigsh`, `svds`, `lsqr`, `lsmr`, `minres`, `qmr`, `gmres`, `gcrotmk`, `lgmres` and the norms hold from 1e-300 to 1e300. `cg`, `bicg`, `bicgstab`, `cgs` and `tfqmr` multiply numbers of the size of A and b with each other: far from 1 they can end without an answer, and then `info` is not 0.
+
+What is not right:
+
+- `expm` of a matrix that is no triangle loses about as many digits as its norm has.
+- `svds` with `.Arpack` and `.Lobpcg` works with squares, so singular values below 1e-8 of the largest have few digits or are not found.
+- `istop` 1 or 2 of `lsqr` and `lsmr` rests on numbers that are carried along, not on a last look at b - A x. With tolerances near 1e-13 what is left is rounding, and that can be hundreds of times what was asked for.
 
 ## How it was checked
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and all functions but three, which those tests call often enough, got cases of their own: real and complex, one row, no numbers, zeros on the diagonal, equal eigenvalues, missing rank, bad scales, and the options. All the calls were made again here:
 
-| | Calls | Same answer | scipy's own answer is wrong | Rounding decides | Not offered here | Different |
-| --- | --- | --- | --- | --- | --- | --- |
-| From scipy's tests | 4,829 | 4,632 | 6 | 4 | 187 | 0 |
-| Cases of their own | 13,024 | 12,366 | 353 | 293 | 0 | 12 |
+| | Calls | Same answer | scipy's own answer is wrong | Rounding decides | Not offered here |
+| --- | --- | --- | --- | --- | --- |
+| From scipy's tests | 4,829 | 4,619 | 19 | 4 | 187 |
+| Cases of their own | 13,024 | 12,240 | 597 | 187 | 0 |
 
 - "Same" means to 9 digits of each number, or to 1e-12 of the largest, but for the following. Eigenvalues and singular values may be off by ten times the `tol` that was asked for, and by 1e-11 of the size of A. Their vectors count by how well they fit, not by their numbers. `expm` may be off by more than 9 digits when the 1-norm of A is above 1e11, and `expm_multiply` with a given trace by 1e-7. `onenormest` starts at random, so it has to give what scipy gives for one of 200 starts. The history of `lobpcg` counts to 6 digits. For `lsqr` and `lsmr`, residuals that are nothing but rounding count as equal.
-- Some answers of iterative methods move when the last digits of the input change. Such a call was made 40 times with other last digits, and the answers have to meet within ten times the widest move. "Rounding decides" are the calls where that move is a thousandth or more, so that scipy's answer says little: `svds` 105, `eigs` and `eigsh` 56, the solvers 132 and `lobpcg` 2. Two more, of scipy's tests, have an A that is not linear.
-- Different: 10 of 81 calls of `spilu` where a limit falls between equal numbers, so that rounding decides which one is dropped. The other two are an `eigs` and a `lobpcg` where scipy's own answer jumps when the last digit of `tol` or of the start changes.
-- scipy's own: `svds` with PROPACK gives singular values that A does not have, mostly 0 (287). In 23 of these calls this package finds no answer either and says so. In 27 calls `svds` gives up or stops early, where the answer is found here. `LaplacianNd` is wrong on a grid with a side of one point, and for `m` beyond a side (14). `norm` overflows (4). `gcrotmk` divides by 0 (4).
+- Some answers of iterative methods move when the last digits of the input change. Such a call was made 40 times with other last digits, and the answers have to meet within ten times the widest move. "Rounding decides" are the calls where that move is a thousandth or more, so that scipy's answer says little: the solvers 123, `eigs` and `eigsh` 56, `svds` 3, `lobpcg` 2 and the exponential 2. Three calls of `spilu` have a limit between equal numbers, so that rounding decides which one is dropped. Two calls of scipy's tests have an A that is not linear.
+- scipy's own: `svds` with PROPACK gives singular values that A does not have, mostly 0 (360). In 73 of these calls this package finds no answer either and says so. In 152 calls `svds` stops before the values are there, in 22 it or `eigs` gives up where the answer is found here, and 5 more of `svds` and `lobpcg` are not finished on either side, which only this package says. `lsqr` (19) and `tfqmr` (4) say that they are done when they are not, `minres` throws x far away on a singular matrix (8), and `lsqr` gives another reason to end (1). `norm` overflows or gives 0 for small numbers (25). `LaplacianNd` is wrong on a grid with a side of one point, and for `m` beyond a side (14). `gcrotmk` divides by 0 (4). `expm_multiply` loses digits with a `start` other than 0 (2).
 - `spilu` repeats two faults of SuperLU, so that the factors are the same: for real matrices the limit of U ignores columns of negative numbers, and after a row is dropped the next is judged by the size of another.
 - Not offered: `aslinearoperator` (175), `eigs` and `eigsh` of a dense matrix with nearly all its eigenvalues (7), a callback of `gmres` that scipy has given up (4), `use_solver` (1).
 
