@@ -1,0 +1,102 @@
+namespace optimize_check
+
+fn tolerance_of(c: replay.Case, name: str, usual: f64) -> f64 fails { replay.Skip } { if c.has(name) { c.num(name, usual)? } else { usual } }
+fn nonlin_options(c: replay.Case) -> optimize.Nonlin fails { replay.Skip } {
+    let o = optimize.Nonlin { nit: limit(c, "nit")?, maxiter: limit(c, "maxiter")?, ftol: tolerance_of(c, "ftol", std.f64.INFINITY)?, fatol: tolerance_of(c, "fatol", 6.055454452393343e-6)?, xtol: tolerance_of(c, "xtol", std.f64.INFINITY)?, xatol: tolerance_of(c, "xatol", std.f64.INFINITY)? }
+    if c.has("tol") {
+        o.xtol = c.num("tol", 0.0)?
+        o.fatol = std.f64.INFINITY
+    }
+    o.line_search = match c.text("line_search", "")? {
+        "wolfe" => .Wolfe,
+        "none" => .Full,
+        _ => .Armijo,
+    }
+    o
+}
+fn broyden(c: replay.Case) -> optimize.Broyden fails { replay.Skip } {
+    optimize.Broyden { alpha: maybe(c, "jac.alpha")?, max_rank: limit(c, "jac.max_rank")?, reduction_method: match c.text("jac.reduction_method", "")? {
+        "simple" => .Simple,
+        "svd" => .Svd(limit(c, "retain")?),
+        _ => .Restart,
+    } }
+}
+fn krylov(c: replay.Case) -> optimize.Krylov fails { replay.Skip } {
+    let o = optimize.Krylov { rdiff: maybe(c, "jac.rdiff")?, inner_maxiter: count(c, "jac.inner_maxiter", 20)?, inner_rtol: maybe(c, "jac.inner_rtol")?, inner_atol: c.num("jac.inner_atol", 0.0)?, inner_m: count(c, "jac.inner_inner_m", 30)?, outer_k: count(c, "jac.outer_k", 10)? }
+    o.method = match c.text("jac.method", "")? {
+        "gmres" => .Gmres,
+        "bicgstab" => .Bicgstab,
+        "cgs" => .Cgs,
+        "minres" => .Minres,
+        "tfqmr" => .Tfqmr,
+        _ => .Lgmres,
+    }
+    if c.has("jac.inner_M") { o.preconditioner = .Some(c.f("jac.inner_M")?) }
+    o
+}
+fn solver(c: replay.Case) -> optimize.RootSolver fails { replay.Skip } {
+    match c.text("method", "hybr")? {
+        "hybr" => .Hybr(hybrid_options(c)?),
+        "lm" => {
+            // the names of the options are others there, and so is one default
+            let o = marquardt_options(c)?
+            o.xtol = c.num("tol", o.xtol)?
+            if c.has("maxiter") { o.maxfev = limit(c, "maxiter")? }
+            o.epsfcn = 0.0
+            .Lm(o)
+        }
+        "df-sane" => .DfSane(optimize.DfSane { ftol: c.num("ftol", c.num("tol", 1e-8)?)?, fatol: c.num("fatol", 1e-300)?, maxfev: count(c, "maxfev", 1000)?, m: count(c, "M", 10)?, sigma_eps: c.num("sigma_eps", 1e-10)?, sigma_0: c.num("sigma_0", 1.0)?, line_search: if c.text("line_search", "")? == "cheng" { .Cheng } else { .Cruz } }),
+        "broyden1" => .Broyden1(broyden(c)?, nonlin_options(c)?),
+        "broyden2" => .Broyden2(broyden(c)?, nonlin_options(c)?),
+        "anderson" => .Anderson(optimize.Anderson { alpha: maybe(c, "jac.alpha")?, w0: c.num("jac.w0", 0.01)?, m: count(c, "jac.M", 5)? }, nonlin_options(c)?),
+        "linearmixing" => .LinearMixing(maybe(c, "jac.alpha")?, nonlin_options(c)?),
+        "diagbroyden" => .DiagBroyden(maybe(c, "jac.alpha")?, nonlin_options(c)?),
+        "excitingmixing" => .ExcitingMixing(optimize.ExcitingMixing { alpha: maybe(c, "jac.alpha")?, alphamax: c.num("jac.alphamax", 1.0)? }, nonlin_options(c)?),
+        "krylov" => .Krylov(krylov(c)?, nonlin_options(c)?),
+        _ => fail .Skip,
+    }
+}
+fn measure(two: bool, v: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += if two { x * x } else { std.f64.abs(x) } }
+    if two { std.f64.sqrt(sum) } else { sum }
+}
+fn root(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let by = solver(c)?
+    let two = c.text("norm", "")? == "two"
+    if c.has("eta") || (c.has("norm") && by is .DfSane(_)) {
+        let o = if by is .DfSane(o) { o.clone() } else { fail .Skip }
+        let eta = c.num("eta", 0.0)?
+        let v = f.all(x0)
+        let first = if c.has("eta") { eta } else { linalg.dot(v, v) }
+        let r = optimize.df_sane(x0, { x => f.all(x) }, { (k: u64, x: [f64], v: [f64]) -> f64 => first / ((1 + k) * (1 + k)).to_f64() }, { v => measure(two || !c.has("norm"), v) }, o)
+        return .List([replay.vl(r.x), replay.vl(r.fun), vn(r.nfev), vn(r.nit), .None, .Flag(r.success), .Text(r.message.clone())])
+    }
+    let j = if c.has("jac") { tape(c, "jac")? } else { f.clone() }
+    told(try {
+        let r = if c.has("jac") {
+            optimize.root_jac(x0, { x => f.all(x) }, { x => rows_of(j, x) }, by)?
+        } else if c.has("norm") { optimize.root_sized(x0, { x => f.all(x) }, { v => measure(two, v) }, by)? } else { optimize.root(x0, { x => f.all(x) }, by)? }
+        match by {
+            .Hybr(_) => .List([replay.vl(r.x), replay.vl(r.fun), calls_there(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.status), .Flag(r.success), .None]),
+            .Lm(_) => .List([replay.vl(r.x), replay.vl(r.fun), calls_there(r.nfev), if c.has("jac") { vn(r.njev) } else { .None }, vn(r.status), .Flag(r.success), matrix(r.cov_x)]),
+            .DfSane(_) => .List([replay.vl(r.x), replay.vl(r.fun), vn(r.nfev), vn(r.nit), .None, .Flag(r.success), .Text(r.message.clone())]),
+            _ => .List([replay.vl(r.x), replay.vl(r.fun), vn(r.nfev), vn(r.nit), vn(r.status), .Flag(r.success), .Text(r.message.clone())]),
+        }
+    })
+}
+fn isotonic(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let r = optimize.isotonic_regression(numbers(c, "y")?, numbers(c, "weights")?, c.flag("increasing", true)?)
+    .List([replay.vl(r.x), replay.vl(r.weights), whole(r.blocks)])
+}
+fn rosenbrock(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let x = numbers(c, "x")?
+    match c.name {
+        "rosen" => .Num(optimize.rosen(x)),
+        "rosen_der" => replay.vl(optimize.rosen_der(x)),
+        "rosen_hess" => replay.vf(optimize.rosen_hess(x)),
+        _ => replay.vl(optimize.rosen_hess_prod(x, numbers(c, "p")?)),
+    }
+}
