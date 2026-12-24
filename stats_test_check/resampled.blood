@@ -1,0 +1,125 @@
+namespace stats_test_check
+
+/// The statistics that the cases pass by name.
+fn statistic_of(name: str, b: [Vec<f64>]) -> f64 {
+    match name {
+        "fn:mean" => {
+            let sum: f64 = 0.0
+            for x in b { sum += nd.mean_of(x) }
+            sum
+        }
+        "fn:mean_difference" => nd.mean_of(b[0]) - nd.mean_of(b[1]),
+        "fn:t_ind" => one(stats.ttest_ind(nd.list(b[0]), nd.list(b[1])).statistic),
+        "fn:t_one" => one(stats.ttest_1samp(nd.list(b[0]), nd.scalar(0.0)).statistic),
+        "fn:pearson" => one(stats.pearsonr(nd.list(b[0]), nd.list(b[1])).statistic),
+        "fn:median" => nd.median_of(b[0]),
+        "fn:skew" => one(stats.skew(nd.list(b[0]))),
+        "fn:max" => nd.list(b[0]).max(),
+        "fn:min" => nd.list(b[0]).min(),
+        "fn:kruskal" => one(stats.kruskal(arrays(b)).statistic),
+        "fn:t_one_pvalue" => one(stats.ttest_1samp(nd.list(b[0]), nd.scalar(0.0)).pvalue),
+        "fn:t_ind_pvalue" => one(stats.ttest_ind(nd.list(b[0]), nd.list(b[1])).pvalue),
+        _ => std.f64.NAN,
+    }
+}
+fn one(a: nd.Array<f64>) -> f64 { a.data[0] }
+fn arrays(b: [Vec<f64>]) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    for x in b { out.push(nd.list(x)) }
+    out
+}
+fn known_statistic(name: str) -> str fails { replay.Skip } {
+    if statistic_of(name, [[1.0, 2.0, 4.0, 3.0], [1.0, 3.0, 5.0, 7.0]]) != statistic_of(name, [[1.0, 2.0, 4.0, 3.0], [1.0, 3.0, 5.0, 7.0]]) { fail .Skip }
+    name.clone()
+}
+fn draw(name: str, mut g: nprand.Generator, sample: u64) -> f64 {
+    match name {
+        "fn:uniform" => g.random(),
+        "fn:shifted" => 0.5 * (sample + 1).to_f64() + g.standard_normal(),
+        _ => g.standard_normal(),
+    }
+}
+fn data_of(c: replay.Case) -> Vec<nd.Array<f64>> fails { replay.Skip } {
+    let v = c.get("data")?
+    let out = Vec.new<nd.Array<f64>>()
+    if v is .List(l) { for x in l { out.push(x.f()?) } } else { out.push(v.f()?) }
+    out
+}
+fn many(c: replay.Case, other: u64) -> u64 fails { replay.Skip } {
+    if !c.has("n_resamples") { return other }
+    let n = c.num("n_resamples", 0.0)?
+    if n > 1e18 { 1000000000000000000 } else { n.to_u64() }
+}
+fn seeded(c: replay.Case) -> Option<nprand.Generator> fails { replay.Skip } {
+    for name in ["rng", "random_state"] { if c.has(name) { return generator(c.get(name)?)? } }
+    .None
+}
+fn at_a_time(c: replay.Case) -> Option<u64> fails { replay.Skip } { if c.has("batch") { .Some(c.int("batch", 0)?.to_u64()) } else { .None } }
+/// The result of an earlier call, of which only the statistics matter.
+fn earlier(v: replay.Val) -> stats.BootstrapResult fails { replay.Skip } {
+    let none = nd.scalar(std.f64.NAN)
+    let .Some(d) = under(v, "bootstrap_distribution") else { fail .Skip }
+    stats.BootstrapResult { confidence_interval: stats.ConfidenceInterval { low: none.clone(), high: none.clone() }, bootstrap_distribution: d.f()?, standard_error: none }
+}
+fn resampled(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "bootstrap" => {
+            // scipy's tests pass sums of means under names of their own
+            let name = match c.text("statistic", "")? {
+                "fn:my_statistic" | "fn:statistic" | "fn:statistic_1d" => "fn:mean",
+                other => known_statistic(other)?,
+            }
+            let o = stats.Bootstrap {
+                n_resamples: many(c, 9999)?,
+                batch: at_a_time(c)?,
+                paired: c.flag("paired", false)?,
+                confidence_level: c.num("confidence_level", 0.95)?,
+                alternative: alternative(c)?,
+                method: match c.text("method", "BCa")? {
+                    "percentile" => .Percentile,
+                    "basic" => .Basic,
+                    "BCa" | "bca" => .BCa,
+                    _ => fail .Skip,
+                },
+                rng: seeded(c)?,
+                along: along(c)?,
+                bootstrap_result: if c.has("bootstrap_result") { .Some(earlier(c.get("bootstrap_result")?)?) } else { .None },
+            }
+            let data = data_of(c)?
+            let r = stats.bootstrap(data, { b => statistic_of(name, b) }, o)
+            // a second call goes on from the first
+            if c.has("more") { r = stats.bootstrap(data, { b => statistic_of(name, b) }, stats.Bootstrap { n_resamples: c.int("more", 0)?.to_u64(), bootstrap_result: .Some(r.clone()), ..o.clone() }) }
+            .List([.List([replay.vf(r.confidence_interval.low), replay.vf(r.confidence_interval.high)]), replay.vf(r.bootstrap_distribution), replay.vf(r.standard_error)])
+        }
+        "permutation_test" => {
+            let name = known_statistic(c.text("statistic", "")?)?
+            let r = stats.permutation_test(data_of(c)?, { b => statistic_of(name, b) }, stats.PermutationTest {
+                permutation_type: match c.text("permutation_type", "independent")? {
+                    "independent" => .Independent,
+                    "samples" => .Samples,
+                    _ => .Pairings,
+                },
+                n_resamples: many(c, 9999)?,
+                alternative: alternative(c)?,
+                rng: seeded(c)?,
+                along: along(c)?,
+            })
+            .List([replay.vf(r.statistic), replay.vf(r.pvalue), replay.vf(r.null_distribution)])
+        }
+        "monte_carlo_test" => {
+            let (name, rvs) = (known_statistic(c.text("statistic", "")?)?, c.text("rvs", "")?)
+            let r = stats.monte_carlo_test(data_of(c)?, { g, s => draw(rvs, mut g, s) }, { b => statistic_of(name, b) }, stats.MonteCarlo {
+                n_resamples: many(c, 9999)?, batch: at_a_time(c)?, alternative: alternative(c)?, rng: seeded(c)?, along: along(c)?,
+            })
+            .List([replay.vf(r.statistic), replay.vf(r.pvalue), replay.vf(r.null_distribution)])
+        }
+        "power" => {
+            let (name, rvs) = (known_statistic(c.text("test", "")?)?, c.text("rvs", "")?)
+            let r = stats.power({ b => statistic_of(name, b) }, { g, s => draw(rvs, mut g, s) }, whole(c.f("n_observations")?.ravel().to_i64()), if c.has("significance") { c.f("significance")? } else { nd.scalar(0.01) }, stats.Power {
+                n_resamples: many(c, 10000)?, batch: at_a_time(c)?, rng: seeded(c)?,
+            })
+            .List([replay.vf(r.power), replay.vl(r.pvalues)])
+        }
+        _ => fail .Skip,
+    }
+}
