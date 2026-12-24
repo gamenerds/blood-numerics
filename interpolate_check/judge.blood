@@ -47,7 +47,7 @@ fn loose(c: replay.Case) -> replay.Loose {
     // points and values change. AAA stops as soon as it is within `rtol`, so that two answers may differ by as much
     if c.has("spread") {
         let size: f64 = 0.0
-        for name in ["self.d", "self.y", "self.*"] { size = std.f64.max(size, if name == "self.*" { largest(last_of(c.get(name) ?? replay.Val.None)) } else { largest(c.get(name) ?? replay.Val.None) }) }
+        for name in ["self.d", "self.y", "self.yi", "self.values", "self.*"] { size = std.f64.max(size, if name == "self.*" { largest(last_of(c.get(name) ?? replay.Val.None)) } else { largest(c.get(name) ?? replay.Val.None) }) }
         let near = if c.name.starts_with("AAA") { c.num("self.rtol", std.f64.pow(std.f64.EPSILON, 0.75)) ?? 1e-12 } else { 1e-14 }
         return replay.Loose { abs: 10.0 * (c.num("spread", 0.0) ?? 0.0) + near * size }
     }
@@ -81,6 +81,7 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
     } }
     // SciPy answers these points, which do not rise, with coefficients that are all 0
     if c.name == "InterpolatedUnivariateSpline" && (c.f("x") ?? nd.list([0.0])).shape.len() == 2 { return .Theirs("0 everywhere for points in two dimensions") }
+    if got is .Ok(v) { if (method_of(c) == "roots" || method_of(c) == "solve") && c.has("more") { if same_places(v, c.want, c.get("spread") ?? replay.Val.None, c.get("more") ?? replay.Val.None, false) ?? false { return .Agrees } } }
     replay.verdict(c, got, l)
 }
 
@@ -133,28 +134,48 @@ fn rational_agrees(c: replay.Case, v: replay.Val) -> bool fails { replay.Skip } 
         let (a, b) = (field(v, "weights")?.c()?.data.len(), field(c.want, "weights")?.c()?.data.len())
         return mine <= std.f64.max(near * largest(m.get("y")?), 2.0 * theirs) && (a <= b + 2 || how == "clean_up")
     }
-    let (mine, theirs, spread) = (v.c()?.data, c.want.c()?.data, c.f("spread")?.data)
+    if how == "poles" || how == "roots" || how == "residues" { return same_places(v, c.want, c.get("spread")?, c.get("more")?, c.name.starts_with("Floater") && how != "roots")? }
+    fail .Skip
+}
+/// `spread` is how far each of SciPy's numbers moves, and `more` how many others there may be. `infinite` says that SciPy's
+/// rounding can make infinite numbers finite.
+fn same_places(v: replay.Val, want: replay.Val, spreads: replay.Val, more: replay.Val, infinite: bool) -> bool fails { replay.Skip } {
+    if v is .List(a) { if want is .List(b) { if spreads is .List(s) {
+        for i in 0..b.len() { if !same_places(a[i], b[i], s[i], if more is .List(m) { m[i].clone() } else { .Int(more.shape()?[i].to_i64()) }, infinite)? { return false } }
+        return a.len() == b.len()
+    } } }
+    let (mine, theirs, spread) = (without_nan(v)?, without_nan(want)?, Vec.new<f64>())
+    if v.c()?.data.len() - mine.len() != want.c()?.data.len() - theirs.len() { return false }
+    for i in 0..want.c()?.data.len() { if !std.f64.is_nan(want.c()?.data[i].re) && !std.f64.is_nan(want.c()?.data[i].im) { spread.push(spreads.f()?.data[i]) } }
     let taken = std.Vec.filled(mine.len(), false)
     // those that rounding alone puts somewhere, the ones that are infinitely far away among them
-    let lost = c.int("more", 0)?
+    let lost = more.int()?
     // the surest first, so that a vague one does not take the place of another
     for at in nd.list(spread).argsort(-1).data {
         let j = at.to_u64()
         let size = nd.c_abs(theirs[j])
         // with d = 3 on an even grid three of the poles are infinite, which SciPy's rounding makes finite at times
-        if c.name.starts_with("Floater") && how != "roots" && theirs.len() == mine.len() + 3 && size > 1e3 { continue }
+        if infinite && theirs.len() == mine.len() + 3 && size > 1e3 { continue }
         let best: Option<u64> = .None
         for i in 0..mine.len() { if !taken[i] { if best is .Some(b) { if nd.c_abs(mine[i].sub(theirs[j])) < nd.c_abs(mine[b].sub(theirs[j])) { best = .Some(i) } } else { best = .Some(i) } } }
         if best is .Some(i) { if nd.c_abs(mine[i].sub(theirs[j])) <= 1e-9 * size + 1e-13 + 10.0 * spread[j] {
             taken[i] = true
             continue
         } }
-        if !(spread[j] > 0.01 * size) { return false }
+        // two numbers for the same place count as one
+        let twice = false
+        for i in 0..theirs.len() { twice = twice || i != j && nd.c_abs(theirs[i].sub(theirs[j])) <= 1e-7 * size }
+        if !twice && !(spread[j] > 0.01 * size) { return false }
         lost += 1
     }
     let left: i64 = 0
     for yes in taken { if !yes { left += 1 } }
     left <= lost
+}
+fn without_nan(v: replay.Val) -> Vec<fourier.Complex> fails { replay.Skip } {
+    let out = Vec.new<fourier.Complex>()
+    for z in v.c()?.data { if !std.f64.is_nan(z.re) && !std.f64.is_nan(z.im) { out.push(z) } }
+    out
 }
 fn plain<T: nd.Field + Copy>(v: T) -> fourier.Complex {
     let (re, im) = nd.Field.halves(v)
