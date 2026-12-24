@@ -173,7 +173,11 @@ priv fn join(mut w: Vec<f64>, mut v: Vec<f64>, mut z: [f64], rho: f64, n: u64, m
         // row j holds dk[..] - value j
         let gaps = std.Vec.filled(k * k, 0.0f64)
         let values = Vec.with_capacity<f64>(k)
-        for j in 0..k { values.push(secular(dk, zk, rho, size, j, mut gaps[j * k..(j + 1) * k])) }
+        let far = std.Vec.filled(k, 0.0f64)
+        for j in 0..k {
+            let (origin, x) = secular(dk, zk, rho, size, j, false, mut gaps[j * k..(j + 1) * k], mut far)
+            values.push(dk[origin] + x)
+        }
         // z that belongs exactly to the values as found, Gu and Eisenstat
         let exact = std.Vec.filled(k, 1.0f64)
         for i in 0..k {
@@ -190,18 +194,7 @@ priv fn join(mut w: Vec<f64>, mut v: Vec<f64>, mut z: [f64], rho: f64, n: u64, m
             }
             linalg.scale_run(mut gaps, 1.0 / std.f64.sqrt(sum), j * k, k)
         }
-        let new = std.Vec.filled(k * n, 0.0f64)
-        for side in 1u64..3 {
-            let rows = Vec.new<u64>()
-            for q in 0..k { if part[open[q]] & side != 0 { rows.push(q) } }
-            let (from, wide) = if side == 1 { (0u64, m) } else { (m, n - m) }
-            let few = rows.len()
-            let left = Vec.with_capacity<f64>(k * few)
-            for j in 0..k { for q in rows { left.push(gaps[j * k + q]) } }
-            let right = Vec.with_capacity<f64>(few * wide)
-            for q in rows { for x in v[open[q] * n + from..open[q] * n + from + wide] { right.push(x) } }
-            linalg.add_product(mut new, from, n, 1.0, linalg.grid(left, few), linalg.grid(right, wide), k, few, wide)
-        }
+        let new = mixed(gaps, open, part, v, n, (0, m), (m, n))
         for j in 0..k {
             w[open[j]] = values[j]
             for c in 0..n { v[open[j] * n + c] = new[j * n + c] }
@@ -217,20 +210,43 @@ priv fn join(mut w: Vec<f64>, mut v: Vec<f64>, mut z: [f64], rho: f64, n: u64, m
     w = values
     v = rows
 }
-/// Root j of 1 + rho sum z[i]^2 / (d[i] - x), which lies between d[j] and d[j + 1]. `gaps` gets d[..] - x, each with full
-/// precision. Steps of the "middle way" of Li, held inside a bracket.
-priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, mut gaps: [f64]) -> f64 {
+/// Products of the rows `open` of v with the rows of `by`, where a row is 0 outside the columns that its `part` names: 1 for the
+/// first two bounds, 2 for the second two, 3 for all of them.
+priv fn mixed(by: [f64], open: [u64], part: [u64], v: [f64], n: u64, one: (u64, u64), two: (u64, u64)) -> Vec<f64> {
+    let k = open.len()
+    let new = std.Vec.filled(k * n, 0.0f64)
+    for side in 1u64..3 {
+        let rows = Vec.new<u64>()
+        for q in 0..k { if part[open[q]] & side != 0 { rows.push(q) } }
+        let (from, till) = if side == 1 { one } else { two }
+        let wide = till - from
+        let few = rows.len()
+        let left = Vec.with_capacity<f64>(k * few)
+        for j in 0..k { for q in rows { left.push(by[j * k + q]) } }
+        let right = Vec.with_capacity<f64>(few * wide)
+        for q in rows { for x in v[open[q] * n + from..open[q] * n + till] { right.push(x) } }
+        linalg.add_product(mut new, from, n, 1.0, linalg.grid(left, few), linalg.grid(right, wide), k, few, wide)
+    }
+    new
+}
+/// The distance between two poles: d[i] - d[j], or d[i]^2 - d[j]^2 when they are `squares`.
+@inline
+priv fn apart(d: [f64], i: u64, j: u64, squares: bool) -> f64 { if squares { (d[i] - d[j]) * (d[i] + d[j]) } else { d[i] - d[j] } }
+/// Root j of 1 + rho sum z[i]^2 / (d[i] - x), which lies between d[j] and d[j + 1], or the same with `squares` of d.
+/// `gaps` gets d[..] - x, each with full precision. The root comes as the pole next to it and the distance from there.
+/// Steps of the "middle way" of Li, held inside a bracket.
+priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, squares: bool, mut gaps: [f64], mut far: [f64]) -> (u64, f64) {
     let k = d.len()
     let last = j + 1 == k
-    let width = if last { rho * size } else { d[j + 1] - d[j] }
+    let width = if last { rho * size } else { apart(d, j + 1, j, squares) }
     if k == 1 {
         gaps[0] = -width
-        return d[0] + width
+        return (0, width)
     }
     // the pole nearer to the root is the origin
     let mid = 0.5 * width
     let f: f64 = 1.0
-    for i in 0..k { f += rho * z[i] * z[i] / ((d[i] - d[j]) - mid) }
+    for i in 0..k { f += rho * z[i] * z[i] / (apart(d, i, j, squares) - mid) }
     let from_left = last || f > 0.0
     let origin = if from_left { j } else { j + 1 }
     let low = if !from_left { -mid } else if f > 0.0 { 0.0 } else { mid }
@@ -241,13 +257,14 @@ priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, mut gaps: [f64]
         let a = z[j] * z[j] * rho
         let next = if last { j - 1 } else { j + 1 }
         let b = z[next] * z[next] * rho
-        let pj = d[j] - d[origin]
-        let pn = d[next] - d[origin]
-        let rest = f - a / ((d[j] - d[j]) - mid) - b / ((d[next] - d[j]) - mid)
+        let pj = apart(d, j, origin, squares)
+        let pn = apart(d, next, origin, squares)
+        let rest = f + a / mid - b / (apart(d, next, j, squares) - mid)
         let guess = two_poles(rest, a, b, pj, pn, low, high)
         if guess > low && guess < high { x = guess }
     }
     let (left, right) = if last { (k - 2, k - 1) } else { (j, j + 1) }
+    for i in 0..k { far[i] = apart(d, i, origin, squares) }
     for _ in 0..80 {
         let psi: f64 = 0.0
         let phi: f64 = 0.0
@@ -255,7 +272,7 @@ priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, mut gaps: [f64]
         let dphi: f64 = 0.0
         let error: f64 = 0.0
         for i in 0..k {
-            let gap = (d[i] - d[origin]) - x
+            let gap = far[i] - x
             gaps[i] = gap
             let t = z[i] / gap
             let term = rho * z[i] * t
@@ -285,8 +302,8 @@ priv fn secular(d: [f64], z: [f64], rho: f64, size: f64, j: u64, mut gaps: [f64]
         if next == x { break }
         x = next
     }
-    for i in 0..k { gaps[i] = (d[i] - d[origin]) - x }
-    d[origin] + x
+    for i in 0..k { gaps[i] = far[i] - x }
+    (origin, x)
 }
 /// The root of c + a / (p - x) + b / (q - x) between low and high.
 priv fn two_poles(c: f64, a: f64, b: f64, p: f64, q: f64, low: f64, high: f64) -> f64 {

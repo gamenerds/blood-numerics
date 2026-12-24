@@ -1,0 +1,111 @@
+namespace scilinalg
+
+/// Singular values (or eigenvalues) up to atol + rtol * (the largest) count as 0. Without rtol it is max(m, n) rounding errors.
+pub struct Cutoff { pub atol: f64 = 0.0, pub rtol: Option<f64> = .None }
+/// The inverse in the sense of Moore and Penrose, and how many values it is made of.
+pub struct Pinv<T> { pub b: nd.Array<T>, pub rank: nd.Array<i64> }
+pub fn pinv<T: Scalar + Copy>(a: nd.Array<T>, o: Cutoff = Cutoff {}) -> Pinv<T> fails { Error } {
+    assert o.atol >= 0.0 && (o.rtol ?? 0.0) >= 0.0
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let b = Vec.new<T>()
+    let ranks = Vec.new<i64>()
+    for i in 0..st.many {
+        let f = svd_of(st.part(a, 2, i), m, n, false)?
+        let rank = rank_of(f.s, o.rtol ?? EPS * std.num.max(m, n).to_f64(), o.atol)
+        for k in 0..rank { Scalar.scale_run(mut f.vh, real(1.0 / f.s[k]), k * n, n) }
+        // V diag(1 / s) U^H from the first `rank` rows and columns
+        let out = std.Vec.filled(n * m, zero<T>())
+        Scalar.add_product(mut out, 0, m, one(), at_h(f.vh, 0, n), at_h(f.u, 0, f.few), n, rank, m)
+        b.append_move(move out)
+        ranks.push(rank.to_i64())
+    }
+    Pinv { b: nd.of(st.shape([n, m]), b), rank: nd.of(st.front, ranks) }
+}
+/// The same for a Hermitian matrix, from its eigenvalues. Only one half is read.
+pub fn pinvh<T: Scalar + Copy>(a: nd.Array<T>, half: Half = Half { lower: true }, o: Cutoff = Cutoff {}) -> Pinv<T> fails { Error } {
+    assert o.atol >= 0.0 && (o.rtol ?? 0.0) >= 0.0
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let b = Vec.new<T>()
+    let ranks = Vec.new<i64>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        fill_half(mut x, n, half.lower, true)
+        finite(x)?
+        let (w, v) = hermitian_eigen(mut x, n, .All, true)?
+        let most: f64 = 0.0
+        for y in w { most = std.f64.max(most, std.f64.abs(y)) }
+        let floor = o.atol + most * (o.rtol ?? EPS * n.to_f64())
+        let rank: i64 = 0
+        let left = copied(v)
+        for j in 0..n {
+            let by = 0.0
+            if std.f64.abs(w[j]) > floor {
+                by = 1.0 / w[j]
+                rank += 1
+            }
+            for r in 0..n { left[r * n + j] = Scalar.scaled(left[r * n + j], by) }
+        }
+        b.append_move(mul_by_h(left, v, n, n, n))
+        ranks.push(rank)
+    }
+    Pinv { b: nd.of(a.shape, b), rank: nd.of(st.front, ranks) }
+}
+/// `x` is the shortest of all that bring A x nearest to b. `residues` holds the squared lengths of b - A x for each column of b:
+/// nan where A has not full rank, and no numbers at all when A has no more rows than columns. `s` are the singular values of A.
+pub struct Lstsq<T> { pub x: nd.Array<T>, pub residues: nd.Array<f64>, pub rank: nd.Array<i64>, pub s: nd.Array<f64> }
+/// Singular values up to `cond` times the largest count as 0. b is a list, or a matrix with a column for each problem.
+pub fn lstsq<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, cond: Option<f64> = .None) -> Lstsq<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let own = side_rank(b.shape)
+    let st = stack_of(a.shape, 2).with(b.shape, own)
+    let cols = if own == 1 { 1 } else { b.shape[b.shape.len() - 1] }
+    assert b.shape[b.shape.len() - own] == m
+    let out = Vec.new<T>()
+    let residues = Vec.new<f64>()
+    let ranks = Vec.new<i64>()
+    let values = Vec.new<f64>()
+    let few = std.num.min(m, n)
+    for i in 0..st.many {
+        let y = st.part(b, own, i)
+        finite(y)?
+        if few == 0 {
+            ranks.push(0)
+            for _ in 0..n * cols { out.push(zero()) }
+            if n == 0 && m > 0 { for j in 0..cols { residues.push(squares(y, j, cols, m)) } }
+            continue
+        }
+        let x = st.part(a, 2, i)
+        finite(x)?
+        // for A = Q B P^H: x = P B^+ Q^H b; a wide matrix is turned over, and the sides change places
+        let f = if m < n { bared(turned_h(x, m, n), n, m) } else { bared(x, m, n) }
+        let g = bidiagonal_svd(f.b.d, f.b.e, few, true)?
+        let rank = rank_of(g.d, cond ?? EPS)
+        if m < n { f.right(true, mut y, cols) } else { f.left(true, mut y, cols) }
+        if m > n {
+            for j in 0..cols {
+                let rest = squares(y, n * cols + j, cols, m - n)
+                residues.push(if rank < n { std.f64.NAN } else { rest })
+            }
+        }
+        let from: Vec<T> = of_reals(if m < n { g.v } else { g.u })
+        let to: Vec<T> = of_reals(if m < n { g.u } else { g.v })
+        let mid = mul_h(from, y[0..few * cols], few, few, cols)
+        for k in 0..few { Scalar.scale_run(mut mid, real(if k < rank { f.scale / g.d[k] } else { 0.0 }), k * cols, cols) }
+        let z = std.Vec.filled(n * cols, zero<T>())
+        Scalar.add_product(mut z, 0, cols, one(), at(to, 0, few), at(mid, 0, cols), few, few, cols)
+        if m < n { f.left(false, mut z, cols) } else { f.right(false, mut z, cols) }
+        out.append_move(move z)
+        ranks.push(rank.to_i64())
+        for v in g.d { values.push(v / f.scale) }
+    }
+    let side = if own == 1 { [n].to_vec() } else { [n, cols].to_vec() }
+    let left = if m <= n { [0u64].to_vec() } else if own == 1 { Vec.new<u64>() } else { [cols].to_vec() }
+    Lstsq { x: nd.of(st.shape(side), out), residues: nd.of(st.shape(left), residues), rank: nd.of(st.front, ranks), s: nd.of(st.shape([few]), values) }
+}
+priv fn squares<T: Scalar + Copy>(a: [T], from: u64, step: u64, n: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += square(a[from + i * step]) }
+    sum
+}
