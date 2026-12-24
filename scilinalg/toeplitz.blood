@@ -1,0 +1,157 @@
+namespace scilinalg
+
+// A Toeplitz matrix has the same number all along each diagonal: its first column c and its first row r (whose first number is
+// not looked at) say it all. For a Hermitian one r is the conjugate of c.
+
+/// The x of T x = b by Levinson's recursion, n^2 steps. It fails when a leading minor is 0, though T may still have an inverse.
+/// `c` and `r` may be stacks of lists.
+pub fn solve_toeplitz<T: Scalar + Copy>(c: nd.Array<T>, r: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> fails { Error } {
+    let n = c.shape[c.shape.len() - 1]
+    let own = side_rank(b.shape)
+    let s = stack_of(c.shape, 1).with(r.shape, 1).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert r.shape[r.shape.len() - 1] == n && b.shape[b.shape.len() - own] == n
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(c, 1, i)
+        let y = s.part(r, 1, i)
+        let z = s.part(b, own, i)
+        finite(x)?
+        finite(y)?
+        finite(z)?
+        if z.len() > 0 { levinson(x, y, n, mut z, cols)? }
+        out.append_move(move z)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}
+priv fn levinson<T: Scalar + Copy>(c: [T], r: [T], n: u64, mut b: [T], cols: u64) fails { Error } {
+    if is_zero(c[0]) { fail .Singular }
+    // the diagonals from the lowest to the highest, and back
+    let up = Vec.with_capacity<T>(2 * n - 1)
+    for k in 0..n { up.push(Scalar.own(c[n - 1 - k])) }
+    for k in 1..n { up.push(Scalar.own(r[k])) }
+    let down = Vec.with_capacity<T>(2 * n - 1)
+    for k in 0..2 * n - 1 { down.push(Scalar.own(up[2 * n - 2 - k])) }
+    let mid = Scalar.own(c[0])
+    let x = std.Vec.filled(cols * n, zero<T>())
+    for k in 0..cols { x[k * n] = Scalar.over(b[k], mid) }
+    if n > 1 {
+        // g and h solve the systems of the borders; gb and hb hold them backwards, ending at place n - 1
+        let g = std.Vec.filled(n, zero<T>())
+        let h = std.Vec.filled(n, zero<T>())
+        let gb = std.Vec.filled(n, zero<T>())
+        let hb = std.Vec.filled(n, zero<T>())
+        g[0] = Scalar.over(r[1], mid)
+        h[0] = Scalar.over(c[1], mid)
+        gb[n - 1] = Scalar.own(g[0])
+        hb[n - 1] = Scalar.own(h[0])
+        for m in 1..n {
+            let den = Scalar.minus(Scalar.dot_run(up, n - 1 - m, gb, n - m, m, false), mid)
+            if is_zero(den) { fail .Singular }
+            for k in 0..cols {
+                let num = Scalar.minus(Scalar.dot_run(up, n - 1 - m, x, k * n, m, false), b[m * cols + k])
+                let xm = Scalar.over(num, den)
+                Scalar.add_from(mut x, k * n, neg(xm), gb, n - m, m)
+                x[k * n + m] = xm
+            }
+            if m == n - 1 { break }
+            let g_num = Scalar.minus(Scalar.dot_run(down, n - 1 - m, g, 0, m, false), r[m + 1])
+            let h_num = Scalar.minus(Scalar.dot_run(up, n - 1 - m, h, 0, m, false), c[m + 1])
+            let g_den = Scalar.minus(Scalar.dot_run(down, n - 1 - m, hb, n - m, m, false), mid)
+            if is_zero(g_den) { fail .Singular }
+            let c1 = Scalar.over(g_num, g_den)
+            let c2 = Scalar.over(h_num, den)
+            let old = copied(g[0..m])
+            let old_b = copied(gb[n - m..n])
+            Scalar.add_from(mut g, 0, neg(c1), hb, n - m, m)
+            Scalar.add_from(mut gb, n - m, neg(c1), h, 0, m)
+            Scalar.add_from(mut h, 0, neg(c2), old_b, 0, m)
+            Scalar.add_from(mut hb, n - m, neg(c2), old, 0, m)
+            g[m] = Scalar.own(c1)
+            h[m] = Scalar.own(c2)
+            gb[n - 1 - m] = c1
+            hb[n - 1 - m] = c2
+        }
+    }
+    for i in 0..n { for k in 0..cols { b[i * cols + k] = Scalar.own(x[k * n + i]) } }
+}
+/// The first number from n on with no prime factor above 5, a good length for a Fourier transform.
+priv fn smooth_size(n: u64) -> u64 {
+    let k = n
+    while true {
+        let rest = k
+        for p in [2u64, 3, 5] { while rest % p == 0 { rest /= p } }
+        if rest == 1 { return k }
+        k += 1
+    }
+    k
+}
+/// T x, by Fourier transforms. T has as many rows as `c` is long and as many columns as `r`.
+pub fn matmul_toeplitz<T: Scalar + Copy>(c: nd.Array<T>, r: nd.Array<T>, x: nd.Array<T>) -> nd.Array<T> {
+    let m = c.shape[c.shape.len() - 1]
+    let n = r.shape[r.shape.len() - 1]
+    let own = side_rank(x.shape)
+    let s = stack_of(c.shape, 1).with(r.shape, 1).with(x.shape, own)
+    let cols = if own == 2 { x.shape[x.shape.len() - 1] } else { 1 }
+    assert x.shape[x.shape.len() - own] == n
+    let shape = s.shape([m])
+    if own == 2 { shape.push(cols) }
+    if nd.count(shape) == 0 || n == 0 { return nd.of(shape, std.Vec.filled(nd.count(shape), zero<T>())) }
+    let out = Vec.new<T>()
+    let long = smooth_size(m + n - 1)
+    let plan = fourier.Plan.new(long)
+    for i in 0..s.many {
+        let a = s.part(c, 1, i)
+        let b = s.part(r, 1, i)
+        let y = s.part(x, own, i)
+        // the matrix as the corner of a circulant one
+        let round = std.Vec.filled(long, fourier.Complex { re: 0.0, im: 0.0 })
+        for k in 0..m { round[k] = wide_of(a[k]) }
+        for k in 1..n { round[long - k] = wide_of(b[k]) }
+        let f = plan.run(round, false)
+        let part = std.Vec.filled(m * cols, zero<T>())
+        for k in 0..cols {
+            let v = std.Vec.filled(long, fourier.Complex { re: 0.0, im: 0.0 })
+            for j in 0..n { v[j] = wide_of(y[j * cols + k]) }
+            let g = plan.run(v, false)
+            for j in 0..long { g[j] = g[j].mul(f[j]) }
+            let z = plan.run(g, true)
+            for j in 0..m { part[j * cols + k] = Scalar.make(z[j].re, z[j].im) }
+        }
+        out.append_move(move part)
+    }
+    nd.of(shape, out)
+}
+/// The axes along which `c`, `b` and the answer run, and what to do when an eigenvalue of the matrix is not above `tol` (by
+/// itself n times the largest times 2.2e-16): with `least_squares` it is left out, otherwise the call fails.
+pub struct Circulant { pub caxis: i64 = -1, pub baxis: i64 = 0, pub outaxis: i64 = 0, pub least_squares: bool = false, pub tol: Option<f64> = .None }
+/// The x of C x = b, where column j of C is `c` moved down by j places in a ring.
+pub fn solve_circulant<T: Scalar + Copy>(c: nd.Array<T>, b: nd.Array<T>, o: Circulant = Circulant {}) -> nd.Array<T> fails { Error } {
+    let cs = c.moveaxes([o.caxis], [-1])
+    let bs = b.moveaxes([o.baxis], [-1])
+    let n = cs.shape[cs.shape.len() - 1]
+    assert bs.shape[bs.shape.len() - 1] == n
+    if bs.data.len() == 0 { return nd.of(b.shape, Vec.new<T>()) }
+    let s = stack_of(cs.shape, 1).with(bs.shape, 1)
+    let plan = fourier.Plan.new(n)
+    let out = Vec.with_capacity<T>(s.many * n)
+    for i in 0..s.many {
+        let v = Vec.with_capacity<fourier.Complex>(n)
+        for x in s.part(cs, 1, i) { v.push(wide_of(x)) }
+        let f = plan.run(v, false)
+        let most: f64 = 0.0
+        for x in f { most = std.f64.max(most, std.f64.hypot(x.re, x.im)) }
+        let tol = o.tol ?? most * n.to_f64() * EPS
+        let w = Vec.with_capacity<fourier.Complex>(n)
+        for x in s.part(bs, 1, i) { w.push(wide_of(x)) }
+        let g = plan.run(w, false)
+        for k in 0..n {
+            if std.f64.hypot(f[k].re, f[k].im) <= tol {
+                if !o.least_squares { fail .Singular }
+                g[k] = fourier.Complex { re: 0.0, im: 0.0 }
+            } else { g[k] = nd.c_div(g[k], f[k]) }
+        }
+        for x in plan.run(g, true) { out.push(Scalar.make(x.re, x.im)) }
+    }
+    nd.of(s.shape([n]), out).moveaxes([-1], [o.outaxis])
+}

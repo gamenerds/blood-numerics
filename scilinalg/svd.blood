@@ -1,0 +1,78 @@
+namespace scilinalg
+
+/// A = U diag(s) V^H with `few` singular values, the largest first. U is m by few, `vh` few by n.
+struct Thin<T> { u: Vec<T>, s: Vec<f64>, vh: Vec<T>, few: u64 }
+
+priv fn reals<T: Scalar + Copy>(a: [T]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.len())
+    for x in a { out.push(Scalar.re(x)) }
+    out
+}
+priv fn of_reals<T: Scalar + Copy>(a: [f64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(a.len())
+    for x in a { out.push(real(x)) }
+    out
+}
+/// A = Q B P^H with a real B that has two diagonals. The mirrors stay in a, their taus come back. m >= n. LAPACK's gebrd.
+struct Two_diagonals<T> { d: Vec<f64>, e: Vec<f64>, left: Vec<T>, right: Vec<T> }
+priv fn to_bidiagonal<T: Scalar + Copy>(mut a: [T], m: u64, n: u64) -> Two_diagonals<T> {
+    let d = Vec.with_capacity<f64>(n)
+    let e = Vec.with_capacity<f64>(n)
+    let left = Vec.with_capacity<T>(n)
+    let right = Vec.with_capacity<T>(n)
+    let work = std.Vec.filled(n, zero<T>())
+    for j in 0..n {
+        let v = cut(a, n, j, m, j, j + 1)
+        let (kept, tau) = mirror(mut v)
+        mirror_rows(mut a, n, j, j + 1, n, v, Scalar.conj(tau), mut work)
+        for i in 1..v.len() { a[(j + i) * n + j] = Scalar.own(v[i]) }
+        d.push(Scalar.re(kept))
+        left.push(tau)
+        if j + 1 >= n { break }
+        let w = Vec.with_capacity<T>(n - j - 1)
+        for i in j + 1..n { w.push(Scalar.conj(a[j * n + i])) }
+        let (kept, tau) = mirror(mut w)
+        mirror_cols(mut a, n, j + 1, m, j + 1, w, tau)
+        for i in 1..w.len() { a[j * n + j + 1 + i] = Scalar.own(w[i]) }
+        e.push(Scalar.re(kept))
+        right.push(tau)
+    }
+    Two_diagonals { d, e, left, right }
+}
+priv fn thin_svd<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> Thin<T> fails { Error } {
+    let few = std.num.min(m, n)
+    if few == 0 { return Thin { u: Vec.new(), s: Vec.new(), vh: Vec.new(), few } }
+    if m < n {
+        let t = thin_svd(turned_h(a, m, n), n, m)?
+        return Thin { u: turned_h(t.vh, few, m), s: t.s.clone(), vh: turned_h(t.u, n, few), few }
+    }
+    if !Scalar.is_complex(a[0]) {
+        let f = try { linalg.svd(reals(a), m, n)? } catch { e => fail known(e) }
+        return Thin { u: of_reals(linalg.transposed(f.u, few, m)), s: f.values, vh: of_reals(f.v), few }
+    }
+    let x = copied(a)
+    let b = to_bidiagonal(mut x, m, n)
+    let band = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        band[i * n + i] = b.d[i]
+        if i + 1 < n { band[i * n + i + 1] = b.e[i] }
+    }
+    let f = try { linalg.svd(band, n, n)? } catch { e => fail known(e) }
+    let u = std.Vec.filled(m * n, zero<T>())
+    for i in 0..n { for j in 0..n { u[i * n + j] = real(f.u[j * n + i]) } }
+    apply_q(x, b.left, m, n, false, mut u, n)
+    // the right mirrors lie in the rows of x, one place to the right of the diagonal
+    let v = std.Vec.filled(n * n, zero<T>())
+    for i in 0..n { for j in 0..n { v[i * n + j] = real(f.v[j * n + i]) } }
+    if n > 1 {
+        let rows = std.Vec.filled((n - 1) * (n - 1), zero<T>())
+        for j in 0..n - 1 { for i in j + 1..n - 1 { rows[i * (n - 1) + j] = Scalar.own(x[j * n + i + 1]) } }
+        apply_q(rows, b.right, n - 1, n - 1, false, mut v[n..n * n], n)
+    }
+    Thin { u, s: f.values, vh: turned_h(v, n, n), few }
+}
+/// The ratio of the smallest and the largest singular value; 0 for an empty matrix or one that is 0.
+priv fn least_share<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> f64 fails { Error } {
+    let f = thin_svd(a, m, n)?
+    if f.few == 0 || f.s[0] == 0.0 { 0.0 } else { f.s[f.few - 1] / f.s[0] }
+}

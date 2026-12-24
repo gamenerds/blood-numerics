@@ -1,0 +1,266 @@
+namespace scilinalg
+
+/// From this size on, shifts go through the matrix in packs and most of the work is products of matrices.
+priv const LARGE: u64 = 90
+
+/// H and Z after the rows and columns of a window were turned by W^H: what lies right of the window, above it, and Z.
+priv fn apply_window<T: Scalar + Copy>(mut h: [T], n: u64, top: u64, w: [T], k: u64, mut z: Vec<T>, whole: bool, from: u64, till: u64) {
+    let (first, last) = if whole { (0u64, n) } else { (from, till) }
+    let end = top + k
+    if last > end {
+        let old = cut(h, n, top, end, end, last)
+        let new = mul(w, old, k, k, last - end)
+        for i in 0..k { for j in 0..last - end { h[(top + i) * n + end + j] = Scalar.own(new[i * (last - end) + j]) } }
+    }
+    if top > first {
+        let old = cut(h, n, first, top, top, end)
+        let new = mul_by_h(old, w, top - first, k, k)
+        for i in 0..top - first { for j in 0..k { h[(first + i) * n + top + j] = Scalar.own(new[i * k + j]) } }
+    }
+    if z.len() > 0 {
+        let old = cut(z, n, 0, n, top, end)
+        let new = mul_by_h(old, w, n, k, k)
+        for i in 0..n { for j in 0..k { z[i * n + top + j] = Scalar.own(new[i * k + j]) } }
+    }
+}
+/// Finds eigenvalues at the end of lo..hi that already stand apart, by the Schur form of a window there. Gives how many, and
+/// the others as shifts. Aggressive early deflation, Braman, Byers and Mathias; LAPACK's laqr3.
+priv fn deflate<T: Scalar + Copy>(mut h: [T], n: u64, lo: u64, hi: u64, want: u64, mut z: Vec<T>, whole: bool) -> (u64, Vec<fourier.Complex>) fails { Error } {
+    let k = std.num.min(want, hi - lo)
+    let top = hi - k
+    let t = cut(h, n, top, hi, top, hi)
+    let w = eye<T>(k)
+    let link = if top > lo { Scalar.own(h[top * n + top - 1]) } else { zero<T>() }
+    francis(mut t, k, 0, k, mut w, k, true)?
+    let tiny = TINY * (n.to_f64() / EPS)
+    // the link to the rest is now a column, link * W[.., 0]; where it is as good as 0 an eigenvalue is found
+    let left = k
+    let kept: u64 = 0
+    while kept < left {
+        let i = left - 1
+        let two = i > 0 && !is_zero(t[i * k + i - 1])
+        let size = size1(t[i * k + i]) + (if two { std.f64.sqrt(size1(t[i * k + i - 1])) * std.f64.sqrt(size1(t[(i - 1) * k + i])) } else { 0.0 })
+        if size == 0.0 { size = size1(link) }
+        let spike = size1(Scalar.times(link, w[i * k]))
+        if two { spike = std.f64.max(spike, size1(Scalar.times(link, w[(i - 1) * k]))) }
+        let rows = if two { 2u64 } else { 1u64 }
+        if spike <= std.f64.max(tiny, EPS * size) { left -= rows } else {
+            // an exchange that is refused leaves the block where it is, to be looked at no more
+            let _ = move_up(mut t, k, i + 1 - rows, kept, mut w, k)
+            kept += rows
+        }
+    }
+    let shifts = values_of(cut(t, k, 0, left, 0, left), left)
+    if left == 0 { link = zero() }
+    if left < k || is_zero(link) {
+        if left > 1 && !is_zero(link) {
+            let v = Vec.with_capacity<T>(left)
+            for i in 0..left { v.push(Scalar.times(link, w[i * k])) }
+            let (_, tau) = mirror(mut v)
+            let work = std.Vec.filled(k, zero<T>())
+            mirror_rows(mut t, k, 0, 0, k, v, Scalar.conj(tau), mut work)
+            mirror_cols(mut t, k, 0, left, 0, v, tau)
+            mirror_rows(mut w, k, 0, 0, k, v, Scalar.conj(tau), mut work)
+            let inner = cut(t, k, 0, left, 0, left)
+            let panels = to_hessenberg(mut inner, left)
+            for i in 0..left { for j in 0..left { t[i * k + j] = Scalar.own(inner[i * left + j]) } }
+            if left < k {
+                let side = cut(t, k, 0, left, left, k)
+                apply_panels(panels, true, mut side, k - left)
+                for i in 0..left { for j in 0..k - left { t[i * k + left + j] = Scalar.own(side[i * (k - left) + j]) } }
+            }
+            let part = cut(w, k, 0, left, 0, k)
+            apply_panels(panels, true, mut part, k)
+            for i in 0..left * k { w[i] = Scalar.own(part[i]) }
+        }
+        if top > lo { h[top * n + top - 1] = Scalar.times(link, w[0]) }
+        for i in 0..k { for j in 0..k { h[(top + i) * n + top + j] = Scalar.own(t[i * k + j]) } }
+        apply_window(mut h, n, top, w, k, mut z, whole, lo, hi)
+    }
+    (k - left, shifts)
+}
+/// One bulge: the row its next mirror starts at, and its two shifts.
+struct Bulge { row: u64, p: fourier.Complex, q: fourier.Complex }
+
+/// Sends a pack of double shifts through lo..hi, a window at a time.
+priv fn sweep<T: Scalar + Copy>(mut h: [T], n: u64, lo: u64, hi: u64, pairs: [(fourier.Complex, fourier.Complex)], mut z: Vec<T>, whole: bool) {
+    let pack = Vec.with_capacity<Bulge>(pairs.len())
+    for x in pairs { pack.push(Bulge { row: lo, p: x.0, q: x.1 }) }
+    let long = std.num.max(6 * pairs.len() + 4, 32)
+    while pack[pack.len() - 1].row + 1 < hi {
+        // the last of the pack is the highest up
+        let top = pack[pack.len() - 1].row
+        let end = std.num.min(hi, top + long)
+        let k = end - top
+        let w = eye<T>(k)
+        for b in 0..pack.len() {
+            while true {
+                let r = pack[b].row
+                let fits = r + 1 < hi && (end == hi || r + 4 <= end)
+                if !fits || (b > 0 && pack[b - 1].row + 1 < hi && r + 4 > pack[b - 1].row) { break }
+                let three = r + 2 < hi
+                let x = if r == lo { first_column(h, n, lo, hi, pack[b].p, pack[b].q) } else {
+                    [Scalar.own(h[r * n + r - 1]), Scalar.own(h[(r + 1) * n + r - 1]), if three { Scalar.own(h[(r + 2) * n + r - 1]) } else { zero() }]
+                }
+                let (first, v1, v2, tau) = mirror3(x)
+                let turn = Scalar.conj(tau)
+                if r > lo {
+                    h[r * n + r - 1] = first
+                    h[(r + 1) * n + r - 1] = zero()
+                    if three { h[(r + 2) * n + r - 1] = zero() }
+                }
+                Scalar.mirror_runs(mut h, r * n + r, (r + 1) * n + r, (r + 2) * n + r, end - r, v1, v2, turn, three)
+                mirror3_cols(mut h, n, top, std.num.min(r + 4, hi), r, r + 1, r + 2, v1, v2, tau, three)
+                // rows of W are 0 far from the diagonal
+                Scalar.mirror_runs(mut w, (r - top) * k, (r - top + 1) * k, (r - top + 2) * k, std.num.min(k, r - top + 3 + 3 * (b + 1)), v1, v2, turn, three)
+                pack[b].row = r + 1
+            }
+        }
+        apply_window(mut h, n, top, w, k, mut z, whole, lo, hi)
+    }
+}
+/// The Schur form of a Hessenberg matrix; z becomes z Z unless it is empty. LAPACK's laqr0.
+priv fn schur_of<T: Scalar + Copy>(mut h: [T], n: u64, mut z: Vec<T>, whole: bool) fails { Error } {
+    let end = n
+    let left = 30 * std.num.max(10, n)
+    let idle: u64 = 0
+    while end > 0 {
+        let lo = end - 1
+        while lo > 0 && !negligible(h, n, lo, 0, end) { lo -= 1 }
+        if lo > 0 { h[lo * n + lo - 1] = zero() }
+        let size = end - lo
+        if size <= LARGE {
+            if size > 1 {
+                let part = cut(h, n, lo, end, lo, end)
+                let turns = whole || z.len() > 0
+                let w = if turns { eye<T>(size) } else { Vec.new<T>() }
+                francis(mut part, size, 0, size, mut w, if turns { size } else { 0 }, turns)?
+                for i in 0..size { for j in 0..size { h[(lo + i) * n + lo + j] = Scalar.own(part[i * size + j]) } }
+                if turns { apply_window(mut h, n, lo, w, size, mut z, whole, lo, end) }
+            }
+            end = lo
+            idle = 0
+            continue
+        }
+        if left == 0 { fail .NotConverged }
+        left -= 1
+        let many = if size < 150 { 16u64 } else if size < 590 { 32 } else { 64 }
+        let window = if size <= 500 { many + 16 } else { many * 3 / 2 }
+        if idle > 4 { window = std.num.min(size / 3, window * 2) }
+        let (found, shifts) = deflate(mut h, n, lo, end, window, mut z, whole)?
+        end -= found
+        idle = if found > 0 { 0 } else { idle + 1 }
+        if found * 100 > window * 14 || end <= lo + LARGE { continue }
+        let pairs = Vec.new<(fourier.Complex, fourier.Complex)>()
+        if idle > 0 && idle % 6 == 0 {
+            for b in 0..many / 2 {
+                let i = end - 1 - 2 * b
+                pairs.push(odd_shifts(h[i * n + i], size1(h[i * n + i - 1]) + size1(h[(i - 1) * n + i - 2])))
+            }
+        } else {
+            // the last values are the nearest to being found
+            let alone = Vec.new<fourier.Complex>()
+            let i = shifts.len()
+            while i > 0 && pairs.len() * 2 + alone.len() < many {
+                let v = shifts[i - 1]
+                if i > 1 && v.im != 0.0 && shifts[i - 2].im == -v.im && shifts[i - 2].re == v.re {
+                    pairs.push((shifts[i - 2], v))
+                    i -= 2
+                } else {
+                    if v.im == 0.0 || Scalar.is_complex(h[0]) { alone.push(v) }
+                    i -= 1
+                }
+            }
+            for k in 0..alone.len() / 2 { pairs.push((alone[2 * k], alone[2 * k + 1])) }
+            if pairs.len() == 0 {
+                let (p, q) = pair_of(h[(end - 2) * n + end - 2], h[(end - 2) * n + end - 1], h[(end - 1) * n + end - 2], h[(end - 1) * n + end - 1])
+                pairs.push(if Scalar.is_complex(h[0]) || p.im == 0.0 { (q, q) } else { (p, q) })
+            }
+        }
+        sweep(mut h, n, lo, end, pairs, mut z, whole)
+    }
+}
+/// Which eigenvalues come first.
+@derive(Copy, Eq)
+pub enum Sort {
+    None
+    /// The real part is below 0.
+    LeftHalf
+    /// The real part is 0 or more.
+    RightHalf
+    /// The absolute value is at most 1.
+    InsideCircle
+    OutsideCircle
+}
+/// A = Z T Z^H. `sdim` counts the eigenvalues that were wanted first, for each matrix of a stack.
+pub struct Schur<T> { pub t: nd.Array<T>, pub z: nd.Array<T>, pub sdim: nd.Array<i64> }
+/// T and Z of one matrix, which is used up.
+priv fn schur_one<T: Scalar + Copy>(mut a: Vec<T>, n: u64) -> Vec<T> fails { Error } {
+    let z = eye<T>(n)
+    if n <= LARGE {
+        let panels = to_hessenberg(mut a, n)
+        apply_panels(panels, true, mut z, n)
+        francis(mut a, n, 0, n, mut z, n, true)?
+        return turned_h(z, n, n)
+    }
+    let panels = to_hessenberg(mut a, n)
+    apply_panels(panels, false, mut z, n)
+    schur_of(mut a, n, mut z, true)?
+    z
+}
+/// T is a triangle; of real numbers it holds blocks of two rows for pairs of conjugate eigenvalues, with equal numbers on
+/// their diagonal. A real matrix gets a true triangle by `a.to_complex()`.
+pub fn schur<T: Scalar + Copy>(a: nd.Array<T>, sort: Sort = .None) -> Schur<T> fails { Error } {
+    match sort {
+        .None => schur_sorted(a, { _ => false })?,
+        .LeftHalf => schur_sorted(a, { v => v.re < 0.0 })?,
+        .RightHalf => schur_sorted(a, { v => v.re >= 0.0 })?,
+        .InsideCircle => schur_sorted(a, { v => std.f64.hypot(v.re, v.im) <= 1.0 })?,
+        .OutsideCircle => schur_sorted(a, { v => std.f64.hypot(v.re, v.im) > 1.0 })?,
+    }
+}
+/// The same with the eigenvalues first that `keep` wants.
+pub fn schur_sorted<T: Scalar + Copy>(a: nd.Array<T>, keep: fourier.Complex -> bool from {}) -> Schur<T> fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let t = Vec.new<T>()
+    let z = Vec.new<T>()
+    let counts = Vec.new<i64>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        finite(x)?
+        let q = schur_one(mut x, n)?
+        let w = turned_h(q, n, n)
+        let many = sort_blocks(mut x, n, mut w, n, keep)?
+        if many > 0 && many < n { q = turned_h(w, n, n) }
+        counts.push(many.to_i64())
+        t.append_move(move x)
+        z.append_move(move q)
+    }
+    Schur { t: nd.of(a.shape, t), z: nd.of(a.shape, z), sdim: nd.of(s.front, counts) }
+}
+/// The Schur form of complex numbers from one of real numbers.
+pub fn rsf2csf<T: Scalar + Copy>(t: nd.Array<T>, z: nd.Array<T>) -> Schur<fourier.Complex> fails { Error } {
+    let n = square_of(t.shape)
+    let s = stack_of(t.shape, 2).with(z.shape, 2)
+    let ts = Vec.new<fourier.Complex>()
+    let zs = Vec.new<fourier.Complex>()
+    for i in 0..s.many {
+        let x = s.part(t, 2, i)
+        let y = s.part(z, 2, i)
+        finite(x)?
+        finite(y)?
+        let a = Vec.with_capacity<fourier.Complex>(n * n)
+        let w = Vec.with_capacity<fourier.Complex>(n * n)
+        for v in x { a.push(wide_of(v)) }
+        for v in turned_h(y, n, n) { w.push(wide_of(v)) }
+        for back in 1..n {
+            let m = n - back
+            if size1(a[m * n + m - 1]) > EPS * (Scalar.size(a[(m - 1) * n + m - 1]) + Scalar.size(a[m * n + m])) { standard_at(mut a, n, m - 1, mut w, n, true) }
+            a[m * n + m - 1] = zero()
+        }
+        ts.append_move(move a)
+        zs.append_move(turned_h(w, n, n))
+    }
+    Schur { t: nd.of(s.shape([n, n]), ts), z: nd.of(s.shape([n, n]), zs), sdim: nd.of(s.front, std.Vec.filled(s.many, 0i64)) }
+}

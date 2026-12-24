@@ -1,0 +1,151 @@
+namespace scilinalg
+
+// Blocks on the diagonal of a triangle change places, so that chosen eigenvalues come first.
+
+@inline
+priv fn block_at<T: Scalar + Copy>(t: [T], n: u64, i: u64) -> u64 { if i + 1 < n && !is_zero(t[(i + 1) * n + i]) { 2 } else { 1 } }
+
+/// The blocks of n1 rows at j and n2 rows after it change places. False when rounding would spoil the form, and then nothing changes.
+/// LAPACK's laexc.
+priv fn exchange<T: Scalar + Copy>(mut t: [T], n: u64, j: u64, n1: u64, n2: u64, mut w: [T], wide: u64) -> bool {
+    if n1 == 1 && n2 == 1 {
+        let a = Scalar.own(t[j * n + j])
+        let d = Scalar.own(t[(j + 1) * n + j + 1])
+        let (c, s, _) = turn_of(t[j * n + j + 1], Scalar.minus(d, a))
+        Scalar.turn_runs(mut t, j * n + j + 2, (j + 1) * n + j + 2, n - j - 2, c, s)
+        turn_cols(mut t, n, 0, j, j, c, s)
+        t[j * n + j] = d
+        t[(j + 1) * n + j + 1] = a
+        // the corner of G [a, b; 0, d] G^H
+        t[j * n + j + 1] = corner(a, t[j * n + j + 1], d, c, s)
+        if wide > 0 { Scalar.turn_runs(mut w, j * wide, (j + 1) * wide, wide, c, s) }
+        return true
+    }
+    let m = n1 + n2
+    let part = cut(t, n, j, j + m, j, j + m)
+    // T11 X - X T22 = T12, so that the columns of [-X; 1] belong to the second block
+    let x = std.Vec.filled(n1 * n2, zero<T>())
+    for a in 0..n1 { for b in 0..n2 { x[a * n2 + b] = Scalar.own(part[a * m + n1 + b]) } }
+    let a11 = cut(part, m, 0, n1, 0, n1)
+    let a22 = cut(part, m, n1, m, n1, m)
+    if !tiny_sylvester(a11, a22, n1, n2, -1.0, mut x) { return false }
+    let span = std.Vec.filled(m * n2, zero<T>())
+    for a in 0..n1 { for b in 0..n2 { span[a * n2 + b] = neg(x[a * n2 + b]) } }
+    for b in 0..n2 { span[(n1 + b) * n2 + b] = one() }
+    let taus = factor_qr(mut span, m, n2)
+    let q = form_q(span, taus, m, n2, m)
+    let now = mul(mul_h(q, part, m, m, m), q, m, m, m)
+    let most: f64 = 0.0
+    for v in part { most = std.f64.max(most, Scalar.size(v)) }
+    let room = std.f64.max(20.0 * EPS * most, TINY / EPS)
+    for a in n2..m { for b in 0..n2 { if !(Scalar.size(now[a * m + b]) <= room) { return false } } }
+    let rows = cut(t, n, j, j + m, j, n)
+    let turned = mul_h(q, rows, m, m, n - j)
+    for a in 0..m { for b in 0..n - j { t[(j + a) * n + j + b] = Scalar.own(turned[a * (n - j) + b]) } }
+    let cols = cut(t, n, 0, j + m, j, j + m)
+    let moved = mul(cols, q, j + m, m, m)
+    for a in 0..j + m { for b in 0..m { t[a * n + j + b] = Scalar.own(moved[a * m + b]) } }
+    if wide > 0 {
+        let old = cut(w, wide, j, j + m, 0, wide)
+        let new = mul_h(q, old, m, m, wide)
+        for a in 0..m { for b in 0..wide { w[(j + a) * wide + b] = Scalar.own(new[a * wide + b]) } }
+    }
+    for a in n2..m { for b in 0..n2 { t[(j + a) * n + j + b] = zero() } }
+    if n2 == 2 { standard_at(mut t, n, j, mut w, wide, true) }
+    if n1 == 2 { standard_at(mut t, n, j + n2, mut w, wide, true) }
+    true
+}
+@inline
+priv fn corner<T: Scalar + Copy>(a: T, b: T, d: T, c: f64, s: T) -> T {
+    let p = Scalar.scaled(a, c)
+    let q = Scalar.plus(Scalar.scaled(b, c), Scalar.times(s, d))
+    Scalar.minus(Scalar.scaled(q, c), Scalar.times(p, s))
+}
+/// Overwrites the m by n matrix x with the X of A X + sign X B = x, for m and n up to 2, by elimination with full choice of
+/// the pivot. False when there is no telling X.
+priv fn tiny_sylvester<T: Scalar + Copy>(a: [T], b: [T], m: u64, n: u64, sign: f64, mut x: [T]) -> bool {
+    let k = m * n
+    let g = std.Vec.filled(k * k, zero<T>())
+    for i in 0..m {
+        for j in 0..n {
+            for p in 0..m { g[(i * n + j) * k + p * n + j] = Scalar.plus(g[(i * n + j) * k + p * n + j], a[i * m + p]) }
+            for q in 0..n { g[(i * n + j) * k + i * n + q] = Scalar.plus(g[(i * n + j) * k + i * n + q], Scalar.scaled(b[q * n + j], sign)) }
+        }
+    }
+    tiny_solve(mut g, k, mut x)
+}
+/// Gauss's elimination of a small full system, with the largest number left as the next pivot. A pivot that is nothing but
+/// rounding is replaced by the smallest that is not.
+priv fn tiny_solve<T: Scalar + Copy>(mut g: [T], k: u64, mut x: [T]) -> bool {
+    let order = Vec.with_capacity<u64>(k)
+    let most: f64 = 0.0
+    for i in 0..k { order.push(i) }
+    for v in g { most = std.f64.max(most, size1(v)) }
+    let least = std.f64.max(EPS * most, TINY / EPS)
+    for s in 0..k {
+        let r = s
+        let c = s
+        for i in s..k {
+            for j in s..k {
+                if size1(g[i * k + j]) > size1(g[r * k + c]) {
+                    r = i
+                    c = j
+                }
+            }
+        }
+        swap_rows(mut g, k, s, r)
+        x.swap(s, r)
+        if c != s {
+            for i in 0..k { g.swap(i * k + s, i * k + c) }
+            order.swap(s, c)
+        }
+        if !(size1(g[s * k + s]) >= least) { g[s * k + s] = real(least) }
+        for i in s + 1..k {
+            let l = Scalar.over(g[i * k + s], g[s * k + s])
+            for j in s + 1..k { g[i * k + j] = Scalar.minus(g[i * k + j], Scalar.times(l, g[s * k + j])) }
+            x[i] = Scalar.minus(x[i], Scalar.times(l, x[s]))
+        }
+    }
+    for back in 0..k {
+        let i = k - 1 - back
+        for j in i + 1..k { x[i] = Scalar.minus(x[i], Scalar.times(g[i * k + j], x[j])) }
+        x[i] = Scalar.over(x[i], g[i * k + i])
+    }
+    let out = std.Vec.filled(k, zero<T>())
+    for i in 0..k { out[order[i]] = Scalar.own(x[i]) }
+    for i in 0..k { x[i] = Scalar.own(out[i]) }
+    all_finite(x)
+}
+/// Moves the block at row `from` up to row `to`. False when an exchange on the way was refused.
+priv fn move_up<T: Scalar + Copy>(mut t: [T], n: u64, from: u64, to: u64, mut w: [T], wide: u64) -> bool {
+    let here = from
+    let size = block_at(t, n, from)
+    while here > to {
+        let above = if here >= 2 && !is_zero(t[(here - 1) * n + here - 2]) { 2 } else { 1 }
+        if !exchange(mut t, n, here - above, above, size, mut w, wide) { return false }
+        here -= above
+        if size == 2 && is_zero(t[(here + 1) * n + here]) {
+            // the pair has become two real eigenvalues, which go on one by one
+            return move_up(mut t, n, here, to, mut w, wide) && move_up(mut t, n, here + 1, to + 1, mut w, wide)
+        }
+    }
+    true
+}
+/// Brings the eigenvalues that `keep` wants to the top; a pair goes when either of the two is wanted. Gives how many rows they take.
+/// LAPACK's trsen.
+priv fn sort_blocks<T: Scalar + Copy>(mut t: [T], n: u64, mut w: [T], wide: u64, keep: fourier.Complex -> bool from {}) -> u64 fails { Error } {
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let size = block_at(t, n, i)
+        let values = values_of(cut(t, n, i, i + size, i, i + size), size)
+        let wanted = false
+        for v in values { if keep(v) { wanted = true } }
+        if wanted {
+            if i != done && !move_up(mut t, n, i, done, mut w, wide) { fail .NotReordered }
+            done += size
+        }
+        i += size
+    }
+    done
+}

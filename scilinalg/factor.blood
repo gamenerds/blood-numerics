@@ -1,0 +1,172 @@
+namespace scilinalg
+
+priv const EPS: f64 = 2.220446049250313e-16
+/// The smallest number whose inverse is finite.
+priv const TINY: f64 = 2.2250738585072014e-308
+priv const BLOCK: u64 = 48
+
+priv fn eye<T: Scalar + Copy>(n: u64) -> Vec<T> {
+    let out = std.Vec.filled(n * n, zero<T>())
+    for i in 0..n { out[i * n + i] = one() }
+    out
+}
+priv fn cut<T: Scalar + Copy>(a: [T], cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>((r1 - r0) * (c1 - c0))
+    for i in r0..r1 { for x in a[i * cols + c0..i * cols + c1] { out.push(Scalar.own(x)) } }
+    out
+}
+priv fn copied<T: Scalar + Copy>(a: [T]) -> Vec<T> { cut(a, a.len(), 0, 1, 0, a.len()) }
+/// The matrix turned over.
+priv fn turned<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> Vec<T> {
+    let out = std.Vec.filled(m * n, zero<T>())
+    for ti in 0..(m + 15) / 16 {
+        for tj in 0..(n + 15) / 16 {
+            for i in ti * 16..std.num.min(m, ti * 16 + 16) { for j in tj * 16..std.num.min(n, tj * 16 + 16) { out[j * m + i] = Scalar.own(a[i * n + j]) } }
+        }
+    }
+    out
+}
+/// The matrix turned over, with conjugates.
+priv fn turned_h<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> Vec<T> {
+    let out = turned(a, m, n)
+    if m * n > 0 && Scalar.is_complex(a[0]) { for i in 0..out.len() { out[i] = Scalar.conj(out[i]) } }
+    out
+}
+priv fn mul<T: Scalar + Copy>(a: [T], b: [T], m: u64, k: u64, n: u64) -> Vec<T> {
+    let out = std.Vec.filled(m * n, zero<T>())
+    Scalar.add_product(mut out, 0, n, one(), at(a, 0, k), at(b, 0, n), m, k, n)
+    out
+}
+/// a^H b, where a is k by m.
+priv fn mul_h<T: Scalar + Copy>(a: [T], b: [T], m: u64, k: u64, n: u64) -> Vec<T> {
+    let out = std.Vec.filled(m * n, zero<T>())
+    Scalar.add_product(mut out, 0, n, one(), at_h(a, 0, m), at(b, 0, n), m, k, n)
+    out
+}
+/// a b^H, where b is n by k.
+priv fn mul_by_h<T: Scalar + Copy>(a: [T], b: [T], m: u64, k: u64, n: u64) -> Vec<T> {
+    let out = std.Vec.filled(m * n, zero<T>())
+    Scalar.add_product(mut out, 0, n, one(), at(a, 0, k), at_h(b, 0, k), m, k, n)
+    out
+}
+priv fn swap_rows<T: Scalar + Copy>(mut a: [T], cols: u64, i: u64, j: u64) {
+    if i == j { return }
+    for t in 0..cols { a.swap(i * cols + t, j * cols + t) }
+}
+@inline
+priv fn read<T: Scalar + Copy>(t: Place<T>, i: u64, j: u64) -> T {
+    let x = t.data[t.start + i * t.down + j * t.along]
+    if t.mirrored { Scalar.conj(x) } else { x }
+}
+priv fn divide_run<T: Scalar + Copy>(mut b: [T], by: T, from: u64, n: u64) {
+    if Scalar.size(by) > 1e-290 { Scalar.scale_run(mut b, Scalar.over(one<T>(), by), from, n) } else { for i in from..from + n { b[i] = Scalar.over(b[i], by) } }
+}
+/// Overwrites the n by `wide` matrix at `to` in b, rows `cols` apart, with the X of T X = B. A 0 on the diagonal gives infinities.
+priv fn solve_triangle<T: Scalar + Copy>(t: Place<T>, lower: bool, unit: bool, n: u64, mut b: [T], to: u64, cols: u64, wide: u64) {
+    if n == 0 || wide == 0 { return }
+    if n <= 24 || wide == 1 {
+        for step in 0..n {
+            let i = if lower { step } else { n - 1 - step }
+            let (from, till) = if lower { (0u64, i) } else { (i + 1, n) }
+            if wide == 1 && cols == 1 && t.along == 1 && till > from {
+                let row = t.start + i * t.down + from
+                let sum = Scalar.dot_run(t.data, row, b, to + from, till - from, t.mirrored)
+                b[to + i] = Scalar.minus(b[to + i], sum)
+            } else { for k in from..till { Scalar.add_run(mut b, neg(read(t, i, k)), to + k * cols, to + i * cols, wide) } }
+            if !unit { divide_run(mut b, read(t, i, i), to + i * cols, wide) }
+        }
+        return
+    }
+    let half = n / 2
+    let rest = n - half
+    let far = Place { data: t.data, start: t.start + half * (t.down + t.along), down: t.down, along: t.along, mirrored: t.mirrored }
+    if lower {
+        solve_triangle(t, lower, unit, half, mut b, to, cols, wide)
+        let top = cut(b[to..b.len()], cols, 0, half, 0, wide)
+        let side = Place { data: t.data, start: t.start + half * t.down, down: t.down, along: t.along, mirrored: t.mirrored }
+        Scalar.add_product(mut b, to + half * cols, cols, real(-1.0), side, at(top, 0, wide), rest, half, wide)
+        solve_triangle(far, lower, unit, rest, mut b, to + half * cols, cols, wide)
+    } else {
+        solve_triangle(far, lower, unit, rest, mut b, to + half * cols, cols, wide)
+        let low = cut(b[to..b.len()], cols, half, n, 0, wide)
+        let side = Place { data: t.data, start: t.start + half * t.along, down: t.down, along: t.along, mirrored: t.mirrored }
+        Scalar.add_product(mut b, to, cols, real(-1.0), side, at(low, 0, wide), half, rest, wide)
+        solve_triangle(t, lower, unit, half, mut b, to, cols, wide)
+    }
+}
+/// Overwrites the m by n matrix with L (without its diagonal of ones) and U of P A = L U. Gives the row that each row changed
+/// places with, and whether a 0 stands on the diagonal of U.
+priv fn factor_lu<T: Scalar + Copy>(mut a: [T], m: u64, n: u64) -> (Vec<u64>, bool) {
+    let few = std.num.min(m, n)
+    let swaps = Vec.with_capacity<u64>(few)
+    let broken = false
+    let j0: u64 = 0
+    while j0 < few {
+        let j1 = std.num.min(few, j0 + BLOCK)
+        for j in j0..j1 {
+            let best = j
+            let most = size1(a[j * n + j])
+            for i in j + 1..m {
+                let s = size1(a[i * n + j])
+                if s > most {
+                    most = s
+                    best = i
+                }
+            }
+            swaps.push(best)
+            swap_rows(mut a, n, j, best)
+            let p = a[j * n + j]
+            if is_zero(p) {
+                broken = true
+                continue
+            }
+            let by = Scalar.over(one<T>(), p)
+            let plain = Scalar.size(p) > 1e-290
+            for i in j + 1..m {
+                let l = if plain { Scalar.times(a[i * n + j], by) } else { Scalar.over(a[i * n + j], p) }
+                a[i * n + j] = l
+                if !is_zero(l) { Scalar.add_run(mut a, neg(l), j * n + j + 1, i * n + j + 1, j1 - j - 1) }
+            }
+        }
+        if j1 < n {
+            for i in j0 + 1..j1 { for k in j0..i { Scalar.add_run(mut a, neg(a[i * n + k]), k * n + j1, i * n + j1, n - j1) } }
+            if j1 < m {
+                let left = cut(a, n, j1, m, j0, j1)
+                let top = cut(a, n, j0, j1, j1, n)
+                Scalar.add_product(mut a, j1 * n + j1, n, real(-1.0), at(left, 0, j1 - j0), at(top, 0, n - j1), m - j1, j1 - j0, n - j1)
+            }
+        }
+        j0 = j1
+    }
+    (swaps, broken)
+}
+/// Overwrites the lower triangle with L of A = L L^H. The upper triangle is neither read nor written.
+priv fn factor_cholesky<T: Scalar + Copy>(mut a: [T], n: u64) fails { Error } {
+    let j0: u64 = 0
+    while j0 < n {
+        let j1 = std.num.min(n, j0 + BLOCK)
+        for i in j0..n {
+            for j in j0..std.num.min(i + 1, j1) {
+                // sum of a[i, k] conj(a[j, k])
+                let s = Scalar.minus(a[i * n + j], Scalar.conj(Scalar.dot_run(a, i * n + j0, a, j * n + j0, j - j0, true)))
+                if i == j {
+                    let d = Scalar.re(s)
+                    if !(d > 0.0) { fail .NotPositiveDefinite }
+                    a[i * n + i] = real(std.f64.sqrt(d))
+                } else { a[i * n + j] = Scalar.scaled(s, 1.0 / Scalar.re(a[j * n + j])) }
+            }
+        }
+        // what is left, in strips, so that little above the diagonal is worked out
+        let i0 = j1
+        while i0 < n {
+            let i1 = std.num.min(n, i0 + 2 * BLOCK)
+            let left = cut(a, n, i0, i1, j0, j1)
+            let below = cut(a, n, j1, i1, j0, j1)
+            let part = std.Vec.filled((i1 - i0) * (i1 - j1), zero<T>())
+            Scalar.add_product(mut part, 0, i1 - j1, real(-1.0), at(left, 0, j1 - j0), at_h(below, 0, j1 - j0), i1 - i0, j1 - j0, i1 - j1)
+            for i in i0..i1 { for j in j1..i + 1 { a[i * n + j] = Scalar.plus(a[i * n + j], part[(i - i0) * (i1 - j1) + j - j1]) } }
+            i0 = i1
+        }
+        j0 = j1
+    }
+}
