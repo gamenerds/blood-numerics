@@ -28,6 +28,7 @@ fn layers<T: Kind + Copy>(a: nd.Array<T>) -> Vec<replay.Val> {
 fn building(c: replay.Case) -> replay.Val fails { replay.Skip } {
     match c.name {
         "load_npz" => return loaded(c)?,
+        "save_npz" => return saved(c)?,
         "random_array" | "random" | "rand" => return drawn(c)?,
         _ => {}
     }
@@ -146,6 +147,32 @@ fn square<T: sparse.Entry + Copy + Kind>(v: replay.Val) -> sparse.Coo<T> fails {
     if a.shape.len() == 1 { a.expand_dims(0) } else { a }
 }
 
+/// What a file has that was written here.
+fn saved(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match level(c.get("matrix")?) {
+        0 => written<bool>(c)?,
+        1 => written<i64>(c)?,
+        2 => written<f64>(c)?,
+        _ => written<fourier.Complex>(c)?,
+    }
+}
+fn written<T: sparse.Entry + Copy + Kind + sparse.Stored>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let packed = c.flag("compressed", true)?
+    let m: Mat<T> = mat(c.get("matrix")?)?
+    let bytes = try {
+        match m {
+            .Csr(a) => a.save_npz(packed)?,
+            .Csc(a) => a.save_npz(packed)?,
+            .Bsr(a) => a.save_npz(packed)?,
+            .Dia(a) => a.save_npz(packed)?,
+            _ => m.coo().save_npz(packed)?,
+        }
+    }
+    match bytes {
+        .Ok(b) => opened<T>(b)?,
+        .Err(_) => .Text("cannot be written"),
+    }
+}
 fn loaded(c: replay.Case) -> replay.Val fails { replay.Skip } {
     if !c.has("bytes") { fail .Skip }
     let bytes = Vec.new<u8>()
@@ -182,7 +209,8 @@ priv fn halves(digits: str) -> (u64, u64) {
 }
 /// The generator of a recorded call, `pcg64:state:increment:has a spare:spare`.
 fn generator(c: replay.Case) -> nprand.Generator fails { replay.Skip } {
-    let p = c.text("rng", "")?.split(":")
+    if c.has("rng") { if c.get("rng")? is .Int(seed) { return nprand.default_rng(seed.to_u64()) } }
+    let p = c.text(if c.has("random_state") { "random_state" } else { "rng" }, "")?.split(":")
     if p.len() != 5 { fail .Skip }
     let (hi, lo) = halves(p[1])
     let (ihi, ilo) = halves(p[2])
@@ -190,11 +218,20 @@ fn generator(c: replay.Case) -> nprand.Generator fails { replay.Skip } {
     nprand.Generator.from_state(hi, lo, ihi, ilo, if p[3] == "1" { .Some(spare.to_u32()) } else { .None })
 }
 fn drawn(c: replay.Case) -> replay.Val fails { replay.Skip } {
-    if level_of_type(c.text("dtype", "float64")?)? != 2 { fail .Skip }
+    let l = level_of_type(c.text("dtype", "float64")?)?
+    if l != 1 && l != 2 { fail .Skip }
     let shape: Vec<u64> = if c.has("shape") { sizes(c.get("shape")?)? } else { [c.int("m", 0)?.to_u64(), c.int("n", 0)?.to_u64()] }
     let density = c.num("density", 0.01)?
     let rng = generator(c)?
     let by = if c.has("data_sampler") { c.text("data_sampler", "")? } else { c.text("data_rvs", "")? }
+    if l == 1 {
+        // the original fills whole numbers from their whole range
+        if by != "" { fail .Skip }
+        let at = sparse.random_places(shape, density, mut rng)
+        let whole = Vec.new<i64>()
+        for _ in 0..at[0].len() { whole.push(rng.integers(std.i64.MIN, std.i64.MAX)) }
+        return sp(sparse.coo(shape, at, whole))
+    }
     if by == "" { return sp(sparse.random_array(shape, density, mut rng)) }
     if by != "fn:standard_normal" { fail .Skip }
     let places = sparse.random_places(shape, density, mut rng)
