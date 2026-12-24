@@ -1,0 +1,109 @@
+namespace stats
+
+/// The Shapiro-Wilk test: does a sample come from a normal distribution? For 3 observations or more; the p-value is meant for up to 5000. J. P. Royston,
+/// algorithm AS R94 (1995).
+pub fn shapiro(x: nd.Array<f64>, along: Along = Along { axis: .All }) -> SignificanceResult {
+    t_test([x.clone()], along, Way {}, 3) { b =>
+        let n = b[0].len()
+        let y = nd.sorted(b[0])
+        let middle = b[0][n / 2]
+        for v in mut y { v -= middle }
+        let mean = nd.mean_of(y)
+        let a = t_royston(n)
+        let top: f64 = 0.0
+        for i in 0..n { top += a[i] * y[i] }
+        let w = top * top / t_squares(y, mean)
+        if n == 3 {
+            w = std.f64.max(0.75, t_most_one(w))
+            return (w, t_share(1.0 - 6.0 / std.f64.PI * std.f64.acos(std.f64.sqrt(w))))
+        }
+        let m = n.to_f64()
+        let u = if n <= 11 { m } else { std.f64.ln(m) }
+        let z = if n <= 11 {
+            let mean = 0.5440 - 0.39978 * u + 0.025054 * u * u - 0.0006714 * u * u * u
+            (-std.f64.ln(-2.273 + 0.459 * u - std.f64.ln(1.0 - w)) - mean) / std.f64.exp(1.3822 - 0.77857 * u + 0.062767 * u * u - 0.0020322 * u * u * u)
+        } else {
+            let mean = -1.5861 - 0.31082 * u - 0.083751 * u * u + 0.0038915 * u * u * u
+            (std.f64.ln(1.0 - w) - mean) / std.f64.exp(-0.4803 - 0.082676 * u + 0.0030302 * u * u)
+        }
+        (w, special.ndtr(-z))
+    }
+}
+/// The weights of the sorted observations.
+priv fn t_royston(n: u64) -> Vec<f64> {
+    if n == 3 { return [-std.f64.sqrt(2.0) / 2.0, 0.0, std.f64.sqrt(2.0) / 2.0] }
+    let m = Vec.with_capacity<f64>(n)
+    for i in 1..n + 1 { m.push(special.ndtri((i.to_f64() - 3.0 / 8.0) / (n.to_f64() + 1.0 / 4.0))) }
+    let sum = t_squares(m, 0.0)
+    let (last, before) = (m[n - 1], m[n - 2])
+    let u = 1.0 / std.f64.sqrt(n.to_f64())
+    let end = last / std.f64.sqrt(sum) + 0.221157 * u - 0.147981 * std.f64.pow(u, 2.0) - 2.071190 * std.f64.pow(u, 3.0) + 4.434685 * std.f64.pow(u, 4.0) - 2.706056 * std.f64.pow(u, 5.0)
+    let next = before / std.f64.sqrt(sum) + 0.042981 * u - 0.293762 * std.f64.pow(u, 2.0) - 1.752461 * std.f64.pow(u, 3.0) + 5.682633 * std.f64.pow(u, 4.0) - 3.582633 * std.f64.pow(u, 5.0)
+    let share = if n <= 5 { (sum - 2.0 * last * last) / (1.0 - 2.0 * end * end) } else { (sum - 2.0 * last * last - 2.0 * before * before) / (1.0 - 2.0 * end * end - 2.0 * next * next) }
+    for v in mut m { v = v / std.f64.sqrt(share) }
+    if n > 5 {
+        m[n - 2] = next
+        m[1] = -next
+    }
+    m[n - 1] = end
+    m[0] = -end
+    m
+}
+
+pub struct EppsSingleton {
+    /// where the characteristic functions are compared, in units of half the interquartile range
+    pub t: Vec<f64> = [0.4, 0.8]
+    pub along: Along = Along {}
+}
+/// The Epps-Singleton test: do two samples of at least 5 observations have the same characteristic function? For discrete numbers too. Nan for numbers that are not finite.
+pub fn epps_singleton_2samp(x: nd.Array<f64>, y: nd.Array<f64>, o: EppsSingleton = EppsSingleton {}) -> SignificanceResult {
+    for t in o.t { assert t > 0.0 }
+    t_test([x.clone(), y.clone()], o.along, Way {}, 5) { b =>
+        for l in b { for v in l { if !std.f64.is_finite(v) { return (std.f64.NAN, std.f64.NAN) } } }
+        let all = nd.sorted(t_joined(b))
+        let half = (t_at_share(all, 0.75) - t_at_share(all, 0.25)) / 2.0
+        let k = 2 * o.t.len()
+        let (n1, n2) = (b[0].len().to_f64(), b[1].len().to_f64())
+        let n = n1 + n2
+        let covariance = Vec.filled<f64>(k * k, 0.0)
+        let off = Vec.filled<f64>(k, 0.0)
+        for s in 0..2 {
+            let m = b[s].len().to_f64()
+            let rows = Vec.new<Vec<f64>>()
+            for i in 0..k {
+                let t = o.t[i % o.t.len()] / half
+                let row = Vec.with_capacity<f64>(b[s].len())
+                for v in b[s] { row.push(if i < o.t.len() { std.f64.cos(t * v) } else { std.f64.sin(t * v) }) }
+                let mean = nd.mean_of(row)
+                off[i] += if s == 0 { mean } else { -mean }
+                for v in mut row { v -= mean }
+                rows.push(row)
+            }
+            for i in 0..k { for j in 0..k {
+                let sum: f64 = 0.0
+                for a in 0..rows[i].len() { sum += rows[i][a] * rows[j][a] }
+                covariance[i * k + j] += n / m * (sum / m)
+            } }
+        }
+        for v in covariance { if !std.f64.is_finite(v) { return (std.f64.NAN, std.f64.NAN) } }
+        if (try {
+            let inverse = linalg.pinv(covariance, k, k, k.to_f64() * std.f64.EPSILON)?
+            (linalg.matrix_rank(inverse, k, k)?, inverse)
+        }) is .Ok((rank, inverse)) {
+            let w: f64 = 0.0
+            for i in 0..k { for j in 0..k { w += off[i] * inverse[i * k + j] * off[j] } }
+            w *= n
+            // for small samples
+            if std.f64.max(n1, n2) < 25.0 { w /= 1.0 + std.f64.pow(n, -0.45) + 10.1 * (std.f64.pow(n1, -1.7) + std.f64.pow(n2, -1.7)) }
+            return (w, t_p_chi2(w, rank.to_f64()))
+        }
+        (std.f64.NAN, std.f64.NAN)
+    }
+}
+/// The quantile of sorted numbers, linear between two of them.
+priv fn t_at_share(x: [f64], p: f64) -> f64 {
+    let at = p * (x.len() - 1).to_f64()
+    let i = std.f64.floor(at)
+    let (a, b) = (x[i.to_u64()], x[std.num.min(i.to_u64() + 1, x.len() - 1)])
+    a + (b - a) * (at - i)
+}

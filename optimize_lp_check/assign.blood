@@ -1,0 +1,112 @@
+namespace optimize_lp_check
+
+/// A number of up to 128 bits in decimal digits, as its two halves.
+priv fn halves(text: str) -> (u64, u64) {
+    let (hi, lo) = (0u64, 0u64)
+    for i in 0..std.text.len(text) {
+        let m = lo.mul_wide(10)
+        let digit = (text.byte(i) - 48).to_u64()
+        lo = m.lo.wrapping_add(digit)
+        hi = hi.wrapping_mul(10).wrapping_add(m.hi).wrapping_add(if lo < digit { 1 } else { 0 })
+    }
+    (hi, lo)
+}
+/// The generator a call was given, by its seed or its state.
+fn generator(v: replay.Val) -> nprand.Generator fails { replay.Skip } {
+    if v is .Text(text) {
+        if !text.starts_with("pcg64:") { fail .Skip }
+        let p = text.split(":")
+        let (hi, lo) = halves(p[1])
+        let (inc_hi, inc_lo) = halves(p[2])
+        return nprand.Generator.from_state(hi, lo, inc_hi, inc_lo, if p[3] == "1" { .Some((std.num.parse_u64(p[4]) ?? 0).to_u32()) } else { .None })
+    }
+    nprand.default_rng(v.int()?.to_u64())
+}
+priv fn assign(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let cost = c.f("cost_matrix")?
+    let maximize = c.flag("maximize", false)?
+    let r = try { optimize.linear_sum_assignment(cost, maximize)? }
+    let pairs = match r {
+        .Ok(p) => p.clone(),
+        .Err(e) => return .Text(if e == .Infeasible { "infeasible" } else { "invalid" }),
+    }
+    .List([replay.vi(nd.list(pairs.0.map { i => i.to_i64() })), replay.vi(nd.list(pairs.1.map { i => i.to_i64() }))])
+}
+priv fn pairs_of(v: Option<replay.Val>) -> Vec<(u64, u64)> fails { replay.Skip } {
+    if v is .Some(w) {
+        let l = w.f()?.data
+        return Vec.from_fn(l.len() / 2, { i => (l[2 * i].to_u64(), l[2 * i + 1].to_u64()) })
+    }
+    []
+}
+priv fn quadratic(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let given = if c.has("options") { c.get("options")? } else { replay.Val.None }
+    let rng = if entry(given, "rng") is .Some(v) { generator(v)? } else { nprand.default_rng(0) }
+    let partial_match = pairs_of(entry(given, "partial_match"))?
+    let method: optimize.QapMethod = if c.text("method", "faq")? == "2opt" {
+        .TwoOpt(optimize.TwoOpt { partial_match, partial_guess: pairs_of(entry(given, "partial_guess"))? })
+    } else {
+        let o = optimize.Faq { partial_match }
+        if entry(given, "P0") is .Some(v) {
+            o.p0 = match v {
+                .Text(t) => if t == "randomized" { .Randomized } else { .Barycenter },
+                _ => .Given(v.f()?),
+            }
+        }
+        if entry(given, "maxiter") is .Some(v) { o.maxiter = v.int()?.to_u64() }
+        if entry(given, "tol") is .Some(v) { o.tol = v.num()? }
+        if entry(given, "shuffle_input") is .Some(v) { o.shuffle_input = v.num()? != 0.0 }
+        .Faq(o)
+    }
+    let maximize = if entry(given, "maximize") is .Some(v) { v.num()? != 0.0 } else { false }
+    let r = optimize.quadratic_assignment(c.f("A")?, c.f("B")?, mut rng, maximize, method)
+    .List([.Text("col_ind"), replay.vi(nd.list(r.col_ind.map { i => i.to_i64() })), .Text("fun"), .Num(r.fun), .Text("nit"), .Int(r.nit.to_i64())])
+}
+fn judge_assign(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { assign(c)? }) }
+/// Whether no exchange of two pairs betters the pairing `p` of a call, and it has the value `fun`.
+priv fn settled(c: replay.Case, p: replay.Val, fun: f64) -> bool fails { replay.Skip } {
+    let guess = p.list()?
+    let n = guess.len()
+    let o = optimize.TwoOpt { partial_guess: Vec.from_fn(n, { i => (i, guess[i].to_u64()) }) }
+    let rng = nprand.default_rng(0)
+    let r = optimize.quadratic_assignment(c.f("A")?, c.f("B")?, mut rng, false, .TwoOpt(o))
+    r.nit == n * (n + 1) / 2 && r.fun == fun
+}
+/// Graphs of whole numbers have many pairings of the same worth on the way, and rounding picks one: SciPy itself ends elsewhere when a graph
+/// is multiplied by 3. There the answer has to be a pairing with the value it says, within a twentieth of SciPy's.
+priv fn as_good(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip } {
+    if c.text("method", "faq")? != "faq" { return false }
+    let (a, b) = (c.f("A")?, c.f("B")?)
+    for x in a.data { if x != std.f64.round(x) { return false } }
+    for x in b.data { if x != std.f64.round(x) { return false } }
+    let p = (entry(got, "col_ind") ?? .None).list()?
+    let n = p.len()
+    let seen = std.Vec.filled(n, false)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        seen[p[i].to_u64()] = true
+        for j in 0..n { sum += a.data[i * n + j] * b.data[p[i].to_u64() * n + p[j].to_u64()] }
+    }
+    for x in seen { if !x { return false } }
+    let want = (entry(c.want, "fun") ?? .None).num()?
+    sum == (entry(got, "fun") ?? .None).num()? && std.f64.abs(sum - want) <= 0.05 * std.f64.abs(want)
+}
+fn judge_quadratic(c: replay.Case) -> replay.Verdict {
+    let r = try { quadratic(c)? }
+    let options = if c.has("options") { c.get("options") ?? .None } else { replay.Val.None }
+    if r is .Ok(got) {
+        // without a seed any pairing will do that exchanges do not better
+        if entry(options, "rng").is_none() && (c.text("method", "faq") ?? "") == "2opt" {
+            let all = true
+            for v in [got.clone(), c.want.clone()] {
+                let fun = (entry(v, "fun") ?? .None).num() ?? std.f64.NAN
+                let good = settled(c, entry(v, "col_ind") ?? .None, fun) ?? false
+                all = all && good
+            }
+            return if all { .Agrees } else { .Differs("a pairing that an exchange betters", "") }
+        }
+    }
+    let v = replay.verdict(c, r)
+    if v is .Differs(_, _) && r is .Ok(got) { if as_good(c, got) ?? false { return .Agrees } }
+    v
+}

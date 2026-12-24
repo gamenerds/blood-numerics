@@ -1,0 +1,225 @@
+namespace optimize
+
+// Derivatives by differences: which steps to take, also near bounds, and what they give.
+
+/// How a derivative is worked out from values: from two of them, or from three, which is closer and costs twice as much.
+@derive(Copy, Eq, Show)
+pub enum Scheme { TwoPoint, ThreePoint }
+/// `rel_step` and `abs_step` hold one number for all variables or one for each. The step is `abs_step` where it is given,
+/// otherwise `rel_step` times x, otherwise one that suits the scheme. No bounds are empty lists.
+pub struct Difference {
+    pub method: Scheme = .ThreePoint
+    pub rel_step: Vec<f64> = []
+    pub abs_step: Vec<f64> = []
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+fn scheme_eps(s: Scheme) -> f64 { if s == .TwoPoint { 1.4901161193847656e-8 } else { 6.055454452393343e-6 } }
+/// The number for variable `i` of a list that has one for all or one for each.
+@inline fn each_or_one(x: [f64], i: u64) -> f64 { if x.len() == 1 { x[0] } else { x[i] } }
+
+/// The steps and, for each, whether both of its places lie on one side.
+struct Steps { h: Vec<f64>, one_sided: Vec<bool> }
+fn Difference.steps(o: Difference, x0: [f64]) -> Steps {
+    let n = x0.len()
+    let eps = scheme_eps(o.method)
+    let h = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let x = x0[i]
+        let up: f64 = if x >= 0.0 { 1.0 } else { -1.0 }
+        let own = eps * up * std.f64.maximum(1.0, std.f64.abs(x))
+        let step = if o.abs_step.len() > 0 { each_or_one(o.abs_step, i) } else if o.rel_step.len() > 0 { each_or_one(o.rel_step, i) * up * std.f64.abs(x) } else { own }
+        h.push(if x + step - x == 0.0 { own } else { step })
+    }
+    let one_sided = std.Vec.filled(n, o.method == .TwoPoint)
+    if o.method == .ThreePoint { for i in 0..n { h[i] = std.f64.abs(h[i]) } }
+    if o.lb.len() == 0 && o.ub.len() == 0 { return Steps { h, one_sided } }
+    for i in 0..n {
+        let lb = if o.lb.len() == 0 { std.f64.NEG_INFINITY } else { each_or_one(o.lb, i) }
+        let ub = if o.ub.len() == 0 { std.f64.INFINITY } else { each_or_one(o.ub, i) }
+        let below = x0[i] - lb
+        let above = ub - x0[i]
+        let step = h[i]
+        if o.method == .TwoPoint {
+            let x = x0[i] + step
+            let out = x < lb || x > ub
+            if std.f64.abs(step) <= std.f64.maximum(below, above) {
+                if out { h[i] = -step }
+            } else {
+                h[i] = if above >= below { above } else { -below }
+            }
+            continue
+        }
+        if below >= step && above >= step { continue }
+        h[i] = if above >= below { std.f64.minimum(step, 0.5 * above) } else { -std.f64.minimum(step, 0.5 * below) }
+        one_sided[i] = true
+        let least = std.f64.minimum(above, below)
+        if std.f64.abs(h[i]) <= least {
+            h[i] = least
+            one_sided[i] = false
+        }
+    }
+    Steps { h, one_sided }
+}
+fn Scheme.calls(s: Scheme) -> u64 { if s == .TwoPoint { 1 } else { 2 } }
+
+/// The gradient of a function of many numbers with one value, written to `g`. `at` is a copy of x that it moves and puts back.
+fn slopes(mut at: [f64], f0: f64, s: Steps, scheme: Scheme, mut g: [f64], f: [f64] -> f64 from {}) {
+    for i in 0..at.len() {
+        let x = at[i]
+        let h = s.h[i]
+        if scheme == .TwoPoint {
+            at[i] = x + h
+            g[i] = (f(at) - f0) / (x + h - x)
+        } else if s.one_sided[i] {
+            at[i] = x + h
+            let f1 = f(at)
+            at[i] = x + 2.0 * h
+            g[i] = (-3.0 * f0 + 4.0 * f1 - f(at)) / (at[i] - x)
+        } else {
+            at[i] = x - h
+            let low = at[i]
+            let f1 = f(at)
+            at[i] = x + h
+            g[i] = (f(at) - f1) / (at[i] - low)
+        }
+        at[i] = x
+    }
+}
+/// The derivatives of a function with `f0.len()` values, one row for each value.
+fn jacobian(mut at: [f64], f0: [f64], s: Steps, scheme: Scheme, f: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = at.len()
+    let m = f0.len()
+    let out = std.Vec.filled(m * n, 0.0f64)
+    for i in 0..n {
+        let x = at[i]
+        let h = s.h[i]
+        if scheme == .TwoPoint {
+            at[i] = x + h
+            let f1 = f(at)
+            assert f1.len() == m
+            let dx = x + h - x
+            for k in 0..m { out[k * n + i] = (f1[k] - f0[k]) / dx }
+        } else if s.one_sided[i] {
+            at[i] = x + h
+            let f1 = f(at)
+            at[i] = x + 2.0 * h
+            let f2 = f(at)
+            assert f1.len() == m && f2.len() == m
+            let dx = at[i] - x
+            for k in 0..m { out[k * n + i] = (-3.0 * f0[k] + 4.0 * f1[k] - f2[k]) / dx }
+        } else {
+            at[i] = x - h
+            let low = at[i]
+            let f1 = f(at)
+            at[i] = x + h
+            let f2 = f(at)
+            assert f1.len() == m && f2.len() == m
+            let dx = at[i] - low
+            for k in 0..m { out[k * n + i] = (f2[k] - f1[k]) / dx }
+        }
+        at[i] = x
+    }
+    out
+}
+
+/// The derivatives of `f` at `x0`: a row for each of its values and a column for each variable, or only the row when there
+/// is one value.
+pub fn approx_derivative(x0: [f64], f: [f64] -> Vec<f64> from {}, o: Difference = Difference {}) -> nd.Array<f64> {
+    let f0 = f(x0)
+    approx_derivative_at(x0, f0, f, o)
+}
+/// The same where the values `f0` at `x0` are known.
+pub fn approx_derivative_at(x0: [f64], f0: [f64], f: [f64] -> Vec<f64> from {}, o: Difference = Difference {}) -> nd.Array<f64> {
+    let n = x0.len()
+    for i in 0..n {
+        if o.lb.len() > 0 { assert !(x0[i] < each_or_one(o.lb, i)) }
+        if o.ub.len() > 0 { assert !(x0[i] > each_or_one(o.ub, i)) }
+    }
+    let at = x0.to_vec()
+    let out = jacobian(mut at, f0, o.steps(x0), o.method, f)
+    if f0.len() == 1 { nd.of([n], out) } else { nd.of([f0.len(), n], out) }
+}
+/// By steps along the imaginary axis, which lose no digits. `f` has to be written for complex numbers and be analytic.
+pub fn approx_derivative_cs(x0: [f64], f: [fourier.Complex] -> Vec<fourier.Complex> from {}, o: Difference = Difference {}) -> nd.Array<f64> {
+    let n = x0.len()
+    // the steps of two points, with no regard to bounds
+    let h = Difference { method: .TwoPoint, rel_step: o.rel_step.clone(), abs_step: o.abs_step.clone() }.steps(x0).h
+    let at = Vec.with_capacity<fourier.Complex>(n)
+    for x in x0 { at.push(fourier.complex(x, 0.0)) }
+    let rows = Vec.with_capacity<Vec<fourier.Complex>>(n)
+    for i in 0..n {
+        at[i] = fourier.complex(x0[i], h[i])
+        rows.push(f(at))
+        at[i] = fourier.complex(x0[i], 0.0)
+    }
+    let m = if n == 0 { 0 } else { rows[0].len() }
+    let out = Vec.with_capacity<f64>(m * n)
+    for k in 0..m { for i in 0..n { out.push(rows[i][k].im / h[i]) } }
+    if m == 1 { nd.of([n], out) } else { nd.of([m, n], out) }
+}
+/// The derivative of `f` at `x0` along `p`, times the length of `p`: the product of the Jacobian and `p` without the Jacobian.
+pub fn approx_product(x0: [f64], f0: [f64], p: [f64], f: [f64] -> Vec<f64> from {}, method: Scheme = .ThreePoint, rel_step: Option<f64> = .None) -> Vec<f64> {
+    let n = x0.len()
+    let far = norm2(p)
+    if far == 0.0 { return std.Vec.filled(f0.len(), 0.0f64) }
+    let h = rel_step ?? scheme_eps(method)
+    let at = Vec.with_capacity<f64>(n)
+    if method == .TwoPoint {
+        let dx = h / far
+        for i in 0..n { at.push(x0[i] + dx * p[i]) }
+        let f1 = f(at)
+        for k in 0..f1.len() { f1[k] = (f1[k] - f0[k]) / dx }
+        return f1
+    }
+    let dx = 2.0 * h / far
+    for i in 0..n { at.push(x0[i] - dx / 2.0 * p[i]) }
+    let f1 = f(at)
+    for i in 0..n { at[i] = x0[i] + dx / 2.0 * p[i] }
+    let f2 = f(at)
+    for k in 0..f1.len() { f2[k] = (f2[k] - f1[k]) / dx }
+    f2
+}
+/// The largest difference between a Jacobian and one by differences, by shares of those larger than 1.
+pub fn check_derivative(x0: [f64], f: [f64] -> Vec<f64> from {}, jac: nd.Array<f64>, o: Difference = Difference {}) -> f64 {
+    let own = approx_derivative(x0, f, o)
+    assert own.data.len() == jac.data.len()
+    let out = std.f64.NEG_INFINITY
+    for i in 0..own.data.len() { out = std.f64.maximum(out, std.f64.abs(jac.data[i] - own.data[i]) / std.f64.maximum(1.0, std.f64.abs(own.data[i]))) }
+    out
+}
+
+/// The gradient of `f` at `x` from its values there and a step `epsilon` away in each direction (one for all or one for each).
+pub fn approx_fprime(x: [f64], f: [f64] -> f64 from {}, epsilon: Vec<f64> = [1.4901161193847656e-8f64]) -> Vec<f64> {
+    let o = Difference { method: .TwoPoint, abs_step: epsilon.clone() }
+    let g = std.Vec.filled(x.len(), 0.0f64)
+    let at = x.to_vec()
+    let f0 = f(x)
+    slopes(mut at, f0, o.steps(x), .TwoPoint, mut g, f)
+    g
+}
+/// The gradients of several values: a row for each of them.
+pub fn approx_fprime_each(x: [f64], f: [f64] -> Vec<f64> from {}, epsilon: Vec<f64> = [1.4901161193847656e-8f64]) -> nd.Array<f64> {
+    approx_derivative(x, f, Difference { method: .TwoPoint, abs_step: epsilon.clone() })
+}
+/// How far `grad` is from the gradient by differences: the root of the sum of squares.
+pub fn check_grad(x0: [f64], f: [f64] -> f64 from {}, grad: [f64] -> Vec<f64> from {}, epsilon: f64 = 1.4901161193847656e-8) -> f64 {
+    let own = approx_fprime(x0, f, [epsilon])
+    let g = grad(x0)
+    distance(g, own)
+}
+/// The same along one direction `v`, for functions of many variables. A random one is the usual choice.
+pub fn check_grad_along(x0: [f64], v: [f64], f: [f64] -> f64 from {}, grad: [f64] -> Vec<f64> from {}, epsilon: f64 = 1.4901161193847656e-8) -> f64 {
+    let g = grad(x0)
+    let at = x0.to_vec()
+    let own = approx_fprime([0.0f64], { w =>
+        for i in 0..at.len() { at[i] = x0[i] + w[0] * v[i] }
+        f(at)
+    }, [epsilon])
+    std.f64.abs(dot(g, v) - own[0])
+}
+priv fn distance(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i] - b[i]) * (a[i] - b[i]) }
+    std.f64.sqrt(sum)
+}

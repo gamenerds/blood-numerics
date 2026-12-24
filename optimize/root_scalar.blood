@@ -1,0 +1,107 @@
+namespace optimize
+
+/// What is known of a root and how to look for it. Without `method`: Brent's within a bracket, or from `x0` the best that
+/// the derivatives allow.
+pub struct RootScalar {
+    pub method: Option<RootMethod> = .None
+    pub bracket: Option<(f64, f64)> = .None
+    pub x0: Option<f64> = .None
+    pub x1: Option<f64> = .None
+    pub xtol: Option<f64> = .None
+    pub rtol: Option<f64> = .None
+    pub maxiter: Option<u64> = .None
+    /// Newton steps in an iteration of Toms748.
+    pub k: u64 = 1
+}
+priv fn RootScalar.chosen(o: RootScalar, derivatives: u64) -> RootMethod {
+    if o.method is .Some(m) { return m }
+    if o.bracket.is_some() { return .Brentq }
+    assert o.x0.is_some()
+    if derivatives == 2 { .Halley } else if derivatives == 1 { .Newton } else if o.x1.is_some() { .Secant } else { .Newton }
+}
+/// A root of `f`.
+pub fn root_scalar(o: RootScalar, f: f64 -> f64 from {}) -> RootResults<f64> fails { Error } {
+    root_by(o, 0, { (which: u64, x: f64) -> f64 => if which == 0 { f(x) } else { forward_slope(x, f) } })?
+}
+pub fn root_scalar_fprime(o: RootScalar, f: f64 -> f64 from {}, fprime: f64 -> f64 from {}) -> RootResults<f64> fails { Error } {
+    root_by(o, 1, { (which: u64, x: f64) -> f64 => if which == 0 { f(x) } else { fprime(x) } })?
+}
+pub fn root_scalar_fprime2(o: RootScalar, f: f64 -> f64 from {}, fprime: f64 -> f64 from {}, fprime2: f64 -> f64 from {}) -> RootResults<f64> fails { Error } {
+    root_by(o, 2, { (which: u64, x: f64) -> f64 => if which == 0 { f(x) } else if which == 1 { fprime(x) } else { fprime2(x) } })?
+}
+/// `f` gives its value and first two derivatives in one call; `function_calls` counts those calls.
+pub fn root_scalar_joint(o: RootScalar, f: f64 -> (f64, f64, f64) from {}) -> RootResults<f64> fails { Error } {
+    let last: Option<(f64, [f64; 3])> = .None
+    let calls: u64 = 0
+    let r = root_by(o, 2, { (which: u64, x: f64) -> f64 =>
+        if last is .Some(l) { if l.0 == x { return l.1[which] } }
+        let (value, slope, bend) = f(x)
+        calls += 1
+        last = .Some((x, [value, slope, bend]))
+        [value, slope, bend][which]
+    })?
+    RootResults { function_calls: calls, ..r }
+}
+priv fn forward_slope(x: f64, f: f64 -> f64 from {}) -> f64 {
+    let y = f(x)
+    let h = std.f64.sqrt(EPS) * (if x >= 0.0 { 1.0 } else { -1.0 }) * std.f64.max(1.0, std.f64.abs(x))
+    (f(x + h) - y) / (x + h - x)
+}
+priv fn root_by(o: RootScalar, derivatives: u64, tell: (u64, f64) -> f64 from {}) -> RootResults<f64> fails { Error } {
+    let method = o.chosen(derivatives)
+    if method is .Newton | .Secant | .Halley {
+        assert o.x0.is_some()
+        let x0 = o.x0 ?? 0.0
+        let n = Newton { tol: o.xtol ?? 1.48e-8, rtol: o.rtol ?? 0.0, maxiter: o.maxiter ?? 50 }
+        if method == .Secant {
+            if o.x1 is .Some(x1) { return newton_from(x0, x1, { x => tell(0, x) }, n) }
+            return newton(x0, { x => tell(0, x) }, n)
+        }
+        assert method == .Newton || derivatives == 2
+        return newton_steps(x0, method == .Halley, tell, n)
+    }
+    assert o.bracket.is_some()
+    let (a, b) = o.bracket ?? (0.0, 0.0)
+    let r = RootOptions { xtol: o.xtol ?? 2e-12, rtol: o.rtol ?? 4.0 * EPS, maxiter: o.maxiter ?? 100 }
+    match method {
+        .Bisect => bisect(a, b, { x => tell(0, x) }, r)?,
+        .Brenth => brenth(a, b, { x => tell(0, x) }, r)?,
+        .Ridder => ridder(a, b, { x => tell(0, x) }, r)?,
+        .Toms748 => toms748(a, b, { x => tell(0, x) }, Toms748 { k: o.k, xtol: r.xtol, rtol: r.rtol, maxiter: r.maxiter })?,
+        _ => brentq(a, b, { x => tell(0, x) }, r)?,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Accelerate {
+    /// Steffensen's method with Aitken's extrapolation
+    Del2
+    Iteration
+}
+pub struct FixedPoint { pub xtol: f64 = 1e-8, pub maxiter: u64 = 500, pub method: Accelerate = .Del2 }
+/// A place x with f(x) = x, for each number of `x0`.
+pub fn fixed_point(x0: nd.Array<f64>, f: nd.Array<f64> -> nd.Array<f64> from {}, o: FixedPoint = FixedPoint {}) -> nd.Array<f64> fails { Error } {
+    for x in x0.data { if !std.f64.is_finite(x) { fail Error.NotFinite } }
+    let p0 = x0.clone()
+    for _ in 0..o.maxiter {
+        let p = f(p0)
+        if o.method == .Del2 {
+            let p2 = f(p)
+            for i in 0..p.data.len() {
+                let a = p0.data[i]
+                let step = p.data[i] - a
+                let d = p2.data[i] - 2.0 * p.data[i] + a
+                p.data[i] = if d != 0.0 { a - step * step / d } else { p2.data[i] }
+            }
+        }
+        let near = true
+        for i in 0..p.data.len() {
+            let a = p0.data[i]
+            let off = if a != 0.0 { (p.data[i] - a) / a } else { p.data[i] }
+            near = near && std.f64.abs(off) < o.xtol
+        }
+        if near { return p }
+        p0 = move p
+    }
+    fail Error.NoConvergence
+}

@@ -1,0 +1,89 @@
+namespace optimize_check
+
+/// The numbers of an argument in a list; empty without it.
+fn numbers(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { if c.has(name) { c.f(name)?.data.clone() } else { [] } }
+fn limit(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(count(c, name, 0)?) } else { .None } }
+fn array(c: replay.Case, name: str) -> Option<nd.Array<f64>> fails { replay.Skip } { if c.has(name) { .Some(c.f(name)?) } else { .None } }
+fn is_fn(c: replay.Case, name: str) -> bool { (try { c.text(name, "")? }) is .Ok(t) && t.starts_with("fn:") }
+
+fn method(c: replay.Case) -> Option<optimize.Method> fails { replay.Skip } {
+    let all = c.flag("opt.return_all", false)?
+    let maxiter = limit(c, "opt.maxiter")?
+    let maxfev = limit(c, "opt.maxfev")?
+    let rel = numbers(c, "opt.finite_diff_rel_step")?
+    let eps = if c.has("opt.eps") { numbers(c, "opt.eps")? } else { std.Vec.filled(1, 1.4901161193847656e-8f64) }
+    let gtol = c.num("opt.gtol", 1e-5)?
+    let norm = c.num("opt.norm", std.f64.INFINITY)?
+    let c1 = c.num("opt.c1", 1e-4)?
+    .Some(match c.text("method", "")? {
+        "" => return .None,
+        "Nelder-Mead" => .NelderMead(optimize.NelderMead { maxiter, maxfev, xatol: c.num("opt.xatol", 1e-4)?, fatol: c.num("opt.fatol", 1e-4)?, adaptive: c.flag("opt.adaptive", false)?, initial_simplex: array(c, "opt.initial_simplex")?, return_all: all }),
+        "Powell" => .Powell(optimize.Powell { maxiter, maxfev, xtol: c.num("opt.xtol", 1e-4)?, ftol: c.num("opt.ftol", 1e-4)?, direc: array(c, "opt.direc")?, return_all: all }),
+        "CG" => .Cg(optimize.Cg { gtol, norm, eps, maxiter, finite_diff_rel_step: rel, c1, c2: c.num("opt.c2", 0.4)?, return_all: all }),
+        "BFGS" => .Bfgs(optimize.Bfgs { gtol, norm, eps, maxiter, finite_diff_rel_step: rel, xrtol: c.num("opt.xrtol", 0.0)?, c1, c2: c.num("opt.c2", 0.9)?, hess_inv0: array(c, "opt.hess_inv0")?, return_all: all }),
+        "Newton-CG" => .NewtonCg(optimize.NewtonCg { xtol: c.num("opt.xtol", 1e-5)?, eps: eps[0], maxiter, c1, c2: c.num("opt.c2", 0.9)?, return_all: all }),
+        "L-BFGS-B" => .LbfgsB(optimize.LbfgsB { maxcor: count(c, "opt.maxcor", 10)?, ftol: c.num("opt.ftol", 2.2204460492503131e-9)?, gtol, eps: if c.has("opt.eps") { eps } else { std.Vec.filled(1, 1e-8f64) }, maxfun: count(c, "opt.maxfun", 15000)?, maxiter: count(c, "opt.maxiter", 15000)?, maxls: count(c, "opt.maxls", 20)?, finite_diff_rel_step: rel }),
+        _ => fail .Skip,
+    })
+}
+/// A count; none where there is none in the answer to compare with.
+fn counted(want: replay.Val, n: u64) -> replay.Val { if want is .None { .None } else { vn(n) } }
+fn told_result(c: replay.Case, r: optimize.OptimizeResult) -> replay.Val fails { replay.Skip } {
+    // what a method does not count there is no number at all
+    let want = if c.want is .List(l) { l.clone() } else { fail .Skip }
+    let more = Vec.new<replay.Val>()
+    let n = r.x.len()
+    if r.allvecs.len() > 0 {
+        let rows = Vec.new<f64>()
+        for row in r.allvecs { for v in row { rows.push(v) } }
+        more.push(replay.vf(nd.of([r.allvecs.len(), n], rows)))
+    }
+    if r.final_simplex is .Some(s) {
+        more.push(replay.vf(s.0))
+        more.push(replay.vl(s.1))
+    }
+    if r.direc is .Some(d) { more.push(replay.vf(d)) }
+    if c.text("method", "")? == "BFGS" { if r.hess_inv is .Some(h) { more.push(replay.vf(h)) } }
+    if c.text("method", "")? == "L-BFGS-B" { if r.lbfgs is .Some(h) { more.push(replay.vf(h.dense())) } }
+    let all: Vec<replay.Val> = [replay.vl(r.x), .Num(r.fun), if r.jac.len() == 0 { .None } else { replay.vl(r.jac) }, counted(want[3], r.nit), counted(want[4], r.nfev), counted(want[5], r.njev), counted(want[6], r.nhev), if want[7] is .None { .None } else { .Int(r.status) }, .Flag(r.success), .Text(r.message.clone())]
+    for v in more { all.push(v.clone()) }
+    .List(all)
+}
+fn source(c: replay.Case, name: str, other: optimize.Jac) -> optimize.Jac fails { replay.Skip } {
+    match c.text(name, "")? {
+        "" => other,
+        "2-point" => .TwoPoint,
+        "3-point" => .ThreePoint,
+        _ => .Given,
+    }
+}
+fn minimize(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "f")?
+    let x0 = numbers(c, "x0")?
+    let o = optimize.Minimize { method: method(c)?, tol: maybe(c, "tol")?, lb: numbers(c, "lb")?, ub: numbers(c, "ub")?, jac: source(c, "jac", .Absolute)? }
+    o.hess = if c.has("hessp") { .Product } else {
+        match source(c, "hess", .Absolute)? {
+            .Given => .Given,
+            .TwoPoint => .TwoPoint,
+            .ThreePoint => .ThreePoint,
+            _ => .Unknown,
+        }
+    }
+    let g = if o.jac == .Given { tape(c, "jac")? } else { f.clone() }
+    let h = if c.has("hessp") { tape(c, "hessp")? } else if is_fn(c, "hess") { tape(c, "hess")? } else { f.clone() }
+    let r = optimize.minimize_ask(x0, { (ask: optimize.Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        match ask {
+            .Value => return f.one(x),
+            .Grad => { out = g.all(x) }
+            .Hess => { out = h.all(x) }
+            .HessProd => {
+                let both = x.to_vec()
+                for v in out { both.push(v) }
+                out = h.all(both)
+            }
+            _ => {}
+        }
+        0.0
+    }, o)
+    told_result(c, r)?
+}

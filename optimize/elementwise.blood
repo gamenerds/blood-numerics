@@ -1,0 +1,325 @@
+namespace optimize
+
+// The solvers of scipy.optimize.elementwise for one element: Chandrupatla's root finder and minimiser, and searches for
+// their brackets.
+
+@derive(Copy, Eq, Show)
+pub enum ElementStatus {
+    Converged
+    /// The bracket holds no root or no minimum.
+    BadValues
+    TooManySteps
+    /// A place or a value is not finite.
+    NotFinite
+    /// The search ran into `xmin` or `xmax`.
+    AtLimit
+    /// The bracket to start from is no bracket.
+    BadInput
+}
+pub struct Tolerances { pub xatol: Option<f64> = .None, pub xrtol: Option<f64> = .None, pub fatol: Option<f64> = .None, pub frtol: Option<f64> = .None, pub maxiter: Option<u64> = .None }
+priv fn Tolerances.check(t: Tolerances) { for x in [t.xatol ?? 1.0, t.xrtol ?? 1.0, t.fatol ?? 1.0, t.frtol ?? 1.0] { assert x >= 0.0 } }
+pub struct RootFound { pub x: f64, pub f_x: f64, pub success: bool, pub status: ElementStatus, pub nfev: u64, pub nit: u64, pub bracket: (f64, f64), pub f_bracket: (f64, f64) }
+pub struct MinimumFound { pub x: f64, pub f_x: f64, pub success: bool, pub status: ElementStatus, pub nfev: u64, pub nit: u64, pub bracket: (f64, f64, f64), pub f_bracket: (f64, f64, f64) }
+pub struct RootBracket { pub bracket: (f64, f64), pub f_bracket: (f64, f64), pub success: bool, pub status: ElementStatus, pub nfev: u64, pub nit: u64 }
+pub struct MinimumBracket { pub bracket: (f64, f64, f64), pub f_bracket: (f64, f64, f64), pub success: bool, pub status: ElementStatus, pub nfev: u64, pub nit: u64 }
+
+/// A root between `a` and `b` by inverse quadratic steps and bisection (Chandrupatla, Advances in Engineering Software 28, 1997).
+pub fn find_root(a: f64, b: f64, f: f64 -> f64 from {}, t: Tolerances = Tolerances {}) -> RootFound {
+    t.check()
+    let x1 = a
+    let x2 = b
+    let f1 = f(x1)
+    let f2 = f(x2)
+    let x3 = std.f64.NAN
+    let f3 = std.f64.NAN
+    let xatol = t.xatol ?? 4.0 * std.f64.MIN_POSITIVE
+    let xrtol = t.xrtol ?? 4.0 * EPS
+    let small = (t.fatol ?? std.f64.MIN_POSITIVE) + (t.frtol ?? 0.0) * std.f64.minimum(std.f64.abs(f1), std.f64.abs(f2))
+    // as many halvings as there are powers of two between the largest and the smallest float
+    let maxiter = t.maxiter ?? 2046
+    let nit: u64 = 0
+    let nfev: u64 = 2
+    let x: f64 = 0.0
+    let fx: f64 = 0.0
+    let status: ElementStatus = .TooManySteps
+    loop {
+        let first = std.f64.abs(f1) < std.f64.abs(f2)
+        x = if first { x1 } else { x2 }
+        fx = if first { f1 } else { f2 }
+        let dx = std.f64.abs(x2 - x1)
+        let tol = std.f64.abs(x) * xrtol + xatol
+        if std.f64.abs(fx) <= small {
+            status = .Converged
+            break
+        }
+        let bad: Option<ElementStatus> = if sign(f1) == sign(f2) { .Some(.BadValues) } else if !(std.f64.is_finite(x1) && std.f64.is_finite(x2)) || (std.f64.is_nan(f1) && std.f64.is_nan(f2)) { .Some(.NotFinite) } else { .None }
+        if bad is .Some(why) {
+            x = std.f64.NAN
+            fx = x
+            status = why
+            break
+        }
+        if dx < tol {
+            status = .Converged
+            break
+        }
+        if nit >= maxiter { break }
+        let by: f64 = 0.5
+        if nit > 0 {
+            let xi = (x1 - x2) / (x3 - x2)
+            let phi = (f1 - f2) / (f3 - f2)
+            let alpha = (x3 - x1) / (x2 - x1)
+            if 1.0 - std.f64.sqrt(1.0 - xi) < phi && phi < std.f64.sqrt(xi) { by = f1 / (f1 - f2) * f3 / (f3 - f2) - alpha * f1 / (f3 - f1) * f2 / (f2 - f3) }
+            let low = 0.5 * tol / dx
+            by = std.f64.minimum(std.f64.maximum(by, low), 1.0 - low)
+        }
+        let at = x1 + by * (x2 - x1)
+        let value = f(at)
+        nfev += 1
+        nit += 1
+        if sign(value) == sign(f1) {
+            x3 = x1
+            f3 = f1
+        } else {
+            x3 = x2
+            f3 = f2
+            x2 = x1
+            f2 = f1
+        }
+        x1 = at
+        f1 = value
+        continue
+    }
+    let up = x1 < x2
+    RootFound { x, f_x: fx, success: status == .Converged, status, nfev, nit, bracket: if up { (x1, x2) } else { (x2, x1) }, f_bracket: if up { (f1, f2) } else { (f2, f1) } }
+}
+
+/// The least value between the first and the last of three places (Chandrupatla, Computer Methods in Applied Mechanics and
+/// Engineering 152, 1998).
+pub fn find_minimum(a: f64, b: f64, c: f64, f: f64 -> f64 from {}, t: Tolerances = Tolerances {}) -> MinimumFound {
+    t.check()
+    let p: [(f64, f64); 3] = [(a, f(a)), (b, f(b)), (c, f(c))]
+    // not a number counts as the largest
+    for i in 1..3 {
+        let k: u64 = i
+        while k > 0 {
+            if !(p[k].0 < p[k - 1].0 || (std.f64.is_nan(p[k - 1].0) && !std.f64.is_nan(p[k].0))) { break }
+            let t = p[k]
+            p[k] = p[k - 1]
+            p[k - 1] = t
+            k -= 1
+        }
+    }
+    let (x1, f1) = p[0]
+    let (x2, f2) = p[1]
+    let (x3, f3) = p[2]
+    let q0 = x3
+    let phi = 0.5 + 0.5 * std.f64.sqrt(5.0)
+    let fatol = t.fatol ?? std.f64.MIN_POSITIVE
+    let frtol = t.frtol ?? std.f64.MIN_POSITIVE
+    let xatol = t.xatol ?? std.f64.MIN_POSITIVE
+    let xrtol = t.xrtol ?? std.f64.sqrt(EPS)
+    let maxiter = t.maxiter ?? 100
+    let nit: u64 = 0
+    let nfev: u64 = 3
+    let status: ElementStatus = .TooManySteps
+    loop {
+        if f2 > f1 || f2 > f3 {
+            status = .BadValues
+        } else if !std.f64.is_finite(x1 + x2 + x3 + f1 + f2 + f3) {
+            status = .NotFinite
+        }
+        if status != .TooManySteps {
+            x2 = std.f64.NAN
+            f2 = x2
+        }
+        if std.f64.abs(x3 - x2) < std.f64.abs(x2 - x1) {
+            let (x, y) = (x1, f1)
+            x1 = x3
+            f1 = f3
+            x3 = x
+            f3 = y
+        }
+        if status != .TooManySteps { break }
+        let xtol = std.f64.abs(x2) * xrtol + xatol
+        let ftol = std.f64.abs(f2) * frtol + fatol
+        if std.f64.abs(x3 - x2) <= 2.0 * xtol || f1 - 2.0 * f2 + f3 <= 2.0 * ftol {
+            status = .Converged
+            break
+        }
+        if nit >= maxiter { break }
+        let x21 = x2 - x1
+        let x32 = x3 - x2
+        let left = x21 * (f3 - f2)
+        let right = x32 * (f1 - f2)
+        let q1 = 0.5 * (left / (left + right) * (x1 - x3) + x2 + x3)
+        let at = if std.f64.abs(q1 - q0) < 0.5 * std.f64.abs(x21) {
+            if std.f64.abs(q1 - x2) <= xtol { x2 + sign(x32) * xtol } else { q1 }
+        } else {
+            x2 + (2.0 - phi) * x32
+        }
+        q0 = q1
+        let value = f(at)
+        nfev += 1
+        nit += 1
+        if sign(at - x2) == sign(x3 - x2) {
+            if value > f2 {
+                x3 = at
+                f3 = value
+            } else {
+                x1 = x2
+                f1 = f2
+                x2 = at
+                f2 = value
+            }
+        } else if value > f2 {
+            x1 = at
+            f1 = value
+        } else {
+            x3 = x2
+            f3 = f2
+            x2 = at
+            f2 = value
+        }
+        continue
+    }
+    let back = x1 >= x3
+    MinimumFound { x: x2, f_x: f2, success: status == .Converged, status, nfev, nit, bracket: if back { (x3, x2, x1) } else { (x1, x2, x3) }, f_bracket: if back { (f3, f2, f1) } else { (f1, f2, f3) } }
+}
+
+/// How a search for a bracket spreads out: by `factor` each time, not past `xmin` and `xmax`.
+pub struct Spread { pub xmin: f64 = std.f64.NEG_INFINITY, pub xmax: f64 = std.f64.INFINITY, pub factor: f64 = 2.0, pub maxiter: u64 = 1000 }
+
+/// One side of the search for a sign change.
+priv struct Side { x: f64, f: f64, x_last: f64, f_last: f64, x0: f64, d: f64, limit: f64, status: Option<ElementStatus>, stopped: bool = false, nit: u64 = 0, nfev: u64 = 1 }
+priv fn Side.next(mut s: Side, factor: f64) -> f64 {
+    if std.f64.is_infinite(s.limit) {
+        s.d *= factor
+        return s.x0 + s.d
+    }
+    s.d /= factor
+    s.limit - s.d
+}
+/// A place left of `xl0` or right of `xr0` where the function has another sign. Without `xr0` it is close to `xl0`.
+pub fn bracket_root(xl0: f64, xr0: Option<f64>, f: f64 -> f64 from {}, o: Spread = Spread {}) -> RootBracket {
+    assert o.factor > 1.0
+    let right = xr0 ?? xl0 + std.f64.minimum((o.xmax - xl0) / 8.0, 1.0)
+    let fl = f(xl0)
+    let fr = f(right)
+    let invalid = !(o.xmin <= xl0 && xl0 < right && right <= o.xmax)
+    let start: Option<ElementStatus> = if invalid { .Some(.BadInput) } else { .None }
+    let s: [Side; 2] = [
+        Side { x: xl0, f: fl, x_last: right, f_last: fr, x0: right, d: if std.f64.is_infinite(o.xmin) { xl0 - right } else { o.xmin - xl0 }, limit: o.xmin, status: start },
+        Side { x: right, f: fr, x_last: xl0, f_last: fl, x0: xl0, d: if std.f64.is_infinite(o.xmax) { right - xl0 } else { o.xmax - right }, limit: o.xmax, status: start },
+    ]
+    let nit: u64 = 0
+    loop {
+        // a side that has its root lets the other one stop too
+        let met: [bool; 2] = [false, false]
+        for i in 0..2 {
+            if s[i].status.is_some() || s[i].stopped { continue }
+            let now = sign(s[i].f)
+            let was = sign(s[i].f_last)
+            met[i] = was == -now || was == 0.0 || now == 0.0
+            if met[i] { s[i].status = .Some(.Converged) }
+        }
+        for i in 0..2 {
+            if s[i].status.is_some() || s[i].stopped { continue }
+            if met[1 - i] {
+                s[i].stopped = true
+            } else if s[i].x == s[i].limit {
+                s[i].status = .Some(.AtLimit)
+            } else if !(std.f64.is_finite(s[i].x) && std.f64.is_finite(s[i].f)) {
+                s[i].status = .Some(.NotFinite)
+            }
+        }
+        let busy = false
+        for i in 0..2 { busy = busy || (s[i].status.is_none() && !s[i].stopped) }
+        if !busy || nit >= o.maxiter { break }
+        nit += 1
+        for i in 0..2 {
+            if s[i].status.is_some() || s[i].stopped { continue }
+            let x = s[i].next(o.factor)
+            let y = f(x)
+            s[i].x_last = s[i].x
+            s[i].f_last = s[i].f
+            s[i].x = x
+            s[i].f = y
+            s[i].nit = nit
+            s[i].nfev += 1
+        }
+        continue
+    }
+    let done: [bool; 2] = [s[0].status == .Some(.Converged), s[1].status == .Some(.Converged)]
+    let xl = s[0].x
+    let yl = s[0].f
+    let xr = s[1].x
+    let yr = s[1].f
+    let left_gap = s[0].x_last - s[0].x
+    let right_gap = s[1].x - s[1].x_last
+    if done[0] && (left_gap <= right_gap || !done[1]) {
+        xr = s[0].x_last
+        yr = s[0].f_last
+    }
+    if done[1] && (right_gap <= left_gap || !done[0]) {
+        xl = s[1].x_last
+        yl = s[1].f_last
+    }
+    let status: ElementStatus = if done[0] { .Converged } else { s[1].status ?? .TooManySteps }
+    RootBracket { bracket: (xl, xr), f_bracket: (yl, yr), success: status == .Converged, status, nfev: s[0].nfev + s[1].nfev, nit: std.num.max(s[0].nit, s[1].nit) }
+}
+
+/// Three places around a minimum, by going downhill from `xm0`. Without `xl0` and `xr0` they are close to it.
+pub fn bracket_minimum(xm0: f64, xl0: Option<f64>, xr0: Option<f64>, f: f64 -> f64 from {}, o: Spread = Spread {}) -> MinimumBracket {
+    assert o.factor > 1.0
+    let xl = xl0 ?? xm0 - std.f64.minimum((xm0 - o.xmin) / 16.0, 0.5)
+    let xr = xr0 ?? xm0 + std.f64.minimum((o.xmax - xm0) / 16.0, 0.5)
+    let xm = xm0
+    let fl = f(xl)
+    let fm = f(xm)
+    let fr = f(xr)
+    let status: Option<ElementStatus> = if o.xmin <= xl && xl < xm && xm < xr && xr <= o.xmax { .None } else { .Some(.BadInput) }
+    let left = fl < fr
+    if left {
+        let (x, y) = (xl, fl)
+        xl = xr
+        fl = fr
+        xr = x
+        fr = y
+    }
+    let limit = if left { o.xmin } else { o.xmax }
+    let free = std.f64.is_infinite(limit)
+    let from = xr
+    let step = if free { xr - xm } else { limit - xr }
+    let factor = if free { o.factor } else { 1.0 / o.factor }
+    let nit: u64 = 0
+    let nfev: u64 = 3
+    loop {
+        if status.is_some() { break }
+        if (fl >= fm && fr > fm) || (fl > fm && fr >= fm) {
+            status = .Some(.Converged)
+        } else if xr == limit {
+            status = .Some(.AtLimit)
+        } else if !(std.f64.is_finite(xr) && std.f64.is_finite(fr)) {
+            status = .Some(.NotFinite)
+        }
+        if status.is_some() || nit >= o.maxiter { break }
+        step *= factor
+        let x = if free { from + step } else { limit - step }
+        // steps too small to move land on the limit itself
+        if !free && x == xr { x = limit }
+        let y = f(x)
+        nit += 1
+        nfev += 1
+        xl = xm
+        fl = fm
+        xm = xr
+        fm = fr
+        xr = x
+        fr = y
+        continue
+    }
+    let end = status ?? .TooManySteps
+    let back = xl > xr
+    MinimumBracket { bracket: if back { (xr, xm, xl) } else { (xl, xm, xr) }, f_bracket: if back { (fr, fm, fl) } else { (fl, fm, fr) }, success: end == .Converged, status: end, nfev, nit }
+}

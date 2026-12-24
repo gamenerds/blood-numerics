@@ -1,0 +1,235 @@
+namespace special
+
+// The binomial and the negative binomial distribution, by the incomplete beta function (Cephes for the first group, Boost.Math for the rest).
+
+/// How a quantile of a distribution over whole numbers is given: up to the next one, or as if the distribution had values between them.
+pub enum Rounding { Up, None }
+
+/// The step before a search: a place on each side of the root, near `guess`.
+priv fn discrete_search(top: f64, guess0: f64, by: f64, same: Same, steps: i64, f: f64 -> f64 from { f }) -> f64 {
+    let guess = std.f64.clamp(guess0, 0.0, top)
+    let a = guess
+    let b = guess
+    let fa = f(a)
+    let fb = fa
+    let count = steps - 1
+    if fa == 0.0 { return guess }
+    if guess < 10.0 {
+        while a < 10.0 && fa * fb >= 0.0 {
+            count -= 1
+            if fb <= 0.0 {
+                a = b
+                b = std.f64.min(a + 1.0, top)
+                fb = f(b)
+                if fb == 0.0 || a == b { return b }
+            } else {
+                b = a
+                a = std.f64.max(b - 1.0, 0.0)
+                fa = f(a)
+                if fa == 0.0 || a == b { return a }
+            }
+        }
+    } else if a + 1.0 != a {
+        b = if fa < 0.0 { std.f64.min(a + 1.0, top) } else { std.f64.max(a - 1.0, 0.0) }
+        fb = f(b)
+        count -= 1
+        if fb == 0.0 { return b }
+        if fa * fb >= 0.0 {
+            a = b
+            fa = fb
+            b = if fa < 0.0 { std.f64.min(a + 1.0, top) } else { std.f64.max(a - 1.0, 0.0) }
+            fb = f(b)
+            count -= 1
+        }
+        if a > b {
+            swap(mut a, mut b)
+            swap(mut fa, mut fb)
+        }
+    }
+    let up = fa < 0.0
+    while sgn(fa) == sgn(fb) && a != b {
+        if !up && std.f64.abs(a) < TINY { return 0.0 }
+        if count <= 0 { return NAN }
+        count -= 1
+        if up {
+            a = b
+            fa = fb
+            b = std.f64.min(b * by, top)
+            fb = f(b)
+        } else {
+            b = a
+            fb = fa
+            a /= by
+            fa = f(a)
+        }
+    }
+    if fa == 0.0 { return a }
+    if fb == 0.0 || a == b { return b }
+    if same is .Ceil { a += EPS * a }
+    middle(toms748(std.f64.max(a, TINY), b, fa, fb, same, count, { x => f(x) }))
+}
+/// The k where the distribution reaches p, or where what is above it falls to p if `upper`. `at0` is the chance of 0.
+priv fn discrete_quantile(top: f64, at0: f64, p0: f64, upper0: bool, guess: f64, by: f64, rounding: Rounding, cdf: f64 -> f64 from { cdf }, sf: f64 -> f64 from { sf }) -> f64 {
+    let p = p0
+    let upper = upper0
+    if rounding is .None && p > 0.5 {
+        p = 1.0 - p
+        upper = !upper
+    }
+    if (if upper { 1.0 - p } else { p }) <= at0 { return 0.0 }
+    if rounding is .None { return discrete_search(top, guess, by, .Bits, 400, { x => if upper { p - sf(x) } else { cdf(x) - p } }) }
+    let k = discrete_search(top, std.f64.ceil(guess), by, .Ceil, 200, { x => if upper { p - sf(x) } else { cdf(x) - p } })
+    if !std.f64.is_finite(k) { return k }
+    let low = std.f64.floor(k)
+    k = if (if upper { sf(low) } else { cdf(low) }) == p { low } else { std.f64.ceil(k) }
+    // on a level part the last k counts, but not one that is far away
+    for _ in 0..1000u64 {
+        let next = std.f64.ceil(next_up(k))
+        if next > top || (if upper { sf(next) < p } else { cdf(next) > p }) { return k }
+        k = next
+    }
+    k
+}
+
+/// The chance of at most k successes in n tries.
+pub fn bdtr(k: f64, n0: f64, p: f64) -> f64 {
+    let n = std.f64.trunc(n0)
+    let i = std.f64.floor(k)
+    if !(p >= 0.0 && p <= 1.0 && i >= 0.0 && i <= n) || std.f64.is_infinite(n) { return NAN }
+    if i == n { return 1.0 }
+    if i == 0.0 { std.f64.pow(1.0 - p, n) } else { betainc(n - i, i + 1.0, 1.0 - p) }
+}
+/// The chance of more than k successes in n tries.
+pub fn bdtrc(k: f64, n0: f64, p: f64) -> f64 {
+    let n = std.f64.trunc(n0)
+    let i = std.f64.floor(k)
+    if !(p >= 0.0 && p <= 1.0 && i <= n) || std.f64.is_infinite(n) { return NAN }
+    if i < 0.0 { return 1.0 }
+    if i == n { return 0.0 }
+    if k != 0.0 { return betainc(i + 1.0, n - i, p) }
+    if p < 0.01 { -std.f64.expm1(n * std.f64.log1p(-p)) } else { 1.0 - std.f64.pow(1.0 - p, n) }
+}
+/// The p where `bdtr(k, n, p)` is y.
+pub fn bdtri(k: f64, n0: f64, y: f64) -> f64 {
+    let n = std.f64.trunc(n0)
+    let i = std.f64.floor(k)
+    if !(i >= 0.0 && i < n) || y < 0.0 || y > 1.0 || std.f64.is_infinite(n) { return NAN }
+    if i == 0.0 { return if y > 0.8 { -std.f64.expm1(std.f64.log1p(y - 1.0) / n) } else { 1.0 - std.f64.pow(y, 1.0 / n) } }
+    if betainc(n - i, i + 1.0, 0.5) > 0.5 { betaincinv(i + 1.0, n - i, 1.0 - y) } else { 1.0 - betaincinv(n - i, i + 1.0, y) }
+}
+/// The k where `bdtr(k, n, p)` is y, as if it were defined between the whole numbers.
+pub fn bdtrik(y: f64, n: f64, p: f64) -> f64 { binom_quantile(y, n, p, false, .None) }
+/// The n where `bdtr(k, n, p)` is y, as if it were defined between the whole numbers.
+pub fn bdtrin(k: f64, y: f64, p: f64) -> f64 {
+    if !(k >= 0.0 && y >= 0.0 && y <= 1.0 && p >= 0.0 && p <= 1.0) || std.f64.is_infinite(k) { return NAN }
+    if y == 0.0 { return INF }
+    if y == 1.0 { return k }
+    if p == 0.0 || p == 1.0 { return NAN }
+    let n = ibeta_parameter(k + 1.0, p, 1.0 - y, y, true) + k
+    if n < 0.0 { NAN } else { n }
+}
+
+priv fn binom_right(n: f64, p: f64) -> bool { p >= 0.0 && p <= 1.0 && n >= 0.0 && std.f64.is_finite(n) }
+/// The chance of k successes in n tries.
+pub fn binom_pmf(k: f64, n: f64, p: f64) -> f64 {
+    if !std.f64.is_finite(k) || !binom_right(n, p) || k < 0.0 || k > n { return NAN }
+    if p == 0.0 { return if k == 0.0 { 1.0 } else { 0.0 } }
+    if p == 1.0 { return if k == n { 1.0 } else { 0.0 } }
+    if n == 0.0 { return 1.0 }
+    if k == n { return std.f64.pow(p, k) }
+    ibeta_slope(k + 1.0, n - k + 1.0, p) / (n + 1.0)
+}
+priv fn binom_cdf_in(k: f64, n: f64, p: f64) -> f64 { if k == n || p == 0.0 { 1.0 } else if p == 1.0 { 0.0 } else { ibeta(k + 1.0, n - k, p, true, false).0 } }
+priv fn binom_sf_in(k: f64, n: f64, p: f64) -> f64 { if k == n || p == 0.0 { 0.0 } else if p == 1.0 { 1.0 } else { ibeta(k + 1.0, n - k, p, false, false).0 } }
+/// The chance of at most k successes in n tries, for a k that need not be whole.
+pub fn binom_cdf(k: f64, n: f64, p: f64) -> f64 {
+    if std.f64.is_infinite(k) { return if k > 0.0 { 1.0 } else { 0.0 } }
+    if k >= 0.0 && k <= n && binom_right(n, p) { binom_cdf_in(k, n, p) } else { NAN }
+}
+/// 1 - binom_cdf without the loss.
+pub fn binom_sf(k: f64, n: f64, p: f64) -> f64 { if k >= 0.0 && k <= n && binom_right(n, p) { binom_sf_in(k, n, p) } else { NAN } }
+priv fn binom_quantile(y: f64, n: f64, p: f64, upper: bool, rounding: Rounding) -> f64 {
+    let below = if upper { 1.0 - y } else { y }
+    let above = if upper { y } else { 1.0 - y }
+    if !(y >= 0.0 && y <= 1.0) || !binom_right(n, p) { return NAN }
+    if below == 0.0 { return 0.0 }
+    if below == 1.0 || p == 1.0 { return n }
+    if below <= std.f64.pow(1.0 - p, n) { return 0.0 }
+    // a start after Cornish and Fisher
+    let s = std.f64.sqrt(n * p * (1.0 - p))
+    let x = erfcinv(2.0 * std.f64.min(below, above)) * ROOT_2
+    if below < 0.5 { x = -x }
+    let w = n * p + s * (x + (1.0 - 2.0 * p) / s * (x * x - 1.0) / 6.0)
+    let guess = if w < TINY { std.f64.sqrt(TINY) } else { std.f64.min(w, n) }
+    let by: f64 = 2.0
+    if n > 100.0 {
+        by = 1.01
+    } else if n > 10.0 && n - 1.0 > guess && guess > 3.0 {
+        by = 1.15
+    } else if n < 10.0 {
+        if guess > n / 64.0 {
+            guess = n / 4.0
+        } else {
+            guess = n / 1024.0
+            by = 8.0
+        }
+    }
+    let k = discrete_quantile(n, binom_pmf(0.0, n, p), y, upper, guess, by, rounding, { k => binom_cdf_in(k, n, p) }, { k => binom_sf_in(k, n, p) })
+    if k < 0.0 || k > n { NAN } else { k }
+}
+/// The least whole k with `binom_cdf(k, n, p) >= y`.
+pub fn binom_ppf(y: f64, n: f64, p: f64) -> f64 { binom_quantile(y, n, p, false, .Up) }
+/// The least whole k with `binom_sf(k, n, p) <= y`.
+pub fn binom_isf(y: f64, n: f64, p: f64) -> f64 { binom_quantile(y, n, p, true, .Up) }
+
+/// The chance of at most k failures before the n-th success.
+pub fn nbdtr(k: f64, n: f64, p: f64) -> f64 { if k > -1.0 && n >= 1.0 && p >= 0.0 && p <= 1.0 { betainc(std.f64.trunc(n), std.f64.trunc(k) + 1.0, p) } else { NAN } }
+/// The chance of more than k failures before the n-th success.
+pub fn nbdtrc(k: f64, n: f64, p: f64) -> f64 { if k > -1.0 && n >= 1.0 && p >= 0.0 && p <= 1.0 { betainc(std.f64.trunc(k) + 1.0, std.f64.trunc(n), 1.0 - p) } else { NAN } }
+/// The p where `nbdtr(k, n, p)` is y.
+pub fn nbdtri(k: f64, n: f64, y: f64) -> f64 { if k > -1.0 && y >= 0.0 && y <= 1.0 { betaincinv(std.f64.trunc(n), std.f64.trunc(k) + 1.0, y) } else { NAN } }
+/// The k where `nbdtr(k, n, p)` is y, as if it were defined between the whole numbers.
+pub fn nbdtrik(y: f64, n: f64, p: f64) -> f64 { nbinom_quantile(y, n, p, false, .None) }
+/// The n where `nbdtr(k, n, p)` is y, as if it were defined between the whole numbers.
+pub fn nbdtrin(k: f64, y: f64, p: f64) -> f64 {
+    if !(k >= 0.0 && y > 0.0 && y < 1.0 && p > 0.0 && p <= 1.0) || std.f64.is_infinite(k) { return NAN }
+    ibeta_parameter(k + 1.0, p, y, 1.0 - y, false)
+}
+
+priv fn nbinom_right(n: f64, p: f64) -> bool { p >= 0.0 && p <= 1.0 && n > 0.0 && std.f64.is_finite(n) }
+/// The chance of k failures before the n-th success.
+pub fn nbinom_pmf(k: f64, n: f64, p: f64) -> f64 {
+    if !std.f64.is_finite(k) || k < 0.0 || !nbinom_right(n, p) { return NAN }
+    p / (n + k) * ibeta_slope(n, k + 1.0, p)
+}
+/// The chance of at most k failures before the n-th success, for numbers that need not be whole.
+pub fn nbinom_cdf(k: f64, n: f64, p: f64) -> f64 {
+    if std.f64.is_infinite(k) { return if k > 0.0 { 1.0 } else { 0.0 } }
+    if k >= 0.0 && nbinom_right(n, p) { ibeta(n, k + 1.0, p, false, false).0 } else { NAN }
+}
+/// 1 - nbinom_cdf without the loss.
+pub fn nbinom_sf(k: f64, n: f64, p: f64) -> f64 { if k >= 0.0 && std.f64.is_finite(k) && nbinom_right(n, p) { ibeta(n, k + 1.0, p, true, false).0 } else { NAN } }
+priv fn nbinom_quantile(y: f64, n: f64, p: f64, upper: bool, rounding: Rounding) -> f64 {
+    let below = if upper { 1.0 - y } else { y }
+    let above = if upper { y } else { 1.0 - y }
+    if !(y >= 0.0 && y <= 1.0) || !nbinom_right(n, p) { return NAN }
+    if above == 0.0 { return INF }
+    if below == 0.0 || (if upper { -y <= powm1(p, n) } else { y <= std.f64.pow(p, n) }) { return 0.0 }
+    if p == 0.0 { return INF }
+    let guess = if n * n * n * below * p > 0.005 { waiting_start(n, p, 1.0 - p, below, above) } else { 0.0 }
+    let by: f64 = 5.0
+    if guess < 10.0 {
+        guess = std.f64.min(n * 2.0, 10.0)
+    } else {
+        by = if above < 1.4901161193847656e-8 { 2.0 } else if guess < 20.0 { 1.2 } else { 1.1 }
+    }
+    discrete_quantile(HUGE, nbinom_pmf(0.0, n, p), y, upper, guess, by, rounding, { k => ibeta(n, k + 1.0, p, false, false).0 }, { k => ibeta(n, k + 1.0, p, true, false).0 })
+}
+/// The least whole k with `nbinom_cdf(k, n, p) >= y`.
+pub fn nbinom_ppf(y: f64, n: f64, p: f64) -> f64 { nbinom_quantile(y, n, p, false, .Up) }
+/// The least whole k with `nbinom_sf(k, n, p) <= y`.
+pub fn nbinom_isf(y: f64, n: f64, p: f64) -> f64 { nbinom_quantile(y, n, p, true, .Up) }
+pub fn nbinom_mean(n: f64, p: f64) -> f64 { n * (1.0 - p) / p }
+pub fn nbinom_variance(n: f64, p: f64) -> f64 { n * (1.0 - p) / (p * p) }
+pub fn nbinom_skewness(n: f64, p: f64) -> f64 { (2.0 - p) / std.f64.sqrt(n * (1.0 - p)) }
+pub fn nbinom_kurtosis_excess(n: f64, p: f64) -> f64 { (6.0 - p * (6.0 - p)) / (n * (1.0 - p)) }

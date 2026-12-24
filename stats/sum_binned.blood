@@ -1,0 +1,206 @@
+namespace stats
+
+@derive(Copy, Eq)
+pub enum BinStatistic { Mean, Std, Median, Count, Sum, Min, Max }
+/// The bins of one dimension: so many of equal width, or the edges between them in rising order.
+pub enum Bins {
+    Count(u64)
+    Edges(Vec<f64>)
+}
+pub struct Binned {
+    /// for each dimension, or once for all of them
+    pub bins: Vec<Bins> = []
+    /// where bins of equal width begin and end in each dimension; the least and the greatest number without it
+    pub range: Vec<(f64, f64)> = []
+}
+pub struct BinnedStatisticResult { pub statistic: nd.Array<f64>, pub bin_edges: Vec<f64>, pub binnumber: Vec<u64> }
+pub struct BinnedStatistic2dResult { pub statistic: nd.Array<f64>, pub x_edge: Vec<f64>, pub y_edge: Vec<f64>, pub binnumber: Vec<u64> }
+/// `binnumber` counts the bins of all dimensions with one more on either side for what lies outside, the last dimension fastest.
+pub struct BinnedStatisticddResult { pub statistic: nd.Array<f64>, pub bin_edges: Vec<Vec<f64>>, pub binnumber: Vec<u64> }
+/// The bin of each point in each dimension, a row for each dimension.
+pub fn BinnedStatistic2dResult.expand_binnumbers(r: BinnedStatistic2dResult) -> nd.Array<i64> { t_unraveled(r.binnumber, [r.x_edge.clone(), r.y_edge.clone()]) }
+pub fn BinnedStatisticddResult.expand_binnumbers(r: BinnedStatisticddResult) -> nd.Array<i64> { t_unraveled(r.binnumber, r.bin_edges) }
+priv fn t_unraveled(number: [u64], edges: [Vec<f64>]) -> nd.Array<i64> {
+    let n = number.len()
+    let out = Vec.filled<i64>(n * edges.len(), 0)
+    for i in 0..n {
+        let at = number[i]
+        let d = edges.len()
+        while d > 0 {
+            d -= 1
+            out[d * n + i] = (at % (edges[d].len() + 1)).to_i64()
+            at /= edges[d].len() + 1
+        }
+    }
+    nd.of([edges.len(), n], out)
+}
+
+/// A statistic of the values whose x is in the same bin. The last dimension of `values` goes with x; any before it are sets of their own.
+pub fn binned_statistic(x: [f64], values: nd.Array<f64>, statistic: BinStatistic = .Mean, o: Binned = Binned {}) -> BinnedStatisticResult { t_one_dimension(binned_statistic_dd(nd.of([x.len(), 1], x.to_vec()), values, statistic, o)) }
+pub fn binned_statistic_by(x: [f64], values: nd.Array<f64>, statistic: [f64] -> f64 from {}, o: Binned = Binned {}) -> BinnedStatisticResult { t_one_dimension(binned_statistic_dd_by(nd.of([x.len(), 1], x.to_vec()), values, statistic, o)) }
+priv fn t_one_dimension(r: BinnedStatisticddResult) -> BinnedStatisticResult { BinnedStatisticResult { statistic: r.statistic.clone(), bin_edges: r.bin_edges[0].clone(), binnumber: r.binnumber.clone() } }
+/// The same for points in a plane.
+pub fn binned_statistic_2d(x: [f64], y: [f64], values: nd.Array<f64>, statistic: BinStatistic = .Mean, o: Binned = Binned {}) -> BinnedStatistic2dResult { t_two_dimensions(binned_statistic_dd(t_points(x, y), values, statistic, o)) }
+pub fn binned_statistic_2d_by(x: [f64], y: [f64], values: nd.Array<f64>, statistic: [f64] -> f64 from {}, o: Binned = Binned {}) -> BinnedStatistic2dResult { t_two_dimensions(binned_statistic_dd_by(t_points(x, y), values, statistic, o)) }
+priv fn t_two_dimensions(r: BinnedStatisticddResult) -> BinnedStatistic2dResult { BinnedStatistic2dResult { statistic: r.statistic.clone(), x_edge: r.bin_edges[0].clone(), y_edge: r.bin_edges[1].clone(), binnumber: r.binnumber.clone() } }
+priv fn t_points(x: [f64], y: [f64]) -> nd.Array<f64> requires x.len() == y.len() {
+    let out = Vec.with_capacity<f64>(2 * x.len())
+    for i in 0..x.len() {
+        out.push(x[i])
+        out.push(y[i])
+    }
+    nd.of([x.len(), 2], out)
+}
+/// The same for points in any number of dimensions, the rows of `sample`.
+pub fn binned_statistic_dd(sample: nd.Array<f64>, values: nd.Array<f64>, statistic: BinStatistic = .Mean, o: Binned = Binned {}) -> BinnedStatisticddResult {
+    let g = t_grid(sample, o)
+    let all = g.cells()
+    if statistic is .Median { return g.apply(values, { v => nd.median_of(v) }, std.f64.NAN) }
+    // the counts need no values
+    if statistic is .Count {
+        let counts = Vec.filled<f64>(all, 0.0)
+        for b in g.number { counts[b] += 1.0 }
+        let sets = values.data.len() / std.num.max(1, values.shape[values.shape.len() - 1])
+        let out = Vec.with_capacity<f64>(all * sets)
+        for _ in 0..sets { out.append_copy(counts) }
+        return g.result(values, out)
+    }
+    g.gather(values) { v, out =>
+        let count = Vec.filled<f64>(all, 0.0)
+        for b in g.number { count[b] += 1.0 }
+        let first = match statistic {
+            .Min => std.f64.INFINITY,
+            .Max => -std.f64.INFINITY,
+            _ => 0.0,
+        }
+        for i in 0..all { out[i] = first }
+        for i in 0..v.len() {
+            let b = g.number[i]
+            match statistic {
+                .Min => if v[i] < out[b] || v[i] != v[i] { out[b] = if out[b] != out[b] { out[b] } else { v[i] } },
+                .Max => if !(v[i] <= out[b]) { out[b] = v[i] },
+                _ => out[b] = out[b] + v[i],
+            }
+        }
+        if statistic is .Sum { return }
+        if statistic is .Mean || statistic is .Std { for i in 0..all { out[i] = out[i] / count[i] } }
+        if statistic is .Std {
+            let squares = Vec.filled<f64>(all, 0.0)
+            for i in 0..v.len() {
+                let d = v[i] - out[g.number[i]]
+                squares[g.number[i]] += d * d
+            }
+            for i in 0..all { out[i] = std.f64.sqrt(squares[i] / count[i]) }
+        }
+        for i in 0..all { if count[i] == 0.0 { out[i] = std.f64.NAN } }
+    }
+}
+/// With a statistic of your own. An empty bin gets what it says of an empty list.
+pub fn binned_statistic_dd_by(sample: nd.Array<f64>, values: nd.Array<f64>, statistic: [f64] -> f64 from {}, o: Binned = Binned {}) -> BinnedStatisticddResult { t_grid(sample, o).apply(values, statistic, statistic([])) }
+
+/// Bins with their edges, and the bin of each point.
+priv struct Grid { edges: Vec<Vec<f64>>, number: Vec<u64> }
+priv fn Grid.cells(g: Grid) -> u64 {
+    let n: u64 = 1
+    for e in g.edges { n *= e.len() + 1 }
+    n
+}
+priv fn t_grid(sample: nd.Array<f64>, o: Binned) -> Grid {
+    assert sample.shape.len() == 2
+    let (n, dims) = (sample.shape[0], sample.shape[1])
+    assert dims > 0 && (o.bins.len() <= 1 || o.bins.len() == dims) && (o.range.len() == 0 || o.range.len() == dims)
+    for x in sample.data { assert x == x }
+    let edges = Vec.new<Vec<f64>>()
+    let number = Vec.filled<u64>(n, 0)
+    for d in 0..dims {
+        let e = if o.bins.len() == 0 { t_equal_bins(sample, d, 10, o) } else {
+            match o.bins[if o.bins.len() == 1 { 0 } else { d }] {
+                .Count(k) => t_equal_bins(sample, d, k, o),
+                .Edges(l) => l.clone(),
+            }
+        }
+        let last = e.len() - 1
+        assert last > 0
+        let least = std.f64.INFINITY
+        for i in 0..last { least = std.f64.min(least, e[i + 1] - e[i]) }
+        assert least > 0.0
+        // a point on the last edge, to the rounding of what the narrowest bin can tell apart, belongs to the last bin
+        let digits = std.f64.trunc(-std.f64.log10(least)).to_i64() + 6
+        let end = nd.scalar(e[last]).round(digits).data[0]
+        let column = Vec.with_capacity<f64>(n)
+        for i in 0..n { column.push(sample.data[i * dims + d]) }
+        let rounded = nd.list(column).round(digits).data.clone()
+        for i in 0..n {
+            let b = nd.search(e, column[i], true)
+            if column[i] >= e[last] && rounded[i] == end { b -= 1 }
+            number[i] = number[i] * (last + 2) + b
+        }
+        edges.push(e)
+    }
+    Grid { edges, number }
+}
+priv fn t_equal_bins(sample: nd.Array<f64>, d: u64, k: u64, o: Binned) -> Vec<f64> requires k > 0 {
+    let (low, high) = if o.range.len() > 0 { o.range[d] } else {
+        let (a, b) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for i in 0..sample.shape[0] {
+            let x = sample.data[i * sample.shape[1] + d]
+            if std.f64.is_finite(x) {
+                a = std.f64.min(a, x)
+                b = std.f64.max(b, x)
+            }
+        }
+        (a, b)
+    }
+    assert low <= high
+    if low == high { nd.linspace(low - 0.5, high + 0.5, k + 1).data.clone() } else { nd.linspace(low, high, k + 1).data.clone() }
+}
+/// Fills the bins of each set of values.
+priv fn Grid.gather(g: Grid, values: nd.Array<f64>, f: ([f64], mut Vec<f64>) -> () from {}) -> BinnedStatisticddResult {
+    let n = g.number.len()
+    assert values.shape.len() > 0 && values.shape[values.shape.len() - 1] == n && n > 0
+    let all = g.cells()
+    let out = Vec.with_capacity<f64>(all * (values.data.len() / n))
+    let one = Vec.filled<f64>(all, 0.0)
+    for s in 0..values.data.len() / n {
+        f(values.data[s * n..(s + 1) * n], mut one)
+        out.append_copy(one)
+    }
+    g.result(values, out)
+}
+priv fn Grid.apply(g: Grid, values: nd.Array<f64>, f: [f64] -> f64 from {}, empty: f64) -> BinnedStatisticddResult {
+    let order = nd.order_of(g.number.map { b => b.to_f64() })
+    g.gather(values) { v, out =>
+        for i in 0..out.len() { out[i] = empty }
+        let i: u64 = 0
+        let bin = Vec.new<f64>()
+        while i < order.len() {
+            let b = g.number[order[i]]
+            bin.clear()
+            while i < order.len() && g.number[order[i]] == b {
+                bin.push(v[order[i]])
+                i += 1
+            }
+            out[b] = f(bin)
+        }
+    }
+}
+/// Leaves away the bins of what lies outside.
+priv fn Grid.result(g: Grid, values: nd.Array<f64>, cells: Vec<f64>) -> BinnedStatisticddResult {
+    let all = g.cells()
+    let shape = values.shape[0..values.shape.len() - 1].to_vec()
+    for e in g.edges { shape.push(e.len() - 1) }
+    let out = Vec.with_capacity<f64>(nd.count(shape))
+    for i in 0..cells.len() {
+        let at = i % all
+        let inside = true
+        let d = g.edges.len()
+        while d > 0 {
+            d -= 1
+            let k = g.edges[d].len() + 1
+            if at % k == 0 || at % k == k - 1 { inside = false }
+            at /= k
+        }
+        if inside { out.push(cells[i]) }
+    }
+    BinnedStatisticddResult { statistic: nd.of(shape, out), bin_edges: g.edges.clone(), binnumber: g.number.clone() }
+}

@@ -1,10 +1,549 @@
 namespace special_check
 
+// The arguments of a ufunc are x0, x1 and so on; all are stretched to one shape.
+fn f1(c: replay.Case, f: f64 -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    c.only(["x0"])?
+    replay.vf(c.f("x0")?.map(f))
+}
+fn stretched(c: replay.Case, n: u64) -> Vec<nd.Array<f64>> fails { replay.Skip } {
+    let names = ["x0", "x1", "x2", "x3"]
+    c.only(names[0..n])?
+    let shape = Vec.new<u64>()
+    for i in 0..n { shape = nd.broadcast_shapes(shape, c.f(names[i])?.shape) }
+    let out = Vec.new<nd.Array<f64>>()
+    for i in 0..n { out.push(c.f(names[i])?.broadcast_to(shape)) }
+    out
+}
+fn f2(c: replay.Case, f: |f64, f64| -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    let a = stretched(c, 2)?
+    let out = Vec.new<f64>()
+    for i in 0..a[0].data.len() { out.push(f(a[0].data[i], a[1].data[i])) }
+    replay.vf(nd.of(a[0].shape, out))
+}
+fn f3(c: replay.Case, f: |f64, f64, f64| -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    let a = stretched(c, 3)?
+    let out = Vec.new<f64>()
+    for i in 0..a[0].data.len() { out.push(f(a[0].data[i], a[1].data[i], a[2].data[i])) }
+    replay.vf(nd.of(a[0].shape, out))
+}
+fn f4(c: replay.Case, f: |f64, f64, f64, f64| -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    let a = stretched(c, 4)?
+    let out = Vec.new<f64>()
+    for i in 0..a[0].data.len() { out.push(f(a[0].data[i], a[1].data[i], a[2].data[i], a[3].data[i])) }
+    replay.vf(nd.of(a[0].shape, out))
+}
+
+fn is_complex(c: replay.Case) -> bool {
+    for a in c.args { if a.val is .Arr(.Complex(_)) { return true } }
+    false
+}
+/// One argument that may be real or complex.
+fn g1(c: replay.Case, f: f64 -> f64 from { f }, g: fourier.Complex -> fourier.Complex from { g }) -> replay.Val fails { replay.Skip } {
+    if !is_complex(c) { return f1(c, { x => f(x) })? }
+    c.only(["x0"])?
+    replay.vc(c.get("x0")?.c()?.map(g))
+}
+fn g2(c: replay.Case, f: |f64, f64| -> f64 from { f }, g: |fourier.Complex, fourier.Complex| -> fourier.Complex from { g }) -> replay.Val fails { replay.Skip } {
+    if !is_complex(c) { return f2(c, { x, y => f(x, y) })? }
+    c.only(["x0", "x1"])?
+    replay.vc(c.get("x0")?.c()?.zip(c.get("x1")?.c()?, g))
+}
+/// The same with the names that a function of SciPy's own gives them.
+fn n1(c: replay.Case, x: str, f: f64 -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    c.only([x.clone()])?
+    replay.vf(c.f(x)?.map(f))
+}
+fn n2(c: replay.Case, x: str, y: str, f: |f64, f64| -> f64 from { f }) -> replay.Val fails { replay.Skip } {
+    c.only([x.clone(), y.clone()])?
+    replay.vf(c.f(x)?.zip(c.f(y)?, f))
+}
+fn axes_of(c: replay.Case) -> Option<Vec<i64>> fails { replay.Skip } {
+    if !c.has("axis") || c.get("axis")? is .None { return .None }
+    if c.get("axis")? is .Int(d) { return .Some([d]) }
+    .Some(c.get("axis")?.list()?)
+}
+fn log_sums(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    c.only(["a", "axis", "b", "keepdims", "return_sign"])?
+    let keepdims = c.flag("keepdims", false)?
+    let signed = c.flag("return_sign", false)?
+    let axes = axes_of(c)?
+    let weighed = c.has("b") && !(c.get("b")? is .None)
+    if is_complex(c) {
+        let o = special.LogSumComplex { axes, b: if weighed { .Some(c.get("b")?.c()?) } else { .None }, keepdims }
+        if !signed { return replay.vc(special.logsumexp_complex(c.get("a")?.c()?, o)) }
+        let y = special.logsumexp_signed_complex(c.get("a")?.c()?, o)
+        return .List([replay.vf(y.res), replay.vc(y.sgn)])
+    }
+    let o = special.LogSum { axes, b: if weighed { .Some(c.f("b")?) } else { .None }, keepdims }
+    if !signed { return replay.vf(special.logsumexp(c.f("a")?, o)) }
+    let y = special.logsumexp_signed(c.f("a")?, o)
+    .List([replay.vf(y.res), replay.vf(y.sgn)])
+}
+/// n!, n!! and n!..! with SciPy's keywords.
+fn factorials(c: replay.Case, k: replay.Val) -> replay.Val fails { replay.Skip } {
+    c.only(["n", "k", "exact", "extend"])?
+    let n = c.get("n")?
+    if n is .None { return .Num(std.f64.NAN) }
+    let first = k.any()? is .Complex(_)
+    if is_complex(c) || first { return replay.vc(n.c()?.zip(k.c()?, { a, b => special.factorialk_complex(a, b) })) }
+    let by = k.num()?
+    if c.flag("exact", false)? { return replay.vi(whole_of(n.ints()?, { a => special.factorial_exact(a, by.to_i64()) })?) }
+    let extend: special.Extend = if c.text("extend", "zero")? == "complex" { .Continued } else { .Zero }
+    if by < 0.0 { return replay.vc(n.c()?.map { a => special.factorialk_complex(a, fourier.complex(by, 0.0)) }) }
+    replay.vf(n.f()?.map { a => if by == 1.0 { special.factorial(a, extend) } else if by == 2.0 { special.factorial2(a, extend) } else { special.factorialk(a, by, extend) } })
+}
+/// Skip where a number does not fit into 63 bits: SciPy goes on with Python's long numbers there.
+fn whole_of(n: nd.Array<i64>, f: i64 -> Option<i64> from { f }) -> nd.Array<i64> fails { replay.Skip } {
+    let out = Vec.new<i64>()
+    for a in n.data { if f(a) is .Some(y) { out.push(y) } else { fail .Skip } }
+    nd.of(n.shape, out)
+}
+fn pairs(c: replay.Case, x: str, y: str, f: |i64, i64| -> Option<i64> from { f }) -> replay.Val fails { replay.Skip } {
+    let a = c.get(x)?.ints()?
+    let b = c.get(y)?.ints()?
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    a = a.broadcast_to(shape)
+    b = b.broadcast_to(shape)
+    let out = Vec.new<i64>()
+    for i in 0..a.data.len() { if f(a.data[i], b.data[i]) is .Some(v) { out.push(v) } else { fail .Skip } }
+    replay.vi(nd.of(shape, out))
+}
+fn choices(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    c.only(["N", "k", "K", "exact", "repetition"])?
+    let again = c.flag("repetition", false)?
+    let k = if c.name == "stirling2" { "K" } else { "k" }
+    if c.flag("exact", false)? {
+        return pairs(c, "N", k, { a, b => if c.name == "comb" { special.comb_exact(a, b, again) } else if c.name == "perm" { special.perm_exact(a, b) } else { special.stirling2_exact(a, b) } })?
+    }
+    replay.vf(c.f("N")?.zip(c.f(k)?) { a, b => if c.name == "comb" { special.comb(a, b, again) } else if c.name == "perm" { special.perm(a, b) } else { special.stirling2(a, b) } })
+}
+fn many(a: Vec<fourier.Complex>) -> replay.Val { replay.vc(nd.list(a)) }
+fn fresnels(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    c.only(["x0"])?
+    if is_complex(c) {
+        let z = c.get("x0")?.c()?
+        return .List([replay.vc(z.map { x => special.fresnel_complex(x).s }), replay.vc(z.map { x => special.fresnel_complex(x).c })])
+    }
+    let x = c.f("x0")?
+    .List([replay.vf(x.map { x => special.fresnel(x).s }), replay.vf(x.map { x => special.fresnel(x).c })])
+}
+fn modified(c: replay.Case, f: f64 -> special.ModifiedFresnel from { f }) -> replay.Val fails { replay.Skip } {
+    c.only(["x0"])?
+    let x = c.f("x0")?
+    .List([replay.vc(x.map { x => f(x).f }), replay.vc(x.map { x => f(x).k })])
+}
+fn zetas(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    c.only(["x", "q"])?
+    if c.has("q") && !(c.get("q")? is .None) {
+        if is_complex(c) { fail .Skip }
+        return replay.vf(c.f("x")?.zip(c.f("q")?) { x, q => special.hurwitz_zeta(x, q) })
+    }
+    if is_complex(c) { replay.vc(c.get("x")?.c()?.map { z => special.zeta_complex(z) }) } else { replay.vf(c.f("x")?.map { x => special.zeta(x) }) }
+}
+
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
     match c.name {
+        "gamma" => g1(c, { x => special.gamma(x) }, { z => special.gamma_complex(z) })?,
+        "gammaln" => f1(c, { x => special.gammaln(x) })?,
+        "loggamma" => g1(c, { x => special.loggamma(x) }, { z => special.loggamma_complex(z) })?,
+        "rgamma" => g1(c, { x => special.rgamma(x) }, { z => special.rgamma_complex(z) })?,
+        "gammasgn" => f1(c, { x => special.gammasgn(x) })?,
+        "gammainc" => f2(c, { a, x => special.gammainc(a, x) })?,
+        "gammaincc" => f2(c, { a, x => special.gammaincc(a, x) })?,
+        "gammaincinv" => f2(c, { a, x => special.gammaincinv(a, x) })?,
+        "gammainccinv" => f2(c, { a, x => special.gammainccinv(a, x) })?,
+        "beta" => f2(c, { a, b => special.beta(a, b) })?,
+        "betaln" => f2(c, { a, b => special.betaln(a, b) })?,
+        "poch" => f2(c, { a, b => special.poch(a, b) })?,
+        "binom" => f2(c, { a, b => special.binom(a, b) })?,
+        "erf" => g1(c, { x => special.erf(x) }, { z => special.erf_complex(z) })?,
+        "erfc" => g1(c, { x => special.erfc(x) }, { z => special.erfc_complex(z) })?,
+        "erfcinv" => f1(c, { x => special.erfcinv(x) })?,
+        "ndtr" => g1(c, { x => special.ndtr(x) }, { z => special.ndtr_complex(z) })?,
+        "ndtri" => f1(c, { x => special.ndtri(x) })?,
+        "log1p" => g1(c, { x => special.log1p(x) }, { z => special.log1p_complex(z) })?,
+        "expm1" => g1(c, { x => special.expm1(x) }, { z => special.expm1_complex(z) })?,
+        "exp2" => f1(c, { x => special.exp2(x) })?,
+        "cbrt" => f1(c, { x => special.cbrt(x) })?,
+        "cosm1" => f1(c, { x => special.cosm1(x) })?,
+        "erfinv" => f1(c, { x => special.erfinv(x) })?,
+        "kolmogorov" => f1(c, { x => special.kolmogorov(x) })?,
+        "kolmogi" => f1(c, { x => special.kolmogi(x) })?,
+        "_kolmogc" => f1(c, { x => special.kolmogorov_cdf(x) })?,
+        "_kolmogci" => f1(c, { x => special.kolmogorov_cdf_inverse(x) })?,
+        "_kolmogp" => f1(c, { x => special.kolmogorov_slope(x) })?,
+        "powm1" => f2(c, { a, b => special.powm1(a, b) })?,
+        "stdtr" => f2(c, { a, b => special.stdtr(a, b) })?,
+        "stdtrit" => f2(c, { a, b => special.stdtrit(a, b) })?,
+        "pdtr" => f2(c, { a, b => special.pdtr(a, b) })?,
+        "pdtrc" => f2(c, { a, b => special.pdtrc(a, b) })?,
+        "pdtri" => f2(c, { a, b => special.pdtri(a, b) })?,
+        "pdtrik" => f2(c, { a, b => special.pdtrik(a, b) })?,
+        "chdtr" => f2(c, { a, b => special.chdtr(a, b) })?,
+        "chdtrc" => f2(c, { a, b => special.chdtrc(a, b) })?,
+        "chdtri" => f2(c, { a, b => special.chdtri(a, b) })?,
+        "chdtriv" => f2(c, { a, b => special.chdtriv(a, b) })?,
+        "owens_t" => f2(c, { a, b => special.owens_t(a, b) })?,
+        "tklmbda" => f2(c, { a, b => special.tklmbda(a, b) })?,
+        "smirnov" => f2(c, { a, b => special.smirnov(a, b) })?,
+        "smirnovi" => f2(c, { a, b => special.smirnovi(a, b) })?,
+        "_smirnovc" => f2(c, { a, b => special.smirnov_cdf(a, b) })?,
+        "_smirnovci" => f2(c, { a, b => special.smirnov_cdf_inverse(a, b) })?,
+        "_smirnovp" => f2(c, { a, b => special.smirnov_slope(a, b) })?,
+        "betainc" => f3(c, { a, b, x => special.betainc(a, b, x) })?,
+        "betaincc" => f3(c, { a, b, x => special.betaincc(a, b, x) })?,
+        "betaincinv" => f3(c, { a, b, x => special.betaincinv(a, b, x) })?,
+        "betainccinv" => f3(c, { a, b, x => special.betainccinv(a, b, x) })?,
+        "btdtria" => f3(c, { a, b, x => special.btdtria(a, b, x) })?,
+        "btdtrib" => f3(c, { a, b, x => special.btdtrib(a, b, x) })?,
+        "bdtr" => f3(c, { a, b, x => special.bdtr(a, b, x) })?,
+        "bdtrc" => f3(c, { a, b, x => special.bdtrc(a, b, x) })?,
+        "bdtri" => f3(c, { a, b, x => special.bdtri(a, b, x) })?,
+        "bdtrik" => f3(c, { a, b, x => special.bdtrik(a, b, x) })?,
+        "bdtrin" => f3(c, { a, b, x => special.bdtrin(a, b, x) })?,
+        "nbdtr" => f3(c, { a, b, x => special.nbdtr(a, b, x) })?,
+        "nbdtrc" => f3(c, { a, b, x => special.nbdtrc(a, b, x) })?,
+        "nbdtri" => f3(c, { a, b, x => special.nbdtri(a, b, x) })?,
+        "nbdtrik" => f3(c, { a, b, x => special.nbdtrik(a, b, x) })?,
+        "nbdtrin" => f3(c, { a, b, x => special.nbdtrin(a, b, x) })?,
+        "gdtr" => f3(c, { a, b, x => special.gdtr(a, b, x) })?,
+        "gdtrc" => f3(c, { a, b, x => special.gdtrc(a, b, x) })?,
+        "gdtria" => f3(c, { a, b, x => special.gdtria(a, b, x) })?,
+        "gdtrix" => f3(c, { a, b, x => special.gdtrix(a, b, x) })?,
+        "gdtrib" => f3(c, { a, b, x => special.gdtrib(a, b, x) })?,
+        "fdtr" => f3(c, { a, b, x => special.fdtr(a, b, x) })?,
+        "fdtrc" => f3(c, { a, b, x => special.fdtrc(a, b, x) })?,
+        "fdtri" => f3(c, { a, b, x => special.fdtri(a, b, x) })?,
+        "nrdtrimn" => f3(c, { a, b, x => special.nrdtrimn(a, b, x) })?,
+        "nrdtrisd" => f3(c, { a, b, x => special.nrdtrisd(a, b, x) })?,
+        "_binom_pmf" => f3(c, { a, b, x => special.binom_pmf(a, b, x) })?,
+        "_binom_cdf" => f3(c, { a, b, x => special.binom_cdf(a, b, x) })?,
+        "_binom_sf" => f3(c, { a, b, x => special.binom_sf(a, b, x) })?,
+        "_binom_ppf" => f3(c, { a, b, x => special.binom_ppf(a, b, x) })?,
+        "_binom_isf" => f3(c, { a, b, x => special.binom_isf(a, b, x) })?,
+        "_nbinom_pmf" => f3(c, { a, b, x => special.nbinom_pmf(a, b, x) })?,
+        "_nbinom_cdf" => f3(c, { a, b, x => special.nbinom_cdf(a, b, x) })?,
+        "_nbinom_sf" => f3(c, { a, b, x => special.nbinom_sf(a, b, x) })?,
+        "_nbinom_ppf" => f3(c, { a, b, x => special.nbinom_ppf(a, b, x) })?,
+        "_nbinom_isf" => f3(c, { a, b, x => special.nbinom_isf(a, b, x) })?,
+        "_beta_ppf" => f3(c, { p, a, b => special.betaincinv(a, b, p) })?,
+        "_nbinom_mean" => f2(c, { a, b => special.nbinom_mean(a, b) })?,
+        "_nbinom_variance" => f2(c, { a, b => special.nbinom_variance(a, b) })?,
+        "_nbinom_skewness" => f2(c, { a, b => special.nbinom_skewness(a, b) })?,
+        "_nbinom_kurtosis_excess" => f2(c, { a, b => special.nbinom_kurtosis_excess(a, b) })?,
+        "chndtr" => f3(c, { a, b, c => special.chndtr(a, b, c) })?,
+        "chndtrix" => f3(c, { a, b, c => special.chndtrix(a, b, c) })?,
+        "chndtridf" => f3(c, { a, b, c => special.chndtridf(a, b, c) })?,
+        "chndtrinc" => f3(c, { a, b, c => special.chndtrinc(a, b, c) })?,
+        "_ncx2_pdf" => f3(c, { a, b, c => special.ncx2_pdf(a, b, c) })?,
+        "_ncx2_sf" => f3(c, { a, b, c => special.ncx2_sf(a, b, c) })?,
+        "_ncx2_isf" => f3(c, { a, b, c => special.ncx2_isf(a, b, c) })?,
+        "ncfdtr" => f4(c, { a, b, c, d => special.ncfdtr(a, b, c, d) })?,
+        "ncfdtri" => f4(c, { a, b, c, d => special.ncfdtri(a, b, c, d) })?,
+        "_ncf_pdf" => f4(c, { a, b, c, d => special.ncf_pdf(a, b, c, d) })?,
+        "_ncf_sf" => f4(c, { a, b, c, d => special.ncf_sf(a, b, c, d) })?,
+        "_ncf_isf" => f4(c, { a, b, c, d => special.ncf_isf(a, b, c, d) })?,
+        "_ncf_mean" => f3(c, { a, b, c => special.ncf_mean(a, b, c) })?,
+        "_ncf_variance" => f3(c, { a, b, c => special.ncf_variance(a, b, c) })?,
+        "_ncf_skewness" => f3(c, { a, b, c => special.ncf_skewness(a, b, c) })?,
+        "_ncf_kurtosis_excess" => f3(c, { a, b, c => special.ncf_kurtosis_excess(a, b, c) })?,
+        "nctdtr" => f3(c, { a, b, c => special.nctdtr(a, b, c) })?,
+        "nctdtrit" => f3(c, { a, b, c => special.nctdtrit(a, b, c) })?,
+        "_nct_pdf" => f3(c, { a, b, c => special.nct_pdf(a, b, c) })?,
+        "_nct_sf" => f3(c, { a, b, c => special.nct_sf(a, b, c) })?,
+        "_nct_isf" => f3(c, { a, b, c => special.nct_isf(a, b, c) })?,
+        "_nct_mean" => f2(c, { a, b => special.nct_mean(a, b) })?,
+        "_nct_variance" => f2(c, { a, b => special.nct_variance(a, b) })?,
+        "_nct_skewness" => f2(c, { a, b => special.nct_skewness(a, b) })?,
+        "_nct_kurtosis_excess" => f2(c, { a, b => special.nct_kurtosis_excess(a, b) })?,
+        "fdtridfd" => f3(c, { a, b, c => special.fdtridfd(a, b, c) })?,
+        "ncfdtridfd" => f4(c, { a, b, c, d => special.ncfdtridfd(a, b, c, d) })?,
+        "ncfdtridfn" => f4(c, { a, b, c, d => special.ncfdtridfn(a, b, c, d) })?,
+        "ncfdtrinc" => f4(c, { a, b, c, d => special.ncfdtrinc(a, b, c, d) })?,
+        "stdtridf" => f2(c, { a, b => special.stdtridf(a, b) })?,
+        "nctdtridf" => f3(c, { a, b, c => special.nctdtridf(a, b, c) })?,
+        "nctdtrinc" => f3(c, { a, b, c => special.nctdtrinc(a, b, c) })?,
+        "_beta_pdf" => f3(c, { a, b, c => special.beta_pdf(a, b, c) })?,
+        "_cauchy_ppf" => f3(c, { a, b, c => special.cauchy_ppf(a, b, c) })?,
+        "_cauchy_isf" => f3(c, { a, b, c => special.cauchy_isf(a, b, c) })?,
+        "_invgauss_ppf" => f3(c, { a, b, c => special.invgauss_ppf(a, b, c) })?,
+        "_invgauss_isf" => f3(c, { a, b, c => special.invgauss_isf(a, b, c) })?,
+        "_skewnorm_cdf" => f4(c, { a, b, c, d => special.skewnorm_cdf(a, b, c, d) })?,
+        "_skewnorm_ppf" => f4(c, { a, b, c, d => special.skewnorm_ppf(a, b, c, d) })?,
+        "_skewnorm_isf" => f4(c, { a, b, c, d => special.skewnorm_isf(a, b, c, d) })?,
+        "_cosine_cdf" => f1(c, { x => special.cosine_cdf(x) })?,
+        "_cosine_invcdf" => f1(c, { x => special.cosine_invcdf(x) })?,
+        "_landau_pdf" => f3(c, { a, b, c => special.landau_pdf(a, b, c) })?,
+        "_landau_cdf" => f3(c, { a, b, c => special.landau_cdf(a, b, c) })?,
+        "_landau_sf" => f3(c, { a, b, c => special.landau_sf(a, b, c) })?,
+        "_landau_ppf" => f3(c, { a, b, c => special.landau_ppf(a, b, c) })?,
+        "_landau_isf" => f3(c, { a, b, c => special.landau_isf(a, b, c) })?,
+        "_bivariate_normal_cdf" => f3(c, { a, b, c => special.bivariate_normal_cdf(a, b, c) })?,
+        "_igam_fac" => f2(c, { a, b => special.igam_fac(a, b) })?,
+        "_lgam1p" => f1(c, { x => special.lgam1p(x) })?,
+        "_log1pmx" => f1(c, { x => special.log1pmx(x) })?,
+        "_log1mexp" => f1(c, { x => special.log1mexp(x) })?,
+        "_factorial" => f1(c, { x => special.factorial(x) })?,
+        "_stirling2_inexact" => f2(c, { a, b => special.stirling2(a, b) })?,
+        "_gen_harmonic" => f2(c, { a, b => special.gen_harmonic(a, b) })?,
+        "_normalized_gen_harmonic" => f4(c, { a, b, c, d => special.normalized_gen_harmonic(a, b, c, d) })?,
+        "_hypergeom_pmf" => f4(c, { a, b, c, d => special.hypergeom_pmf(a, b, c, d) })?,
+        "_hypergeom_cdf" => f4(c, { a, b, c, d => special.hypergeom_cdf(a, b, c, d) })?,
+        "_hypergeom_sf" => f4(c, { a, b, c, d => special.hypergeom_sf(a, b, c, d) })?,
+        "_hypergeom_mean" => f3(c, { a, b, c => special.hypergeom_mean(a, b, c) })?,
+        "_hypergeom_variance" => f3(c, { a, b, c => special.hypergeom_variance(a, b, c) })?,
+        "_hypergeom_skewness" => f3(c, { a, b, c => special.hypergeom_skewness(a, b, c) })?,
+        "digamma" => g1(c, { x => special.digamma(x) }, { z => special.digamma_complex(z) })?,
+        "erfcx" => g1(c, { x => special.erfcx(x) }, { z => special.erfcx_complex(z) })?,
+        "erfi" => g1(c, { x => special.erfi(x) }, { z => special.erfi_complex(z) })?,
+        "dawsn" => g1(c, { x => special.dawsn(x) }, { z => special.dawsn_complex(z) })?,
+        "log_ndtr" => g1(c, { x => special.log_ndtr(x) }, { z => special.log_ndtr_complex(z) })?,
+        "psi" => g1(c, { x => special.psi(x) }, { z => special.digamma_complex(z) })?,
+        "wofz" => { c.only(["x0"])?; replay.vc(c.get("x0")?.c()?.map { z => special.wofz(z) }) },
+        "xlogy" => g2(c, { x, y => special.xlogy(x, y) }, { x, y => special.xlogy_complex(x, y) })?,
+        "xlog1py" => g2(c, { x, y => special.xlog1py(x, y) }, { x, y => special.xlog1py_complex(x, y) })?,
+        "voigt_profile" => f3(c, { x, s, g => special.voigt_profile(x, s, g) })?,
+        "radian" => f3(c, { d, m, s => special.radian(d, m, s) })?,
+        "fresnel" => fresnels(c)?,
+        "modfresnelp" => modified(c, { x => special.modfresnelp(x) })?,
+        "modfresnelm" => modified(c, { x => special.modfresnelm(x) })?,
+        "erf_zeros" => many(special.erf_zeros(c.int("nt", 0)?.to_u64())),
+        "fresnelc_zeros" => many(special.fresnelc_zeros(c.int("nt", 0)?.to_u64())),
+        "fresnels_zeros" => many(special.fresnels_zeros(c.int("nt", 0)?.to_u64())),
+        "fresnel_zeros" => { let z = special.fresnel_zeros(c.int("nt", 0)?.to_u64()); .List([many(z.s), many(z.c)]) },
+        "polygamma" => n2(c, "n", "x", { n, x => special.polygamma(n.to_u64(), x) })?,
+        "multigammaln" => { c.only(["a", "d"])?; let d = c.int("d", 0)?.to_u64(); replay.vf(c.f("a")?.map { a => special.multigammaln(a, d) }) },
+        "zeta" => zetas(c)?,
+        "bernoulli" => replay.vl(special.bernoulli(c.int("n", 0)?.to_u64())),
+        "euler" => replay.vl(special.euler(c.int("n", 0)?.to_u64())),
+        "factorial" => factorials(c, .Num(1.0))?,
+        "factorial2" => factorials(c, .Num(2.0))?,
+        "factorialk" => factorials(c, c.get("k")?)?,
+        "comb" => choices(c)?,
+        "perm" => choices(c)?,
+        "stirling2" => choices(c)?,
+        "sinc" => n1(c, "x", { x => special.sinc(x) })?,
+        "diric" => n2(c, "x", "n", { x, n => special.diric(x, n) })?,
+        "softplus" => n1(c, "x", { x => special.softplus(x) })?,
+        "logsumexp" => log_sums(c)?,
+        "softmax" => { c.only(["x", "axis"])?; replay.vf(special.softmax(c.f("x")?, axes_of(c)?)) },
+        "log_softmax" => { c.only(["x", "axis"])?; replay.vf(special.log_softmax(c.f("x")?, axes_of(c)?)) },
+        "zetac" => f1(c, { x => special.zetac(x) })?,
+        "ndtri_exp" => f1(c, { x => special.ndtri_exp(x) })?,
+        "sindg" => f1(c, { x => special.sindg(x) })?,
+        "cosdg" => f1(c, { x => special.cosdg(x) })?,
+        "tandg" => f1(c, { x => special.tandg(x) })?,
+        "cotdg" => f1(c, { x => special.cotdg(x) })?,
+        "round" => f1(c, { x => special.round(x) })?,
+        "exp10" => f1(c, { x => special.exp10(x) })?,
+        "exprel" => f1(c, { x => special.exprel(x) })?,
+        "expit" => f1(c, { x => special.expit(x) })?,
+        "logit" => f1(c, { x => special.logit(x) })?,
+        "log_expit" => f1(c, { x => special.log_expit(x) })?,
+        "entr" => f1(c, { x => special.entr(x) })?,
+        "agm" => f2(c, { a, b => special.agm(a, b) })?,
+        "boxcox" => f2(c, { a, b => special.boxcox(a, b) })?,
+        "boxcox1p" => f2(c, { a, b => special.boxcox1p(a, b) })?,
+        "inv_boxcox" => f2(c, { a, b => special.inv_boxcox(a, b) })?,
+        "inv_boxcox1p" => f2(c, { a, b => special.inv_boxcox1p(a, b) })?,
+        "rel_entr" => f2(c, { a, b => special.rel_entr(a, b) })?,
+        "kl_div" => f2(c, { a, b => special.kl_div(a, b) })?,
+        "huber" => f2(c, { a, b => special.huber(a, b) })?,
+        "pseudo_huber" => f2(c, { a, b => special.pseudo_huber(a, b) })?,
         _ => fail .Skip,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
+/// The chance for noncentral F also for infinite degrees of freedom, where it is one of chi square.
+fn limit_f(dfn: f64, dfd: f64, nc: f64, f: f64) -> f64 {
+    if std.f64.is_infinite(dfd) { special.chndtr(dfn * f, dfn, nc) } else if std.f64.is_infinite(dfn) { special.chdtrc(dfd, dfd / f) } else { special.ncfdtr(dfn, dfd, nc, f) }
+}
+/// For an inverse: what the function gives at x, and what it should give.
+fn back(name: str, a: Vec<f64>, x: f64) -> Option<(f64, f64)> {
+    match name {
+        "betaincinv" => .Some((special.betainc(a[0], a[1], x), a[2])),
+        "_beta_ppf" => .Some((special.betainc(a[1], a[2], x), a[0])),
+        "betainccinv" => .Some((special.betaincc(a[0], a[1], x), a[2])),
+        "fdtri" => .Some((special.fdtr(a[0], a[1], x), a[2])),
+        "bdtri" => .Some((special.bdtr(a[0], a[1], x), a[2])),
+        "nbdtri" => .Some((special.nbdtr(a[0], a[1], x), a[2])),
+        "bdtrin" => .Some((if a[2] < 1e-20 { special.pdtr(a[0], x * a[2]) } else { special.binom_cdf(a[0], x, a[2]) }, a[1])),
+        "gdtrib" => .Some((special.gdtr(a[0], x, a[2]), a[1])),
+        "stdtrit" => if x == -std.f64.INFINITY { .Some((0.0, a[1])) } else if x == std.f64.INFINITY { .Some((1.0, a[1])) } else { .Some((special.stdtr(a[0], x), a[1])) },
+        "fdtridfd" => .Some((limit_f(a[0], x, 0.0, a[2]), a[1])),
+        "ncfdtridfd" => .Some((limit_f(a[0], x, a[2], a[3]), a[1])),
+        "ncfdtridfn" => .Some((limit_f(x, a[1], a[2], a[3]), a[0])),
+        "ncfdtrinc" => .Some((limit_f(a[0], a[1], x, a[3]), a[2])),
+        "stdtridf" => .Some((special.stdtr(x, a[1]), a[0])),
+        "nctdtridf" => .Some((special.nctdtr(x, a[1], a[2]), a[0])),
+        "nctdtrinc" => .Some((special.nctdtr(a[0], x, a[2]), a[1])),
+        _ => .None,
+    }
+}
+/// Whether the place looked for is between the numbers next to x.
+fn between(name: str, a: Vec<f64>, x: f64) -> bool {
+    if back(name, a, x * (1.0 - 2.3e-16)) is .Some(l) && back(name, a, std.f64.min(x * (1.0 + 2.3e-16), 1.0)) is .Some(h) { (l.0 - l.1) * (h.0 - h.1) <= 0.0 && l.0 != h.0 } else { false }
+}
+/// Why a number of SciPy's is wrong, if that can be shown from the arguments `a` alone.
+fn flaw(name: str, a: Vec<f64>, mine: f64, theirs: f64) -> Option<str> {
+    if name == "powm1" && a[1] < 0.0 && std.f64.abs(a[0]) < 1.0 && a[1] * std.f64.ln(std.f64.abs(a[0])) > 709.0 && std.f64.is_infinite(mine) && theirs == 0.0 {
+        return .Some("0 where the power is beyond all numbers")
+    }
+    if name.contains("dg") && std.f64.is_infinite(a[0]) && std.f64.is_nan(mine) && theirs == 0.0 { return .Some("0 for the sine of an infinite angle") }
+    if name.starts_with("modfresnel") && a[0] == std.f64.INFINITY && mine == 0.0 && std.f64.is_nan(theirs) { return .Some("nan for the integral from infinity to infinity") }
+    if name == "sinc" && std.f64.floor(a[0]) == a[0] && a[0] != 0.0 && mine == 0.0 && std.f64.abs(theirs) < 1e-15 { return .Some("not 0 at a whole number") }
+    if name == "_nbinom_cdf" && std.f64.is_nan(a[0]) && std.f64.is_nan(mine) && theirs == 1.0 { return .Some("a chance of 1 for a nan") }
+    // at the end of the range the function has one value for all parameters
+    if ((name == "btdtrib" && a[2] == 1.0) || (name == "bdtrin" && a[2] == 1.0 && theirs == a[0]) || (name == "nbdtrin" && a[2] == 0.0)) && std.f64.is_nan(mine) && theirs <= 1e-300 + a[0] {
+        return .Some("a parameter where none leads to the argument")
+    }
+    // half of the chance lies below n - 1 failures when successes and failures are alike
+    if (name == "_nbinom_ppf" || name == "_nbinom_isf") && a[0] == 0.5 && a[2] == 0.5 && mine == a[1] - 1.0 { return .Some("one more than the least number whose chance is a half") }
+    if back(name, a, mine) is .Some(m) && back(name, a, theirs) is .Some(t) {
+        let our = std.f64.abs(m.0 - m.1) / m.1
+        let their = std.f64.abs(t.0 - t.1) / t.1
+        if (our <= 1e-9 && !(their <= 1e-9)) || (our <= 1e-7 && !(their <= 1000.0 * our)) || (between(name, a, mine) && !between(name, a, theirs)) { return .Some("our answer leads back to the argument, SciPy's does not") }
+        // SciPy's is inside of the range and no answer; ours is the end of the range, which says that there is none
+        if (name.contains("dtrid") || name == "ncfdtrinc") && !is_end(theirs) && is_end(mine) && std.f64.abs(t.0 - t.1) > 1e-3 * std.f64.min(t.1, 1.0 - t.1) { return .Some("a parameter that does not lead to the argument") }
+    }
+    if name.contains("dtridf") || name == "ncfdtrinc" {
+        if is_end(mine) && is_end(theirs) && misses(name, a, mine) && misses(name, a, theirs) { return .Some("the other end of the range, where no parameter fits") }
+    }
+    .None
+}
+fn is_end(x: f64) -> bool { x == 0.0 || x == 1e4 || x == 1e10 || x == 1e-100 || std.f64.abs(x) == 1e100 }
+fn misses(name: str, a: Vec<f64>, x: f64) -> bool { if back(name, a, x) is .Some(m) { !(std.f64.abs(m.0 - m.1) <= 1e-6) } else { false } }
+/// A number that is not SciPy's: the arguments, ours and theirs, and the largest number around it. `part` tells which part of the answer it is: of
+/// several ones the number, of a complex one "re" or "im".
+struct Apart { part: str, at: Vec<f64>, mine: f64, theirs: f64, size: f64 }
+/// An answer as arrays of f64.
+fn parts_of(v: replay.Val) -> Vec<(str, nd.Array<f64>)> fails { replay.Skip } {
+    let out = Vec.new<(str, nd.Array<f64>)>()
+    if v is .List(l) {
+        for i in 0..l.len() { for p in parts_of(l[i])? { out.push((":$i${p.0}", p.1.clone())) } }
+    } else if v is .Arr(.Complex(a)) {
+        out.push((":re", a.map { z => z.re }))
+        out.push((":im", a.map { z => z.im }))
+    } else { out.push(("", v.f()?)) }
+    out
+}
+/// All numbers of the arguments, those of one call side by side; a complex number is two.
+fn flat_args(c: replay.Case) -> Vec<nd.Array<f64>> fails { replay.Skip } {
+    let all = Vec.new<nd.Array<f64>>()
+    for a in c.args { for p in parts_of(a.val)? { all.push(p.1.clone()) } }
+    let shape = Vec.new<u64>()
+    for a in all { shape = nd.broadcast_shapes(shape, a.shape) }
+    let out = Vec.new<nd.Array<f64>>()
+    for a in all { out.push(a.broadcast_to(shape)) }
+    out
+}
+fn apart(c: replay.Case, got: replay.Val) -> Vec<Apart> fails { replay.Skip } {
+    let a = flat_args(c)?
+    let mine = parts_of(got)?
+    let theirs = parts_of(c.want)?
+    let out = Vec.new<Apart>()
+    if mine.len() != theirs.len() { fail .Skip }
+    let size: f64 = 0.0
+    for p in theirs { for y in p.1.data { if std.f64.is_finite(y) { size = std.f64.max(size, std.f64.abs(y)) } } }
+    for p in 0..mine.len() {
+        if mine[p].1.data.len() != theirs[p].1.data.len() || mine[p].1.data.len() != a[0].data.len() { fail .Skip }
+        for i in 0..mine[p].1.data.len() {
+            let x = mine[p].1.data[i]
+            let y = theirs[p].1.data[i]
+            if x == y || std.f64.abs(x - y) <= std.f64.max(1e-9 * std.f64.abs(y), 1e-12 * size) || (std.f64.is_nan(x) && std.f64.is_nan(y)) { continue }
+            // below the least normal number a f64 has no 9 digits
+            if std.f64.abs(x) < 1e-307 && std.f64.abs(y) < 1e-307 { continue }
+            let at = Vec.new<f64>()
+            for b in a { at.push(b.data[i]) }
+            out.push(Apart { part: mine[p].0.clone(), at, mine: x, theirs: y, size: if mine[p].0 == "" { 0.0 } else { size } })
+        }
+    }
+    out
+}
+/// A value worked out with 60 digits by tools/rec/special/exact.py.
+pub struct Exact { name: str, at: Vec<f64>, value: f64 }
+pub fn exact_values() -> Vec<Exact> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = Vec.new<Exact>()
+    for line in std.sys.Fs.read_text("special_check/exact.txt")?.split("\n") {
+        let words = line.split(" ")
+        if words.len() < 3 { continue }
+        let v = Vec.new<f64>()
+        for i in 1..words.len() { v.push(std.num.parse_f64(words[i]) ?? std.f64.NAN) }
+        out.push(Exact { name: words[0].clone(), at: v[0..v.len() - 1].to_vec(), value: v[v.len() - 1] })
+    }
+    out
+}
+fn same_place(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+fn near(x: f64, exact: f64) -> bool { x == exact || (std.f64.is_finite(exact) && std.f64.abs(x - exact) <= 1e-9 * std.f64.abs(exact)) }
+/// Whether our number is the exact one, to 9 digits, and SciPy's is not.
+fn exactly(name: str, d: Apart, exact: Vec<Exact>) -> bool {
+    for e in exact {
+        if e.name == "$name${d.part}" && same_place(e.at, d.at) {
+            let ours = std.f64.abs(d.mine - e.value)
+            return (near(d.mine, e.value) || ours <= 1e-12 * d.size) && !(d.theirs == e.value || std.f64.abs(d.theirs - e.value) <= ours)
+        }
+    }
+    false
+}
+/// The reason, if every number that differs has one; else what is wrong with the first that has none.
+fn flaws(c: replay.Case, got: replay.Val, exact: Vec<Exact>) -> Result<str, str> fails { replay.Skip } {
+    let why = ""
+    for d in apart(c, got)? {
+        if flaw(c.name, d.at, d.mine, d.theirs) is .Some(w) { why = w } else if exactly(c.name, d, exact) { why = "ours is the exact value" } else {
+            let text = "${d.part} at"
+            for b in d.at { text = "$text $b" }
+            text = "$text: ${d.mine} for ${d.theirs}"
+            if back(c.name, d.at, d.mine) is .Some(m) && back(c.name, d.at, d.theirs) is .Some(t) { text = "$text, leads to ${m.0} for ${m.1}, theirs to ${t.0}" }
+            return .Err(text)
+        }
+    }
+    .Ok(why)
+}
+fn in_32_bits(v: replay.Val) -> bool {
+    match v {
+        .List(l) => { for x in l { if !in_32_bits(x) { return false } }; true },
+        .Arr(.Complex(a)) => { for z in a.data { if !short(z.re) || !short(z.im) { return false } }; true },
+        .Arr(.F64(a)) => { for x in a.data { if !short(x) { return false } }; true },
+        _ => false,
+    }
+}
+fn short(x: f64) -> bool { std.f64.is_nan(x) || x.to_f32().to_f64() == x }
+pub fn judge(c: replay.Case, exact: Vec<Exact>) -> replay.Verdict {
+    let got = try { answer(c)? }
+    let plain = replay.verdict(c, got)
+    if plain is .Differs(_, _) && got is .Ok(v) {
+        // an answer of 32 bits is of a kind of number that is not offered here; it must still be the same number to its digits
+        if in_32_bits(c.want) && replay.matches(v, c.want, replay.Loose { rel: 2e-5, scale: 1e-6, abs: 1e-38 }) { return .NotOffered }
+        // SciPy's array call goes by the formula at n = 0 too, its call with one number does not
+        if (c.name == "factorial2" || c.name == "factorialk") && c.has("extend") && try { c.get("n")?.num()? } is .Ok(n) && try { c.want.num()? } is .Ok(y) && n == 0.0 && y == 1.0 { return .Theirs("SciPy gives another number for the same n in an array") }
+        // next to a zero of an integral what is left is the rounding of the argument, at most |z| * 2^-52 * |sin or cos(pi z^2 / 2)|
+        if c.name == "fresnel" && is_complex(c) && replay.matches(v, c.want, replay.Loose { abs: 1e-14 }) { return .Agrees }
+        let r = try { flaws(c, v, exact)? }
+        if r is .Ok(why) { return if why is .Ok(w) { if w == "" { .Agrees } else { .Theirs(w.clone()) } } else if why is .Err(e) { .Differs(e.clone(), "") } else { plain } }
+    }
+    plain
+}
+/// `FILE apart` lists every number that differs and has no reason yet, for exact.py; `FILE START` is the replay.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let exact = exact_values()?
+    if args.len() < 2 || args[1] != "apart" { return replay.run({ c => judge(c, exact) })? }
+    for line in std.sys.Fs.read_text(args[0])?.split("\n") {
+        if line == "" { continue }
+        let c = replay.parse(line)
+        let got = try { answer(c)? }
+        if !(judge(c, exact) is .Differs(_, _)) { continue }
+        if got is .Ok(v) && try { apart(c, v)? } is .Ok(all) {
+            for d in all {
+                if flaw(c.name, d.at, d.mine, d.theirs) is .Some(_) || exactly(c.name, d, exact) { continue }
+                let text = "${c.name}${d.part}"
+                for b in d.at { text = "$text $b" }
+                std.sys.Stdio.write_out("$text ${d.mine} ${d.theirs}\n")?
+            }
+        }
+    }
+}

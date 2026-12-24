@@ -1,0 +1,217 @@
+namespace stats
+
+/// How the power of a transformation is searched: from a bracket downhill by Brent's method, or between two bounds to a distance.
+@derive(Copy)
+pub enum PowerSearch {
+    Brent(f64, f64)
+    Bounded(f64, f64, f64)
+}
+/// What makes a power the best: the straightest normal probability plot, or the highest likelihood.
+@derive(Copy, Eq)
+pub enum BoxCoxFit { Pearsonr, Mle }
+pub struct BoxCox {
+    /// the power; without it the likeliest one is searched
+    pub lmbda: Option<f64> = .None
+    /// with it the answer holds an interval for the power with a confidence of 1 - alpha
+    pub alpha: Option<f64> = .None
+    pub search: PowerSearch = .Brent(-2.0, 2.0)
+    pub nan: NanPolicy = .Propagate
+}
+pub struct YeoJohnson { pub lmbda: Option<f64> = .None, pub nan: NanPolicy = .Propagate }
+pub struct Transformed {
+    pub transformed: nd.Array<f64>
+    pub lmbda: f64
+    pub interval: Option<(f64, f64)>
+}
+/// (x^lmbda - 1) / lmbda, or ln x for a power of 0. Without a power, x is a list of positive numbers that are not all the same.
+pub fn boxcox(x: nd.Array<f64>, o: BoxCox = BoxCox {}) -> Transformed fails { DataError } {
+    if o.lmbda is .Some(l) { return Transformed { transformed: x.map { v => special.boxcox(v, l) }, lmbda: l, interval: .None } }
+    assert x.shape.len() == 1
+    if x.data.len() == 0 { return Transformed { transformed: x.clone(), lmbda: std.f64.NAN, interval: .None } }
+    if t_equal(x.data) { fail .Constant }
+    for v in x.data { if v <= 0.0 { fail .NotPositive } }
+    let l = boxcox_normmax(x.data, BoxCoxNormmax { method: .Mle, search: o.search, nan: o.nan })?
+    let interval: Option<(f64, f64)> = .None
+    if o.alpha is .Some(alpha) { interval = .Some(if l != l { (l, l) } else { t_power_interval(t_present(x.data), l, alpha)? }) }
+    Transformed { transformed: x.map { v => special.boxcox(v, l) }, lmbda: l, interval }
+}
+priv fn t_present(x: [f64]) -> Vec<f64> {
+    let out = x.to_vec()
+    out.retain { v => v == v }
+    out
+}
+/// The powers whose log-likelihood is less than half a quantile of chi-squared below the highest one.
+priv fn t_power_interval(x: [f64], best: f64, alpha: f64) -> (f64, f64) fails { DataError } {
+    let target = t_boxcox_llf(x, best) - 0.5 * special.chdtri(1.0, alpha)
+    let ends: Vec<f64> = []
+    for way in [-1.0f64, 1.0] {
+        let far = best + 0.5 * way
+        let steps: u64 = 0
+        while t_boxcox_llf(x, far) > target {
+            if steps == 500 { fail .NoFit }
+            far += 0.1 * way
+            steps += 1
+        }
+        let r = try { optimize.brentq(std.f64.min(best, far), std.f64.max(best, far), { l => t_boxcox_llf(x, l) - target })? }
+        if r is .Ok(found) { ends.push(found.root) } else { fail .NoFit }
+    }
+    (ends[0], ends[1])
+}
+/// The logarithm of the variance of e^y. Taking out the largest y first keeps it from overflowing.
+priv fn t_log_var_exp(y: [f64]) -> f64 {
+    let most = -std.f64.INFINITY
+    for v in y { if !(v <= most) { most = v } }
+    let u = Vec.with_capacity<f64>(y.len())
+    for v in y { u.push(std.f64.expm1(v - most)) }
+    2.0 * most + std.f64.ln(t_var(u, 0.0))
+}
+priv fn t_boxcox_llf(x: [f64], lmb: f64) -> f64 {
+    let logs = Vec.with_capacity<f64>(x.len())
+    for v in x { logs.push(std.f64.ln(v)) }
+    let sum = t_total(logs)
+    let spread = if lmb == 0.0 { std.f64.ln(t_var(logs, 0.0)) } else {
+        for v in mut logs { v *= lmb }
+        t_log_var_exp(logs) - 2.0 * std.f64.ln(std.f64.abs(lmb))
+    }
+    (lmb - 1.0) * sum - x.len().to_f64() / 2.0 * spread
+}
+/// The log-likelihood of a power for numbers that `boxcox` is to make normal.
+pub fn boxcox_llf(lmb: f64, data: nd.Array<f64>, along: Along = Along {}) -> nd.Array<f64> { t_reduce(data, along) { x => t_boxcox_llf(x, lmb) } }
+
+pub struct BoxCoxNormmax {
+    pub method: BoxCoxFit = .Pearsonr
+    pub search: PowerSearch = .Brent(-2.0, 2.0)
+    /// the power is held back so far that no transformed number is larger than this
+    pub ymax: f64 = 1.7976931348623157e304
+    pub nan: NanPolicy = .Propagate
+}
+/// The best power for `boxcox`.
+pub fn boxcox_normmax(x: [f64], o: BoxCoxNormmax = BoxCoxNormmax {}) -> f64 fails { DataError } requires o.ymax > 0.0 {
+    let x = if o.nan == .Omit { t_present(x) } else { x.to_vec() }
+    for v in x { if v != v { return std.f64.NAN } }
+    if x.len() == 0 { return std.f64.NAN }
+    for v in x {
+        if !std.f64.is_finite(v) { fail .NotFinite }
+        if v < 0.0 { fail .NotPositive }
+    }
+    let best = if o.method == .Mle { t_best_power(o.search, { l => -t_boxcox_llf(x, l) })? } else {
+        let places = t_normal_medians(x.len())
+        let y = nd.sorted(x)
+        // the transformation keeps the order
+        t_best_power(o.search, { l => t_bend(places, y, l) })?
+    }
+    if o.ymax == std.f64.INFINITY { return best }
+    let (low, high) = (nd.list(x).min(), nd.list(x).max())
+    let far = if low >= 1.0 { high } else if high <= 1.0 { low } else if special.boxcox(high, best) > std.f64.abs(special.boxcox(low, best)) { high } else { low }
+    if std.f64.abs(special.boxcox(far, best)) > o.ymax { t_power_to(far, if far > 1.0 { o.ymax } else { -o.ymax }) } else { best }
+}
+priv fn t_bend(places: [f64], y: [f64], l: f64) -> f64 { 1.0 - t_corr(places, nd.list(y).map { v => special.boxcox(v, l) }.data) }
+/// The power that takes x to y.
+priv fn t_power_to(x: f64, y: f64) -> f64 {
+    let g = std.f64.ln(x)
+    let w = special.lambertw(fourier.Complex { re: -std.f64.pow(x, -1.0 / y) * g / y, im: 0.0 }, -1)
+    -w.re / g - 1.0 / y
+}
+priv fn t_best_power(s: PowerSearch, f: f64 -> f64 from {}) -> f64 fails { DataError } {
+    match s {
+        .Brent(a, b) => {
+            let r = try { optimize.brent(f, optimize.Brent { bracket: .From(a, b) })? }
+            if r is .Ok(found) { found.x } else { fail .NoFit }
+        }
+        .Bounded(a, b, near) => optimize.fminbound(a, b, f, optimize.FminBound { xatol: near }).x,
+    }
+}
+
+priv fn t_yeojohnson(x: f64, l: f64) -> f64 {
+    let eps = std.f64.EPSILON
+    if x >= 0.0 {
+        let g = std.f64.log1p(x)
+        return if std.f64.abs(l) < eps { g } else { std.f64.expm1(l * g) / l }
+    }
+    let g = std.f64.log1p(-x)
+    if std.f64.abs(l - 2.0) > eps { -std.f64.expm1((2.0 - l) * g) / (2.0 - l) } else { -g }
+}
+/// The power transformation of Yeo and Johnson (2000), for numbers of either sign: `boxcox` of x + 1, and its mirror image below 0.
+pub fn yeojohnson(x: nd.Array<f64>, o: YeoJohnson = YeoJohnson {}) -> Transformed fails { DataError } {
+    if x.data.len() == 0 { return Transformed { transformed: x.clone(), lmbda: o.lmbda ?? std.f64.NAN, interval: .None } }
+    let l = if o.lmbda is .Some(v) { v } else { yeojohnson_normmax(x.data, YeoJohnsonNormmax { nan: o.nan })? }
+    Transformed { transformed: x.map { v => t_yeojohnson(v, l) }, lmbda: l, interval: .None }
+}
+priv fn t_yeojohnson_llf(x: [f64], lmb: f64) -> f64 {
+    let (above, below) = (true, true)
+    let sum: f64 = 0.0
+    for v in x {
+        if v >= 0.0 { below = false } else { above = false }
+        let g = std.f64.log1p(std.f64.abs(v))
+        sum += if v < 0.0 { -g } else { g }
+    }
+    let spread = if above || below {
+        let l = if above { lmb } else { 2.0 - lmb }
+        let y = Vec.with_capacity<f64>(x.len())
+        for v in x { y.push(std.f64.log1p(std.f64.abs(v))) }
+        if std.f64.abs(l) < std.f64.EPSILON { std.f64.ln(t_var(y, 0.0)) } else {
+            for v in mut y { v *= l }
+            t_log_var_exp(y) - 2.0 * std.f64.ln(std.f64.abs(l))
+        }
+    } else {
+        let y = Vec.with_capacity<f64>(x.len())
+        for v in x { y.push(t_yeojohnson(v, lmb)) }
+        let s = t_var(y, 0.0)
+        if s >= std.f64.MIN_POSITIVE || s != s { std.f64.ln(s) } else { -std.f64.INFINITY }
+    }
+    (lmb - 1.0) * sum - x.len().to_f64() / 2.0 * spread
+}
+/// The log-likelihood of a power for numbers that `yeojohnson` is to make normal.
+pub fn yeojohnson_llf(lmb: f64, data: nd.Array<f64>, along: Along = Along {}) -> nd.Array<f64> { t_reduce(data, along) { x => t_yeojohnson_llf(x, lmb) } }
+
+/// Without a search the bounds come from the powers that numbers up to 20 times as large as the data can take without overflow.
+pub struct YeoJohnsonNormmax { pub search: Option<PowerSearch> = .None, pub nan: NanPolicy = .Propagate }
+/// The likeliest power for `yeojohnson`.
+pub fn yeojohnson_normmax(x: [f64], o: YeoJohnsonNormmax = YeoJohnsonNormmax {}) -> f64 fails { DataError } {
+    let x = if o.nan == .Omit { t_present(x) } else { x.to_vec() }
+    let (most, zeros): (f64, bool) = (0.0, true)
+    let (above, below) = (true, true)
+    for v in x {
+        if v != v { return v }
+        if !std.f64.is_finite(v) { fail .NotFinite }
+        most = std.f64.max(most, std.f64.abs(v))
+        if v != 0.0 { zeros = false }
+        if v < 0.0 { above = false } else { below = false }
+    }
+    if zeros { return 1.0 }
+    let search = o.search ?? {
+        let g = std.f64.log1p(20.0 * most)
+        let eps = std.f64.ln(std.f64.EPSILON)
+        // half the range of exponents leaves room for the variance
+        let low = (std.f64.ln(std.f64.MIN_POSITIVE) - eps) / 2.0 / g
+        let high = (std.f64.ln(std.f64.MAX) + eps) / 2.0 / g
+        let (a, b) = if below { (2.0 - high, 2.0 - low) } else if above { (low, high) } else { (std.f64.max(2.0 - high, low), std.f64.min(2.0 - low, high)) }
+        PowerSearch.Bounded(a, b, 1.48e-8)
+    }
+    // a power that leaves no variance is no fit
+    t_best_power(search, { l =>
+        let f = t_yeojohnson_llf(x, l)
+        if std.f64.abs(f) == std.f64.INFINITY { std.f64.INFINITY } else { -f }
+    })?
+}
+
+pub struct Normplot { pub lmbdas: Vec<f64>, pub ppcc: Vec<f64> }
+/// How straight the normal probability plot of x is after `boxcox`, for `n` powers from `la` to `lb`.
+pub fn boxcox_normplot(x: [f64], la: f64, lb: f64, n: u64 = 80) -> Normplot fails { DataError } requires lb > la {
+    for v in x { if v <= 0.0 { fail .NotPositive } }
+    t_normplot(x, la, lb, n) { v, l => special.boxcox(v, l) }
+}
+/// The same after `yeojohnson`.
+pub fn yeojohnson_normplot(x: [f64], la: f64, lb: f64, n: u64 = 80) -> Normplot requires lb > la { t_normplot(x, la, lb, n) { v, l => t_yeojohnson(v, l) } }
+priv fn t_normplot(x: [f64], la: f64, lb: f64, n: u64, f: (f64, f64) -> f64 from {}) -> Normplot {
+    if x.len() == 0 { return Normplot { lmbdas: [], ppcc: [] } }
+    let lmbdas = nd.linspace(la, lb, n).data.clone()
+    let ppcc = Vec.with_capacity<f64>(n)
+    let places = t_normal_medians(x.len())
+    for l in lmbdas {
+        let y = Vec.with_capacity<f64>(x.len())
+        for v in x { y.push(f(v, l)) }
+        ppcc.push(t_corr(places, nd.sorted(y)))
+    }
+    Normplot { lmbdas, ppcc }
+}

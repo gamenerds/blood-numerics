@@ -1,0 +1,124 @@
+namespace optimize
+
+/// lb <= a x <= ub; sides may be infinite.
+pub struct LpConstraint { pub a: LpMatrix, pub lb: Vec<f64>, pub ub: Vec<f64> }
+pub struct Milp {
+    /// One for each variable, or one for all; none is continuous.
+    pub integrality: Vec<Integrality> = []
+    /// The lower and the upper bound of each variable, or one pair for all of them; none is 0 and infinity.
+    pub bounds: Vec<(f64, f64)> = []
+    pub constraints: Vec<LpConstraint> = []
+    pub presolve: bool = true
+    /// Seconds.
+    pub time_limit: Option<f64> = .None
+    pub node_limit: Option<u64> = .None
+    /// Share by which the value may miss the proven bound.
+    pub mip_rel_gap: f64 = 1e-4
+}
+/// `x` is empty and `fun` is nan when no point was found; with status 1 a point may be there that is not proven the best.
+pub struct MilpResult {
+    pub x: nd.Array<f64>
+    pub fun: f64
+    /// 0 solved, 1 a limit was reached, 2 no point satisfies the constraints, 3 no least value, 4 trouble with the numbers.
+    pub status: i64
+    pub success: bool
+    pub message: str
+    pub mip_node_count: u64
+    pub mip_dual_bound: f64
+    pub mip_gap: f64
+}
+
+/// The least c * x under linear constraints, with whole numbers where they are asked for.
+pub fn milp(c: [f64], move o: Milp = Milp {}) -> MilpResult {
+    let n = c.len()
+    assert n > 0
+    for x in c { assert std.f64.is_finite(x) }
+    let (low, high) = lp_pair_bounds(o.bounds, n)
+    let a = LpMatrix.empty(0, n)
+    let (row_low, row_high): (Vec<f64>, Vec<f64>) = ([], [])
+    for k in o.constraints {
+        assert k.a.cols == n && k.lb.len() == k.a.rows && k.ub.len() == k.a.rows
+        a = a.over(k.a)
+        for x in k.lb { row_low.push(x) }
+        for x in k.ub { row_high.push(x) }
+    }
+    let p = LpModel { a, cost: c.to_vec(), low, high, row_low, row_high }
+    let rules = LpRules { deadline: lp_deadline(o.time_limit), presolve: o.presolve }
+    let got = if lp_has_whole(o.integrality) { mip_kinds(p, o.integrality, MipRules { lp: rules, gap: o.mip_rel_gap, nodes: o.node_limit ?? LP_NONE }) } else { p.plain(rules) }
+    let status = lp_status(got.end)
+    let fun = std.f64.NAN
+    if got.x.len() > 0 {
+        fun = 0.0
+        for j in 0..n { fun += c[j] * got.x[j] }
+    }
+    MilpResult {
+        x: nd.list(got.x), fun, status, success: status == 0, message: lp_message(status, got.end), mip_node_count: got.nodes,
+        mip_dual_bound: got.bound, mip_gap: mip_gap(fun, got.bound),
+    }
+}
+priv fn LpModel.plain(p: LpModel, rules: LpRules) -> MipAnswer {
+    let got = lp_solve(p, rules)
+    let value: f64 = 0.0
+    for j in 0..got.x.len() { value += p.cost[j] * got.x[j] }
+    MipAnswer { end: got.end, x: got.x.clone(), value, bound: value, iterations: got.iterations }
+}
+/// Solves a program with variables of all kinds. One that may also be 0 gets a switch: low * z <= x <= high * z.
+fn mip_kinds(p: LpModel, kinds: [Integrality], rules: MipRules) -> MipAnswer {
+    let n = p.a.cols
+    assert kinds.len() == 1 || kinds.len() == n
+    let whole: Vec<bool> = []
+    let semi: Vec<u64> = []
+    let closed: Vec<u64> = []
+    for j in 0..n {
+        let k = kinds[if kinds.len() == 1 { 0 } else { j }]
+        if (k == .SemiContinuous || k == .SemiInteger) && p.low[j] > p.high[j] {
+            // no value but 0 is left
+            closed.push(j)
+            whole.push(false)
+            continue
+        }
+        whole.push(k == .Integer || k == .SemiInteger)
+        if (k == .SemiContinuous || k == .SemiInteger) && (p.low[j] > 0.0 || p.high[j] < 0.0) { semi.push(j) }
+    }
+    let q = p.clone()
+    for j in closed {
+        q.low[j] = 0.0
+        q.high[j] = 0.0
+    }
+    if semi.len() == 0 { return mip_solve(q, whole, rules) }
+    let (row, col, value): (Vec<u64>, Vec<u64>, Vec<f64>) = ([], [], [])
+    for k in 0..semi.len() {
+        let j = semi[k]
+        let (l, h) = (p.low[j], p.high[j])
+        // the switch multiplies the bound, so there has to be one
+        assert std.f64.is_finite(l) && std.f64.is_finite(h)
+        for (by, side) in [(h, 0u64), (l, 1u64)] {
+            row.push(2 * k + side)
+            col.push(j)
+            value.push(1.0)
+            row.push(2 * k + side)
+            col.push(n + k)
+            value.push(-by)
+        }
+        q.low[j] = std.f64.min(l, 0.0)
+        q.high[j] = std.f64.max(h, 0.0)
+        q.row_low.push(-std.f64.INFINITY)
+        q.row_high.push(0.0)
+        q.row_low.push(0.0)
+        q.row_high.push(std.f64.INFINITY)
+        q.cost.push(0.0)
+        whole.push(true)
+    }
+    for _ in semi {
+        q.low.push(0.0)
+        q.high.push(1.0)
+    }
+    let wide = p.a.clone()
+    wide.cols = n + semi.len()
+    for _ in semi { wide.start.push(p.a.value.len()) }
+    q.a = wide.over(LpMatrix.triplets(2 * semi.len(), n + semi.len(), row, col, value))
+    let got = mip_solve(q, whole, rules)
+    if got.x.len() > 0 { for k in 0..semi.len() { if got.x[n + k] == 0.0 { got.x[semi[k]] = 0.0 } } }
+    got.x.truncate(n)
+    got
+}

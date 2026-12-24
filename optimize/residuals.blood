@@ -1,0 +1,199 @@
+namespace optimize
+
+/// What a least squares method wants to know at a place x; the closure writes the answer to `out`.
+@derive(Copy, Eq, Show)
+pub enum Want {
+    /// The residuals.
+    Values
+    /// Their derivatives, a row for each residual. With a `sparsity` only the numbers at its places, in its order.
+    Jac
+    /// The Jacobian times the vector that `out` holds; the product takes its place.
+    JacDot
+    JacTransposedDot
+    /// Of the squares z that stand in for x: rho(z), then all of its first derivatives, then all of its second ones.
+    Loss
+}
+/// What is made of the square z of each residual before they are added up; the slower it grows, the less a wild one counts.
+@derive(Copy, Eq, Show)
+pub enum Loss {
+    Linear
+    /// z up to 1, then 2 sqrt(z) - 1
+    Huber
+    /// 2 (sqrt(1 + z) - 1)
+    SoftL1
+    /// ln(1 + z)
+    Cauchy
+    /// arctan(z)
+    Arctan
+    /// The closure is asked for it.
+    Own
+}
+/// The residuals of a fit with their derivatives.
+struct Residuals { jac: Jac, products: bool, diff: Difference, pattern: Option<SparseRows>, groups: Vec<u64>, loss: Loss, f_scale: f64 }
+
+fn Residuals.values(s: Residuals, x: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    tell(.Values, x, mut out)
+    out
+}
+/// The Jacobian at x, where the residuals are `f`.
+fn Residuals.jacobian(s: Residuals, x: [f64], f: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> Matrix {
+    let m = f.len()
+    let n = x.len()
+    if s.products { return Matrix { m, n, kind: .Products, at: x.to_vec() } }
+    if s.jac == .Given {
+        let a = Vec.new<f64>()
+        tell(.Jac, x, mut a)
+        if s.pattern is .Some(p) {
+            assert a.len() == p.indices.len()
+            return Matrix { m, n, kind: .Sparse, a, indptr: p.indptr.clone(), indices: p.indices.clone() }
+        }
+        return full(m, n, a)
+    }
+    if s.pattern is .Some(p) { return Matrix { m, n, kind: .Sparse, a: sparse_differences(x, f, p, s.groups, s.diff, { at =>
+        let out = Vec.new<f64>()
+        tell(.Values, at, mut out)
+        out
+    }), indptr: p.indptr.clone(), indices: p.indices.clone() } }
+    let at = x.to_vec()
+    full(m, n, jacobian(mut at, f, s.diff.steps(x), s.diff.method, { at =>
+        let out = Vec.new<f64>()
+        tell(.Values, at, mut out)
+        out
+    }))
+}
+/// rho of the squares of f / f_scale and its derivatives, each multiplied by what brings it back to the scale of f.
+fn Residuals.rho(s: Residuals, f: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let m = f.len()
+    let r0 = zeros(m)
+    let r1 = zeros(m)
+    let r2 = zeros(m)
+    let c2 = s.f_scale * s.f_scale
+    let z = std.Vec.from_fn(m, { i => (f[i] / s.f_scale) * (f[i] / s.f_scale) })
+    if s.loss == .Own {
+        let own = Vec.new<f64>()
+        tell(.Loss, z, mut own)
+        assert own.len() == 3 * m
+        for i in 0..m {
+            r0[i] = own[i] * c2
+            r1[i] = own[m + i]
+            r2[i] = own[2 * m + i] / c2
+        }
+        return (r0, r1, r2)
+    }
+    for i in 0..m {
+        let v = z[i]
+        let t = 1.0 + v
+        let (a, b, c): (f64, f64, f64) = match s.loss {
+            .Huber => if v <= 1.0 { (v, 1.0, 0.0) } else { (2.0 * std.f64.sqrt(v) - 1.0, 1.0 / std.f64.sqrt(v), -0.5 / (v * std.f64.sqrt(v))) },
+            .SoftL1 => (2.0 * (std.f64.sqrt(t) - 1.0), 1.0 / std.f64.sqrt(t), -0.5 / (t * std.f64.sqrt(t))),
+            .Cauchy => (std.f64.log1p(v), 1.0 / t, -1.0 / (t * t)),
+            .Arctan => {
+                let u = 1.0 + v * v
+                (std.f64.atan(v), 1.0 / u, -2.0 * v / (u * u))
+            }
+            _ => (v, 1.0, 0.0),
+        }
+        r0[i] = a * c2
+        r1[i] = b
+        r2[i] = c / c2
+    }
+    (r0, r1, r2)
+}
+fn Residuals.cost(s: Residuals, f: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> f64 {
+    if s.loss == .Linear { return 0.5 * dot(f, f) }
+    0.5 * sum_of(s.rho(f, tell).0)
+}
+fn sum_of(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v }
+    sum
+}
+/// Changes the residuals and the Jacobian so that plain least squares has the gradient of the loss, and nearly its Hessian
+/// (Triggs and others, "Bundle Adjustment - A Modern Synthesis", 1999).
+fn Residuals.weigh(s: Residuals, mut f: [f64], mut j: Matrix, tell: (Want, [f64], mut Vec<f64>) -> () from {}) {
+    if s.loss == .Linear { return }
+    let (_, r1, r2) = s.rho(f, tell)
+    let by = zeros(f.len())
+    for i in 0..f.len() {
+        let v = r1[i] + 2.0 * r2[i] * f[i] * f[i]
+        by[i] = std.f64.sqrt(if v < EPS { EPS } else { v })
+        f[i] *= r1[i] / by[i]
+    }
+    j.scale_rows(by)
+}
+
+/// Puts the columns of a sparse matrix in groups of which no two columns have a number in the same row, one group after the other
+/// by first fit in the given order. Curtis, Powell and Reid, "On the estimation of sparse Jacobian matrices" (1974).
+pub fn group_columns(a: SparseRows, order: Vec<u64> = []) -> Vec<u64> {
+    a.check()
+    let n = a.cols
+    let rows = std.Vec.from_fn(n, { j => Vec.new<u64>() })
+    for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { if a.data[k] != 0.0 { rows[a.indices[k]].push(i) } } }
+    let groups = std.Vec.filled(n, n)
+    let left = n
+    let group: u64 = 0
+    while left > 0 {
+        let taken = std.Vec.filled(a.rows, false)
+        for i in 0..n {
+            let j = if order.len() > 0 { order[i] } else { i }
+            if groups[j] != n { continue }
+            let free = true
+            for r in rows[j] { if taken[r] { free = false } }
+            if !free { continue }
+            for r in rows[j] { taken[r] = true }
+            groups[j] = group
+            left -= 1
+        }
+        group += 1
+    }
+    groups
+}
+/// The numbers of the Jacobian at the places of `p`, with one step (or two) for each group of columns.
+fn sparse_differences(x0: [f64], f0: [f64], p: SparseRows, groups: [u64], o: Difference, f: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let s = o.steps(x0)
+    let out = zeros(p.indices.len())
+    let count: u64 = 0
+    for g in groups { count = std.num.max(count, g + 1) }
+    for g in 0..count {
+        let x1 = x0.to_vec()
+        let x2 = x0.to_vec()
+        let dx = zeros(x0.len())
+        for j in 0..x0.len() {
+            if groups[j] != g { continue }
+            let h = s.h[j]
+            if o.method == .TwoPoint {
+                x1[j] = x0[j] + h
+                dx[j] = x1[j] - x0[j]
+            } else if s.one_sided[j] {
+                x1[j] = x0[j] + h
+                x2[j] = x0[j] + 2.0 * h
+                dx[j] = x2[j] - x0[j]
+            } else {
+                x1[j] = x0[j] - h
+                x2[j] = x0[j] + h
+                dx[j] = x2[j] - x1[j]
+            }
+        }
+        let f1 = f(x1)
+        let f2 = if o.method == .TwoPoint { f1.clone() } else { f(x2) }
+        for i in 0..p.rows {
+            for k in p.indptr[i]..p.indptr[i + 1] {
+                let j = p.indices[k]
+                if groups[j] != g { continue }
+                let df = if o.method == .TwoPoint { f1[i] - f0[i] } else if s.one_sided[j] { -3.0 * f0[i] + 4.0 * f1[i] - f2[i] } else { f2[i] - f1[i] }
+                out[k] = df / dx[j]
+            }
+        }
+    }
+    out
+}
+/// The derivatives of `f` at `x0` at the places where `p` holds a number other than 0, which are the only ones that may differ from 0.
+/// Variables that never meet in one value are moved together, so far fewer calls are needed.
+pub fn approx_derivative_sparse(x0: [f64], f: [f64] -> Vec<f64> from {}, p: SparseRows, o: Difference = Difference {}) -> SparseRows {
+    let f0 = f(x0)
+    assert p.rows == f0.len() && p.cols == x0.len()
+    let out = p.clone()
+    out.data = sparse_differences(x0, f0, p, group_columns(p), o, f)
+    out
+}

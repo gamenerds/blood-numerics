@@ -1,0 +1,373 @@
+namespace special
+
+// Root finders of Boost.Math (J. Maddock): TOMS 748 of Alefeld, Potra and Shi with a search for the bracket, Newton's and Halley's
+// methods held inside a bracket.
+
+/// When two ends of a bracket are the same.
+@derive(Copy) priv enum Same { Bits, Floor, Ceil, Nearest }
+priv fn Same.holds(s: Same, a: f64, b: f64) -> bool {
+    let near = std.f64.abs((b - a) / b) < 2.0 * EPS
+    match s {
+        .Bits => std.f64.abs(a - b) <= 4.0 * EPS * std.f64.min(std.f64.abs(a), std.f64.abs(b)),
+        .Floor => std.f64.floor(a) == std.f64.floor(b) || near,
+        .Ceil => std.f64.ceil(a) == std.f64.ceil(b) || near,
+        .Nearest => std.f64.floor(a + 0.5) == std.f64.floor(b + 0.5) || near,
+    }
+}
+/// The bracket at the end, and the steps left; none are left where the search was given up.
+@derive(Copy) priv struct Found { a: f64, b: f64, left: i64 }
+priv fn middle(r: Found) -> f64 { if r.left <= 0 { NAN } else { r.a + (r.b - r.a) / 2.0 } }
+/// The same where infinity may be the answer.
+priv fn middle_or_infinity(r: Found) -> f64 { if r.left > 0 && r.a == r.b { r.a } else { middle(r) } }
+
+priv fn sgn(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+@derive(Copy) priv struct Bracket { a: f64, b: f64, fa: f64, fb: f64, d: f64, fd: f64 }
+/// Cuts the bracket at `at`; `d` keeps the end that is dropped.
+priv fn Bracket.cut(mut s: Bracket, at: f64, f: f64 -> f64 from { f }) {
+    let tol = 2.0 * EPS
+    let c = at
+    if s.b - s.a < 2.0 * tol * s.a {
+        c = s.a + (s.b - s.a) / 2.0
+    } else if c <= s.a + std.f64.abs(s.a) * tol {
+        c = s.a + std.f64.abs(s.a) * tol
+    } else if c >= s.b - std.f64.abs(s.b) * tol {
+        c = s.b - std.f64.abs(s.b) * tol
+    }
+    let fc = f(c)
+    if fc == 0.0 {
+        s.a = c
+        s.fa = 0.0
+        s.d = 0.0
+        s.fd = 0.0
+    } else if sgn(s.fa) * sgn(fc) < 0.0 {
+        s.d = s.b
+        s.fd = s.fb
+        s.b = c
+        s.fb = fc
+    } else {
+        s.d = s.a
+        s.fd = s.fa
+        s.a = c
+        s.fa = fc
+    }
+}
+priv fn quotient_or(up: f64, down: f64, other: f64) -> f64 { if std.f64.abs(down) < 1.0 && std.f64.abs(down * HUGE) <= std.f64.abs(up) { other } else { up / down } }
+priv fn Bracket.secant(s: Bracket) -> f64 {
+    let tol = 5.0 * EPS
+    let c = s.a - s.fa / (s.fb - s.fa) * (s.b - s.a)
+    if c <= s.a + std.f64.abs(s.a) * tol || c >= s.b - std.f64.abs(s.b) * tol { (s.a + s.b) / 2.0 } else { c }
+}
+priv fn Bracket.quadratic(s: Bracket, steps: u64) -> f64 {
+    let p = quotient_or(s.fb - s.fa, s.b - s.a, HUGE)
+    let q = quotient_or(quotient_or(s.fd - s.fb, s.d - s.b, HUGE) - p, s.d - s.a, 0.0)
+    if q == 0.0 { return s.secant() }
+    let c = if sgn(q) * sgn(s.fa) > 0.0 { s.a } else { s.b }
+    for _ in 0..steps { c -= quotient_or(s.fa + (p + q * (c - s.b)) * (c - s.a), p + q * (2.0 * c - s.a - s.b), 1.0 + c - s.a) }
+    if c <= s.a || c >= s.b { s.secant() } else { c }
+}
+/// Inverse cubic interpolation through the bracket and the two ends dropped last, or quadratic where two values are alike.
+priv fn Bracket.cubic(s: Bracket, e: f64, fe: f64, steps: u64) -> f64 {
+    let v = [s.fa, s.fb, s.fd, fe]
+    for i in 0..4u64 { for j in i + 1..4 { if std.f64.abs(v[i] - v[j]) < 32.0 * TINY { return s.quadratic(steps) } } }
+    let q11 = (s.d - e) * s.fd / (fe - s.fd)
+    let q21 = (s.b - s.d) * s.fb / (s.fd - s.fb)
+    let q31 = (s.a - s.b) * s.fa / (s.fb - s.fa)
+    let d21 = (s.b - s.d) * s.fd / (s.fd - s.fb)
+    let d31 = (s.a - s.b) * s.fb / (s.fb - s.fa)
+    let q22 = (d21 - q11) * s.fb / (fe - s.fb)
+    let q32 = (d31 - q21) * s.fa / (s.fd - s.fa)
+    let d32 = (d31 - q21) * s.fd / (s.fd - s.fa)
+    let q33 = (d32 - q22) * s.fa / (fe - s.fa)
+    let c = q31 + q32 + q33 + s.a
+    if c <= s.a || c >= s.b { s.quadratic(3) } else { c }
+}
+/// The root between a and b, whose values are known.
+priv fn toms748(a: f64, b: f64, fa: f64, fb: f64, same: Same, steps: i64, f: f64 -> f64 from { f }) -> Found {
+    let s = Bracket { a, b, fa, fb, d: 0.0, fd: 1e5 }
+    let left = steps
+    if !(a < b) || sgn(fa) * sgn(fb) > 0.0 { return Found { a: NAN, b: NAN, left: 0 } }
+    if same.holds(a, b) || fa == 0.0 || fb == 0.0 { return s.found(left) }
+    s.cut(s.secant(), { x => f(x) })
+    left -= 1
+    let e: f64 = 1e5
+    let fe: f64 = 1e5
+    if left > 0 && s.fa != 0.0 && !same.holds(s.a, s.b) {
+        let c = s.quadratic(2)
+        e = s.d
+        fe = s.fd
+        s.cut(c, { x => f(x) })
+        left -= 1
+    }
+    while left > 0 && s.fa != 0.0 && !same.holds(s.a, s.b) {
+        let size = s.b - s.a
+        let c = s.cubic(e, fe, 2)
+        e = s.d
+        fe = s.fd
+        s.cut(c, { x => f(x) })
+        left -= 1
+        if left <= 0 || s.fa == 0.0 || same.holds(s.a, s.b) { break }
+        s.cut(s.cubic(e, fe, 3), { x => f(x) })
+        left -= 1
+        if left <= 0 || s.fa == 0.0 || same.holds(s.a, s.b) { break }
+        // a secant step of double length from the better end
+        let (u, fu) = if std.f64.abs(s.fa) < std.f64.abs(s.fb) { (s.a, s.fa) } else { (s.b, s.fb) }
+        c = u - 2.0 * (fu / (s.fb - s.fa)) * (s.b - s.a)
+        if std.f64.abs(c - u) > (s.b - s.a) / 2.0 { c = s.a + (s.b - s.a) / 2.0 }
+        e = s.d
+        fe = s.fd
+        s.cut(c, { x => f(x) })
+        left -= 1
+        if left <= 0 || s.fa == 0.0 || same.holds(s.a, s.b) { break }
+        if s.b - s.a < 0.5 * size { continue }
+        e = s.d
+        fe = s.fd
+        s.cut(s.a + (s.b - s.a) / 2.0, { x => f(x) })
+        left -= 1
+    }
+    s.found(left)
+}
+priv fn Bracket.found(s: Bracket, left: i64) -> Found { if s.fa == 0.0 { Found { a: s.a, b: s.a, left } } else if s.fb == 0.0 { Found { a: s.b, b: s.b, left } } else { Found { a: s.a, b: s.b, left } } }
+
+/// The root of a function that rises or falls all along, looked for from `guess` in steps that grow by `factor`.
+priv fn bracketed_root(guess: f64, factor: f64, rising: bool, same: Same, steps: i64, f: f64 -> f64 from { f }) -> Found {
+    let a = guess
+    let b = guess
+    let fa = f(a)
+    let fb = fa
+    let count = steps - 1
+    let step: i64 = 32
+    let by = factor
+    let up = (fa < 0.0) == (if guess < 0.0 { !rising } else { rising })
+    while sgn(fb) == sgn(fa) {
+        if !up && std.f64.abs(a) <= TINY { return if a > 0.0 { Found { a: 0.0, b: a, left: count } } else { Found { a, b: 0.0, left: count } } }
+        if count == 0 || std.f64.is_nan(fa) || std.f64.is_nan(fb) { return Found { a: NAN, b: NAN, left: 0 } }
+        if (steps - count) % step == 0 {
+            by *= 2.0
+            if step > 1 { step /= 2 }
+        }
+        if up {
+            a = b
+            fa = fb
+            b *= by
+            fb = f(b)
+        } else {
+            b = a
+            fb = fa
+            // not past the least normal number, where digits are lost
+            a = if std.f64.abs(a) > TINY && std.f64.abs(a / by) < TINY { sign_of(a) * TINY } else { a / by }
+            fa = f(a)
+        }
+        count -= 1
+    }
+    if std.f64.is_infinite(b) { return Found { a: b, b, left: count } }
+    if a < 0.0 { toms748(b, a, fb, fa, same, count, { x => f(x) }) } else { toms748(a, b, fa, fb, same, count, { x => f(x) }) }
+}
+
+/// A step for a derivative of 0: half way to the end on whose side the root is.
+priv fn flat_step(last: f64, f0: f64, delta: f64, x: f64, min: f64, max: f64, f: f64 -> f64 from { f }) -> f64 {
+    let g = last
+    let d = delta
+    if g == 0.0 {
+        let guess = if x == min { max } else { min }
+        g = f(guess)
+        d = guess - x
+    }
+    let down = if sgn(g) * sgn(f0) < 0.0 { d < 0.0 } else { !(d < 0.0) }
+    if down { (x - min) / 2.0 } else { (x - max) / 2.0 }
+}
+/// Newton's method; `f` gives the value and its derivative. nan if there is no root.
+priv fn newton(guess: f64, low: f64, high: f64, digits: i64, steps: u64, f: f64 -> (f64, f64) from { f }) -> f64 {
+    if low > high { return NAN }
+    let min = low
+    let max = high
+    let x = guess
+    let tol = std.f64.pow(2.0, (1 - digits).to_f64())
+    let delta = HUGE
+    let d1 = HUGE
+    let d2 = HUGE
+    let f0: f64 = 0.0
+    let at_max: f64 = 0.0
+    let at_min: f64 = 0.0
+    for _ in 0..steps {
+        let last = f0
+        d2 = d1
+        d1 = delta
+        let (v, slope) = f(x)
+        f0 = v
+        if f0 == 0.0 { break }
+        delta = if slope == 0.0 { flat_step(last, f0, delta, x, min, max, { y => f(y).0 }) } else { f0 / slope }
+        if std.f64.abs(delta * 2.0) > std.f64.abs(d2) {
+            // the last two steps did not converge: bisect
+            let shift = if delta > 0.0 { (x - min) / 2.0 } else { (x - max) / 2.0 }
+            delta = if x != 0.0 && std.f64.abs(shift) > std.f64.abs(x) { sgn(delta) * std.f64.abs(x) } else { shift }
+            d1 = 3.0 * delta
+            d2 = 3.0 * delta
+        }
+        let from = x
+        x -= delta
+        if x <= min {
+            delta = 0.5 * (from - min)
+            x = from - delta
+            if x == min || x == max { break }
+        } else if x >= max {
+            delta = 0.5 * (from - max)
+            x = from - delta
+            if x == min || x == max { break }
+        }
+        if delta > 0.0 {
+            max = from
+            at_max = f0
+        } else {
+            min = from
+            at_min = f0
+        }
+        if at_max * at_min > 0.0 || std.f64.is_nan(x) { return NAN }
+        if !(std.f64.abs(x * tol) < std.f64.abs(delta)) { break }
+    }
+    x
+}
+
+/// The state of Halley's method: the bracket and the calls that are left.
+@derive(Copy) priv struct Held { min: f64, max: f64, left: i64 }
+priv fn exponent(x: f64) -> i64 {
+    if x == 0.0 || !std.f64.is_finite(x) { return 0 }
+    let e = (std.f64.to_bits(x) >> 52 & 2047).to_i64()
+    if e == 0 { exponent(x * 18014398509481984.0) - 54 } else { e - 1022 }
+}
+/// Steps of growing size from x to one end until the sign changes; gives the step to the middle of the bracket that is found.
+priv fn Held.reach(mut h: Held, x: f64, at: f64, to_max: bool, f: f64 -> f64 from { f }) -> f64 {
+    let sum: f64 = 0.0
+    let start = x
+    let f0 = at
+    let up = to_max
+    loop {
+        if h.left < 2 { return sum + (start - (h.max + h.min) / 2.0) }
+        let e = exponent(if up { h.max / start } else { start / h.min })
+        e = if e < 0 { -e } else { e }
+        let by: f64 = if e < 64 { 2.0 } else { std.f64.pow(2.0, (e / 32).to_f64()) }
+        let g = start
+        let v = f0
+        let away = std.f64.abs(h.min) < std.f64.abs(h.max)
+        loop {
+            h.left -= 1
+            if h.left == 0 || (v < 0.0) != (f0 < 0.0) { break }
+            if up { h.min = g } else { h.max = g }
+            if up == away { g *= by } else { g /= by }
+            if up && g > h.max {
+                g = h.max
+                v = -v
+                break
+            }
+            if !up && g < h.min {
+                g = h.min
+                v = -v
+                break
+            }
+            by *= if e > 1024 { 8.0 } else { 2.0 }
+            v = f(g)
+        }
+        if h.left != 0 {
+            if up { h.max = g } else { h.min = g }
+            if by > 16.0 {
+                // the last step was a long one: come back from there
+                sum += start - g
+                start = g
+                f0 = v
+                up = !up
+                continue
+            }
+        }
+        return sum + (start - (h.max + h.min) / 2.0)
+    }
+}
+priv fn next_up(x: f64) -> f64 { if x >= 0.0 { std.f64.from_bits(std.f64.to_bits(x + 0.0) + 1) } else { std.f64.from_bits(std.f64.to_bits(x) - 1) } }
+priv fn next_down(x: f64) -> f64 { -next_up(-x) }
+priv fn neighbours(a: f64, b: f64) -> bool { b <= next_up(a) }
+
+/// Halley's method; `f` gives the value and two derivatives. nan if there is no root.
+priv fn halley(guess: f64, low: f64, high: f64, digits: i64, steps: i64, f: f64 -> (f64, f64, f64) from { f }) -> f64 {
+    if low >= high { return NAN }
+    let h = Held { min: low, max: high, left: steps }
+    let x = guess
+    let tol = std.f64.pow(2.0, (1 - digits).to_f64())
+    let delta = std.f64.max(1e7 * guess, 1e7)
+    let d1 = delta
+    let d2 = delta
+    let f0: f64 = 0.0
+    let at_max: f64 = 0.0
+    let at_min: f64 = 0.0
+    let left_once = false
+    loop {
+        let last = f0
+        d2 = d1
+        d1 = delta
+        let (v, slope, bend) = f(x)
+        f0 = v
+        h.left -= 1
+        if f0 == 0.0 { break }
+        if slope == 0.0 {
+            delta = flat_step(last, f0, delta, x, h.min, h.max, { y => f(y).0 })
+        } else if bend != 0.0 {
+            let up = 2.0 * f0
+            let down = 2.0 * slope - f0 * (bend / slope)
+            delta = if std.f64.abs(down) < 1.0 && std.f64.abs(up) >= std.f64.abs(down) * HUGE { f0 / slope } else { up / down }
+            if delta * slope / f0 < 0.0 {
+                // overshot because of the second derivative: a Newton step, not too long
+                delta = f0 / slope
+                if std.f64.abs(delta) > 2.0 * std.f64.abs(x) { delta = (if delta < 0.0 { -1.0 } else { 1.0 }) * 2.0 * std.f64.abs(x) }
+            }
+        } else {
+            delta = f0 / slope
+        }
+        let rate = if std.f64.abs(d2) > 1.0 || std.f64.abs(HUGE * d2) > std.f64.abs(delta) { std.f64.abs(delta / d2) } else { HUGE }
+        if rate > 0.8 && rate < 2.0 {
+            let wide = if std.f64.abs(h.min) < 1.0 { std.f64.abs(1000.0 * h.min) < std.f64.abs(h.max) } else { std.f64.abs(h.max / h.min) > 1000.0 }
+            if wide {
+                delta = h.reach(x, f0, !(delta > 0.0), { y => f(y).0 })
+            } else {
+                delta = if delta > 0.0 { (x - h.min) / 2.0 } else { (x - h.max) / 2.0 }
+                if x != 0.0 && std.f64.abs(delta) > x { delta = sgn(delta) * std.f64.abs(x) * 0.9 }
+            }
+            d2 = delta * 3.0
+            d1 = delta * 3.0
+        }
+        let from = x
+        x -= delta
+        if x < h.min || x > h.max {
+            let below = x < h.min
+            let end = if below { h.min } else { h.max }
+            let ratio = if std.f64.abs(end) < 1.0 && std.f64.abs(x) > 1.0 && HUGE / std.f64.abs(x) < std.f64.abs(end) {
+                1000.0
+            } else if below && std.f64.abs(end) < 1.0 && std.f64.abs(HUGE * end) < std.f64.abs(x) {
+                if (end < 0.0) != (x < 0.0) { -HUGE } else { HUGE }
+            } else {
+                x / end
+            }
+            if std.f64.abs(ratio) < 1.0 { ratio = 1.0 / ratio }
+            if !left_once && ratio > 0.0 && ratio < 3.0 {
+                delta = 0.99 * (from - end)
+                x = from - delta
+                left_once = true
+            } else {
+                if neighbours(h.min, h.max) { return (h.min + h.max) / 2.0 }
+                delta = h.reach(from, f0, !below, { y => f(y).0 })
+                x = from - delta
+                if x <= h.min { x = next_up(h.min) }
+                if x >= h.max { x = next_down(h.max) }
+                if h.left <= 0 || std.f64.is_nan(x) || !(std.f64.abs(x * tol) < std.f64.abs(delta)) { break }
+                continue
+            }
+        }
+        if delta > 0.0 {
+            h.max = from
+            at_max = f0
+        } else {
+            h.min = from
+            at_min = f0
+        }
+        if at_max * at_min > 0.0 || std.f64.is_nan(x) { return NAN }
+        if h.left <= 0 || !(std.f64.abs(x * tol) < std.f64.abs(delta)) { break }
+    }
+    x
+}

@@ -1,0 +1,178 @@
+namespace stats
+
+/// The dimensions that a summary or a test goes over: all together, one, or several as if they were one.
+pub enum Axis {
+    All
+    At(i64)
+    Each(Vec<i64>)
+}
+/// What a nan among the numbers does: the answer of its lane is nan, or the lane is taken without it.
+@derive(Copy, Eq)
+pub enum NanPolicy { Propagate, Omit }
+/// Where a function goes, and how it meets nans. `keepdims` leaves the dimensions it went over in the answer, with one element.
+pub struct Along {
+    pub axis: Axis = .At(0)
+    pub nan: NanPolicy = .Propagate
+    pub keepdims: bool = false
+}
+/// Which side of the null hypothesis counts.
+@derive(Copy, Eq)
+pub enum Alternative { TwoSided, Less, Greater }
+/// The answer of a test, for each lane.
+pub struct SignificanceResult { pub statistic: nd.Array<f64>, pub pvalue: nd.Array<f64> }
+pub struct ConfidenceInterval { pub low: nd.Array<f64>, pub high: nd.Array<f64> }
+
+/// The numbers do not allow what was asked.
+@derive(Copy, Eq)
+pub enum DataError {
+    /// numbers that have to be positive are not
+    NotPositive
+    /// all numbers are the same
+    Constant
+    /// a number is nan or infinite
+    NotFinite
+    /// a table of expected counts holds a zero
+    ZeroExpected
+    /// the counts seen and the counts expected have different sums
+    Sums
+    /// ties, where an exact null distribution knows none
+    Ties
+    /// the numbers of a fit or a solver came to nothing
+    NoFit
+}
+
+/// The dimensions of an axis in an array of `rank` dimensions, in rising order.
+priv fn Axis.dims(a: Axis, rank: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    match a {
+        .All => for i in 0..rank { out.push(i) },
+        .At(i) => out.push(nd.axis_of(i, rank)),
+        .Each(l) => {
+            for i in l { out.push(nd.axis_of(i, rank)) }
+            out.sort()
+            for i in 1..out.len() { assert out[i - 1] < out[i] }
+        }
+    }
+    out
+}
+/// Samples with the dimensions they are reduced over at the end, as one: each part has the shape `batch` and its own length after it.
+priv struct Lanes { parts: Vec<nd.Array<f64>>, count: u64, shape: Vec<u64> }
+priv fn t_padded(s: nd.Array<f64>, rank: u64) -> nd.Array<f64> {
+    let shape = Vec.new<u64>()
+    for _ in s.shape.len()..rank { shape.push(1) }
+    for d in s.shape { shape.push(d) }
+    nd.of(shape, s.data.clone())
+}
+priv fn t_lanes(samples: [nd.Array<f64>], along: Along, paired: bool) -> Lanes {
+    let rank: u64 = 1
+    for s in samples { rank = std.num.max(rank, s.shape.len()) }
+    let parts = Vec.new<nd.Array<f64>>()
+    if along.axis is .All || rank == 1 {
+        let _ = along.axis.dims(rank)
+        let most: u64 = 0
+        for s in samples { most = std.num.max(most, s.data.len()) }
+        for s in samples { parts.push(if paired && rank == 1 && s.data.len() == 1 && most > 1 { nd.full([most], s.data[0]) } else { nd.list(s.data) }) }
+        let shape = Vec.new<u64>()
+        if along.keepdims { for _ in 0..rank { shape.push(1) } }
+        return Lanes { parts, count: 1, shape }
+    }
+    let axes = along.axis.dims(rank)
+    let order = Vec.new<i64>()
+    for i in 0..rank { if !axes.contains(i) { order.push(i.to_i64()) } }
+    let others = order.len()
+    for i in axes { order.push(i.to_i64()) }
+    let batch = Vec.new<u64>()
+    let whole = Vec.new<u64>()
+    for s in samples {
+        let p = t_padded(s, rank)
+        let rest = Vec.new<u64>()
+        for i in 0..others { rest.push(p.shape[order[i].to_u64()]) }
+        batch = nd.broadcast_shapes(batch, rest)
+        if paired { whole = nd.broadcast_shapes(whole, p.shape) }
+    }
+    for s in samples {
+        let p = t_padded(s, rank)
+        let to = Vec.new<u64>()
+        for i in 0..rank { to.push(if paired { whole[i] } else { p.shape[i] }) }
+        for i in 0..others { to[order[i].to_u64()] = batch[i] }
+        let n: u64 = 1
+        for i in axes { n *= to[i] }
+        let shape = batch.clone()
+        shape.push(n)
+        let wide = if to == p.shape { p.clone() } else { p.broadcast_to(to) }
+        let turned = wide.transpose(order)
+        parts.push(nd.of(shape, turned.data.clone()))
+    }
+    let count = nd.count(batch)
+    let shape = if along.keepdims {
+        let l = nd.full<u64>([rank], 1).data.clone()
+        for i in 0..others { l[order[i].to_u64()] = batch[i] }
+        l
+    } else { batch }
+    Lanes { parts, count, shape }
+}
+
+/// How lanes reach the function that reduces them: `paired` when the samples belong together element by element, `through` when the
+/// function wants to see the nans itself.
+priv struct Way { paired: bool = false, through: bool = false }
+/// The heart of every function here that has an axis: `outs` numbers for each lane of the samples. A lane with a sample of fewer than `least` numbers gives nans.
+priv fn t_each(samples: [nd.Array<f64>], along: Along, way: Way, outs: u64, least: u64, f: [Vec<f64>] -> Vec<f64> from {}) -> Vec<nd.Array<f64>> {
+    let l = t_lanes(samples, along, way.paired)
+    let k = samples.len()
+    let got = Vec.with_capacity<Vec<f64>>(outs)
+    for _ in 0..outs { got.push(Vec.with_capacity<f64>(l.count)) }
+    let bufs = Vec.with_capacity<Vec<f64>>(k)
+    for _ in 0..k { bufs.push(Vec.new<f64>()) }
+    for c in 0..l.count {
+        let holes = false
+        for s in 0..k {
+            let n = l.parts[s].shape[l.parts[s].shape.len() - 1]
+            bufs[s].clear()
+            for x in l.parts[s].data[c * n..(c + 1) * n] {
+                bufs[s].push(x)
+                if x != x { holes = true }
+            }
+        }
+        if holes && along.nan == .Omit { t_without_nans(mut bufs, way.paired) }
+        if (holes && along.nan == .Propagate && !way.through) || t_under(bufs, least) {
+            for o in 0..outs { got[o].push(std.f64.NAN) }
+            continue
+        }
+        let r = f(bufs)
+        for o in 0..outs { got[o].push(r[o]) }
+    }
+    let out = Vec.with_capacity<nd.Array<f64>>(outs)
+    for g in move got { out.push(nd.of(l.shape, g)) }
+    out
+}
+priv fn t_without_nans(mut bufs: Vec<Vec<f64>>, paired: bool) {
+    if !paired {
+        for b in mut bufs { b.retain { x => x == x } }
+        return
+    }
+    let n = bufs[0].len()
+    let to: u64 = 0
+    for i in 0..n {
+        let whole = true
+        for b in bufs { if b[i] != b[i] { whole = false } }
+        if !whole { continue }
+        for s in 0..bufs.len() { bufs[s][to] = bufs[s][i] }
+        to += 1
+    }
+    for b in mut bufs { b.truncate(to) }
+}
+priv fn t_under(b: [Vec<f64>], least: u64) -> bool {
+    for x in b { if x.len() < least { return true } }
+    false
+}
+/// One number for each lane of one array.
+priv fn t_reduce(a: nd.Array<f64>, along: Along, f: [f64] -> f64 from {}) -> nd.Array<f64> { t_first(t_each([a.clone()], along, Way {}, 1, 1) { b => [f(b[0])] }) }
+priv fn t_first(move outs: Vec<nd.Array<f64>>) -> nd.Array<f64> { outs.pop() ?? nd.zeros([0]) }
+/// A statistic and its p-value for each lane.
+priv fn t_test(samples: [nd.Array<f64>], along: Along, way: Way, least: u64, f: [Vec<f64>] -> (f64, f64) from {}) -> SignificanceResult {
+    let r = t_each(samples, along, way, 2, least) { b =>
+        let (s, p) = f(b)
+        [s, p]
+    }
+    SignificanceResult { statistic: r[0].clone(), pvalue: r[1].clone() }
+}

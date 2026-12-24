@@ -1,0 +1,848 @@
+namespace optimize
+
+// The basis matrix B as L * R * U, after HFactor of HiGHS (Huangfu and Hall, "Novel update techniques for the revised simplex
+// method", 2015): columns and rows with one entry first, the rest by Markowitz with a threshold, Forrest-Tomlin updates, and
+// solves that walk only the entries that can be reached when the right side is very sparse.
+
+const LP_NONE: u64 = 18446744073709551615
+/// Smaller numbers are what rounding leaves of a zero.
+const LP_TINY: f64 = 1e-14
+/// Stands for a zero in a place that is already on the list of entries.
+const LP_ZERO: f64 = 1e-50
+/// A pivot has to be larger.
+priv const LEAST_PIVOT: f64 = 1e-10
+/// Share of entries above which the plain solve is faster than the search for reachable ones.
+priv const FULL: f64 = 0.05
+priv const FULL_AFTER: f64 = 0.1
+
+/// A vector with the list of its entries. `known` is false when only the numbers are right.
+struct LpVec {
+    size: u64
+    known: bool = true
+    index: Vec<u64>
+    array: Vec<f64>
+    /// The state after the L and R part of a solve, kept when `keep` is set: an update needs it.
+    keep: bool = false
+    kept_index: Vec<u64>
+    kept_value: Vec<f64>
+    mark: Vec<bool>
+    order: Vec<u64>
+    stack: Vec<(u64, u64)>
+}
+fn LpVec.new(size: u64) -> LpVec {
+    LpVec { size, index: [], array: std.Vec.filled(size, 0.0f64), kept_index: [], kept_value: [], mark: std.Vec.filled(size, false), order: [], stack: [] }
+}
+fn LpVec.clear(mut v: LpVec) {
+    if !v.known || v.index.len() * 10 > v.size * 3 {
+        for x in mut v.array { x = 0.0 }
+    } else {
+        for i in v.index { v.array[i] = 0.0 }
+    }
+    v.index.clear()
+    v.known = true
+    v.keep = false
+}
+/// Only for a place that holds nothing yet.
+fn LpVec.put(mut v: LpVec, i: u64, x: f64) {
+    v.index.push(i)
+    v.array[i] = x
+}
+/// Adds to a place, on the list or not.
+fn LpVec.add(mut v: LpVec, i: u64, x: f64) {
+    let before = v.array[i]
+    let after = before + x
+    if before == 0.0 { v.index.push(i) }
+    v.array[i] = if std.f64.abs(after) < LP_TINY { LP_ZERO } else { after }
+}
+fn LpVec.density(v: LpVec) -> f64 { if v.size == 0 { 0.0 } else { v.index.len().to_f64() / v.size.to_f64() } }
+fn LpVec.square(v: LpVec) -> f64 {
+    let sum: f64 = 0.0
+    for i in v.index { sum += v.array[i] * v.array[i] }
+    sum
+}
+/// Drops entries that rounding left.
+fn LpVec.tidy(mut v: LpVec) {
+    let at: u64 = 0
+    for k in 0..v.index.len() {
+        let i = v.index[k]
+        if std.f64.abs(v.array[i]) >= LP_TINY {
+            v.index[at] = i
+            at += 1
+        } else {
+            v.array[i] = 0.0
+        }
+    }
+    v.index.truncate(at)
+}
+fn LpVec.save(mut v: LpVec) {
+    if !v.keep { return }
+    v.keep = false
+    v.kept_index.clear()
+    v.kept_value.clear()
+    for i in v.index {
+        v.kept_index.push(i)
+        v.kept_value.push(v.array[i])
+    }
+}
+/// The entries in rising order, when there are many: later loops then walk memory forwards.
+fn LpVec.order_list(mut v: LpVec) {
+    if v.index.len() * 10 <= v.size { return }
+    v.index.clear()
+    for i in 0..v.size { if v.array[i] != 0.0 { v.index.push(i) } }
+}
+
+struct LpLu {
+    m: u64
+    /// Share of the largest entry of a column that a pivot has to reach.
+    threshold: f64 = 0.1
+    updates: u64 = 0
+    /// Entries of L and U when they were made.
+    size: u64 = 0
+    l_row: Vec<u64>
+    l_at: Vec<u64>
+    l_start: Vec<u64>
+    l_index: Vec<u64>
+    l_value: Vec<f64>
+    lr_start: Vec<u64>
+    lr_index: Vec<u64>
+    lr_value: Vec<f64>
+    /// Stage k has the pivot in row u_row[k], or none any more; stage u_at[i] is that of row i.
+    u_row: Vec<u64>
+    u_at: Vec<u64>
+    u_pivot: Vec<f64>
+    u_start: Vec<u64>
+    u_end: Vec<u64>
+    u_index: Vec<u64>
+    u_value: Vec<f64>
+    ur_start: Vec<u64>
+    ur_end: Vec<u64>
+    ur_space: Vec<u64>
+    ur_index: Vec<u64>
+    ur_value: Vec<f64>
+    /// One row transformation for each update.
+    r_row: Vec<u64>
+    r_start: Vec<u64>
+    r_index: Vec<u64>
+    r_value: Vec<f64>
+}
+fn LpLu.new(m: u64) -> LpLu {
+    LpLu {
+        m, l_row: [], l_at: [], l_start: [0], l_index: [], l_value: [], lr_start: [], lr_index: [], lr_value: [],
+        u_row: [], u_at: std.Vec.filled(m, 0u64), u_pivot: [], u_start: [0], u_end: [], u_index: [], u_value: [],
+        ur_start: [], ur_end: [], ur_space: [], ur_index: [], ur_value: [], r_row: [], r_start: [0], r_index: [], r_value: [],
+    }
+}
+
+/// The part of B that is left when all single entries are gone, by columns with values and by rows without.
+priv struct Kernel {
+    c_start: Vec<u64>
+    /// Entries in rows that have no pivot yet, at the front of the column's space, and the others, at its back.
+    c_live: Vec<u64>
+    c_done: Vec<u64>
+    c_space: Vec<u64>
+    c_least: Vec<f64>
+    c_index: Vec<u64>
+    c_value: Vec<f64>
+    r_start: Vec<u64>
+    r_count: Vec<u64>
+    r_space: Vec<u64>
+    r_index: Vec<u64>
+    /// Lists of the columns and rows that have the same number of entries.
+    c_first: Vec<u64>
+    c_next: Vec<u64>
+    c_last: Vec<u64>
+    r_first: Vec<u64>
+    r_next: Vec<u64>
+    r_last: Vec<u64>
+}
+priv const HEAD: u64 = 9223372036854775808
+
+priv fn lp_link(mut first: Vec<u64>, mut next: Vec<u64>, mut last: Vec<u64>, i: u64, count: u64) {
+    let mover = first[count]
+    last[i] = HEAD + count
+    next[i] = mover
+    first[count] = i
+    if mover != LP_NONE { last[mover] = i }
+}
+priv fn lp_unlink(mut first: Vec<u64>, mut next: Vec<u64>, mut last: Vec<u64>, i: u64) {
+    let before = last[i]
+    let after = next[i]
+    if before >= HEAD { first[before - HEAD] = after } else { next[before] = after }
+    if after != LP_NONE { last[after] = before }
+}
+priv fn Kernel.link_col(mut k: Kernel, j: u64) { lp_link(mut k.c_first, mut k.c_next, mut k.c_last, j, k.c_live[j]) }
+priv fn Kernel.link_row(mut k: Kernel, i: u64) { lp_link(mut k.r_first, mut k.r_next, mut k.r_last, i, k.r_count[i]) }
+priv fn Kernel.unlink_col(mut k: Kernel, j: u64) { lp_unlink(mut k.c_first, mut k.c_next, mut k.c_last, j) }
+priv fn Kernel.unlink_row(mut k: Kernel, i: u64) { lp_unlink(mut k.r_first, mut k.r_next, mut k.r_last, i) }
+@inline
+priv fn Kernel.put_live(mut k: Kernel, j: u64, i: u64, x: f64) {
+    let at = k.c_start[j] + k.c_live[j]
+    k.c_live[j] += 1
+    k.c_index[at] = i
+    k.c_value[at] = x
+}
+@inline
+priv fn Kernel.put_done(mut k: Kernel, j: u64, i: u64, x: f64) {
+    k.c_done[j] += 1
+    let at = k.c_start[j] + k.c_space[j] - k.c_done[j]
+    k.c_index[at] = i
+    k.c_value[at] = x
+}
+priv fn Kernel.put_row(mut k: Kernel, j: u64, i: u64) {
+    k.r_index[k.r_start[i] + k.r_count[i]] = j
+    k.r_count[i] += 1
+}
+priv fn Kernel.take_col(mut k: Kernel, j: u64, i: u64) -> f64 {
+    let at = k.c_start[j]
+    k.c_live[j] -= 1
+    let last = at + k.c_live[j]
+    while k.c_index[at] != i { at += 1 }
+    let x = k.c_value[at]
+    k.c_index[at] = k.c_index[last]
+    k.c_value[at] = k.c_value[last]
+    x
+}
+priv fn Kernel.take_row(mut k: Kernel, j: u64, i: u64) {
+    let at = k.r_start[i]
+    k.r_count[i] -= 1
+    let last = at + k.r_count[i]
+    while k.r_index[at] != j { at += 1 }
+    k.r_index[at] = k.r_index[last]
+}
+priv fn Kernel.set_least(mut k: Kernel, j: u64, threshold: f64) {
+    let most: f64 = 0.0
+    let from = k.c_start[j]
+    for x in k.c_value[from..from + k.c_live[j]] { most = std.f64.max(most, std.f64.abs(x)) }
+    k.c_least[j] = most * threshold
+}
+
+/// Factors the columns `basic` of [A I], where column n + i is the one of row i, and puts them in the order of their pivots:
+/// `basic[i]` then has its pivot in row i. Columns that depend on others give way to those of the rows left over; the answer names them.
+fn LpLu.build(mut f: LpLu, a: LpMatrix, mut basic: Vec<u64>) -> Vec<u64> {
+    let m = f.m
+    let n = a.cols
+    f.l_start.clear(); f.l_start.push(0); f.l_index.clear(); f.l_value.clear(); f.l_row.clear()
+    f.u_row.clear(); f.u_pivot.clear(); f.u_start.clear(); f.u_start.push(0); f.u_index.clear(); f.u_value.clear()
+    let place = std.Vec.filled(m, LP_NONE)
+    // entries of each row in columns without a pivot; `taken` marks the rows that have one
+    let count = std.Vec.filled(m, 0u64)
+    let taken = std.Vec.filled(m, false)
+    let work: Vec<u64> = []
+    for p in 0..m {
+        let j = basic[p]
+        if j >= n && !taken[j - n] {
+            place[p] = j - n
+            taken[j - n] = true
+            f.l_start.push(0)
+            f.u_row.push(j - n)
+            f.u_pivot.push(1.0)
+            f.u_start.push(0)
+        } else {
+            work.push(p)
+        }
+    }
+    for p in work {
+        let j = basic[p]
+        if j >= n { count[j - n] += 1 } else { for k in a.start[j]..a.start[j + 1] { count[a.index[k]] += 1 } }
+    }
+    f.singles(a, basic, mut work, mut place, mut count, mut taken)
+    if work.len() > 0 { f.markowitz(a, basic, work, mut place, count, taken) }
+    let lost: Vec<u64> = []
+    if f.u_row.len() < m {
+        for i in 0..m { taken[i] = false }
+        for i in f.u_row { taken[i] = true }
+        let free: u64 = 0
+        for p in 0..m {
+            if place[p] != LP_NONE { continue }
+            while taken[free] { free += 1 }
+            taken[free] = true
+            place[p] = free
+            lost.push(basic[p])
+            basic[p] = n + free
+            f.l_start.push(f.l_index.len())
+            f.u_row.push(free)
+            f.u_pivot.push(1.0)
+            f.u_start.push(f.u_index.len())
+        }
+    }
+    f.finish()
+    let old = basic.clone()
+    for p in 0..m { basic[place[p]] = old[p] }
+    lost
+}
+/// Columns with one entry left in the rows without a pivot, and rows with one entry left in the columns without one.
+fn LpLu.singles(mut f: LpLu, a: LpMatrix, basic: [u64], mut work: Vec<u64>, mut place: Vec<u64>, mut count: Vec<u64>, mut taken: Vec<bool>) {
+    let n = a.cols
+    loop {
+        let before = work.len()
+        let left: u64 = 0
+        for w in 0..before {
+            let p = work[w]
+            let j = basic[p]
+            if j >= n {
+                // a second column of the same row: it depends on the first
+                work[left] = p
+                left += 1
+                continue
+            }
+            let (from, to) = (a.start[j], a.start[j + 1])
+            let at = LP_NONE
+            let row_single = false
+            let live: u64 = 0
+            for k in from..to {
+                let i = a.index[k]
+                if taken[i] { continue }
+                at = k
+                live += 1
+                if count[i] == 1 {
+                    row_single = true
+                    break
+                }
+            }
+            if !(row_single || live == 1) || std.f64.abs(a.value[at]) < LEAST_PIVOT {
+                work[left] = p
+                left += 1
+                continue
+            }
+            let i = a.index[at]
+            let pivot = a.value[at]
+            for k in from..to {
+                if k == at { continue }
+                let r = a.index[k]
+                if taken[r] {
+                    f.u_index.push(r)
+                    f.u_value.push(a.value[k])
+                } else {
+                    f.l_index.push(r)
+                    f.l_value.push(a.value[k] / pivot)
+                    count[r] -= 1
+                }
+            }
+            taken[i] = true
+            count[i] = 0
+            place[p] = i
+            f.l_start.push(f.l_index.len())
+            f.u_row.push(i)
+            f.u_pivot.push(pivot)
+            f.u_start.push(f.u_index.len())
+        }
+        work.truncate(left)
+        if left == before || left == 0 { break }
+    }
+}
+
+fn LpLu.markowitz(mut f: LpLu, a: LpMatrix, basic: [u64], work: [u64], mut place: Vec<u64>, count: [u64], taken: [bool]) {
+    let m = f.m
+    let n = a.cols
+    let k = Kernel {
+        c_start: std.Vec.filled(m, 0u64), c_live: std.Vec.filled(m, 0u64), c_done: std.Vec.filled(m, 0u64), c_space: std.Vec.filled(m, 0u64),
+        c_least: std.Vec.filled(m, 0.0f64), c_index: [], c_value: [],
+        r_start: std.Vec.filled(m, 0u64), r_count: std.Vec.filled(m, 0u64), r_space: std.Vec.filled(m, 0u64), r_index: [],
+        c_first: std.Vec.filled(m + 1, LP_NONE), c_next: std.Vec.filled(m, LP_NONE), c_last: std.Vec.filled(m, LP_NONE),
+        r_first: std.Vec.filled(m + 1, LP_NONE), r_next: std.Vec.filled(m, LP_NONE), r_last: std.Vec.filled(m, LP_NONE),
+    }
+    let room: u64 = 0
+    for i in 0..m {
+        if taken[i] || count[i] == 0 { continue }
+        k.r_start[i] = room
+        k.r_space[i] = 2 * count[i]
+        room += 2 * count[i]
+    }
+    lp_resize(mut k.r_index, room, 0)
+    room = 0
+    for p in work {
+        k.c_start[p] = room
+        let j = basic[p]
+        k.c_space[p] = if j >= n { 2 } else { 2 * (a.start[j + 1] - a.start[j]) }
+        room += k.c_space[p]
+    }
+    lp_resize(mut k.c_index, room, 0)
+    lp_resize(mut k.c_value, room, 0.0)
+    for p in work {
+        let j = basic[p]
+        if j >= n {
+            if taken[j - n] { k.put_done(p, j - n, 1.0) } else {
+                k.put_live(p, j - n, 1.0)
+                k.put_row(p, j - n)
+            }
+        } else {
+            for q in a.start[j]..a.start[j + 1] {
+                let i = a.index[q]
+                if taken[i] { k.put_done(p, i, a.value[q]) } else {
+                    k.put_live(p, i, a.value[q])
+                    k.put_row(p, i)
+                }
+            }
+        }
+        k.set_least(p, f.threshold)
+        k.link_col(p)
+    }
+    for i in 0..m { if !taken[i] && count[i] > 0 { k.link_row(i) } }
+    // the pivot column over the pivot, spread over the rows
+    let share = std.Vec.filled(m, 0.0f64)
+    let hit = std.Vec.filled(m, false)
+    let left = work.len()
+    let low: u64 = 2
+    while left > 0 {
+        let (row, col, next_low) = k.pivot(left, low, m)
+        low = next_low
+        if row == LP_NONE { return }
+        let pivot = k.take_col(col, row)
+        k.take_row(col, row)
+        k.unlink_col(col)
+        k.unlink_row(row)
+        if std.f64.abs(pivot) < LEAST_PIVOT {
+            low = 2
+            if k.r_count[row] == 0 {
+                k.link_col(col)
+            } else {
+                // the others of the column are smaller still
+                for q in k.c_start[col]..k.c_start[col] + k.c_live[col] {
+                    let i = k.c_index[q]
+                    k.take_row(col, i)
+                    k.unlink_row(i)
+                    k.link_row(i)
+                }
+                k.c_live[col] = 0
+                k.c_done[col] = 0
+                left -= 1
+                k.link_row(row)
+            }
+            continue
+        }
+        left -= 1
+        place[col] = row
+        let from = f.l_index.len()
+        for q in k.c_start[col]..k.c_start[col] + k.c_live[col] {
+            let i = k.c_index[q]
+            let x = k.c_value[q] / pivot
+            share[i] = x
+            hit[i] = true
+            f.l_index.push(i)
+            f.l_value.push(x)
+            k.take_row(col, i)
+            k.unlink_row(i)
+        }
+        let to = f.l_index.len()
+        f.l_start.push(to)
+        let back = k.c_start[col] + k.c_space[col]
+        for q in back - k.c_done[col]..back {
+            f.u_index.push(k.c_index[q])
+            f.u_value.push(k.c_value[q])
+        }
+        f.u_row.push(row)
+        f.u_pivot.push(pivot)
+        f.u_start.push(f.u_index.len())
+        for q in k.r_start[row]..k.r_start[row] + k.r_count[row] {
+            let j = k.r_index[q]
+            k.eliminate(j, row, f.l_index[from..to], share, mut hit)
+            k.set_least(j, f.threshold)
+        }
+        for i in f.l_index[from..to] {
+            hit[i] = false
+            k.link_row(i)
+            low = std.num.max(2, std.num.min(low, k.r_count[i]))
+        }
+        low = k.low_after(row, low)
+    }
+}
+/// The fewest entries among the columns that the last pivot changed, if less than `low`.
+priv fn Kernel.low_after(k: Kernel, row: u64, low: u64) -> u64 {
+    let least = low
+    for q in k.r_start[row]..k.r_start[row] + k.r_count[row] { least = std.num.min(least, k.c_live[k.r_index[q]]) }
+    std.num.max(2, least)
+}
+/// Row and column of the pivot with the least product of counts among a few of the shortest columns and rows.
+/// No list shorter than `low` holds anything, but for those of length 1.
+priv fn Kernel.pivot(k: Kernel, left: u64, low: u64, m: u64) -> (u64, u64, u64) {
+    if k.c_first[1] != LP_NONE {
+        let j = k.c_first[1]
+        return (k.c_index[k.c_start[j]], j, low)
+    }
+    if k.r_first[1] != LP_NONE {
+        let i = k.r_first[1]
+        return (i, k.r_index[k.r_start[i]], low)
+    }
+    let limit = std.num.min(left, 8)
+    let searched: u64 = 0
+    let none = m * m + 1
+    let best = none
+    let row = LP_NONE
+    let col = LP_NONE
+    let first = LP_NONE
+    for count in low..=m {
+        let j = k.c_first[count]
+        if first == LP_NONE && (j != LP_NONE || k.r_first[count] != LP_NONE) { first = count }
+        while j != LP_NONE {
+            let least = k.c_least[j]
+            let done = false
+            for q in k.c_start[j]..k.c_start[j] + k.c_live[j] {
+                if std.f64.abs(k.c_value[q]) < least { continue }
+                let i = k.c_index[q]
+                let merit = (count - 1) * (k.r_count[i] - 1)
+                if merit < best {
+                    best = merit
+                    row = i
+                    col = j
+                    done = done || k.r_count[i] < count
+                }
+            }
+            searched += 1
+            if done || (searched > limit && best < none) { return (row, col, first) }
+            j = k.c_next[j]
+        }
+        let i = k.r_first[count]
+        while i != LP_NONE {
+            let done = false
+            for q in k.r_start[i]..k.r_start[i] + k.r_count[i] {
+                let j = k.r_index[q]
+                let merit = (count - 1) * (k.c_live[j] - 1)
+                if merit >= best { continue }
+                let at = k.c_start[j]
+                while k.c_index[at] != i { at += 1 }
+                if std.f64.abs(k.c_value[at]) < k.c_least[j] { continue }
+                best = merit
+                row = i
+                col = j
+                done = done || k.c_live[j] <= count
+            }
+            searched += 1
+            if done || (searched > limit && best < none) { return (row, col, first) }
+            i = k.r_next[i]
+        }
+    }
+    (row, col, if first == LP_NONE { low } else { first })
+}
+/// Column j minus its entry in `row` times the pivot column, whose rows are `rows` with the values in `share`.
+priv fn Kernel.eliminate(mut k: Kernel, j: u64, row: u64, rows: [u64], share: [f64], mut hit: Vec<bool>) {
+    let before = k.c_live[j]
+    let by = k.take_col(j, row)
+    k.put_done(j, row, by)
+    let from = k.c_start[j]
+    let to = from + k.c_live[j]
+    let fresh = rows.len()
+    let gone = false
+    for q in from..to {
+        let i = k.c_index[q]
+        if !hit[i] { continue }
+        hit[i] = false
+        fresh -= 1
+        let x = k.c_value[q] - by * share[i]
+        if std.f64.abs(x) < LP_TINY {
+            x = 0.0
+            gone = true
+        }
+        k.c_value[q] = x
+    }
+    if gone {
+        let at = from
+        for q in from..to {
+            if k.c_value[q] != 0.0 {
+                k.c_index[at] = k.c_index[q]
+                k.c_value[at] = k.c_value[q]
+                at += 1
+            } else {
+                k.take_row(j, k.c_index[q])
+            }
+        }
+        k.c_live[j] = at - from
+    }
+    if fresh > 0 {
+        if k.c_live[j] + k.c_done[j] + fresh > k.c_space[j] { k.move_col(j, fresh) }
+        for i in rows {
+            if !hit[i] { continue }
+            k.put_live(j, i, -by * share[i])
+            if k.r_count[i] == k.r_space[i] { k.move_row(i) }
+            k.put_row(j, i)
+        }
+    }
+    for i in rows { hit[i] = true }
+    if k.c_live[j] != before {
+        k.unlink_col(j)
+        k.link_col(j)
+    }
+}
+priv fn Kernel.move_col(mut k: Kernel, j: u64, more: u64) {
+    let old = k.c_start[j]
+    let space = k.c_space[j]
+    let wide = space + std.num.max(space, more)
+    let new = k.c_index.len()
+    lp_resize(mut k.c_index, new + wide, 0)
+    lp_resize(mut k.c_value, new + wide, 0.0)
+    for q in 0..k.c_live[j] {
+        k.c_index[new + q] = k.c_index[old + q]
+        k.c_value[new + q] = k.c_value[old + q]
+    }
+    for q in 1..=k.c_done[j] {
+        k.c_index[new + wide - q] = k.c_index[old + space - q]
+        k.c_value[new + wide - q] = k.c_value[old + space - q]
+    }
+    k.c_start[j] = new
+    k.c_space[j] = wide
+}
+priv fn Kernel.move_row(mut k: Kernel, i: u64) {
+    let old = k.r_start[i]
+    let new = k.r_index.len()
+    lp_resize(mut k.r_index, new + 2 * k.r_space[i] + 2, 0)
+    for q in 0..k.r_count[i] { k.r_index[new + q] = k.r_index[old + q] }
+    k.r_start[i] = new
+    k.r_space[i] = 2 * k.r_space[i] + 2
+}
+
+/// The copies by rows, for solves with the transpose.
+fn LpLu.finish(mut f: LpLu) {
+    let m = f.m
+    for k in 0..m { f.u_at[f.u_row[k]] = k }
+    f.l_row = f.u_row.clone()
+    f.l_at = f.u_at.clone()
+    let filled = std.Vec.filled(m + 1, 0u64)
+    for i in f.l_index { filled[f.l_at[i] + 1] += 1 }
+    for k in 0..m { filled[k + 1] += filled[k] }
+    f.lr_start = filled.clone()
+    lp_resize(mut f.lr_index, f.l_index.len(), 0)
+    lp_resize(mut f.lr_value, f.l_index.len(), 0.0)
+    for k in 0..m {
+        for q in f.l_start[k]..f.l_start[k + 1] {
+            let r = f.l_at[f.l_index[q]]
+            f.lr_index[filled[r]] = f.l_row[k]
+            f.lr_value[filled[r]] = f.l_value[q]
+            filled[r] += 1
+        }
+    }
+    f.u_end = f.u_start[1..m + 1].to_vec()
+    f.u_start.truncate(m)
+    let spare: u64 = 5
+    f.ur_end = std.Vec.filled(m, 0u64)
+    for i in f.u_index { f.ur_end[f.u_at[i]] += 1 }
+    f.ur_start.clear()
+    let room: u64 = 0
+    for k in 0..m {
+        f.ur_start.push(room)
+        room += f.ur_end[k] + spare
+        f.ur_end[k] = f.ur_start[k]
+    }
+    f.ur_space = std.Vec.filled(m, spare)
+    f.ur_index.clear()
+    f.ur_value.clear()
+    lp_resize(mut f.ur_index, room, 0)
+    lp_resize(mut f.ur_value, room, 0.0)
+    for k in 0..m {
+        for q in f.u_start[k]..f.u_end[k] {
+            let r = f.u_at[f.u_index[q]]
+            let at = f.ur_end[r]
+            f.ur_index[at] = f.u_row[k]
+            f.ur_value[at] = f.u_value[q]
+            f.ur_end[r] = at + 1
+        }
+    }
+    f.r_row.clear(); f.r_start.clear(); f.r_start.push(0); f.r_index.clear(); f.r_value.clear()
+    f.updates = 0
+    f.size = f.l_index.len() + f.u_index.len() + m
+}
+
+/// Solves with a triangle, stage after stage from the first or from the last; `pivot` is empty where the diagonal is one.
+@inline
+priv fn lp_sweep(down: bool, row: [u64], pivot: [f64], start: [u64], end: [u64], index: [u64], value: [f64], mut v: LpVec) {
+    let stages = row.len()
+    v.index.clear()
+    v.known = true
+    let k: u64 = 0
+    for step in 0..stages {
+        k = if down { stages - 1 - step } else { step }
+        let i = row[k]
+        if i == LP_NONE { continue }
+        let x = v.array[i]
+        if x == 0.0 { continue }
+        if std.f64.abs(x) <= LP_TINY {
+            v.array[i] = 0.0
+            continue
+        }
+        if pivot.len() > 0 {
+            x /= pivot[k]
+            v.array[i] = x
+        }
+        v.index.push(i)
+        let (from, to) = (start[k], end[k])
+        let at = index[from..to]
+        let by = value[from..to]
+        for q in 0..at.len() { v.array[at[q]] -= x * by[q] }
+    }
+}
+/// The same for a right side with few entries: first the stages that can be reached, by a walk in depth, then the numbers
+/// (Gilbert and Peierls, 1988).
+priv fn lp_reach(at: [u64], row: [u64], pivot: [f64], start: [u64], end: [u64], index: [u64], value: [f64], mut v: LpVec) {
+    v.order.clear()
+    if v.mark.len() < row.len() { lp_resize(mut v.mark, row.len(), false) }
+    for w in 0..v.index.len() {
+        let k = at[v.index[w]]
+        if v.mark_at(k) { continue }
+        let q = start[k]
+        loop {
+            if q < end[k] {
+                let next = at[index[q]]
+                q += 1
+                if !v.mark_at(next) {
+                    v.stack.push((k, q))
+                    k = next
+                    q = start[k]
+                }
+            } else {
+                v.order.push(k)
+                let .Some(top) = v.stack.try_pop() else { break }
+                k = top.0
+                q = top.1
+            }
+        }
+    }
+    v.index.clear()
+    for w in 0..v.order.len() {
+        let k = v.order[v.order.len() - 1 - w]
+        v.mark[k] = false
+        let i = row[k]
+        let x = v.array[i]
+        if std.f64.abs(x) <= LP_TINY {
+            v.array[i] = 0.0
+            continue
+        }
+        if pivot.len() > 0 {
+            x /= pivot[k]
+            v.array[i] = x
+        }
+        v.index.push(i)
+        for q in start[k]..end[k] { v.array[index[q]] -= x * value[q] }
+    }
+}
+/// Marks stage k and tells whether it was marked.
+@inline
+fn LpVec.mark_at(mut v: LpVec, k: u64) -> bool {
+    let was = v.mark[k]
+    v.mark[k] = true
+    was
+}
+
+/// v becomes B^-1 v. `expected` is the share of entries that such answers had before.
+fn LpLu.ftran(f: LpLu, mut v: LpVec, expected: f64) {
+    let m = f.m
+    if m == 0 { return }
+    if !v.known || v.density() > FULL || expected > 0.15 {
+        lp_sweep(false, f.l_row, [], f.l_start, f.l_start[1..m + 1], f.l_index, f.l_value, mut v)
+    } else {
+        lp_reach(f.l_at, f.l_row, [], f.l_start, f.l_start[1..m + 1], f.l_index, f.l_value, mut v)
+    }
+    for k in 0..f.r_row.len() {
+        let i = f.r_row[k]
+        let before = v.array[i]
+        let after = before
+        for q in f.r_start[k]..f.r_start[k + 1] { after -= v.array[f.r_index[q]] * f.r_value[q] }
+        if before == 0.0 && after == 0.0 { continue }
+        if before == 0.0 { v.index.push(i) }
+        v.array[i] = if std.f64.abs(after) < LP_TINY { LP_ZERO } else { after }
+    }
+    v.tidy()
+    v.save()
+    if v.density() > FULL || expected > FULL_AFTER {
+        lp_sweep(true, f.u_row, f.u_pivot, f.u_start, f.u_end, f.u_index, f.u_value, mut v)
+    } else {
+        lp_reach(f.u_at, f.u_row, f.u_pivot, f.u_start, f.u_end, f.u_index, f.u_value, mut v)
+    }
+    v.order_list()
+}
+/// v becomes B^-T v.
+fn LpLu.btran(f: LpLu, mut v: LpVec, expected: f64) {
+    let m = f.m
+    if m == 0 { return }
+    if !v.known || v.density() > FULL || expected > 0.15 {
+        lp_sweep(false, f.u_row, f.u_pivot, f.ur_start, f.ur_end, f.ur_index, f.ur_value, mut v)
+    } else {
+        lp_reach(f.u_at, f.u_row, f.u_pivot, f.ur_start, f.ur_end, f.ur_index, f.ur_value, mut v)
+    }
+    v.tidy()
+    v.save()
+    let k = f.r_row.len()
+    while k > 0 {
+        k -= 1
+        let x = v.array[f.r_row[k]]
+        if x == 0.0 { continue }
+        for q in f.r_start[k]..f.r_start[k + 1] { v.add(f.r_index[q], -x * f.r_value[q]) }
+    }
+    v.tidy()
+    if v.density() > FULL || expected > FULL_AFTER {
+        lp_sweep(true, f.l_row, [], f.lr_start, f.lr_start[1..m + 1], f.lr_index, f.lr_value, mut v)
+    } else {
+        lp_reach(f.l_at, f.l_row, [], f.lr_start, f.lr_start[1..m + 1], f.lr_index, f.lr_value, mut v)
+    }
+    v.order_list()
+}
+/// Puts another column in the place of row i. `col` is that column after `ftran`, `line` the unit vector of i after `btran`, both kept.
+fn LpLu.update(mut f: LpLu, col: LpVec, line: LpVec, i: u64) {
+    let k = f.u_at[i]
+    let pivot = f.u_pivot[k]
+    f.u_row[k] = LP_NONE
+    for q in f.ur_start[k]..f.ur_end[k] {
+        let c = f.u_at[f.ur_index[q]]
+        let at = f.u_start[c]
+        while f.u_index[at] != i { at += 1 }
+        let last = f.u_end[c] - 1
+        f.u_index[at] = f.u_index[last]
+        f.u_value[at] = f.u_value[last]
+        f.u_end[c] = last
+    }
+    for q in f.u_start[k]..f.u_end[k] {
+        let r = f.u_at[f.u_index[q]]
+        let at = f.ur_start[r]
+        while f.ur_index[at] != i { at += 1 }
+        let last = f.ur_end[r] - 1
+        f.ur_index[at] = f.ur_index[last]
+        f.ur_value[at] = f.ur_value[last]
+        f.ur_end[r] = last
+        f.ur_space[r] += 1
+    }
+    let from = f.u_index.len()
+    f.u_start.push(from)
+    for w in 0..col.kept_index.len() {
+        let r = col.kept_index[w]
+        if r == i { continue }
+        let x = col.kept_value[w]
+        f.u_index.push(r)
+        f.u_value.push(x)
+        let s = f.u_at[r]
+        if f.ur_space[s] == 0 { f.move_line(s) }
+        let at = f.ur_end[s]
+        f.ur_index[at] = i
+        f.ur_value[at] = x
+        f.ur_end[s] = at + 1
+        f.ur_space[s] -= 1
+    }
+    f.u_end.push(f.u_index.len())
+    f.ur_space.push(f.ur_space[k] + f.ur_end[k] - f.ur_start[k])
+    f.ur_start.push(f.ur_start[k])
+    f.ur_end.push(f.ur_start[k])
+    f.u_at[i] = f.u_row.len()
+    f.u_row.push(i)
+    f.u_pivot.push(pivot * col.array[i])
+    for w in 0..line.kept_index.len() {
+        if line.kept_index[w] == i { continue }
+        f.r_index.push(line.kept_index[w])
+        f.r_value.push(-line.kept_value[w] * pivot)
+    }
+    f.r_row.push(i)
+    f.r_start.push(f.r_index.len())
+    f.updates += 1
+}
+fn LpLu.move_line(mut f: LpLu, s: u64) {
+    let from = f.ur_start[s]
+    let count = f.ur_end[s] - from
+    let new = f.ur_index.len()
+    let space = count + count / 10 + 5
+    lp_resize(mut f.ur_index, new + space, 0)
+    lp_resize(mut f.ur_value, new + space, 0.0)
+    for q in 0..count {
+        f.ur_index[new + q] = f.ur_index[from + q]
+        f.ur_value[new + q] = f.ur_value[from + q]
+    }
+    f.ur_start[s] = new
+    f.ur_end[s] = new + count
+    f.ur_space[s] = space - count
+}
+/// Entries that a solve with everything in it walks.
+fn LpLu.weight(f: LpLu) -> u64 { f.l_index.len() + f.u_index.len() + 2 * f.r_index.len() + f.u_row.len() }

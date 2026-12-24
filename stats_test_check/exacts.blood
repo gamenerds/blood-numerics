@@ -1,0 +1,112 @@
+namespace stats_test_check
+
+fn lambda(c: replay.Case) -> f64 fails { replay.Skip } {
+    if !c.has("lambda_") { return 1.0 }
+    if c.get("lambda_")? is .Text(t) {
+        return match t {
+            "pearson" => 1.0,
+            "log-likelihood" => 0.0,
+            "freeman-tukey" => -0.5,
+            "mod-log-likelihood" => -1.0,
+            "neyman" => -2.0,
+            _ => 2.0 / 3.0,
+        }
+    }
+    c.num("lambda_", 1.0)?
+}
+fn exact(r: stats.ExactResult) -> replay.Val { numbers([r.statistic, r.pvalue], []) }
+/// Tables of frequencies and counts, and what is made of several p-values.
+fn exacts(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "power_divergence" => {
+            let (x, o) = (c.f("f_obs")?, stats.PowerDivergence { f_exp: array(c, "f_exp")?, ddof: c.num("ddof", 0.0)?, lambda: lambda(c)?, along: along(c)? })
+            unless_failed(try { stats.power_divergence(x, o)? })
+        }
+        "chisquare" => {
+            let (x, o) = (c.f("f_obs")?, stats.Chisquare { f_exp: array(c, "f_exp")?, ddof: c.num("ddof", 0.0)?, sum_check: c.flag("sum_check", true)?, along: along(c)? })
+            unless_failed(try { stats.chisquare(x, o)? })
+        }
+        "margins" => {
+            let l = Vec.new<replay.Val>()
+            for m in stats.margins(c.f("a")?) { l.push(replay.vf(m)) }
+            .List(l)
+        }
+        "expected_freq" => replay.vf(stats.expected_freq(c.f("observed")?)),
+        "crosstab" => {
+            if c.flag("sparse", false)? { fail .Skip }
+            let lists = Vec.new<Vec<f64>>()
+            for a in samples(c)? { lists.push(a.data.clone()) }
+            let levels = Vec.new<Option<Vec<f64>>>()
+            if c.has("levels") && c.get("levels")? is .List(l) { for v in l { levels.push(if v is .None { .None } else { .Some(v.f()?.data.clone()) }) } }
+            let r = stats.crosstab(lists, levels)
+            let l = Vec.new<replay.Val>()
+            for e in r.elements { l.push(replay.vl(e)) }
+            .List([.List(l), replay.vf(r.count)])
+        }
+        "association" => {
+            let (x, o) = (c.f("observed")?, stats.Association {
+                method: match c.text("method", "cramer")? {
+                    "cramer" => .Cramer,
+                    "tschuprow" => .Tschuprow,
+                    _ => .Pearson,
+                },
+                correction: c.flag("correction", false)?,
+                lambda: lambda(c)?,
+            })
+            if (try { stats.association(x, o)? }) is .Ok(v) { replay.vf(nd.scalar(v)) } else { .Text("fails") }
+        }
+        "chi2_contingency" => {
+            let (x, o) = (c.f("observed")?, stats.Chi2Contingency { correction: c.flag("correction", true)?, lambda: lambda(c)?, method: resampling(c)? })
+            if (try { stats.chi2_contingency(x, o)? }) is .Ok(r) { numbers([r.statistic, r.pvalue, r.dof], [r.expected_freq]) } else { .Text("fails") }
+        }
+        "relative_risk" => {
+            let r = stats.relative_risk(c.int("exposed_cases", 0)?.to_u64(), c.int("exposed_total", 0)?.to_u64(), c.int("control_cases", 0)?.to_u64(), c.int("control_total", 0)?.to_u64())
+            numbers([r.relative_risk], [])
+        }
+        "odds_ratio" => numbers([stats.odds_ratio(c.f("table")?, if c.text("kind", "conditional")? == "sample" { .Sample } else { .Conditional }).statistic], []),
+        "fisher_exact" => exact(stats.fisher_exact(c.f("table")?, stats.FisherExact { alternative: alternative(c)?, method: resampling(c)? })),
+        "barnard_exact" => exact(stats.barnard_exact(c.f("table")?, stats.BarnardExact { alternative: alternative(c)?, pooled: c.flag("pooled", true)? })),
+        "boschloo_exact" => exact(stats.boschloo_exact(c.f("table")?, stats.BoschlooExact { alternative: alternative(c)? })),
+        "poisson_means_test" => exact(stats.poisson_means_test(c.int("k1", 0)?.to_u64(), c.num("n1", 0.0)?, c.int("k2", 0)?.to_u64(), c.num("n2", 0.0)?, c.num("diff", 0.0)?, alternative(c)?)),
+        "combine_pvalues" => pair(stats.combine_pvalues(c.f("pvalues")?, stats.CombinePvalues {
+            method: match c.text("method", "fisher")? {
+                "fisher" => .Fisher,
+                "pearson" => .Pearson,
+                "mudholkar_george" => .MudholkarGeorge,
+                "tippett" => .Tippett,
+                _ => .Stouffer,
+            },
+            weights: array(c, "weights")?,
+            along: along(c)?,
+        })),
+        "false_discovery_control" => replay.vf(stats.false_discovery_control(c.f("ps")?, if c.text("method", "bh")? == "by" { .BY } else { .BH }, axis_of(c, .At(0))?)),
+        "median_test" => {
+            let lists = Vec.new<Vec<f64>>()
+            for a in samples(c)? { lists.push(a.data.clone()) }
+            let o = stats.MedianTest {
+                ties: match c.text("ties", "below")? {
+                    "below" => .Below,
+                    "above" => .Above,
+                    _ => .Ignore,
+                },
+                correction: c.flag("correction", true)?,
+                lambda: lambda(c)?,
+                nan: nans(c)?,
+            }
+            if (try { stats.median_test(lists, o)? }) is .Ok(r) { numbers([r.statistic, r.pvalue, r.median], if r.median != r.median { Vec.new<nd.Array<f64>>() } else { [r.table].to_vec() }) } else { .Text("fails") }
+        }
+        "binomtest" => {
+            let (k, n, p) = (c.f("k")?, c.f("n")?, if c.has("p") { c.f("p")? } else { nd.scalar(0.5f64) })
+            let shape = nd.broadcast_shapes(nd.broadcast_shapes(k.shape, n.shape), p.shape)
+            let (kk, nn, pp) = (k.broadcast_to(shape), n.broadcast_to(shape), p.broadcast_to(shape))
+            let (s, q) = (Vec.new<f64>(), Vec.new<f64>())
+            for i in 0..kk.data.len() {
+                let r = stats.binomtest(kk.data[i], nn.data[i], pp.data[i], alternative(c)?)
+                s.push(r.statistic)
+                q.push(r.pvalue)
+            }
+            .List([replay.vf(nd.of(shape, s)), replay.vf(nd.of(shape, q))])
+        }
+        _ => fail .Skip,
+    }
+}

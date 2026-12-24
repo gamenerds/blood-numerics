@@ -1,0 +1,144 @@
+namespace optimize
+
+// The matrices the least squares methods work with: full ones, sparse ones, and ones known only by their products.
+
+/// A sparse matrix, one row after the other: row i holds `data[k]` in column `indices[k]` for k from `indptr[i]` up to `indptr[i + 1]`.
+pub struct SparseRows { pub rows: u64, pub cols: u64, pub indptr: Vec<u64>, pub indices: Vec<u64>, pub data: Vec<f64> }
+/// The numbers of a full matrix that are not 0.
+pub fn sparse_rows(a: nd.Array<f64>) -> SparseRows {
+    assert a.shape.len() == 2
+    let s = SparseRows { rows: a.shape[0], cols: a.shape[1], indptr: [0], indices: [], data: [] }
+    for i in 0..s.rows {
+        for j in 0..s.cols {
+            let v = a.data[i * s.cols + j]
+            if v != 0.0 {
+                s.indices.push(j)
+                s.data.push(v)
+            }
+        }
+        s.indptr.push(s.data.len())
+    }
+    s
+}
+pub fn SparseRows.dense(s: SparseRows) -> nd.Array<f64> {
+    let out = zeros(s.rows * s.cols)
+    for i in 0..s.rows { for k in s.indptr[i]..s.indptr[i + 1] { out[i * s.cols + s.indices[k]] += s.data[k] } }
+    nd.of([s.rows, s.cols], out)
+}
+fn SparseRows.check(s: SparseRows) {
+    assert s.indptr.len() == s.rows + 1 && s.indices.len() == s.data.len() && s.indptr[s.rows] == s.data.len()
+    for j in s.indices { assert j < s.cols }
+}
+
+@derive(Copy, Eq)
+enum Kind { Dense, Sparse, Products }
+/// left * a * right, where left and right are diagonals; an empty one is all ones.
+struct Matrix {
+    m: u64
+    n: u64
+    kind: Kind = .Dense
+    /// row after row, or the numbers of a sparse matrix
+    a: Vec<f64> = []
+    indptr: Vec<u64> = []
+    indices: Vec<u64> = []
+    /// where the products of `Products` are asked for
+    at: Vec<f64> = []
+    left: Vec<f64> = []
+    right: Vec<f64> = []
+}
+fn full(m: u64, n: u64, a: Vec<f64>) -> Matrix {
+    assert a.len() == m * n
+    Matrix { m, n, a: a.clone() }
+}
+fn SparseRows.matrix(s: SparseRows) -> Matrix {
+    s.check()
+    Matrix { m: s.rows, n: s.cols, kind: .Sparse, a: s.data.clone(), indptr: s.indptr.clone(), indices: s.indices.clone() }
+}
+fn times(a: [f64], b: [f64]) -> Vec<f64> { std.Vec.from_fn(a.len(), { i => a[i] * b[i] }) }
+/// The product with a vector.
+fn Matrix.dot(s: Matrix, x: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> Vec<f64> {
+    let v = if s.right.len() > 0 { times(x, s.right) } else { x.to_vec() }
+    let out = match s.kind {
+        .Dense => linalg.matvec(s.a, v, s.m, s.n),
+        .Sparse => sparse_dot(s, v),
+        .Products => {
+            tell(.JacDot, s.at, mut v)
+            assert v.len() == s.m
+            v
+        }
+    }
+    if s.left.len() > 0 { times(out, s.left) } else { out }
+}
+@overflow(wrap)
+priv fn sparse_dot(s: Matrix, v: [f64]) -> Vec<f64> {
+    let out = zeros(s.m)
+    for i in 0..s.m {
+        let sum: f64 = 0.0
+        for k in s.indptr[i]..s.indptr[i + 1] { sum += s.a[k] * v[s.indices[k]] }
+        out[i] = sum
+    }
+    out
+}
+/// The product of the transposed matrix with a vector.
+fn Matrix.tdot(s: Matrix, x: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> Vec<f64> {
+    let v = if s.left.len() > 0 { times(x, s.left) } else { x.to_vec() }
+    let out = match s.kind {
+        .Dense => rows_added(s.a, v, s.m, s.n),
+        .Sparse => {
+            let out = zeros(s.n)
+            for i in 0..s.m { for k in s.indptr[i]..s.indptr[i + 1] { out[s.indices[k]] += s.a[k] * v[i] } }
+            out
+        }
+        .Products => {
+            tell(.JacTransposedDot, s.at, mut v)
+            assert v.len() == s.n
+            v
+        }
+    }
+    if s.right.len() > 0 { times(out, s.right) } else { out }
+}
+/// x a, for `a` with m rows.
+@overflow(wrap)
+fn rows_added(a: [f64], x: [f64], m: u64, n: u64) -> Vec<f64> {
+    let out = zeros(n)
+    for i in 0..m {
+        let v = x[i]
+        for j in 0..n { out[j] += v * a[i * n + j] }
+    }
+    out
+}
+/// Every row times its number, for good.
+fn Matrix.scale_rows(mut s: Matrix, by: [f64]) {
+    match s.kind {
+        .Dense => { for i in 0..s.m { for j in 0..s.n { s.a[i * s.n + j] *= by[i] } } }
+        .Sparse => { for i in 0..s.m { for k in s.indptr[i]..s.indptr[i + 1] { s.a[k] *= by[i] } } }
+        .Products => { s.left = by.to_vec() }
+    }
+}
+/// The matrix with every column times its number.
+fn Matrix.scaled(s: Matrix, by: [f64]) -> Matrix {
+    let out = s.clone()
+    if s.kind == .Dense {
+        for i in 0..s.m { for j in 0..s.n { out.a[i * s.n + j] *= by[j] } }
+    } else {
+        out.right = by.to_vec()
+    }
+    out
+}
+/// The sum of the squares in each column.
+fn Matrix.column_squares(s: Matrix) -> Vec<f64> {
+    let out = zeros(s.n)
+    match s.kind {
+        .Dense => { for i in 0..s.m { for j in 0..s.n { out[j] += s.a[i * s.n + j] * s.a[i * s.n + j] } } }
+        .Sparse => { for k in 0..s.a.len() { out[s.indices[k]] += s.a[k] * s.a[k] } }
+        .Products => assert false,
+    }
+    out
+}
+/// Some columns of a full matrix.
+fn Matrix.columns(s: Matrix, which: [u64]) -> Matrix {
+    assert s.kind == .Dense
+    let a = Vec.with_capacity<f64>(s.m * which.len())
+    for i in 0..s.m { for j in which { a.push(s.a[i * s.n + j]) } }
+    Matrix { m: s.m, n: which.len(), a }
+}

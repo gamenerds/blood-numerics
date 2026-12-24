@@ -1,0 +1,193 @@
+namespace stats
+
+/// Do normal samples have the same variance?
+pub fn bartlett(samples: [nd.Array<f64>], along: Along = Along {}) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 1) { b =>
+        let k = b.len().to_f64()
+        let (all, pooled, logs, shares): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+        for x in b {
+            let df = x.len().to_f64() - 1.0
+            let v = t_var(x, 1.0)
+            all += df
+            pooled += df * v
+            logs += df * std.f64.ln(v)
+            shares += 1.0 / df
+        }
+        let t = (all * std.f64.ln(pooled / all) - logs) / (1.0 + (shares - 1.0 / all) / (3.0 * (k - 1.0)))
+        (if t < 0.0 { 0.0 } else { t }, t_p_chi2(t, k - 1.0))
+    }
+}
+
+/// What the distances are measured from: `Trimmed` is the mean without this share of the numbers at each end.
+@derive(Copy)
+pub enum Center { Mean, Median, Trimmed(f64) }
+priv fn t_center(x: [f64], c: Center) -> f64 {
+    match c {
+        .Mean => nd.mean_of(x),
+        .Median => nd.median_of(x),
+        .Trimmed(share) => t_trim_mean(x, share),
+    }
+}
+/// The distances of each sample from its center.
+priv fn t_distances(b: [Vec<f64>], c: Center) -> Vec<Vec<f64>> {
+    let out = b.to_vec()
+    for x in mut out {
+        let m = t_center(x, c)
+        for v in mut x { v = std.f64.abs(v - m) }
+    }
+    out
+}
+/// Do samples have the same variance? Levene's test, and with the median that of Brown and Forsythe.
+pub fn levene(samples: [nd.Array<f64>], center: Center = .Median, along: Along = Along {}) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 1) { b =>
+        let z = t_distances(b, center)
+        let means = Vec.new<f64>()
+        let (n, mean): (f64, f64) = (0.0, 0.0)
+        for x in z {
+            means.push(nd.mean_of(x))
+            n += x.len().to_f64()
+            mean += x.len().to_f64() * means[means.len() - 1]
+        }
+        mean /= n
+        let (between, within): (f64, f64) = (0.0, 0.0)
+        for i in 0..z.len() {
+            between += z[i].len().to_f64() * (means[i] - mean) * (means[i] - mean)
+            within += t_squares(z[i], means[i])
+        }
+        let (dfn, dfd) = (b.len().to_f64() - 1.0, n - b.len().to_f64())
+        let w = dfd * between / (dfn * within)
+        (w, special.fdtrc(dfn, dfd, w))
+    }
+}
+/// Do samples have the same variance? Fligner and Killeen's test on normal scores of ranks.
+pub fn fligner(samples: [nd.Array<f64>], center: Center = .Median, along: Along = Along {}) -> SignificanceResult requires samples.len() > 1 {
+    t_test(samples, along, Way {}, 1) { b =>
+        let scores = t_rank(t_joined(t_distances(b, center)), .Average)
+        let n = scores.len().to_f64()
+        for r in mut scores { r = special.ndtri(r / (2.0 * (n + 1.0)) + 0.5) }
+        let mean = nd.mean_of(scores)
+        let sum: f64 = 0.0
+        let at: u64 = 0
+        for x in b {
+            let d = nd.mean_of(scores[at..at + x.len()]) - mean
+            sum += x.len().to_f64() * d * d
+            at += x.len()
+        }
+        let t = sum / t_var(scores, 1.0)
+        (t, t_p_chi2(t, b.len().to_f64() - 1.0))
+    }
+}
+
+/// Do two samples have the same scale? Mood's test, with P. W. Mielke's formulas for ties (Note on some squared rank tests with existing ties, 1967).
+pub fn mood(x: nd.Array<f64>, y: nd.Array<f64>, o: Ttest = Ttest {}) -> SignificanceResult {
+    t_test([x.clone(), y.clone()], o.along, Way {}, 0) { b =>
+        let (m, n) = (b[0].len().to_f64(), b[1].len().to_f64())
+        let all = m + n
+        if all < 3.0 || m == 0.0 || n == 0.0 { return (std.f64.NAN, std.f64.NAN) }
+        let joined = t_joined(b)
+        let order = nd.order_of(joined)
+        let (sum, ties): (f64, f64) = (0.0, 0.0)
+        let i: u64 = 0
+        while i < order.len() {
+            let j = i
+            let mine: f64 = 0.0
+            let squares: f64 = 0.0
+            while j < order.len() && joined[order[j]] == joined[order[i]] {
+                if order[j] < b[0].len() { mine += 1.0 }
+                let d = (j + 1).to_f64() - (all + 1.0) / 2.0
+                squares += d * d
+                j += 1
+            }
+            let t = (j - i).to_f64()
+            sum += mine * (squares / t)
+            let around = all - (i + j).to_f64()
+            ties += t * (t * t - 1.0) * (t * t - 4.0 + 15.0 * around * around)
+            i = j
+        }
+        let mean = m * (all * all - 1.0) / 12.0
+        let spread = m * n * (all + 1.0) * (all * all - 4.0) / 180.0 - m * n / (180.0 * all * (all - 1.0)) * ties
+        let z = (sum - mean) / std.f64.sqrt(spread)
+        (z, t_p_normal(z, o.alternative))
+    }
+}
+
+/// `Auto` is `Exact` for small samples without ties and `Asymptotic` for others.
+pub enum RankTestMethod { Auto, Exact, Asymptotic, Permutation(PermutationMethod) }
+pub struct RankTest { pub alternative: Alternative = .TwoSided, pub method: RankTestMethod = .Auto, pub along: Along = Along {} }
+/// Do two samples have the same scale? The Ansari-Bradley test. `Greater`: that of `x` is the greater one.
+pub fn ansari(x: nd.Array<f64>, y: nd.Array<f64>, o: RankTest = RankTest {}) -> SignificanceResult {
+    let samples = [x.clone(), y.clone()]
+    let ties = t_any_lane(samples, o.along, Way {}) { b => t_tied(t_joined(b)) }
+    let null = Counts {}
+    t_test(samples, o.along, Way {}, 1) { b =>
+        let (n, m) = (b[0].len(), b[1].len())
+        let ab = t_ansari(b)
+        let tied = ties ?? t_tied(t_joined(b))
+        let exact = o.method is .Exact || (o.method is .Auto && m < 55 && n < 55 && !tied)
+        if o.method is .Permutation(p) {
+            let turned: Alternative = match o.alternative {
+                .Less => .Greater,
+                .Greater => .Less,
+                .TwoSided => .TwoSided,
+            }
+            return (ab, t_permuted(b, .Independent, turned, p) { x => t_ansari(x) })
+        }
+        if exact {
+            if null.n != n || null.m != m { null = t_ansari_null(n, m) }
+            let d = ab - ((n + 1) / 2 * (1 + n / 2)).to_f64()
+            let low = null.upto(std.f64.ceil(d))
+            let high = null.from(std.f64.floor(d))
+            let p = match o.alternative {
+                .TwoSided => 2.0 * std.f64.min(low, high),
+                .Greater => low,
+                .Less => high,
+            }
+            return (ab, std.f64.min(p, 1.0))
+        }
+        let (a, c) = (n.to_f64(), m.to_f64())
+        let all = a + c
+        let odd = (n + m) % 2 == 1
+        let mean = if odd { a * (all + 1.0) * (all + 1.0) / 4.0 / all } else { a * (all + 2.0) / 4.0 }
+        let squares: f64 = 0.0
+        for r in t_folded(t_joined(b)) { squares += r * r }
+        let spread = if odd {
+            a * c * (16.0 * all * squares - (all + 1.0) * (all + 1.0) * (all + 1.0) * (all + 1.0)) / (16.0 * all * all * (all - 1.0))
+        } else {
+            a * c * (16.0 * squares - all * (all + 2.0) * (all + 2.0)) / (16.0 * all * (all - 1.0))
+        }
+        (ab, t_p_normal((mean - ab) / std.f64.sqrt(spread), o.alternative))
+    }
+}
+/// Ranks counted from the nearer end.
+priv fn t_folded(x: [f64]) -> Vec<f64> {
+    let r = t_rank(x, .Average)
+    let n = r.len().to_f64()
+    for v in mut r { v = std.f64.min(v, n - v + 1.0) }
+    r
+}
+priv fn t_ansari(b: [Vec<f64>]) -> f64 { t_total(t_folded(t_joined(b))[0..b[0].len()]) }
+
+/// How many ways there are to each value of a statistic, from its least one up, for samples of `n` and `m`.
+struct Counts { n: u64 = 0, m: u64 = 0, ways: Vec<f64> = [], total: f64 = 1.0 }
+fn Counts.upto(c: Counts, k: f64) -> f64 { if k < 0.0 { 0.0 } else { t_total(c.ways[0..std.num.min(k.to_u64() + 1, c.ways.len())]) / c.total } }
+fn Counts.from(c: Counts, k: f64) -> f64 { t_total(c.ways[std.num.min(std.f64.max(k, 0.0).to_u64(), c.ways.len())..c.ways.len()]) / c.total }
+/// Sums of `n` of the scores 1, 2, .., 2, 1, counted one score after the other.
+priv fn t_ansari_null(n: u64, m: u64) -> Counts {
+    let all = n + m
+    let least = (n + 1) / 2 * (1 + n / 2)
+    let most = least + n * m / 2
+    let ways = Vec.new<Vec<f64>>()
+    for _ in 0..n + 1 { ways.push(Vec.filled<f64>(most + 1, 0.0)) }
+    ways[0][0] = 1.0
+    for i in 0..all {
+        let score = std.num.min(i + 1, all - i)
+        let k = std.num.min(i + 1, n)
+        while k > 0 {
+            for s in score..most + 1 { ways[k][s] += ways[k - 1][s - score] }
+            k -= 1
+        }
+    }
+    let out = ways[n][least..most + 1].to_vec()
+    let total = t_total(out)
+    Counts { n, m, ways: out, total }
+}

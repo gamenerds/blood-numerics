@@ -1,0 +1,279 @@
+namespace optimize
+
+/// What the methods with a gradient share. The step of differences is `eps`, or `finite_diff_rel_step` times x with
+/// `jac` TwoPoint and ThreePoint; both hold one number for all variables or one for each.
+pub struct Bfgs {
+    pub gtol: f64 = 1e-5
+    /// The order of the norm that is compared with `gtol`.
+    pub norm: f64 = std.f64.INFINITY
+    pub eps: Vec<f64> = [1.4901161193847656e-8f64]
+    pub maxiter: Option<u64> = .None
+    pub finite_diff_rel_step: Vec<f64> = []
+    /// The search ends when a step is not longer than this share of x.
+    pub xrtol: f64 = 0.0
+    pub c1: f64 = 1e-4
+    pub c2: f64 = 0.9
+    /// Symmetric and positive definite.
+    pub hess_inv0: Option<nd.Array<f64>> = .None
+    pub return_all: bool = false
+}
+pub struct Cg {
+    pub gtol: f64 = 1e-5
+    pub norm: f64 = std.f64.INFINITY
+    pub eps: Vec<f64> = [1.4901161193847656e-8f64]
+    pub maxiter: Option<u64> = .None
+    pub finite_diff_rel_step: Vec<f64> = []
+    pub c1: f64 = 1e-4
+    pub c2: f64 = 0.4
+    pub return_all: bool = false
+}
+priv fn gradient_verdict(lost: bool, k: u64, maxiter: u64, gnorm: f64, fval: f64, x: [f64]) -> (i64, str) {
+    if lost { (2, PR_LOSS.clone()) } else if k >= maxiter { (1, MAXITER.clone()) } else if std.f64.is_nan(gnorm) || std.f64.is_nan(fval) || any_nan(x) { (3, NAN_RESULT.clone()) } else { (0, DONE.clone()) }
+}
+priv fn is_positive_definite(a: nd.Array<f64>, n: u64) -> bool {
+    if a.shape != [n, n] { return false }
+    for i in 0..n { for j in 0..i { if a.data[i * n + j] != a.data[j * n + i] { return false } } }
+    (try linalg.cholesky(a.data, n)) is .Ok(_)
+}
+
+/// The method of Broyden, Fletcher, Goldfarb and Shanno.
+pub fn bfgs(x0: [f64], jac: Jac, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Bfgs = Bfgs {}) -> OptimizeResult {
+    let n = x0.len()
+    let h = if o.hess_inv0 is .Some(a) {
+        assert is_positive_definite(a, n)
+        a.data.clone()
+    } else { linalg.identity(n) }
+    let maxiter = o.maxiter ?? n * 200
+    let fun = Fun.new(x0, jac, differences(jac, o.eps, o.finite_diff_rel_step, [], []), .Unknown, tell)
+    let fval = fun.f
+    let g = fun.g.clone()
+    let old = fval + norm2(g) / 2.0
+    let x = x0.to_vec()
+    let all = Vec.new<Vec<f64>>()
+    if o.return_all { all.push(x.clone()) }
+    let gnorm = vecnorm(g, o.norm)
+    let k: u64 = 0
+    let lost = false
+    while gnorm > o.gtol && k < maxiter {
+        let p = linalg.matvec(h, g, n, n)
+        for i in 0..n { p[i] = -p[i] }
+        let next = g.clone()
+        let line = search_step(mut fun, x, p, mut next, fval, .Some(old), Wolfe { c1: o.c1, c2: o.c2, amin: 1e-100, amax: .Some(1e100) }, tell, { (a: f64, x: [f64], g: [f64]) -> bool => true })
+        if line.alpha.is_none() {
+            lost = true
+            // what the second search leaves behind as the value before
+            break
+        }
+        let alpha = line.alpha ?? 0.0
+        fval = line.value
+        old = line.before
+        let s = scaled(p, alpha)
+        for i in 0..n { x[i] += s[i] }
+        if o.return_all { all.push(x.clone()) }
+        if !line.known {
+            fun.grad(x, tell)
+            copy_to(mut next, fun.g)
+        }
+        let y = minus(next, g)
+        g = move next
+        k += 1
+        gnorm = vecnorm(g, o.norm)
+        if gnorm <= o.gtol || alpha * norm2(p) <= o.xrtol * (o.xrtol + norm2(x)) { break }
+        if !std.f64.is_finite(fval) {
+            lost = true
+            break
+        }
+        let ys = dot(y, s)
+        let rho = if ys == 0.0 { 1000.0 } else { 1.0 / ys }
+        // (I - rho s y^T) H (I - rho y s^T) + rho s s^T, multiplied out; H need not be symmetric to the last bit
+        let hy = linalg.matvec(h, y, n, n)
+        let yh = zeros(n)
+        for i in 0..n { for j in 0..n { yh[j] += y[i] * h[i * n + j] } }
+        let both = rho * (rho * dot(y, hy) + 1.0)
+        for i in 0..n {
+            let a = both * s[i] - rho * hy[i]
+            let b = rho * s[i]
+            let row = h.items.slice_mut(i * n, (i + 1) * n)
+            for j in 0..n { row[j] += a * s[j] - b * yh[j] }
+        }
+    }
+    let (status, message) = gradient_verdict(lost, k, maxiter, gnorm, fval, x)
+    OptimizeResult { x, fun: fval, jac: g, hess_inv: .Some(nd.of([n, n], h)), nit: k, nfev: fun.nfev, njev: fun.ngev, success: status == 0, status, message, allvecs: all }
+}
+
+/// The conjugate gradient method of Polak and Ribière, with the safeguards of Gilbert and Nocedal (SIAM J. Optimization 2, 1992).
+pub fn cg(x0: [f64], jac: Jac, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Cg = Cg {}) -> OptimizeResult {
+    let n = x0.len()
+    let maxiter = o.maxiter ?? n * 200
+    let fun = Fun.new(x0, jac, differences(jac, o.eps, o.finite_diff_rel_step, [], []), .Unknown, tell)
+    let fval = fun.f
+    let g = fun.g.clone()
+    let old = fval + norm2(g) / 2.0
+    let x = x0.to_vec()
+    let all = Vec.new<Vec<f64>>()
+    if o.return_all { all.push(x.clone()) }
+    let p = scaled(g, -1.0)
+    let gnorm = vecnorm(g, o.norm)
+    let k: u64 = 0
+    let lost = false
+    while gnorm > o.gtol && k < maxiter {
+        let gg = dot(g, g)
+        let next = g.clone()
+        let line = search_step(mut fun, x, p, mut next, fval, .Some(old), Wolfe { c1: o.c1, c2: o.c2, amin: 1e-100, amax: .Some(1e100) }, tell, { (a: f64, x: [f64], g1: [f64]) -> bool =>
+            // this formula needs a check of its own that the next direction goes down
+            if vecnorm(g1, o.norm) <= o.gtol { return true }
+            let p1 = next_direction(g, g1, p, gg)
+            dot(p1, g1) <= -0.01 * dot(g1, g1)
+        })
+        if line.alpha.is_none() {
+            lost = true
+            break
+        }
+        let alpha = line.alpha ?? 0.0
+        fval = line.value
+        old = line.before
+        for i in 0..n { x[i] += alpha * p[i] }
+        if !line.known {
+            fun.grad(x, tell)
+            copy_to(mut next, fun.g)
+        }
+        p = next_direction(g, next, p, gg)
+        g = move next
+        gnorm = vecnorm(g, o.norm)
+        if o.return_all { all.push(x.clone()) }
+        k += 1
+    }
+    let (status, message) = gradient_verdict(lost, k, maxiter, gnorm, fval, x)
+    OptimizeResult { x, fun: fval, jac: g, nit: k, nfev: fun.nfev, njev: fun.ngev, success: status == 0, status, message, allvecs: all }
+}
+priv fn next_direction(g: [f64], g1: [f64], p: [f64], gg: f64) -> Vec<f64> {
+    let up: f64 = 0.0
+    for i in 0..g.len() { up += (g1[i] - g[i]) * g1[i] }
+    let beta = larger(0.0, up / gg)
+    std.Vec.from_fn(g.len(), { i => -g1[i] + beta * p[i] })
+}
+
+pub struct NewtonCg {
+    /// The mean size of a step's parts at which the search ends.
+    pub xtol: f64 = 1e-5
+    /// The step of the differences that stand in for a Hessian.
+    pub eps: f64 = 1.4901161193847656e-8
+    pub maxiter: Option<u64> = .None
+    pub c1: f64 = 1e-4
+    pub c2: f64 = 0.9
+    pub return_all: bool = false
+}
+/// Newton's method with the equations for each step solved by conjugate gradients, no further than it pays (Nocedal and
+/// Wright, "Numerical Optimization", algorithm 7.1). The gradient has to be given.
+pub fn newton_cg(x0: [f64], hess: Hess, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: NewtonCg = NewtonCg {}) -> OptimizeResult {
+    let n = x0.len()
+    let maxiter = o.maxiter ?? n * 200
+    let fun = Fun.new(x0, .Given, Difference {}, hess, tell)
+    let x = x0.to_vec()
+    let all = Vec.new<Vec<f64>>()
+    if o.return_all { all.push(x.clone()) }
+    let xtol = n.to_f64() * o.xtol
+    let fval = fun.f
+    let old: Option<f64> = .None
+    let g = fun.g.clone()
+    // the gradient that the last finished step began from
+    let known = Vec.new<f64>()
+    let moved = std.f64.MAX
+    let k: u64 = 0
+    let hcalls: u64 = 0
+    let status: i64 = 0
+    let message = DONE.clone()
+    while moved > xtol {
+        if k >= maxiter {
+            status = 1
+            message = "Warning: $MAXITER"
+            break
+        }
+        fun.grad(x, tell)
+        copy_to(mut g, fun.g)
+        let size: f64 = 0.0
+        for v in g { size += std.f64.abs(v) }
+        let enough = smaller(0.5, std.f64.sqrt(size)) * size
+        let step = zeros(n)
+        let r = g.clone()
+        let p = scaled(r, -1.0)
+        let rr = dot(r, r)
+        if fun.hess == .Given || fun.hess == .Update {
+            fun.hessian(x, tell)
+            hcalls += 1
+        }
+        let settled = false
+        for i in 0..20 * n {
+            let left: f64 = 0.0
+            for v in r { left += std.f64.abs(v) }
+            if left <= enough {
+                settled = true
+                break
+            }
+            let ap = match fun.hess {
+                .Unknown => {
+                    fun.grad(x, tell)
+                    let g1 = fun.g.clone()
+                    fun.grad(along(x, o.eps, p), tell)
+                    let out = Vec.with_capacity<f64>(n)
+                    for i in 0..n { out.push((fun.g[i] - g1[i]) / o.eps) }
+                    out
+                }
+                _ => {
+                    fun.move_to(x, tell)
+                    if fun.hess != .Given && fun.hess != .Update { hcalls += 1 }
+                    fun.product(p, tell)
+                }
+            }
+            let bend = dot(p, ap)
+            if 0.0 <= bend && bend <= 3.0 * EPS {
+                settled = true
+                break
+            }
+            if bend < 0.0 {
+                // no minimum that way: keep what there is, or go down the gradient
+                if i == 0 { step = scaled(g, -(rr / -bend)) }
+                settled = true
+                break
+            }
+            let a = rr / bend
+            for j in 0..n {
+                step[j] += a * p[j]
+                r[j] += a * ap[j]
+            }
+            let next = dot(r, r)
+            let beta = next / rr
+            for j in 0..n { p[j] = -r[j] + beta * p[j] }
+            rr = next
+        }
+        if !settled {
+            status = 3
+            message = "Warning: CG iterations didn't converge. The Hessian is not positive definite."
+            break
+        }
+        copy_to(mut known, g)
+        let next = g.clone()
+        let line = search_step(mut fun, x, step, mut next, fval, old, Wolfe { c1: o.c1, c2: o.c2 }, tell, { (a: f64, x: [f64], g: [f64]) -> bool => true })
+        if line.alpha.is_none() {
+            status = 2
+            message = "Warning: $PR_LOSS"
+            break
+        }
+        let alpha = line.alpha ?? 0.0
+        fval = line.value
+        old = .Some(line.before)
+        moved = 0.0
+        for i in 0..n {
+            let u = alpha * step[i]
+            x[i] += u
+            moved += std.f64.abs(u)
+        }
+        if o.return_all { all.push(x.clone()) }
+        k += 1
+    }
+    if status == 0 && (std.f64.is_nan(fval) || std.f64.is_nan(moved)) {
+        status = 3
+        message = NAN_RESULT.clone()
+    }
+    OptimizeResult { x, fun: fval, jac: known, nit: k, nfev: fun.nfev, njev: fun.ngev, nhev: hcalls, success: status == 0, status, message, allvecs: all }
+}
