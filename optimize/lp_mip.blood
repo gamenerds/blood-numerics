@@ -12,6 +12,8 @@ struct MipRules {
     nodes: u64 = LP_NONE
     /// Only points with a value below are of interest.
     below: f64 = std.f64.INFINITY
+    /// What presolve took out of the values; shares are of the whole.
+    offset: f64 = 0.0
     /// How many programs this one is inside of.
     level: u64 = 0
 }
@@ -92,6 +94,7 @@ fn mip_solve(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
             let marks = s.col_from.map { j => s.whole[j] }
             let inner = rules
             inner.below = rules.below - s.offset
+            inner.offset = rules.offset + s.offset
             // nothing may be left to search
             let got = if small.a.cols > 0 { mip_search(small, marks, inner) } else if inner.below > 0.0 { MipAnswer { end: .Optimal, value: 0.0, bound: 0.0 } } else { MipAnswer { end: .Infeasible } }
             got.value += s.offset
@@ -128,6 +131,7 @@ priv fn mip_search(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
     let n = p.a.cols
     let s = LpSimplex.new(p.clone())
     s.deadline = rules.lp.deadline
+    s.thrifty = true
     s.tol = std.f64.min(rules.lp.tol, 1e-7)
     s.tol_dual = std.f64.min(rules.lp.tol_dual, 1e-7)
     let t = Mip {
@@ -154,12 +158,12 @@ fn Mip.cutoff(t: Mip) -> f64 {
     let best = std.f64.min(t.value, t.rules.below)
     if best == std.f64.INFINITY { return best }
     if t.unit > 0.0 { return best - t.unit * (1.0 - 1e-5) }
-    best - std.f64.max(1e-6, 0.0) * std.f64.min(1.0, std.f64.max(1e-3, std.f64.abs(best)))
+    best - 1e-6 * std.f64.clamp(std.f64.abs(best + t.rules.offset), 1e-3, 1.0)
 }
 /// Whether the search may end with this bound for all that is open.
 fn Mip.close_enough(t: Mip, bound: f64) -> bool {
     if t.x.len() == 0 { return false }
-    bound >= t.cutoff() || t.value - bound <= std.f64.max(1e-6, t.rules.gap * std.f64.abs(t.value))
+    bound >= t.cutoff() || t.value - bound <= std.f64.max(1e-6, t.rules.gap * std.f64.abs(t.value + t.rules.offset))
 }
 fn Mip.over_limit(mut t: Mip) -> bool {
     if t.stopped is .Some(_) { return true }
@@ -346,8 +350,7 @@ priv fn Mip.choose(mut t: Mip, open: [u64], value: f64, mut low: Vec<f64>, mut h
     let best = ranked[0].1
     let most: f64 = -1.0
     let (tried, idle) = (0u64, 0u64)
-    let base = t.s.base.clone()
-    let way = t.s.way.clone()
+    let home: Option<LpBasis> = .None
     let point = t.point()
     let budget = t.s.most_iterations
     let changed = false
@@ -364,6 +367,7 @@ priv fn Mip.choose(mut t: Mip, open: [u64], value: f64, mut low: Vec<f64>, mut h
         }
         if dear || t.over_limit() { continue }
         tried += 1
+        if home.is_none() { home = .Some(t.s.kept_basis()) }
         let x = point[j]
         let gains: [f64; 2] = [0.0, 0.0]
         for side in 0u64..2 {
@@ -387,7 +391,7 @@ priv fn Mip.choose(mut t: Mip, open: [u64], value: f64, mut low: Vec<f64>, mut h
                     if !t.offer(y.clone()) { let _ = t.offer_fixed(y) }
                 }
             }
-            t.s.set_basis(base, way)
+            if home is .Some(b) { t.s.return_to(b) }
             if dead {
                 // the other side is all that is left
                 if up { high[j] = std.f64.floor(x) } else { low[j] = std.f64.ceil(x) }
