@@ -1,0 +1,163 @@
+namespace stats_more_check
+
+/// The best time of a run in microseconds, among some tens of milliseconds of runs.
+@inline
+fn timed(name: str, size: u64, f: || -> f64 from {}) needs { std.sys.Stdio } {
+    let best: f64 = std.f64.INFINITY
+    let all: f64 = 0.0
+    let runs: u64 = 0
+    while runs < 5 || (all < 6e4 && runs < 20000) {
+        let start = std.perf.now_ns()
+        let v: f64 = f()
+        let took = (std.perf.now_ns() - start).to_f64() / 1e3
+        if took < best { best = took }
+        all += took
+        runs += 1
+        v.black_box()
+    }
+    std.sys.Stdio.eprintln("$name $size $best")
+}
+fn bell(n: u64) -> nd.Array<f64> {
+    let g = nprand.default_rng(1)
+    nd.list(std.Vec.filled(n, 0.0f64).map { x => x + g.standard_normal() })
+}
+fn table_of(rows: u64, cols: u64) -> nd.Array<f64> { nd.of([rows, cols], bell(rows * cols).data.clone()) }
+/// A covariance of n numbers.
+fn spread(n: u64) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(n * n)
+    for i in 0..n { for j in 0..n { out.push(if i == j { 1.0 + i.to_f64() } else { 0.4 }) } }
+    nd.of([n, n], out)
+}
+fn quartic(x: f64) -> f64 { std.f64.exp(-x * x * x * x) }
+fn slope(x: f64) -> f64 { -4.0 * x * x * x * quartic(x) }
+
+fn speed_many() needs { std.sys.Stdio } fails { linalg.Error, scilinalg.Error } {
+    let g = nprand.default_rng(1)
+    let normal = stats.multivariate_normal([0.0, 1.0, 2.0], stats.Covariance.from_matrix(spread(3))?)
+    for n in [10u64, 1000, 100000] {
+        let x = table_of(n, 3)
+        timed("multivariate_normal.logpdf", n, { => (normal.logpdf(x) ?? x).data[0] })
+        timed("multivariate_normal.rvs", n, { => (normal.rvs([n], mut g) ?? x).data[0] })
+    }
+    let wide = stats.multivariate_normal([0.0, 0.0, 0.0, 0.0, 0.0], stats.Covariance.from_matrix(spread(5))?)
+    for n in [1u64, 10, 50] {
+        let x = table_of(n, 5)
+        timed("multivariate_normal.cdf", n, { => wide.cdf(x, mut g).data[0] })
+    }
+    let w = stats.wishart(7.0, spread(4))?
+    let m = stats.multinomial(50, [0.1, 0.2, 0.3, 0.15, 0.25])
+    let table = stats.random_table([20, 30, 10], [25, 15, 20])
+    for n in [10u64, 1000, 10000] {
+        timed("wishart.rvs", n, { => w.rvs([n], mut g).data[0] })
+        timed("multinomial.rvs", n, { => m.rvs([n], mut g).data[0].to_f64() })
+        timed("random_table.rvs", n, { => table.rvs([n], mut g).data[0].to_f64() })
+    }
+    for n in [3u64, 10, 100] { timed("ortho_group.rvs", n, { => stats.ortho_group(n).rvs([1], mut g).data[0] }) }
+    for n in [50u64, 500, 5000] {
+        let k = stats.gaussian_kde.new(table_of(1, n))?
+        let at = table_of(1, 100)
+        timed("gaussian_kde.pdf", n, { => k.pdf(at).data[0] })
+    }
+    for n in [10u64, 1000, 100000] {
+        let (x, y) = (bell(n).data, bell(n + 1).data)
+        let marks = x.map { v => v > 0.5 }
+        let c = stats.CensoredData.right_censored(x, marks)
+        let d = stats.CensoredData.new(y)
+        timed("ecdf", n, { => stats.ecdf(c).cdf.probabilities[0] })
+        timed("logrank", n, { => stats.logrank(c, d).statistic })
+    }
+}
+fn speed_even() needs { std.sys.Stdio } fails { spatial.QhullError } {
+    for n in [16u64, 1024, 65536] {
+        timed("Sobol", n, { =>
+            let e = stats.Sobol.new(10, nprand.SeedSequence.of(1))
+            (e.random(n) ?? nd.scalar(0.0f64)).data[0]
+        })
+        timed("Halton", n, { =>
+            let e = stats.Halton.new(10, nprand.SeedSequence.of(1))
+            (e.random(n) ?? nd.scalar(0.0f64)).data[0]
+        })
+        timed("LatinHypercube", n, { =>
+            let e = stats.LatinHypercube.new(10, nprand.SeedSequence.of(1))
+            (e.random(n) ?? nd.scalar(0.0f64)).data[0]
+        })
+    }
+    for (n, radius) in [(10u64, 0.1f64), (30, 0.0333), (100, 0.01)] {
+        timed("PoissonDisk.fill_space", n, { =>
+            let e = stats.PoissonDisk.new(2, nprand.SeedSequence.of(1), stats.PoissonDiskOptions { radius })
+            (e.fill_space() ?? nd.scalar(0.0f64)).data[0]
+        })
+    }
+    for n in [16u64, 256, 2048] {
+        let e = stats.Halton.new(5, nprand.SeedSequence.of(1))
+        let x = e.random(n)?
+        timed("discrepancy", n, { => stats.discrepancy(x) })
+        timed("geometric_discrepancy.mst", n, { => stats.geometric_discrepancy(x, .Mst) })
+    }
+}
+fn speed_samplers() needs { std.sys.Stdio } fails { stats.SamplingError } {
+    let g = nprand.default_rng(1)
+    let pinv = stats.NumericalInversePolynomial.new({ x => quartic(x) })?
+    let hinv = stats.NumericalInverseHermite.cubic({ x => special.ndtr(x) }, { x => std.f64.exp(-x * x / 2.0) * 0.3989422804014327 })?
+    let tdr = stats.TransformedDensityRejection.new({ x => quartic(x) }, { x => slope(x) }, mut g)?
+    let srou = stats.SimpleRatioUniforms.new({ x => quartic(x) }, stats.SimpleRatio { mode: .Some(0.0), pdf_area: 1.8128049541109541 })?
+    timed("NumericalInversePolynomial", 1, { => if (try { stats.NumericalInversePolynomial.new({ x => quartic(x) })? }) is .Ok(p) { p.ppf(0.3) } else { 0.0 } })
+    timed("NumericalInverseHermite", 1, { => if (try { stats.NumericalInverseHermite.cubic({ x => special.ndtr(x) }, { x => std.f64.exp(-x * x / 2.0) * 0.3989422804014327 })? }) is .Ok(p) { p.ppf(0.3) } else { 0.0 } })
+    timed("TransformedDensityRejection", 1, { => if (try { stats.TransformedDensityRejection.new({ x => quartic(x) }, { x => slope(x) }, mut g)? }) is .Ok(t) { t.hat_area() } else { 0.0 } })
+    timed("FastGeneratorInversion", 1, { => if (try { stats.FastGeneratorInversion.new(stats.gamma(2.5))? }) is .Ok(p) { p.ppf(0.3) } else { 0.0 } })
+    for n in [10u64, 1000, 100000] {
+        let pv = std.Vec.filled(n, 1.0f64)
+        for i in 0..n { pv[i] = 1.0 + (i % 7).to_f64() }
+        let urn = stats.DiscreteAliasUrn.new(pv)
+        timed("NumericalInversePolynomial.rvs", n, { => pinv.rvs(n, mut g)[0] })
+        timed("NumericalInverseHermite.rvs", n, { => hinv.rvs(n, mut g)[0] })
+        timed("TransformedDensityRejection.rvs", n, { => if (try { tdr.rvs(n, mut g, { x => quartic(x) }, { x => slope(x) })? }) is .Ok(v) { v[0] } else { 0.0 } })
+        timed("SimpleRatioUniforms.rvs", n, { => srou.rvs(n, mut g, { x => quartic(x) })[0] })
+        timed("DiscreteAliasUrn", n, { => stats.DiscreteAliasUrn.new(pv).rvs(1, mut g)[0].to_f64() })
+        timed("DiscreteAliasUrn.rvs", n, { => urn.rvs(n, mut g)[0].to_f64() })
+    }
+}
+fn speed_variables() needs { std.sys.Stdio } {
+    let normal = stats.Normal(1.0, 2.0)
+    let cut = stats.truncate(normal, -1.0, 2.0)
+    let old = stats.make_distribution(stats.gamma(2.3))
+    let both = stats.Mixture([normal.clone(), stats.Normal()])
+    let g = nprand.default_rng(1)
+    for n in [1u64, 1000, 100000] {
+        let x = bell(n).data
+        timed("Normal.pdf", n, { =>
+            let s: f64 = 0.0
+            for v in x { s += normal.pdf(v, .None) }
+            s
+        })
+        timed("Normal.cdf", n, { =>
+            let s: f64 = 0.0
+            for v in x { s += normal.cdf(v, .None) }
+            s
+        })
+        timed("Normal.sample", n, { => normal.sample(n, mut g, .None)[0] })
+    }
+    for n in [1u64, 100, 1000] {
+        let p = std.Vec.filled(n, 0.0f64).map { x => x + g.random() }
+        timed("truncated.cdf.quadrature", n, { =>
+            let s: f64 = 0.0
+            for v in p { s += cut.cdf(v, .Some(.Quadrature)) }
+            s
+        })
+        timed("Mixture.icdf", n, { =>
+            let s: f64 = 0.0
+            for v in p { s += both.icdf(v, .None) }
+            s
+        })
+    }
+    timed("make_distribution.lmoment", 1, { => old.lmoment(3, true, .None) })
+    timed("order_statistic.mean", 1, { => stats.order_statistic(normal, 2.0, 5.0).mean(.None) })
+    timed("truncated.entropy", 1, { => cut.entropy(.None) })
+    timed("truncated.mode", 1, { => cut.mode(.None) })
+}
+fn speed() needs { std.sys.Stdio } fails { linalg.Error, scilinalg.Error, spatial.QhullError, stats.SamplingError } {
+    speed_many()?
+    speed_even()?
+    speed_samplers()?
+    speed_variables()
+}
