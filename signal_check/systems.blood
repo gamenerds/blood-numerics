@@ -1,0 +1,231 @@
+namespace signal_check
+
+// Linear systems: scipy takes them as lists of two (b, a), three (z, p, k) or four (A, B, C, D) parts, or as objects.
+
+/// The parts of a system without its step, and the step.
+struct Parts { form: u64, of: Vec<replay.Val>, dt: Option<f64> }
+fn parts_of(v: replay.Val, stepped: bool) -> Parts fails { replay.Skip } {
+    if !(v is .List(_)) {
+        // rows of one array, or the numbers of a list
+        let a = v.f()?
+        let of = Vec.new<replay.Val>()
+        if a.shape.len() == 1 { for x in a.data { of.push(.Num(x)) } } else { for x in v.arrays()? { of.push(replay.vf(x)) } }
+        return parts_of(.List(of), stepped)?
+    }
+    let .List(l) = v else { fail .Skip }
+    let given = stepped
+    let of = Vec.new<replay.Val>()
+    for x in l { if x is .Text(_) { given = true } else { of.push(x.clone()) } }
+    let dt: Option<f64> = .None
+    if given {
+        let last = of[of.len() - 1].clone()
+        of.truncate(of.len() - 1)
+        dt = match last {
+            .None => .None,
+            .Flag(b) => if b { .Some(1.0) } else { .None },
+            other => .Some(other.num()?),
+        }
+    }
+    .{ form: of.len(), of, dt }
+}
+fn as_matrix<T: Copy>(a: nd.Array<T>) -> nd.Array<T> { if a.shape.len() >= 2 { a.clone() } else { nd.of([1, a.data.len()], a.data.clone()) } }
+fn as_tf(p: Parts) -> signal.TransferFunction fails { replay.Skip } { signal.TransferFunction.many(as_matrix(p.of[0].f()?), p.of[1].f()?.data, p.dt) }
+fn as_zpk(p: Parts) -> signal.ZerosPolesGain fails { replay.Skip } {
+    let k = p.of[2].c()?.data[0]
+    if k.im != 0.0 { fail .Skip }
+    signal.ZerosPolesGain { zeros: p.of[0].c()?.data.clone(), poles: p.of[1].c()?.data.clone(), gain: k.re, dt: p.dt }
+}
+fn as_ss(p: Parts) -> signal.StateSpace<f64> fails { replay.Skip } {
+    match p.form {
+        2 => as_tf(p)?.to_ss(),
+        3 => as_zpk(p)?.to_ss(),
+        _ => signal.StateSpace.new(p.of[0].f()?, p.of[1].f()?, p.of[2].f()?, p.of[3].f()?, p.dt),
+    }
+}
+fn as_css(p: Parts) -> signal.StateSpace<fourier.Complex> fails { replay.Skip } { signal.StateSpace.new(p.of[0].c()?, p.of[1].c()?, p.of[2].c()?, p.of[3].c()?, p.dt) }
+fn matrices_f(s: signal.StateSpace<f64>) -> Vec<replay.Val> { [replay.vf(s.a), replay.vf(s.b), replay.vf(s.c), replay.vf(s.d)] }
+fn matrices_c(s: signal.StateSpace<fourier.Complex>) -> Vec<replay.Val> { [replay.vc(s.a), replay.vc(s.b), replay.vc(s.c), replay.vc(s.d)] }
+
+/// Without the axes of length 1, which scipy takes from the answers of systems that run on.
+fn squeezed<T: Copy>(a: nd.Array<T>) -> nd.Array<T> {
+    let to = Vec.new<u64>()
+    for s in a.shape { if s != 1 { to.push(s) } }
+    nd.of(to, a.data.clone())
+}
+fn input_f(c: replay.Case, times: u64) -> Option<nd.Array<f64>> fails { replay.Skip } {
+    if !c.has("U") { return .None }
+    let u = c.f("U")?
+    .Some(if u.shape.len() == 0 { nd.full([times, 1], u.data[0]) } else { u })
+}
+/// The states at first: one number stands for all.
+fn states_f(c: replay.Case, name: str, n: u64) -> Option<Vec<f64>> fails { replay.Skip } {
+    if !c.has(name) { return .None }
+    let x = row_f(c, name)?
+    .Some(if x.len() == 1 { std.Vec.filled(n, x[0]) } else { x })
+}
+fn moved_f(r: signal.Simulated<f64>) -> replay.Val { .List([replay.vf(r.t), replay.vf(squeezed(r.y)), replay.vf(squeezed(r.x))]) }
+fn answers(r: signal.Answers) -> replay.Val {
+    let l = Vec.new<replay.Val>()
+    for y in r.y { l.push(replay.vf(y)) }
+    .List([replay.vf(r.t), .List(l)])
+}
+fn steps_of(c: replay.Case) -> signal.Steps fails { replay.Skip } {
+    match c.text("method", "zoh")? {
+        "zoh" => .Zoh,
+        "foh" => .Foh,
+        "impulse" => .Impulse,
+        "bilinear" | "tustin" => .Bilinear,
+        "euler" | "forward_diff" => .Euler,
+        "backward_diff" => .BackwardDiff,
+        "gbt" => .Gbt(c.get("alpha")?.num()?),
+        _ => fail .Skip,
+    }
+}
+fn discrete(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    let p = parts_of(c.get("system")?, false)?
+    let dt = c.get("dt")?.num()?
+    let how = steps_of(c)?
+    let named = if c.want is .List(l) { l[0] is .Text(_) } else { false }
+    if p.form == 4 && (is_complex(p.of[0]) || is_complex(p.of[1]) || is_complex(p.of[2]) || is_complex(p.of[3])) {
+        let l = matrices_c(signal.cont2discrete(as_css(p)?, dt, how)?)
+        l.push(.Num(dt))
+        return .List(l)
+    }
+    if named {
+        let l: Vec<replay.Val> = if p.form == 2 {
+            let f = as_tf(p)?.to_discrete(dt, how)?
+            [.Text("sys:TransferFunction"), if f.num.shape[0] == 1 { vec_f(f.num.data) } else { replay.vf(f.num) }, vec_f(f.den)]
+        } else if p.form == 3 {
+            let f = as_zpk(p)?.to_discrete(dt, how)?
+            [.Text("sys:ZerosPolesGain"), vec_c(f.zeros), vec_c(f.poles), .Num(f.gain)]
+        } else {
+            let m: Vec<replay.Val> = [.Text("sys:StateSpace")]
+            for x in matrices_f(signal.cont2discrete(as_ss(p)?, dt, how)?) { m.push(x.clone()) }
+            m
+        }
+        l.push(.Num(dt))
+        return .List(l)
+    }
+    let s = signal.cont2discrete(as_ss(p)?, dt, how)?
+    match p.form {
+        2 => {
+            let (num, den) = signal.ss2tf(s)?
+            .List([replay.vf(num), vec_f(den), .Num(dt)])
+        }
+        3 => {
+            let f = s.to_zpk()?
+            .List([vec_c(in_order_of(f.zeros, wanted(c, 0)?)), vec_c(in_order_of(f.poles, wanted(c, 1)?)), .Num(f.gain), .Num(dt)])
+        }
+        _ => {
+            let l = matrices_f(s)
+            l.push(.Num(dt))
+            .List(l)
+        }
+    }
+}
+fn waved<S: signal.Lti>(c: replay.Case, s: S) -> replay.Val fails { replay.Skip, linalg.Error } {
+    let few = c.name == "bode" || c.name == "dbode"
+    let at = points_of(c, if c.has("w") { "w" } else { "n" }, if few { 100 } else { 10000 })?
+    match c.name {
+        "freqresp" => response(signal.freqresp(s, at)?),
+        "dfreqresp" => response(signal.dfreqresp(s, at, c.flag("whole", false)?)?),
+        _ => {
+            let b = if c.name == "bode" { signal.bode(s, at)? } else { signal.dbode(s, at)? }
+            .List([replay.vf(b.w), replay.vf(b.mag), replay.vf(b.phase)])
+        }
+    }
+}
+fn normal<T: signal.Sample + Copy>(a: Option<nd.Array<T>>, b: Option<nd.Array<T>>, c: Option<nd.Array<T>>, d: Option<nd.Array<T>>) -> signal.StateSpace<T> { signal.abcd_normalize(a, b, c, d) }
+fn some_f(c: replay.Case, name: str) -> Option<nd.Array<f64>> fails { replay.Skip } { if c.has(name) { .Some(c.f(name)?) } else { .None } }
+fn some_c(c: replay.Case, name: str) -> Option<nd.Array<fourier.Complex>> fails { replay.Skip } { if c.has(name) { .Some(c.get(name)?.c()?) } else { .None } }
+fn placed(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    let r = signal.place_poles(as_matrix(c.f("A")?), as_matrix(c.f("B")?), row_c(c, "poles")?, method: if c.text("method", "YT")? == "KNV0" { .Knv0 } else { .Yt }, rtol: c.num("rtol", 1e-3)?, maxiter: count_or(c, "maxiter", 30)?)?
+    let .List(l) = c.want else { fail .Skip }
+    let out = Vec.new<replay.Val>()
+    let i: u64 = 0
+    while i < l.len() {
+        let .Text(name) = l[i] else { fail .Skip }
+        out.push(l[i].clone())
+        out.push(match name {
+            "gain_matrix" => replay.vf(r.gain_matrix),
+            "computed_poles" => vec_c(in_order_of(r.computed_poles, wanted(c, i + 1)?)),
+            "requested_poles" => vec_c(r.requested_poles),
+            "X" => replay.vc(r.x),
+            "rtol" => .Num(r.rtol),
+            "nb_iter" => if l[i + 1] is .Int(_) { .Int(r.nb_iter.to_i64()) } else { .Num(std.f64.NAN) },
+            _ => fail replay.Skip.Skip,
+        })
+        i += 2
+    }
+    .List(out)
+}
+fn systems(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    match c.name {
+        "tf2ss" => .List(matrices_f(signal.tf2ss(c.f("num")?, row_f(c, "den")?))),
+        "zpk2ss" => .List(matrices_f(signal.zpk2ss(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?))),
+        "ss2tf" => {
+            let input = count_or(c, "input", 0)?
+            if any_complex(c, ["A", "B", "C", "D"]) {
+                let (num, den) = signal.ss2tf(normal(some_c(c, "A")?, some_c(c, "B")?, some_c(c, "C")?, some_c(c, "D")?), input)?
+                return .List([replay.vc(num), vec_c(den)])
+            }
+            let (num, den) = signal.ss2tf(normal(some_f(c, "A")?, some_f(c, "B")?, some_f(c, "C")?, some_f(c, "D")?), input)?
+            .List([replay.vf(num), vec_f(den)])
+        }
+        "ss2zpk" => {
+            let f = signal.ss2zpk(normal(some_f(c, "A")?, some_f(c, "B")?, some_f(c, "C")?, some_f(c, "D")?), count_or(c, "input", 0)?)?
+            .List([vec_c(in_order_of(f.zeros, wanted(c, 0)?)), vec_c(in_order_of(f.poles, wanted(c, 1)?)), .Num(f.gain)])
+        }
+        "abcd_normalize" => if any_complex(c, ["A", "B", "C", "D"]) { .List(matrices_c(normal(some_c(c, "A")?, some_c(c, "B")?, some_c(c, "C")?, some_c(c, "D")?))) } else { .List(matrices_f(normal(some_f(c, "A")?, some_f(c, "B")?, some_f(c, "C")?, some_f(c, "D")?))) },
+        "cont2discrete" => discrete(c)?,
+        "lsim" => {
+            let p = parts_of(c.get("system")?, false)?
+            let t = row_f(c, "T")?
+            let interp = c.flag("interp", true)?
+            if is_complex(c.get("system")?) || any_complex(c, ["U", "X0"]) {
+                let s = as_css(p)?
+                let n = s.a.shape[0]
+                let x0: Option<Vec<fourier.Complex>> = .None
+                if c.has("X0") {
+                    let x = row_c(c, "X0")?
+                    x0 = .Some(if x.len() == 1 { std.Vec.filled(n, x[0]) } else { x })
+                }
+                let r = signal.lsim(s, some_c(c, "U")?, t, x0: x0, interp: interp)
+                return .List([replay.vf(r.t), replay.vc(squeezed(r.y)), replay.vc(squeezed(r.x))])
+            }
+            let s = as_ss(p)?
+            moved_f(signal.lsim(s, input_f(c, t.len())?, t, x0: states_f(c, "X0", s.a.shape[0])?, interp: interp))
+        }
+        "impulse" | "step" => {
+            let s = as_ss(parts_of(c.get("system")?, false)?)?
+            let o = signal.Times<f64> { x0: states_f(c, "X0", s.a.shape[0])?, n: count_or(c, "N", 100)? }
+            if c.has("T") { o.t = .Some(row_f(c, "T")?) }
+            let r = if c.name == "step" { signal.step(s, o)? } else { signal.impulse(s, o)? }
+            .List([if c.has("T") { c.get("T")? } else { replay.vf(r.t) }, replay.vf(squeezed(r.y))])
+        }
+        "dlsim" => {
+            let p = parts_of(c.get("system")?, true)?
+            let s = as_ss(p)?
+            let u = c.f("u")?
+            if u.shape.len() == 0 { u = nd.of([1, 1], u.data.clone()) }
+            let r = signal.dlsim(s, u, t: if c.has("t") { .Some(row_f(c, "t")?) } else { .None }, x0: states_f(c, "x0", s.a.shape[0])?)
+            if p.form == 4 { .List([replay.vf(r.t), replay.vf(r.y), replay.vf(r.x)]) } else { .List([replay.vf(r.t), replay.vf(r.y)]) }
+        }
+        "dimpulse" | "dstep" => {
+            let s = as_ss(parts_of(c.get("system")?, true)?)?
+            let o = signal.Times<f64> { x0: states_f(c, "x0", s.a.shape[0])?, n: count_or(c, "n", 100)? }
+            if c.has("t") { o.t = .Some(row_f(c, "t")?) }
+            answers(if c.name == "dstep" { signal.dstep(s, o) } else { signal.dimpulse(s, o) })
+        }
+        "bode" | "dbode" | "freqresp" | "dfreqresp" => {
+            let p = parts_of(c.get("system")?, c.name == "dbode" || c.name == "dfreqresp")?
+            match p.form {
+                2 => waved(c, as_tf(p)?)?,
+                3 => waved(c, as_zpk(p)?)?,
+                _ => waved(c, as_ss(p)?)?,
+            }
+        }
+        "place_poles" => placed(c)?,
+        _ => fail replay.Skip.Skip,
+    }
+}

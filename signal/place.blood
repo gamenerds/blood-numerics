@@ -1,0 +1,244 @@
+namespace signal
+
+/// `Yt` moves two poles at a time and so gets on with complex ones (A. L. Tits and Y. Yang 1996), `Knv0` one, only for real poles
+/// (J. Kautsky, N. K. Nichols and P. van Dooren 1985).
+@derive(Copy, Eq) pub enum Placing { Yt, Knv0 }
+/// It stops when the determinant of the eigenvectors changes by less than the share `rtol`, or after `maxiter` rounds.
+pub struct PlacePoles { pub method: Placing = .Yt, pub rtol: f64 = 1e-3, pub maxiter: u64 = 30 }
+/// `gain_matrix` K puts the poles of A - B K at `computed_poles`; `x` are the eigenvectors, `rtol` the last change and `nb_iter` the rounds it took.
+/// Where nothing had to be improved `rtol` is 0 with 0 rounds, or nan when B alone settles everything.
+pub struct FullStateFeedback {
+    pub gain_matrix: nd.Array<f64>
+    pub computed_poles: Vec<fourier.Complex>
+    pub requested_poles: Vec<fourier.Complex>
+    pub x: nd.Array<fourier.Complex>
+    pub rtol: f64
+    pub nb_iter: u64
+    pub converged: bool
+}
+
+/// The real poles by size, then the pairs, each led by the one below the axis.
+priv fn poles_in_order(poles: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let out = Vec.new<fourier.Complex>()
+    let all = poles.to_vec()
+    let whole = all.len()
+    sort_run(mut all, 0, whole)
+    for z in all { if z.im == 0.0 { out.push(z) } }
+    for z in all { if z.im < 0.0 {
+        out.push(z)
+        out.push(conj(z))
+    } }
+    out
+}
+priv fn near_zero(x: [f64]) -> bool {
+    for v in x { if !(std.f64.abs(v) <= 1e-8) { return false } }
+    true
+}
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 1e-8 + 1e-5 * std.f64.abs(b) }
+priv fn length_of(x: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { s += v * v }
+    std.f64.sqrt(s)
+}
+/// Directions at right angles to all columns of x but those in `without`: the last columns of the full Q.
+priv fn right_to(x: nd.Array<f64>, without: [u64]) -> nd.Array<f64> {
+    let keep = Vec.new<i64>()
+    for j in 0..x.shape[1] {
+        let taken = false
+        for k in without { if k == j { taken = true } }
+        if !taken { keep.push(j.to_i64()) }
+    }
+    nd.qr(x.take(keep, 1), complete: true).0
+}
+/// Turns the one eigenvector j as far from the others as its pole lets it.
+priv fn turn_one(kernel: nd.Array<f64>, mut x: nd.Array<f64>, j: u64) {
+    let n = x.shape[0]
+    let q = right_to(x, [j])
+    let y = nd.matmul(nd.matmul(kernel, kernel.t()), columns(q, n - 1, n))
+    if near_zero(y.data) { return }
+    let by = length_of(y.data)
+    for i in 0..n { x.data[i * n + j] = y.data[i] / by }
+}
+priv fn turn_real(first: nd.Array<f64>, second: nd.Array<f64>, mut x: nd.Array<f64>, i: u64, j: u64) fails { linalg.Error } {
+    let n = x.shape[0]
+    let q = right_to(x, [i, j])
+    let u = columns(q, n - 2, n - 1)
+    let v = columns(q, n - 1, n)
+    let m = nd.matmul(nd.matmul(first.t(), nd.matmul(u, v.t()).sub(nd.matmul(v, u.t()))), second)
+    let (um, sm, vm) = nd.svd(m, complete: true)?
+    // one pair of singular vectors, or both when the two values are the same
+    let many: u64 = if near(sm.data[0], sm.data[1]) { 2 } else { 1 }
+    let both = nd.vstack([nd.matmul(first, columns(um, 0, many)), nd.matmul(second, rows_of(vm, 0, many).t())])
+    let now = Vec.with_capacity<f64>(2 * n)
+    for c in [i, j] { for r in 0..n { now.push(x.data[r * n + c]) } }
+    let y = nd.matmul(both, nd.matmul(both.t(), nd.of([2 * n, 1], now)))
+    let by = std.f64.sqrt(2.0) / length_of(y.data)
+    if near_zero(y.data) {
+        y = columns(both, 0, 1)
+        by = 1.0
+    }
+    for r in 0..n {
+        x.data[r * n + i] = y.data[r] * by
+        x.data[r * n + j] = y.data[n + r] * by
+    }
+}
+/// The two real columns i and j are the parts of one complex eigenvector.
+priv fn turn_pair(kernel: nd.Array<fourier.Complex>, mut x: nd.Array<f64>, i: u64, j: u64) fails { linalg.Error } {
+    let n = x.shape[0]
+    let q = right_to(x, [i, j])
+    let u = nd.full([n, 1], c(0.0, 0.0))
+    for r in 0..n { u.data[r] = c(q.data[r * n + n - 2], q.data[r * n + n - 1]).scale(std.f64.sqrt(2.0)) }
+    let bar = u.map { z => conj(z) }
+    let back = kernel.t().map { z => conj(z) }
+    let m = nd.matmul(nd.matmul(back, nd.matmul(u, bar.t()).sub(nd.matmul(bar, u.t()))), kernel)
+    let (values, vectors) = nd.eig(m)?
+    let k = values.data.len()
+    // the two largest
+    let most: u64 = 0
+    for a in 1..k { if nd.c_abs(values.data[a]) >= nd.c_abs(values.data[most]) { most = a } }
+    let next: u64 = if most == 0 { 1 } else { 0 }
+    for a in 0..k { if a != most && nd.c_abs(values.data[a]) >= nd.c_abs(values.data[next]) { next = a } }
+    let pick: Vec<i64> = [most.to_i64()]
+    if near(nd.c_abs(values.data[most]), nd.c_abs(values.data[next])) { pick.push(next.to_i64()) }
+    let basis = nd.matmul(kernel, vectors.take(pick, 1))
+    let now = nd.full([n, 1], c(0.0, 0.0))
+    for r in 0..n { now.data[r] = c(x.data[r * n + i], x.data[r * n + j]) }
+    let y = nd.matmul(basis, nd.matmul(basis.t().map { z => conj(z) }, now))
+    let parts = Vec.with_capacity<f64>(2 * n)
+    for z in y.data {
+        parts.push(z.re)
+        parts.push(z.im)
+    }
+    let small = true
+    for z in y.data { if nd.c_abs(z) > 1e-8 { small = false } }
+    let by = if small { 1.0 } else { 1.0 / length_of(parts) }
+    for r in 0..n {
+        let z = if small { basis.data[r * pick.len()] } else { y.data[r] }
+        x.data[r * n + i] = z.re * by
+        x.data[r * n + j] = z.im * by
+    }
+}
+/// Which columns turn together, round after round; a column with itself turns alone. `real` poles come first, the others are pairs.
+priv fn pairs_to_turn(real: u64, all: u64) -> Vec<(u64, u64)> {
+    let half = real / 2
+    let out = Vec.new<(u64, u64)>()
+    if real > 0 { out.push((real, 1)) }
+    let ends = half + real % 2
+    for r in 1..std.num.max(ends, 1) { out.push((2 * r, 2 * r + 1)) }
+    pairs_of_poles(mut out, real, all)
+    for r in 1..half + 1 { out.push((2 * r - 1, 2 * r)) }
+    alone_and_pairs(mut out, half, real, all)
+    for j in 2..std.num.max(ends, 2) { for i in 1..half + 1 { out.push((i, i + j)) } }
+    alone_and_pairs(mut out, half, real, all)
+    for j in 2..std.num.max(ends, 2) { for i in half + 1..real + 1 { out.push((i, if i + j > real { i + j - real } else { i + j })) } }
+    alone_and_pairs(mut out, half, real, all)
+    for i in 1..half + 1 { out.push((i, i + half)) }
+    alone_and_pairs(mut out, half, real, all)
+    out
+}
+priv fn alone_and_pairs(mut out: Vec<(u64, u64)>, half: u64, real: u64, all: u64) {
+    if half == 0 && real > 0 { out.push((1, 1)) }
+    pairs_of_poles(mut out, real, all)
+}
+priv fn pairs_of_poles(mut out: Vec<(u64, u64)>, real: u64, all: u64) {
+    let k = real + 1
+    while k <= all {
+        out.push((k, k + 1))
+        k += 2
+    }
+}
+
+/// The feedback K for which A - B K has the poles that are asked for, with eigenvectors as far apart as they go, so that the poles move little when A or B do.
+/// Complex poles come in pairs, and none may come more often than the rank of B. Fails when the poles cannot be had.
+pub fn place_poles(a: nd.Array<f64>, b: nd.Array<f64>, poles: [fourier.Complex], o: PlacePoles = PlacePoles {}) -> FullStateFeedback fails { linalg.Error } requires a.shape.len() == 2 && b.shape.len() == 2 {
+    let n = a.shape[0]
+    assert a.shape[1] == n && b.shape[0] == n && poles.len() == n && o.maxiter > 0 && o.rtol <= 1.0
+    let p = poles_in_order(poles)
+    assert p.len() == n && in_pairs(p)
+    let rank = nd.matrix_rank(b, .None)?.data[0].to_u64()
+    let real: u64 = 0
+    for z in p {
+        if z.im == 0.0 { real += 1 }
+        let same: u64 = 0
+        for y in p { if y.re == z.re && y.im == z.im { same += 1 } }
+        assert same <= rank
+    }
+    assert o.method == Placing.Yt || real == n
+    let change: f64 = 0.0
+    let rounds: u64 = 0
+    let done = true
+    let k = nd.zeros([b.shape[1], n])
+    let vectors = nd.eye(n, n, 0).to_complex()
+    if rank == n {
+        let want = nd.zeros([n, n])
+        for i in 0..n {
+            want.data[i * n + i] = p[i].re
+            if p[i].im < 0.0 {
+                want.data[i * n + i + 1] = -p[i].im
+                want.data[(i + 1) * n + i] = p[i].im
+            }
+        }
+        k = nd.lstsq(b, want.sub(a), .Some(-1.0))?.x
+        change = std.f64.NAN
+    } else {
+        let (u, z) = nd.qr(b, complete: true)
+        let inside = columns(u, 0, rank)
+        let outside = columns(u, rank, n)
+        // the eigenvector of each pole has to lie in the kernel of outside' (A - pole)
+        let kernels = Vec.with_capacity<nd.Array<fourier.Complex>>(n)
+        let x = nd.zeros([n, n])
+        for j in 0..n {
+            if p[j].im > 0.0 {
+                kernels.push(kernels[j - 1].clone())
+                continue
+            }
+            let shifted = a.to_complex()
+            for i in 0..n { shifted.data[i * n + i] = shifted.data[i * n + i].sub(p[j]) }
+            let space = nd.matmul(outside.t().to_complex(), shifted).t()
+            let kernel = if p[j].im == 0.0 { nd.qr(space.re(), complete: true).0.to_complex() } else { nd.qr(space, complete: true).0 }
+            kernel = columns(kernel, n - rank, n)
+            let sums = kernel.sum_axis(1)
+            let size: f64 = 0.0
+            for v in sums.data { size += v.re * v.re + v.im * v.im }
+            for i in 0..n {
+                x.data[i * n + j] = sums.data[i].re / std.f64.sqrt(size)
+                if p[j].im < 0.0 { x.data[i * n + j + 1] = sums.data[i].im / std.f64.sqrt(size) }
+            }
+            kernels.push(kernel)
+        }
+        if rank > 1 {
+            let least = std.f64.sqrt(std.f64.EPSILON)
+            done = false
+            while rounds < o.maxiter && !done {
+                let before = std.f64.abs(nd.det(x).data[0])
+                if o.method == Placing.Knv0 { for j in 0..n { turn_one(kernels[j].re(), mut x, j) } } else {
+                    for pair in pairs_to_turn(real, n) {
+                        let i = pair.0 - 1
+                        let j = pair.1 - 1
+                        if i == j { turn_one(kernels[i].re(), mut x, i) } else if p[i].im == 0.0 { turn_real(kernels[i].re(), kernels[j].re(), mut x, i, j)? } else { turn_pair(kernels[i], mut x, i, j)? }
+                    }
+                }
+                let after = std.f64.max(least, std.f64.abs(nd.det(x).data[0]))
+                change = std.f64.abs((after - before) / after)
+                done = change < o.rtol && after > least
+                rounds += 1
+            }
+        }
+        vectors = x.to_complex()
+        for j in 0..n {
+            if p[j].im >= 0.0 { continue }
+            for i in 0..n {
+                vectors.data[i * n + j] = c(x.data[i * n + j], -x.data[i * n + j + 1])
+                vectors.data[i * n + j + 1] = c(x.data[i * n + j], x.data[i * n + j + 1])
+            }
+        }
+        let scaled = vectors.t()
+        for i in 0..n { for j in 0..n { scaled.data[i * n + j] = scaled.data[i * n + j].mul(p[i]) } }
+        let m = nd.solve(vectors.t(), scaled)?.t()
+        if rank != b.shape[1] { fail .Singular }
+        k = nd.solve(rows_of(z, 0, rank).to_complex(), nd.matmul(inside.t().to_complex(), m.sub(a.to_complex())))?.re()
+    }
+    let gain = k.with(.Mul, -1.0)
+    let got = Sample.eigenvalues(a.sub(nd.matmul(b, gain)))?
+    FullStateFeedback { gain_matrix: gain, computed_poles: poles_in_order(got), requested_poles: p, x: vectors, rtol: change, nb_iter: rounds, converged: done }
+}
