@@ -64,6 +64,60 @@ fn symmetric<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdic
             }
             .Agrees
         }
+        "eigh" | "eigvalsh" => {
+            c.only(["a", "b", "lower", "type", "driver", "subset_by_index", "subset_by_value", "eigvals_only", "overwrite_a", "overwrite_b", "check_finite"])?
+            let a = take<T>(c, "a")?
+            let b = option<T>(c, "b")?
+            let pick = if c.has("subset_by_value") { pick_value(c, "subset_by_value")? } else { pick_of(c, "", "subset_by_index")? }
+            let kind: scilinalg.Kind = match c.int("type", 1)? { 1 => .AvBv, 2 => .ABv, _ => .BAv }
+            let o = scilinalg.Hermitian { lower: c.flag("lower", true)?, kind, pick }
+            if c.name == "eigvalsh" || c.flag("eigvals_only", false)? { return verdict(c, replay.vf(scilinalg.eigvalsh(a, b, o)?), spread_of(b)) }
+            let f = scilinalg.eigh(a, b, o)?
+            let want = part(c.want, 0)?.f()?
+            if f.w.shape != want.shape { return no("shape") }
+            if want.data.len() == 0 { return .Agrees }
+            let n = a.shape[a.shape.len() - 1]
+            let k = want.shape[want.shape.len() - 1]
+            let shape = want.shape[0..want.shape.len() - 1].to_vec()
+            shape.push(n)
+            shape.push(n)
+            let sa = each(spread(a, shape))
+            let vs = each(f.v)
+            for i in 0..vs.len() {
+                let x = whole(sa[i], o.lower)
+                let y = if b is .Some(m) { whole(each(spread(m, shape))[i], o.lower) } else { one<T>(n) }
+                // A B v = w v is A (B v) = w B^-1 (B v), and the like
+                let got = match kind {
+                    .AvBv => vectors_verdict(x, y, row(f.w, k, i), vs[i], row(want, k, i), spread_of(b)),
+                    .ABv => vectors_verdict(mul(mul(y, x), y), y, row(f.w, k, i), vs[i], row(want, k, i), spread_of(b)),
+                    .BAv => {
+                        let back = scilinalg.inv(y)?
+                        vectors_verdict(x, back, row(f.w, k, i), vs[i], row(want, k, i), spread_of(b))
+                    }
+                }
+                if !(got is .Agrees) { return got }
+            }
+            .Agrees
+        }
+        "eig_banded" | "eigvals_banded" => {
+            c.only(["a_band", "lower", "eigvals_only", "overwrite_a_band", "select", "select_range", "max_ev", "check_finite"])?
+            let ab = take<T>(c, "a_band")?
+            let o = scilinalg.Banded { lower: c.flag("lower", false)?, pick: pick_of(c, "select", "select_range")? }
+            if c.name == "eigvals_banded" || c.flag("eigvals_only", false)? { return verdict(c, replay.vf(scilinalg.eigvals_banded(ab, o)?)) }
+            let f = scilinalg.eig_banded(ab, o)?
+            let want = part(c.want, 0)?.f()?
+            if f.w.shape != want.shape { return no("shape") }
+            if want.data.len() == 0 { return .Agrees }
+            let k = want.shape[want.shape.len() - 1]
+            let bands = each(ab)
+            let vs = each(f.v)
+            for i in 0..vs.len() {
+                let x = from_band(bands[i], o.lower)
+                let got = vectors_verdict(x, one<T>(x.shape[0]), row(f.w, k, i), vs[i], row(want, k, i))
+                if !(got is .Agrees) { return got }
+            }
+            .Agrees
+        }
         _ => fail .Skip,
     }
 }
@@ -71,4 +125,30 @@ fn row<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, n: u64, i: u64) -> nd.Array<T
     let out = Vec.with_capacity<T>(n)
     for x in a.data[i * n..(i + 1) * n] { out.push(scilinalg.Scalar.own(x)) }
     nd.of([n], out)
+}
+fn pick_value(c: replay.Case, name: str) -> scilinalg.Pick fails { replay.Skip } {
+    if c.get(name)? is .None { return .All }
+    let r = c.get(name)?.f()?.data
+    .Between(r[0], r[1])
+}
+/// Values of a pair of matrices are off by the rounding errors over the rcond of B.
+fn spread_of<T: Kind + scilinalg.Scalar + Copy>(b: Option<nd.Array<T>>) -> replay.Loose { if b is .Some(m) { room(m) } else { replay.Loose {} } }
+/// The Hermitian matrix of which one half is read.
+fn whole<T: scilinalg.Scalar + Copy>(a: nd.Array<T>, lower: bool) -> nd.Array<T> {
+    let n = a.shape[0]
+    let out = Vec.with_capacity<T>(n * n)
+    for i in 0..n { for j in 0..n { out.push(if i == j { scilinalg.Scalar.make(scilinalg.Scalar.re(a.data[i * n + i]), 0.0) } else if (j < i) == lower { scilinalg.Scalar.own(a.data[i * n + j]) } else { scilinalg.Scalar.conj(a.data[j * n + i]) }) } }
+    nd.of([n, n], out)
+}
+fn from_band<T: scilinalg.Scalar + Copy>(ab: nd.Array<T>, lower: bool) -> nd.Array<T> {
+    let (rows, n) = (ab.shape[0], ab.shape[1])
+    let none: T = scilinalg.Scalar.make(0.0, 0.0)
+    let out = std.Vec.filled(n * n, none)
+    for j in 0..n {
+        for i in j..std.num.min(n, j + rows) {
+            // the number at (i, j) of the lower half
+            out[i * n + j] = if lower { scilinalg.Scalar.own(ab.data[(i - j) * n + j]) } else { scilinalg.Scalar.conj(ab.data[(rows - 1 - (i - j)) * n + i]) }
+        }
+    }
+    whole(nd.of([n, n], out), true)
 }

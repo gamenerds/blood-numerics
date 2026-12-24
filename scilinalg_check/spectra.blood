@@ -128,6 +128,44 @@ fn spectra<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict 
             }
             .Agrees
         }
+        "eig" | "eigvals" => {
+            c.only(["a", "b", "left", "right", "homogeneous_eigvals", "overwrite_a", "overwrite_b", "check_finite"])?
+            let values = c.name == "eigvals"
+            let o = scilinalg.Vectors { left: !values && c.flag("left", false)?, right: !values && c.flag("right", true)? }
+            let a = take<T>(c, "a")?
+            let b = option<T>(c, "b")?
+            let f = scilinalg.eig(a, b, o)?
+            let want = (if o.left || o.right { part(c.want, 0)? } else { c.want.clone() }).c()?
+            if c.flag("homogeneous_eigvals", false)? {
+                // rows of alpha and of beta, made to eigenvalues
+                let n = want.shape[want.shape.len() - 1]
+                let out = Vec.new<fourier.Complex>()
+                for k in 0..want.data.len() { if k / std.num.max(n, 1) % 2 == 0 { out.push(ratio(want.data[k], want.data[k + n])) } }
+                want = nd.of(f.w.shape, out)
+            }
+            if want.shape != f.w.shape { return no("shape") }
+            let n = a.shape[a.shape.len() - 1]
+            for i in 0..f.w.data.len() / std.num.max(n, 1) {
+                // a double eigenvalue with one vector moves by the root of what the matrix moves by
+                let gap = set_gap(f.w.data[i * n..(i + 1) * n], want.data[i * n..(i + 1) * n])
+                if gap > 1e-10 && gap > 10.0 * values_move(a, b, f.w, i, n) { return no("eigenvalues ${replay.vc(f.w).brief()} for ${replay.vc(want).brief()}") }
+            }
+            if !o.left && !o.right || n == 0 { return .Agrees }
+            let shape = f.w.shape.clone()
+            shape.push(n)
+            let sa = each(spread(wide(a), shape))
+            let sb = if b is .Some(m) { each(spread(wide(m), shape)) } else { Vec.new<nd.Array<fourier.Complex>>() }
+            for i in 0..sa.len() {
+                let mb = if sb.len() > 0 { sb[i].slice([]) } else { one<fourier.Complex>(n) }
+                if o.right && !pencil_holds(sa[i], mb, each(f.vr)[i], f.alpha.data[i * n..(i + 1) * n], f.beta.data[i * n..(i + 1) * n]) { return no("A V is not B V w") }
+                if o.left && !pencil_holds(turn(sa[i]), turn(mb), each(f.vl)[i], f.alpha.conj().data[i * n..(i + 1) * n], f.beta.data[i * n..(i + 1) * n]) { return no("V^H A is not w V^H B") }
+            }
+            .Agrees
+        }
+        "cdf2rdf" => {
+            let f = scilinalg.cdf2rdf(take<fourier.Complex>(c, "w")?, take<fourier.Complex>(c, "v")?)
+            verdict(c, .List([replay.vf(f.w), replay.vf(f.v)]))
+        }
         _ => fail .Skip,
     }
 }
@@ -141,4 +179,38 @@ fn first(v: fourier.Complex, sort: scilinalg.Sort) -> bool {
     let size = std.f64.hypot(v.re, v.im)
     let inner = std.f64.is_finite(size)
     match sort { .None => false, .LeftHalf => inner && v.re < 0.0, .RightHalf => inner && v.re > 0.0, .InsideCircle => size < 1.0, .OutsideCircle => size > 1.0 }
+}
+/// A V diag(beta) = B V diag(alpha), against the sizes of the matrices, and columns of length 1.
+fn pencil_holds(a: nd.Array<fourier.Complex>, b: nd.Array<fourier.Complex>, v: nd.Array<fourier.Complex>, alpha: [fourier.Complex], beta: [f64]) -> bool {
+    let n = alpha.len()
+    let av = mul(a, v)
+    let bv = mul(b, v)
+    let ma: f64 = 0.0
+    let mb: f64 = 0.0
+    for x in a.data { ma = std.f64.max(ma, nd.c_abs(x)) }
+    for x in b.data { mb = std.f64.max(mb, nd.c_abs(x)) }
+    for k in 0..n {
+        let size: f64 = 0.0
+        let far: f64 = 0.0
+        for i in 0..n {
+            let x = v.data[i * n + k]
+            size += x.re * x.re + x.im * x.im
+            far = std.f64.max(far, nd.c_abs(av.data[i * n + k].scale(beta[k]).sub(bv.data[i * n + k].mul(alpha[k]))))
+        }
+        if !(std.f64.abs(size - 1.0) <= NEAR) || !(far <= NEAR * (ma * beta[k] + mb * nd.c_abs(alpha[k]))) { return false }
+    }
+    true
+}
+/// How far eigenvalues of matrix `at` go when the last two bits of the matrices change.
+fn values_move<T: Kind + scilinalg.Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>>, w: nd.Array<fourier.Complex>, at: u64, n: u64) -> f64 {
+    let most: f64 = 0.0
+    for seed in 1u64..4 {
+        let s = seed * 7919
+        let x = try { read<T>(nudged(Kind.show(a), mut s))? } catch { _ => return 0.0 }
+        let y: Option<nd.Array<T>> = if b is .Some(m) { .Some(try { read<T>(nudged(Kind.show(m), mut s))? } catch { _ => return 0.0 }) } else { .None }
+        let v = try { scilinalg.eigvals(x, y)? } catch { _ => return 0.0 }
+        let gap = set_gap(v.data[at * n..(at + 1) * n], w.data[at * n..(at + 1) * n])
+        if gap < 1e-3 { most = std.f64.max(most, gap) }
+    }
+    most
 }
