@@ -1,0 +1,296 @@
+namespace scilinalg
+
+// Equations whose unknown is a matrix.
+
+/// Overwrites c, m rows of `cols` numbers from `to` on, with the X of A X + X B^H = C for triangles with blocks.
+/// A and B are parts of matrices with `an` and `bn` columns that start at `a0` and `b0`. LAPACK's trsyl, in halves.
+struct Sylvester<T> { a: Vec<T>, an: u64, b: Vec<T>, bn: u64, least: f64 }
+fn Sylvester.run<T: Scalar + Copy>(p: Sylvester<T>, i0: u64, m: u64, j0: u64, n: u64, mut c: [T]) {
+    let (an, bn) = (p.an, p.bn)
+    if m == 0 || n == 0 { return }
+    if m <= 8 && n <= 8 {
+        p.small(i0, m, j0, n, mut c)
+        return
+    }
+    if m >= n {
+        let half = m / 2
+        if !is_zero(p.a[(i0 + half) * an + i0 + half - 1]) { half += 1 }
+        p.run(i0 + half, m - half, j0, n, mut c)
+        let low = cut(c, bn, i0 + half, i0 + m, j0, j0 + n)
+        Scalar.add_product(mut c, i0 * bn + j0, bn, real(-1.0), at(p.a, i0 * an + i0 + half, an), at(low, 0, n), half, m - half, n)
+        p.run(i0, half, j0, n, mut c)
+        return
+    }
+    let half = n / 2
+    if !is_zero(p.b[(j0 + half) * bn + j0 + half - 1]) { half += 1 }
+    p.run(i0, m, j0 + half, n - half, mut c)
+    let right = cut(c, bn, i0, i0 + m, j0 + half, j0 + n)
+    Scalar.add_product(mut c, i0 * bn + j0, bn, real(-1.0), at(right, 0, n - half), at_h(p.b, j0 * bn + j0 + half, bn), m, n - half, half)
+    p.run(i0, m, j0, half, mut c)
+}
+/// Block after block, from the last row and column.
+fn Sylvester.small<T: Scalar + Copy>(p: Sylvester<T>, i0: u64, m: u64, j0: u64, n: u64, mut c: [T]) {
+    let (an, bn) = (p.an, p.bn)
+    let j = j0 + n
+    while j > j0 {
+        let wide = if j >= j0 + 2 && !is_zero(p.b[(j - 1) * bn + j - 2]) { 2u64 } else { 1 }
+        j -= wide
+        let i = i0 + m
+        while i > i0 {
+            let high = if i >= i0 + 2 && !is_zero(p.a[(i - 1) * an + i - 2]) { 2u64 } else { 1 }
+            i -= high
+            let x = [zero<T>(), zero<T>(), zero<T>(), zero<T>()]
+            for r in 0..high {
+                for s in 0..wide {
+                    let sum = Scalar.own(c[(i + r) * bn + j + s])
+                    for k in i + high..i0 + m { sum = Scalar.minus(sum, Scalar.times(p.a[(i + r) * an + k], c[k * bn + j + s])) }
+                    for k in j + wide..j0 + n { sum = Scalar.minus(sum, Scalar.times(c[(i + r) * bn + k], Scalar.conj(p.b[(j + s) * bn + k]))) }
+                    x[r * wide + s] = sum
+                }
+            }
+            if high == 1 && wide == 1 {
+                let d = Scalar.plus(p.a[i * an + i], Scalar.conj(p.b[j * bn + j]))
+                if size1(d) <= p.least { d = real(p.least) }
+                c[i * bn + j] = Scalar.over(x[0], d)
+                continue
+            }
+            let k = high * wide
+            let g = std.Vec.filled(k * k, zero<T>())
+            for r in 0..high {
+                for s in 0..wide {
+                    for q in 0..high { g[(r * wide + s) * k + q * wide + s] = Scalar.plus(g[(r * wide + s) * k + q * wide + s], p.a[(i + r) * an + i + q]) }
+                    for q in 0..wide { g[(r * wide + s) * k + r * wide + q] = Scalar.plus(g[(r * wide + s) * k + r * wide + q], Scalar.conj(p.b[(j + s) * bn + j + q])) }
+                }
+            }
+            tiny_solve(mut g, k, mut x[0..k])
+            for r in 0..high { for s in 0..wide { c[(i + r) * bn + j + s] = Scalar.own(x[r * wide + s]) } }
+        }
+    }
+}
+/// The X of A X + X B^H = C for triangles with blocks.
+priv fn sylvester_triangles<T: Scalar + Copy>(a: [T], b: [T], m: u64, n: u64, mut c: [T]) {
+    let most: f64 = 0.0
+    for x in a { most = std.f64.max(most, size1(x)) }
+    for x in b { most = std.f64.max(most, size1(x)) }
+    Sylvester { a: copied(a), an: m, b: copied(b), bn: n, least: std.f64.max(TINY / EPS * (m * n).to_f64(), EPS * most) }.run(0, m, 0, n, mut c)
+}
+/// The X of A X + X B = Q, by the Schur forms of A and B^H. Bartels and Stewart.
+pub fn solve_sylvester<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, q: nd.Array<T>) -> nd.Array<T> fails { Error } {
+    let m = square_of(a.shape)
+    let n = square_of(b.shape)
+    let (rows, cols) = sides(q.shape)
+    assert rows == m && cols == n
+    let s = stack_of(a.shape, 2).with(b.shape, 2).with(q.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(q, 2, i)
+        if x.len() > 0 {
+            let r = s.part(a, 2, i)
+            let t = turned_h(s.part(b, 2, i), n, n)
+            finite(r)?
+            finite(t)?
+            let u = schur_one(mut r, m)?
+            let v = schur_one(mut t, n)?
+            let y = mul(mul_h(u, x, m, m, n), v, m, n, n)
+            sylvester_triangles(r, t, m, n, mut y)
+            x = mul_by_h(mul(u, y, m, m, n), v, m, n, n)
+        }
+        out.append_move(move x)
+    }
+    nd.of(s.shape([m, n]), out)
+}
+/// The X of A X + X A^H = Q.
+pub fn solve_continuous_lyapunov<T: Scalar + Copy>(a: nd.Array<T>, q: nd.Array<T>) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    assert square_of(q.shape) == n
+    let s = stack_of(a.shape, 2).with(q.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(q, 2, i)
+        finite(x)?
+        out.append_move(lyapunov(s.part(a, 2, i), x, n)?)
+    }
+    nd.of(s.shape([n, n]), out)
+}
+priv fn lyapunov<T: Scalar + Copy>(move a: Vec<T>, q: [T], n: u64) -> Vec<T> fails { Error } {
+    finite(a)?
+    let u = schur_one(mut a, n)?
+    let y = mul(mul_h(u, q, n, n, n), u, n, n, n)
+    sylvester_triangles(a, a, n, n, mut y)
+    mul_by_h(mul(u, y, n, n, n), u, n, n, n)
+}
+/// How `solve_discrete_lyapunov` goes: `Direct` solves n^2 equations at once, `Bilinear` turns the problem into
+/// `solve_continuous_lyapunov`. `Auto` is direct below 10 rows.
+@derive(Copy, Eq)
+pub enum Discrete { Auto, Direct, Bilinear }
+/// The X of A X A^H - X + Q = 0.
+pub fn solve_discrete_lyapunov<T: Scalar + Copy>(a: nd.Array<T>, q: nd.Array<T>, how: Discrete = .Auto) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    assert square_of(q.shape) == n
+    let s = stack_of(a.shape, 2).with(q.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let y = s.part(q, 2, i)
+        finite(x)?
+        finite(y)?
+        if n == 0 { continue }
+        if how is .Direct || how is .Auto && n < 10 {
+            let k = n * n
+            let g = eye<T>(k)
+            for r in 0..k { for c in 0..k { g[r * k + c] = Scalar.minus(g[r * k + c], Scalar.times(x[r / n * n + c / n], Scalar.conj(x[r % n * n + c % n]))) } }
+            solve_one(mut g, k, mut y, 1, Solve { assume: .General })?
+            out.append_move(move y)
+            continue
+        }
+        // B = (A^H + 1)^-1 (A^H - 1) turned over, C = 2 (A + 1)^-1 Q (A^H + 1)^-1
+        let plus = copied(x)
+        let minus = copied(x)
+        for r in 0..n {
+            plus[r * n + r] = Scalar.plus(plus[r * n + r], one())
+            minus[r * n + r] = Scalar.minus(minus[r * n + r], one())
+        }
+        let (swaps, broken) = factor_lu(mut plus, n, n)
+        if broken { fail .Singular }
+        lu_back(plus, swaps, n, false, false, mut minus, n)
+        lu_back(plus, swaps, n, false, false, mut y, n)
+        let turned = turned_h(y, n, n)
+        lu_back(plus, swaps, n, false, false, mut turned, n)
+        let right = turned_h(turned, n, n)
+        for k in 0..n * n { right[k] = Scalar.scaled(right[k], -2.0) }
+        out.append_move(lyapunov(move minus, right, n)?)
+    }
+    nd.of(s.shape([n, n]), out)
+}
+/// `e` and `s` make the general form of the equation, `balanced` evens out the numbers of the pencil first.
+pub struct Riccati<T> { pub e: Option<nd.Array<T>> = .None, pub s: Option<nd.Array<T>> = .None, pub balanced: bool = true }
+priv fn plain<T>() -> Riccati<T> { Riccati {} }
+/// The X of A^H X E + E^H X A - (E^H X B + S) R^-1 (B^H X E + S^H) + Q = 0 that makes A - B R^-1 B^H X stable.
+pub fn solve_continuous_are<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, q: nd.Array<T>, r: nd.Array<T>, o: Riccati<T> = plain()) -> nd.Array<T> fails { Error } { riccati(a, b, q, r, o, false)? }
+/// The X of A^H X A - E^H X E - (A^H X B + S) (R + B^H X B)^-1 (B^H X A + S^H) + Q = 0 that brings the eigenvalues into the circle.
+pub fn solve_discrete_are<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, q: nd.Array<T>, r: nd.Array<T>, o: Riccati<T> = plain()) -> nd.Array<T> fails { Error } { riccati(a, b, q, r, o, true)? }
+priv fn riccati<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, q: nd.Array<T>, r: nd.Array<T>, o: Riccati<T>, discrete: bool) -> nd.Array<T> fails { Error } {
+    let (m, n) = sides(b.shape)
+    assert square_of(a.shape) == m && square_of(q.shape) == m && square_of(r.shape) == n
+    let st = stack_of(a.shape, 2).with(b.shape, 2).with(q.shape, 2).with(r.shape, 2)
+    if o.e is .Some(e) {
+        assert square_of(e.shape) == m
+        st = st.with(e.shape, 2)
+    }
+    if o.s is .Some(s) {
+        assert sides(s.shape) == (m, n)
+        st = st.with(s.shape, 2)
+    }
+    let out = Vec.new<T>()
+    for i in 0..st.many {
+        let e = if o.e is .Some(e) { st.part(e, 2, i) } else { Vec.new<T>() }
+        let s = if o.s is .Some(s) { st.part(s, 2, i) } else { std.Vec.filled(m * n, zero<T>()) }
+        out.append_move(riccati_one(st.part(a, 2, i), st.part(b, 2, i), st.part(q, 2, i), st.part(r, 2, i), e, s, m, n, o.balanced, discrete)?)
+    }
+    nd.of(st.shape([m, m]), out)
+}
+/// Whether a and its conjugate transpose are the same but for rounding.
+priv fn hermitian_nearly<T: Scalar + Copy>(a: [T], n: u64) -> bool {
+    let gap = copied(a)
+    for i in 0..n { for j in 0..n { gap[i * n + j] = Scalar.minus(gap[i * n + j], Scalar.conj(a[j * n + i])) } }
+    norm1(gap, n, n) <= 100.0 * nd.spacing(norm1(a, n, n))
+}
+/// Fails when the least singular value is as good as 0.
+priv fn regular<T: Scalar + Copy>(a: [T], n: u64) fails { Error } {
+    let f = thin_svd(a, n, n)?
+    if n > 0 && (f.s[n - 1] == 0.0 || f.s[n - 1] < EPS * norm1(a, n, n)) { fail .Singular }
+}
+/// Puts the r by c matrix b into a, whose rows hold `cols` numbers, times `sign` and turned over with conjugates when `over`.
+priv fn put<T: Scalar + Copy>(mut a: [T], cols: u64, row: u64, col: u64, b: [T], r: u64, c: u64, sign: f64, over: bool) {
+    for i in 0..r { for j in 0..c { if over { a[(row + j) * cols + col + i] = Scalar.scaled(Scalar.conj(b[i * c + j]), sign) } else { a[(row + i) * cols + col + j] = Scalar.scaled(b[i * c + j], sign) } } }
+}
+/// The stable part of the generalised Schur form of a pencil of 2 m + n rows gives X. Van Dooren; balancing after Benner.
+/// `e` is empty when it is 1.
+priv fn riccati_one<T: Scalar + Copy>(a: [T], b: [T], q: [T], r: [T], e: [T], s: [T], m: u64, n: u64, balanced: bool, discrete: bool) -> Vec<T> fails { Error } {
+    for x in [a, b, q, r, e, s] { finite(x)? }
+    if !hermitian_nearly(q, m) || !hermitian_nearly(r, n) { fail .NotHermitian }
+    if !discrete { regular(r, n)? }
+    if e.len() > 0 { regular(e, m)? }
+    if m == 0 { return Vec.new<T>() }
+    let k = 2 * m + n
+    let mass = if e.len() > 0 { copied(e) } else { eye<T>(m) }
+    let h = std.Vec.filled(k * k, zero<T>())
+    let j = std.Vec.filled(k * k, zero<T>())
+    put(mut h, k, 0, 0, a, m, m, 1.0, false)
+    put(mut h, k, 0, 2 * m, b, m, n, 1.0, false)
+    put(mut h, k, m, 0, q, m, m, -1.0, false)
+    put(mut h, k, m, 2 * m, s, m, n, -1.0, false)
+    put(mut h, k, 2 * m, 0, s, m, n, 1.0, true)
+    put(mut h, k, 2 * m, 2 * m, r, n, n, 1.0, false)
+    put(mut j, k, 0, 0, mass, m, m, 1.0, false)
+    if discrete {
+        put(mut h, k, m, m, mass, m, m, 1.0, true)
+        put(mut j, k, m, m, a, m, m, 1.0, true)
+        put(mut j, k, 2 * m, m, b, m, n, -1.0, true)
+    } else {
+        put(mut h, k, m, m, a, m, m, -1.0, true)
+        put(mut h, k, 2 * m, m, b, m, n, 1.0, true)
+        put(mut j, k, m, m, mass, m, m, 1.0, true)
+    }
+    let scale = std.Vec.filled(m, 1.0f64)
+    if balanced {
+        let sizes = std.Vec.filled(k * k, 0.0f64)
+        for x in 0..k { for y in 0..k { if x != y { sizes[x * k + y] = Scalar.size(h[x * k + y]) + Scalar.size(j[x * k + y]) } } }
+        let (all, _) = balance(mut sizes, k, Balance { permute: false })
+        if all.any({ x => x != 1.0 }) {
+            // the two halves get inverse factors, so that the pencil keeps its symmetry
+            for x in 0..m {
+                let step = std.f64.round_ties_even((std.f64.log2(all[m + x]) - std.f64.log2(all[x])) / 2.0)
+                all[x] = std.f64.exp2(step)
+                all[m + x] = std.f64.exp2(-step)
+                scale[x] = all[x]
+            }
+            for x in 0..k {
+                for y in 0..k {
+                    h[x * k + y] = Scalar.scaled(h[x * k + y], all[x] / all[y])
+                    j[x * k + y] = Scalar.scaled(j[x * k + y], all[x] / all[y])
+                }
+            }
+        }
+    }
+    // the last n columns of H go
+    let last = cut(h, k, 0, k, 2 * m, k)
+    let taus = factor_qr(mut last, k, n)
+    let left_h = cut(h, k, 0, k, 0, 2 * m)
+    let left_j = cut(j, k, 0, k, 0, 2 * m)
+    apply_q(last, taus, k, n, true, mut left_h, 2 * m)
+    apply_q(last, taus, k, n, true, mut left_j, 2 * m)
+    let two = 2 * m
+    let square = [two, two]
+    let hh = nd.of(square, cut(left_h, two, n, k, 0, two))
+    let jj = nd.of(square, cut(left_j, two, n, k, 0, two))
+    let f = ordqz(hh, jj, if discrete { Sort.InsideCircle } else { Sort.LeftHalf })?
+    let u = cut(f.z.data, two, 0, two, 0, m)
+    if e.len() > 0 {
+        let top = mul(e, cut(u, m, 0, m, 0, m), m, m, m)
+        for x in 0..m * m { u[x] = Scalar.own(top[x]) }
+        let taus = factor_qr(mut u, two, m)
+        let q = form_q(u, taus, two, m, m)
+        u = q
+    }
+    let u00 = cut(u, m, 0, m, 0, m)
+    let u10 = cut(u, m, m, two, 0, m)
+    let f = copied(u00)
+    let (swaps, broken) = factor_lu(mut f, m, m)
+    let upper = copied(f)
+    for x in 0..m { for y in 0..x { upper[x * m + y] = zero() } }
+    if broken || !(least_share(upper, m, m)? >= EPS) { fail .NoSolution }
+    // X = U10 U00^-1
+    let x = turned_h(u10, m, m)
+    lu_back(f, swaps, m, true, true, mut x, m)
+    x = turned_h(x, m, m)
+    for i in 0..m { for t in 0..m { x[i * m + t] = Scalar.scaled(x[i * m + t], scale[i] * scale[t]) } }
+    let sym = mul_h(u00, u10, m, m, m)
+    let size = norm1(sym, m, m)
+    let gap = copied(sym)
+    for i in 0..m { for t in 0..m { gap[i * m + t] = Scalar.minus(gap[i * m + t], Scalar.conj(sym[t * m + i])) } }
+    if norm1(gap, m, m) > std.f64.max(1.1368683772161603e-13, 0.1 * size) { fail .NoSolution }
+    let out = copied(x)
+    for i in 0..m { for t in 0..m { out[i * m + t] = Scalar.scaled(Scalar.plus(x[i * m + t], Scalar.conj(x[t * m + i])), 0.5) } }
+    out
+}
