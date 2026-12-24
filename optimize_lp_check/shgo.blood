@@ -1,0 +1,99 @@
+namespace optimize_lp_check
+
+/// Python's sets and Qhull's corners have orders that are accidents, and SciPy's path may hang on them (`moves` tells). Then what is left
+/// to compare is that the value is that of x, that x keeps to the limits, and that it is no worse than the worst SciPy found.
+fn judge_shgo(c: replay.Case) -> replay.Verdict {
+    let r = try { homology(c)? }
+    let got = if r is .Ok(v) { v.clone() } else { return .NotOffered }
+    let moves = numbers(c, "moves") ?? []
+    let (.List(g), .List(w)) = (got.clone(), c.want.clone()) else { return .Differs("no parts", "") }
+    if moves[4] < std.f64.INFINITY && moves[5] < std.f64.INFINITY {
+        return judge_parts(c, .Ok(got), ["x", "fun", "xl", "funl", "nfev", "nlfev", "nljev", "nit", "success", "message"])
+    }
+    let worst = c.num("worst", 0.0) ?? 0.0
+    let .Num(fun) = g[1] else { return .Differs("no value", "") }
+    let at = (g[0].f() ?? nd.zeros([0])).data
+    if !replay.matches(g[8], w[8]) { return .Differs("success ${g[8].brief()}", w[8].brief()) }
+    if at.len() == 0 { return if std.f64.is_nan(worst) { .Agrees } else { .Differs("nothing found", "$worst") } }
+    let own = (tape(c, "func") ?? Tape { steps: [Step { op: 107, k: std.f64.NAN }], outs: [0] }).one(at)
+    if !(std.f64.abs(own - fun) <= 1e-9 * (1.0 + std.f64.abs(fun))) { return .Differs("fun $fun", "at x $own") }
+    if (outside(c, at) ?? 0.0) > 1e-6 { return .Differs("x ${g[0].brief()} breaks a limit", "") }
+    if fun <= worst + 1e-7 * (1.0 + std.f64.abs(worst)) { .Agrees } else { .Differs("fun $fun", "at worst $worst") }
+}
+/// By how much x breaks the limits.
+priv fn outside(c: replay.Case, x: [f64]) -> f64 fails { replay.Skip } {
+    if !c.has("con") { return 0.0 }
+    let y = tape(c, "con")?.all(x)
+    let out: f64 = 0.0
+    let k: u64 = 0
+    for l in limits(c)? {
+        for i in 0..l.lb.len() {
+            out = std.f64.max(out, std.f64.max(l.lb[i] - y[k], y[k] - l.ub[i]))
+            k += 1
+        }
+    }
+    out
+}
+priv fn limits(c: replay.Case) -> Vec<optimize.Constraint> fails { replay.Skip } {
+    if !c.has("con") { return [] }
+    if c.has("con_lb") { return [optimize.Constraint { lb: numbers(c, "con_lb")?, ub: numbers(c, "con_ub")? }] }
+    let equal = numbers(c, "con_eq")?
+    let out: Vec<optimize.Constraint> = []
+    let k: u64 = 0
+    for m in numbers(c, "con_parts")? {
+        let count = m.to_u64()
+        out.push(optimize.Constraint { lb: std.Vec.filled(count, 0.0), ub: Vec.from_fn(count, { i => if equal[k + i] != 0.0 { 0.0 } else { std.f64.INFINITY } }) })
+        k += count
+    }
+    out
+}
+priv fn given(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(whole_number(c, name, 0)?) } else { .None } }
+priv fn homology(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let o = optimize.Shgo {
+        sampling: match c.text("sampling_method", "simplicial")? {
+            "simplicial" => .Simplicial,
+            "sobol" => .Sobol,
+            _ => .Halton,
+        },
+        constraints: limits(c)?, minimizer: local(c)?, minimize_every_iter: c.flag("options.minimize_every_iter", true)?,
+        infty_constraints: c.flag("options.infty_constraints", true)?, f_tol: c.num("options.f_tol", 1e-4)?,
+    }
+    o.n = given(c, "n")?
+    o.iters = given(c, "iters")?
+    o.maxiter = given(c, "options.maxiter")?
+    o.maxfev = given(c, "options.maxfev")?
+    o.maxev = given(c, "options.maxev")?
+    o.minhgrd = given(c, "options.minhgrd")?
+    if c.has("options.f_min") { o.f_min = .Some(c.num("options.f_min", 0.0)?) }
+    if c.has("options.maxtime") { o.maxtime = .Some(c.num("options.maxtime", 0.0)?) }
+    if whole_number(c, "options.local_iter", 0)? > 0 { o.local_iter = given(c, "options.local_iter")? }
+    // SciPy takes 100, which is its default, for 2^d + 1 when the points are those of simplices
+    if o.sampling == .Simplicial && o.n == .Some(100) { o.n = .None }
+    let slope = if c.has("options.jac") { "options.jac" } else { "jac" }
+    if c.has("options.jac") {
+        let m = o.minimizer ?? optimize.Minimize { method: .Some(.Slsqp(optimize.Slsqp { ftol: 1e-12 })) }
+        m.jac = .Given
+        o.minimizer = .Some(m)
+    }
+    let con = if c.has("con") { tape(c, "con")? } else { Tape.nothing() }
+    let g = if c.has(slope) { tape(c, slope)? } else { Tape.nothing() }
+    let r = optimize.shgo_ask({ (ask: optimize.Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        if ask == .Value { return f.one(x) }
+        if ask is .Con(i) {
+            let from: u64 = 0
+            for k in 0..i { from += o.constraints[k].lb.len() }
+            out = con.all(x)[from..from + o.constraints[i].lb.len()].to_vec()
+            return 0.0
+        }
+        out = g.all(x)
+        0.0
+    }, box(c)?, o)
+    let message = if r.success { r.message.clone() } else { failed(c, r.message) }
+    .List([replay.vl(r.x), .Num(r.fun), replay.vf(r.xl), replay.vl(r.funl), vn(r.nfev), vn(r.nlfev), vn(r.nljev), vn(r.nit), .Flag(r.success), .Text(message)])
+}
+/// The sentence of a failure ends in a number, which is compared as `fun`.
+priv fn failed(c: replay.Case, message: str) -> str {
+    if c.want is .List(parts) && parts[9] is .Text(t) && t.starts_with("Failed to find") && message.starts_with("Failed to find") { return t.clone() }
+    message.clone()
+}

@@ -1,0 +1,361 @@
+namespace optimize
+
+/// Where the values are looked up.
+@derive(Copy, Eq, Show)
+pub enum ShgoSampling {
+    /// The corners of a box cut into simplices, and the middles of their edges.
+    Simplicial
+    /// Sobol' points, joined by a Delaunay triangulation.
+    Sobol
+    /// Halton points, joined the same way.
+    Halton
+}
+pub struct Shgo {
+    pub sampling: ShgoSampling = .Simplicial
+    /// How many points a round adds. When not given: 2^variables + 1 for the simplices, 100 for the others; Sobol' points come by powers of 2.
+    pub n: Option<u64> = .None
+    /// How many rounds; 1 when not given, and without end when one of the limits below is.
+    pub iters: Option<u64> = .None
+    /// Each round of the simplices cuts all boxes, whatever `n`.
+    pub refine_all: bool = false
+    /// What x must keep to. Points that do not are not searched from, and the local method gets the limits when it can have them.
+    pub constraints: Vec<Constraint> = []
+    /// The local method; SLSQP with an `ftol` of 1e-12 when not given. SLSQP and L-BFGS-B are kept to the box, with simplices to the
+    /// part of it between the neighbours of the start.
+    pub minimizer: Option<Minimize> = .None
+    /// Search from the points that are lower than their neighbours after every round and not only after the last.
+    pub minimize_every_iter: bool = true
+    /// The most rounds, calls at points within the limits, and points.
+    pub maxiter: Option<u64> = .None
+    pub maxfev: Option<u64> = .None
+    pub maxev: Option<u64> = .None
+    /// Seconds.
+    pub maxtime: Option<f64> = .None
+    /// The least value, when it is known; the search ends within a share of `f_tol` of it.
+    pub f_min: Option<f64> = .None
+    pub f_tol: f64 = 1e-4
+    /// The search ends when a round finds at most this many minima more.
+    pub minhgrd: Option<u64> = .None
+    /// How many local searches each round makes at most.
+    pub local_iter: Option<u64> = .None
+    /// Points outside the limits take part in the triangulation; without it they are left out before.
+    pub infty_constraints: bool = true
+}
+pub struct ShgoResult {
+    pub x: Vec<f64>
+    pub fun: f64
+    /// The minima that the local searches found, one in each row, the lowest first, and their values.
+    pub xl: nd.Array<f64>
+    pub funl: Vec<f64>
+    /// All calls of the function, and those of the local searches with their calls of the derivatives.
+    pub nfev: u64
+    pub nlfev: u64
+    pub nljev: u64
+    pub nlhev: u64
+    pub nit: u64
+    pub success: bool
+    pub message: str
+}
+/// A local search: from where, and what came out.
+priv struct Descent { start: Vec<f64>, x: Vec<f64>, fun: f64 }
+
+priv struct Homology {
+    n: u64
+    low: Vec<f64>
+    high: Vec<f64>
+    o: Shgo
+    n_points: u64
+    rounds: Option<u64>
+    c: Complex
+    points: Option<EvenPoints>
+    net: Option<spatial.Delaunay>
+    joined: u64 = 0
+    whole: bool = true
+    found: Vec<Descent> = []
+    done: u64 = 0
+    sampled: u64 = 0
+    rank: u64 = 0
+    since: u64
+    stop: bool = false
+    lowest: f64 = std.f64.INFINITY
+    lowest_x: Vec<f64> = []
+    nfev: u64 = 0
+    nlfev: u64 = 0
+    nljev: u64 = 0
+    nlhev: u64 = 0
+}
+
+/// The least value of `f` in a box, by local searches from each point that is below all its neighbours in a graph of sampled ones, so
+/// that every valley the graph shows is searched once (S. C. Endres, C. Sandrock and W. W. Focke, "A simplicial homology algorithm for
+/// Lipschitz optimisation", Journal of Global Optimization 72, 2018). Sides without an end go to 1e50.
+pub fn shgo(f: [f64] -> f64 from {}, bounds: [(f64, f64)], o: Shgo = Shgo {}) -> ShgoResult {
+    assert o.constraints.len() == 0
+    shgo_ask({ (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 => f(x) }, bounds, o)
+}
+/// The same where the values of `con` must stay within `limits`.
+pub fn shgo_constrained(f: [f64] -> f64 from {}, con: [f64] -> Vec<f64> from {}, limits: Constraint, bounds: [(f64, f64)], move o: Shgo = Shgo {}) -> ShgoResult {
+    o.constraints = [limits.clone()]
+    shgo_ask({ (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+        if ask == .Value { return f(x) }
+        out = con(x)
+        0.0
+    }, bounds, o)
+}
+/// The same where `tell` answers what the local method and the constraints ask.
+pub fn shgo_ask(tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, bounds: [(f64, f64)], o: Shgo = Shgo {}) -> ShgoResult {
+    let n = bounds.len()
+    assert n > 0
+    let (low, high): (Vec<f64>, Vec<f64>) = ([], [])
+    for (l, h) in bounds {
+        assert !(l > h)
+        low.push(if std.f64.is_finite(l) { l } else { -1e50 })
+        high.push(if std.f64.is_finite(h) { h } else { 1e50 })
+    }
+    let limited = o.maxiter.is_some() || o.maxfev.is_some() || o.maxev.is_some() || o.minhgrd.is_some() || o.f_min.is_some()
+    let by_simplices = o.sampling == .Simplicial
+    let count = o.n ?? (if by_simplices { (1u64 << n) + 1 } else { 100 })
+    assert count > 0
+    if o.sampling == .Sobol {
+        let p: u64 = 1
+        while p < count { p *= 2 }
+        count = p
+    }
+    let s = Homology {
+        n, o: o.clone(), n_points: count, rounds: if limited { .None } else { .Some(o.iters ?? 1) }, c: Complex.new(low, high), low, high,
+        points: match o.sampling {
+            .Simplicial => .None,
+            .Sobol => .Some(EvenPoints.sobol(n)),
+            .Halton => .Some(EvenPoints.halton(n, nprand.default_rng(0))),
+        },
+        net: .None, since: std.perf.now_ns(),
+    }
+    if s.o.minimizer.is_none() { s.o.minimizer = .Some(Minimize { method: .Some(.Slsqp(Slsqp { ftol: 1e-12 })) }) }
+    while !s.stop {
+        if by_simplices { s.cut() } else { s.sample(tell) }
+        s.c.accept()
+        s.look_up(tell)
+        if o.minimize_every_iter { s.descend(tell) }
+        s.done += 1
+        s.judge_end()
+    }
+    if !o.minimize_every_iter { s.descend(tell) }
+    s.result()
+}
+priv fn Homology.cut(mut s: Homology) {
+    if s.o.refine_all {
+        s.c.refine_all()
+        s.sampled = s.c.x.len()
+    } else {
+        s.c.refine(s.n_points)
+        s.sampled += s.n_points
+    }
+}
+/// Joins new points to the triangulation. Each round draws as many as all rounds before and one more together; those that are drawn but
+/// were counted before are left out, as SciPy does it.
+priv fn Homology.sample(mut s: Homology, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    s.sampled += s.n_points
+    let pts: Vec<Vec<f64>> = []
+    let .Some(from) = std.mem.replace(mut s.points, .None) else { return }
+    let u = from.next(s.sampled)
+    for k in 0..s.sampled { pts.push(Vec.from_fn(s.n, { i => u[k * s.n + i] * (s.high[i] - s.low[i]) + s.low[i] })) }
+    s.points = .Some(from)
+    for d in s.found { pts.push(d.x.clone()) }
+    if !s.o.infty_constraints {
+        let kept: Vec<Vec<f64>> = []
+        for p in pts { if s.within(p, tell) { kept.push(p.clone()) } }
+        pts = kept
+    }
+    if s.n == 1 {
+        let order = ranked(pts.map { p => p[0] })
+        for i in 1..order.len() {
+            let a = s.c.at(pts[order[i - 1]])
+            let b = s.c.at(pts[order[i]])
+            s.c.join(a, b)
+        }
+        return
+    }
+    if pts.len() > s.n + 1 { s.triangulate(pts) }
+    s.joined = pts.len()
+    let .Some(net) = s.net else { return }
+    let w = s.n + 1
+    for t in 0..net.nsimplex {
+        let corner = Vec.from_fn(w, { i => net.simplices.data[t * w + i].to_u64() })
+        // From three variables on SciPy joins only the first three corners, which leaves edges out and finds more starts.
+        for (i, j) in [(0u64, 1u64), (0, 2), (1, 2)] {
+            let a = s.c.at(net.points.data[corner[i] * s.n..(corner[i] + 1) * s.n])
+            let b = s.c.at(net.points.data[corner[j] * s.n..(corner[j] + 1) * s.n])
+            s.c.join(a, b)
+        }
+    }
+}
+/// Points on one sphere can defeat the triangulation of points that come later; then all points of the round are triangulated anew.
+priv fn Homology.triangulate(mut s: Homology, pts: [Vec<f64>]) {
+    let fresh = s.net.is_none() || !s.whole
+    let flat: Vec<f64> = []
+    for p in pts[if fresh { 0 } else { std.num.min(s.joined, pts.len()) }..] { for v in p { flat.push(v) } }
+    let m = flat.len() / s.n
+    let given = nd.of([m, s.n], flat)
+    if !fresh {
+        let .Some(net) = std.mem.replace(mut s.net, .None) else { return }
+        let r = try { net.add_points(given)? }
+        s.net = if r is .Ok(_) { .Some(net) } else { .None }
+        return
+    }
+    let r = try { spatial.Delaunay.new(given, spatial.SiteOptions { incremental: s.whole })? }
+    if r is .Ok(net) {
+        s.net = .Some(net.clone())
+        return
+    }
+    s.whole = false
+    let again = try { spatial.Delaunay.new(given)? }
+    s.net = if again is .Ok(net) { .Some(net.clone()) } else { .None }
+}
+/// Whether x keeps to all limits; of an equality SciPy asks only that the value is not below it.
+priv fn Homology.within(s: Homology, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> bool {
+    if s.o.constraints.len() == 0 { return true }
+    let y = all_values(s.o.constraints, x, tell)
+    for v in rows_of(s.o.constraints, y.map { v => v.len() }).values(y) { if v < 0.0 { return false } }
+    true
+}
+/// The values of the new points, and which points are below their neighbours.
+priv fn Homology.look_up(mut s: Homology, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    let none: Vec<f64> = []
+    for i in 0..s.c.x.len() {
+        if !std.f64.is_nan(s.c.f[i]) { continue }
+        let v = std.f64.INFINITY
+        if s.within(s.c.x[i], tell) {
+            v = tell(.Value, s.c.x[i], mut none)
+            s.c.feasible += 1
+        }
+        s.c.f[i] = if std.f64.is_nan(v) { std.f64.INFINITY } else { v }
+    }
+    let searched: Vec<u64> = []
+    if s.o.sampling == .Simplicial { for d in s.found { if s.c.find(d.start) is .Some(i) { searched.push(i) } } }
+    s.c.judge(searched)
+}
+/// Searches from the lowest start, then always from the one that is farthest from the last minimum.
+priv fn Homology.descend(mut s: Homology, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    let starts: Vec<u64> = []
+    for i in 0..s.c.x.len() { if s.c.least[i] && !s.found.any({ d => d.x == s.c.x[i] }) { starts.push(i) } }
+    if starts.len() == 0 {
+        s.find_lowest()
+        return
+    }
+    // of places as far from the last minimum as each other the one with the highest value comes first
+    starts = ranked(starts.map { i => s.c.f[i] }).map { k => starts[k] }
+    let at: u64 = 0
+    let left = s.o.local_iter ?? 0
+    loop {
+        let x = s.search(starts[at], tell)
+        let _ = starts.remove(at) ?? 0
+        s.judge_end()
+        if left > 0 {
+            left -= 1
+            if left == 0 { break }
+        }
+        if starts.len() == 0 { break }
+        let far = -1.0
+        for i in 0..starts.len() {
+            let d: f64 = 0.0
+            for k in 0..s.n { d += (x[k] - s.c.x[starts[i]][k]) * (x[k] - s.c.x[starts[i]][k]) }
+            if d >= far {
+                far = d
+                at = i
+            }
+        }
+    }
+    let best = s.best()
+    s.lowest = s.found[best].fun
+    s.lowest_x = s.found[best].x.clone()
+    s.nfev = s.c.feasible + s.nlfev
+}
+/// The local search from a vertex; where it ended.
+priv fn Homology.search(mut s: Homology, from: u64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let start = s.c.x[from].clone()
+    for d in s.found { if d.start == start { return d.x.clone() } }
+    let m = s.o.minimizer ?? Minimize {}
+    let method: Method = m.method ?? .Slsqp(Slsqp {})
+    if method is .Slsqp(_) || method is .LbfgsB(_) {
+        m.lb = s.low.clone()
+        m.ub = s.high.clone()
+        if s.o.sampling == .Simplicial {
+            for v in s.c.near[from] {
+                for i in 0..s.n {
+                    let y = s.c.x[v][i]
+                    if y < start[i] && y > m.lb[i] { m.lb[i] = y }
+                    if y > start[i] && y < m.ub[i] { m.ub[i] = y }
+                }
+            }
+        }
+    }
+    if method is .Slsqp(_) { m.constraints = s.o.constraints.clone() }
+    m.method = .Some(method)
+    let r = minimize_ask(start, tell, m)
+    s.nlfev += r.nfev
+    s.nljev += r.njev
+    s.nlhev += r.nhev
+    s.found.push(Descent { start, x: r.x.clone(), fun: r.fun })
+    r.x.clone()
+}
+/// The places of the numbers from the lowest up.
+priv fn ranked(v: Vec<f64>) -> Vec<u64> { nd.list(v).argsort(-1).data.map { i => i.to_u64() } }
+priv fn Homology.best(s: Homology) -> u64 {
+    let out: u64 = 0
+    for i in 0..s.found.len() { if s.found[i].fun < s.found[out].fun { out = i } }
+    out
+}
+/// The lowest of all points and minima.
+priv fn Homology.find_lowest(mut s: Homology) {
+    s.lowest = std.f64.INFINITY
+    for i in 0..s.c.x.len() {
+        if s.c.f[i] < s.lowest {
+            s.lowest = s.c.f[i]
+            s.lowest_x = s.c.x[i].clone()
+        }
+    }
+    for d in s.found {
+        if d.fun < s.lowest {
+            s.lowest = d.fun
+            s.lowest_x = d.x.clone()
+        }
+    }
+    if s.lowest == std.f64.INFINITY { s.lowest_x = [] }
+}
+priv fn Homology.judge_end(mut s: Homology) {
+    if s.o.maxiter is .Some(m) { s.stop = s.stop || s.done >= m }
+    if s.rounds is .Some(m) { s.stop = s.stop || s.done >= m }
+    if s.o.maxfev is .Some(m) { s.stop = s.stop || s.c.feasible >= m }
+    if s.o.maxev is .Some(m) { s.stop = s.stop || s.sampled >= m }
+    if s.o.maxtime is .Some(t) { s.stop = s.stop || (std.perf.now_ns() - s.since).to_f64() / 1e9 >= t }
+    if s.o.f_min is .Some(wanted) {
+        s.find_lowest()
+        if s.lowest < std.f64.INFINITY {
+            let off = if wanted == 0.0 { s.lowest } else { (s.lowest - wanted) / std.f64.abs(wanted) }
+            s.stop = s.stop || off <= s.o.f_tol
+        }
+    }
+    if s.o.minhgrd is .Some(m) {
+        if s.found.len() == 0 { return }
+        let grown = s.found.len() - s.rank
+        s.rank = s.found.len()
+        s.stop = s.stop || grown <= m
+    }
+}
+priv fn Homology.result(mut s: Homology) -> ShgoResult {
+    if s.found.len() == 0 {
+        s.find_lowest()
+        let nothing = s.lowest_x.len() == 0
+        return ShgoResult {
+            x: s.lowest_x.clone(), fun: if nothing { std.f64.NAN } else { s.lowest }, xl: nd.of([0u64, s.n], []), funl: [], nfev: s.c.feasible,
+            nlfev: 0, nljev: 0, nlhev: 0, nit: s.done, success: false,
+            message: "Failed to find a feasible minimizer point. Lowest sampling point = ${if nothing { "None" } else { "${s.lowest}" }}",
+        }
+    }
+    let order = ranked(s.found.map { d => d.fun })
+    let xl: Vec<f64> = []
+    for i in order { for v in s.found[i].x { xl.push(v) } }
+    ShgoResult {
+        x: s.found[order[0]].x.clone(), fun: s.found[order[0]].fun, xl: nd.of([order.len(), s.n], xl), funl: order.map { i => s.found[i].fun },
+        nfev: s.nfev, nlfev: s.nlfev, nljev: s.nljev, nlhev: s.nlhev, nit: s.done, success: true, message: "Optimization terminated successfully.",
+    }
+}
