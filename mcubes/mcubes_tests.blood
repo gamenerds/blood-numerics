@@ -1,0 +1,130 @@
+namespace mcubes
+
+// After scikit-image's tests/skimage/measure/test_marching_cubes.py.
+
+priv struct Volume { shape: [u64; 3], at: Vec<f32> }
+
+/// Below 0 inside an ellipsoid of half axes 6, 10 and 16.
+priv fn ellipsoid(shape: [u64; 3], low: [f64; 3], spacing: [f64; 3], half: [f64; 3]) -> Volume {
+    let at = Vec.with_capacity<f32>(shape[0] * shape[1] * shape[2])
+    for i in 0..shape[0] {
+        for j in 0..shape[1] {
+            for k in 0..shape[2] {
+                let x = (low[0] + i.to_f64() * spacing[0]) / half[0]
+                let y = (low[1] + j.to_f64() * spacing[1]) / half[1]
+                let z = (low[2] + k.to_f64() * spacing[2]) / half[2]
+                at.push((x * x + y * y + z * z - 1.0).to_f32())
+            }
+        }
+    }
+    Volume { shape, at: move at }
+}
+priv fn isotropic() -> Volume { ellipsoid([15, 23, 35], [-7.0, -11.0, -17.0], [1.0; 3], [6.0, 10.0, 16.0]) }
+
+/// The analytic area of that ellipsoid.
+priv const AREA: f64 = 1383.2828269179888
+
+priv fn area(s: Surface) -> f64 {
+    let sum: f64 = 0.0
+    for t in 0..s.faces.len() / 3 {
+        let a = s.faces[t * 3].to_u64() * 3
+        let b = s.faces[t * 3 + 1].to_u64() * 3
+        let c = s.faces[t * 3 + 2].to_u64() * 3
+        let p = s.vertices
+        let ux = p[a] - p[b]
+        let uy = p[a + 1] - p[b + 1]
+        let uz = p[a + 2] - p[b + 2]
+        let vx = p[a] - p[c]
+        let vy = p[a + 1] - p[c + 1]
+        let vz = p[a + 2] - p[c + 2]
+        let x = uy * vz - uz * vy
+        let y = uz * vx - ux * vz
+        let z = ux * vy - uy * vx
+        sum += std.f64.sqrt(x * x + y * y + z * z) / 2.0
+    }
+    sum
+}
+
+test "the surface of an ellipsoid is a little smaller than the true one" {
+    let v = isotropic()
+    for method in [Method.Lewiner, Method.Lorensen] {
+        let s = march(v.at, v.shape, Options { level: .Some(0.0), method: method })?
+        assert s.values.len() == 1942
+        assert s.faces.len() == 3880 * 3
+        assert area(s) < AREA && area(s) > AREA * 0.99
+    }
+}
+
+test "spacing stretches the surface" {
+    let spacing: [f64; 3] = [1.0, 10.0 / 6.0, 16.0 / 6.0]
+    let v = ellipsoid([15, 15, 15], [-7.0, -7.0 * spacing[1], -7.0 * spacing[2]], spacing, [6.0, 10.0, 16.0])
+    for method in [Method.Lewiner, Method.Lorensen] {
+        let s = march(v.at, v.shape, Options { level: .Some(0.0), spacing: spacing, method: method })?
+        assert area(s) < AREA && area(s) > AREA * 0.985
+    }
+    let s = march(v.at, v.shape, Options { level: .Some(0.0), spacing: spacing, allow_degenerate: false })?
+    assert s.faces.len() > 0
+}
+
+test "triangles without an area go, and the surface keeps its size" {
+    let v = ellipsoid([5; 3], [-2.0; 3], [1.0; 3], [1.0; 3])
+    let all = march(v.at, v.shape, Options { level: .Some(0.0) })?
+    let less = march(v.at, v.shape, Options { level: .Some(0.0), allow_degenerate: false })?
+    let classic = march(v.at, v.shape, Options { level: .Some(0.0), allow_degenerate: false, method: .Lorensen })?
+    assert less.faces.len() < all.faces.len()
+    assert less.faces.len() == classic.faces.len()
+    assert std.f64.abs(area(less) - area(all)) < 0.000001
+    assert std.f64.abs(area(less) - area(classic)) < 0.000001
+    for f in less.faces { assert f.to_u64() < less.values.len() }
+}
+
+test "the two methods part ways where a cell is ambiguous" {
+    // two corners of a cell inside, across a face from each other
+    let v: [f32; 8] = [1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0]
+    let lewiner = march(v, [2; 3], Options { level: .Some(0.0) })?
+    let classic = march(v, [2; 3], Options { level: .Some(0.0), method: .Lorensen })?
+    assert lewiner.faces.len() != classic.faces.len() || lewiner.faces != classic.faces
+}
+
+test "a mask leaves cells out" {
+    let v = isotropic()
+    let mask = Vec.new<bool>()
+    let whole = Vec.new<bool>()
+    for i in 0..v.at.len() {
+        mask.push(i / (23 * 35) >= 10 && i % 35 < 20)
+        whole.push(true)
+    }
+    let s = march_masked(v.at, v.shape, mask, Options { level: .Some(0.0) })?
+    assert std.f64.abs(area(s) - 299.56878662109375) < 3.0
+    let all = march_masked(v.at, v.shape, whole, Options { level: .Some(0.0) })?
+    let plain = march(v.at, v.shape, Options { level: .Some(0.0) })?
+    assert all.vertices == plain.vertices && all.faces == plain.faces
+}
+
+test "the gradient turns the triangles round" {
+    let v = isotropic()
+    let a = march(v.at, v.shape, Options { level: .Some(0.0) })?
+    let b = march(v.at, v.shape, Options { level: .Some(0.0), gradient: .Ascent })?
+    assert a.faces[0] == b.faces[2] && a.faces[1] == b.faces[1] && a.faces[2] == b.faces[0]
+}
+
+priv fn refusal(volume: [f32], shape: [u64; 3], mask: [bool], options: Options) -> str {
+    try { march_masked(volume, shape, mask, options)?; "none" } catch {
+        Error.Shape => "shape"
+        Error.Level => "level"
+        Error.Step => "step"
+        Error.NoSurface => "no surface"
+    }
+}
+
+test "what cannot be worked on is refused" {
+    let flat: [f32; 8] = [0.0; 8]
+    let half: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    assert refusal(flat, [2, 4, 1], [], Options {}) == "shape"
+    assert refusal(flat, [2, 2, 3], [], Options {}) == "shape"
+    assert refusal(flat, [2; 3], [true], Options {}) == "shape"
+    assert refusal(half, [2; 3], [], Options { level: .Some(2.0) }) == "level"
+    assert refusal(half, [2; 3], [], Options { step: 0 }) == "step"
+    assert refusal(flat, [2; 3], [], Options {}) == "no surface"
+    assert refusal(half, [2; 3], [], Options {}) == "none"
+}

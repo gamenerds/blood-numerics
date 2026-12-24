@@ -1,0 +1,487 @@
+namespace mcubes
+
+// A port of scikit-image 0.26, src/skimage/measure/_marching_cubes_lewiner*.py*: Lewiner, Lopes, Vieira and Tavares,
+// "Efficient implementation of Marching Cubes' cases with topological guarantees", 2003.
+// Vertices, triangles and their order are those of the original.
+
+priv const EPSILON: f64 = 2.220446049250313e-16
+
+pub enum Error {
+    /// A side shorter than two samples, or a volume or mask that does not have `shape` samples.
+    Shape
+    /// The level lies outside the values of the volume.
+    Level
+    /// `step` is 0.
+    Step
+    /// The level is within range, but no cell crosses it.
+    NoSurface
+}
+
+@derive(Copy, Eq)
+pub enum Method { Lewiner, Lorensen }
+
+/// Which side of the surface the triangles face: with `Descent`, the volume falls towards the outside.
+@derive(Copy, Eq)
+pub enum Gradient { Descent, Ascent }
+
+pub struct Options {
+    pub level: Option<f64> = .None
+    pub spacing: [f64; 3] = [1.0, 1.0, 1.0]
+    pub gradient: Gradient = .Descent
+    pub step: u64 = 1
+    pub allow_degenerate: bool = true
+    pub method: Method = .Lewiner
+}
+
+/// Three numbers per vertex and per triangle, in the order of the volume's axes; `values` has one per vertex.
+pub struct Surface {
+    pub vertices: Vec<f64>
+    pub faces: Vec<u32>
+    pub normals: Vec<f32>
+    pub values: Vec<f32>
+}
+
+/// The surface where `volume` crosses the level. `volume` lies row by row, the last axis running fastest.
+pub fn march(volume: [f32], shape: [u64; 3], options: Options) -> Surface fails { Error } {
+    march_masked(volume, shape, [], options)?
+}
+
+/// Only cells whose far corner is set in `mask` are looked at. An empty mask lets all of them through.
+pub fn march_masked(volume: [f32], shape: [u64; 3], mask: [bool], options: Options) -> Surface fails { Error } {
+    let step = options.step
+    let nz = shape[0]
+    let ny = shape[1]
+    let nx = shape[2]
+    if nx < 2 || ny < 2 || nz < 2 || volume.len() != nx * ny * nz { fail .Shape }
+    if mask.len() != 0 && mask.len() != volume.len() { fail .Shape }
+    if step == 0 { fail .Step }
+    let level = level_of(volume, options.level)?
+    let cell = Cell.new(nx, ny, step)
+    let classic = options.method == Method.Lorensen
+    let z: u64 = 0
+    while z + step < nz {
+        cell.next_layer()
+        let y: u64 = 0
+        while y + step < ny {
+            let a = (z * ny + y) * nx
+            let b = a + step * nx
+            let c = a + step * ny * nx
+            let d = c + step * nx
+            let x: u64 = 0
+            while x + step < nx {
+                let e = x + step
+                if mask.len() == 0 || mask[d + e] {
+                    let v: [f64; 8] = [
+                        volume[a + x].to_f64() - level, volume[a + e].to_f64() - level,
+                        volume[b + e].to_f64() - level, volume[b + x].to_f64() - level,
+                        volume[c + x].to_f64() - level, volume[c + e].to_f64() - level,
+                        volume[d + e].to_f64() - level, volume[d + x].to_f64() - level,
+                    ]
+                    let index: u64 = 0
+                    for i in 0..8 { if v[i] > 0.0 { index |= 1u64 << i } }
+                    if index != 0 && index != 255 {
+                        cell.enter(x, y, z, v)
+                        if classic { cell.lorensen(index) } else { cell.lewiner(index) }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        z += step
+    }
+    if cell.vertices.len() == 0 { fail .NoSurface }
+    finish(move cell, options)
+}
+
+priv fn level_of(volume: [f32], wanted: Option<f64>) -> f64 fails { Error } {
+    let lo = volume[0]
+    let hi = lo
+    for v in volume {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    match wanted {
+        .Some(level) => {
+            if level < lo.to_f64() || level > hi.to_f64() { fail .Level }
+            level
+        }
+        .None => 0.5 * (lo + hi).to_f64()
+    }
+}
+
+priv fn finish(move cell: Cell, options: Options) -> Surface {
+    let n = cell.vertices.len() / 3
+    let vertices = Vec.with_capacity<f64>(n * 3)
+    let normals = Vec.with_capacity<f32>(n * 3)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for k in 0..3 {
+            vertices.push(cell.vertices[i * 3 + 2 - k].to_f64() * options.spacing[k])
+            let g = cell.normals[i * 3 + k].to_f64()
+            sum += g * g
+        }
+        let scale = if sum > 0.0 { 1.0 / std.f64.sqrt(sum) } else { 0.0 }
+        for k in 0..3 { normals.push((cell.normals[i * 3 + 2 - k].to_f64() * scale).to_f32()) }
+    }
+    let faces = Vec.with_capacity<u32>(cell.faces.len())
+    for t in 0..cell.faces.len() / 3 {
+        for k in 0..3 {
+            faces.push(cell.faces[t * 3 + (if options.gradient == Gradient.Descent { 2 - k } else { k })])
+        }
+    }
+    let all = Surface { vertices: move vertices, faces: move faces, normals: move normals, values: cell.values.clone() }
+    if options.allow_degenerate { all } else { without_degenerate(all) }
+}
+
+/// Merges the corners of triangles without an area, as far as they lie on the same spot, and drops those triangles.
+priv fn without_degenerate(s: Surface) -> Surface {
+    let n = s.values.len()
+    let to = Vec.with_capacity<u32>(n)
+    for i in 0..n { to.push(i.to_u32()) }
+    let kept = Vec.with_capacity<bool>(s.faces.len() / 3)
+    for t in 0..s.faces.len() / 3 {
+        let ok = true
+        for pair in 0..3 {
+            let a = s.faces[t * 3 + (if pair == 2 { 1u64 } else { 0u64 })].to_u64()
+            let b = s.faces[t * 3 + (if pair == 0 { 1u64 } else { 2u64 })].to_u64()
+            if spot(s.vertices, a, b) {
+                let low = std.num.min(to[a], to[b])
+                to[a] = low
+                to[b] = low
+                ok = false
+            }
+        }
+        kept.push(ok)
+    }
+    let at = Vec.with_capacity<u32>(n)
+    let out = Surface { vertices: [], faces: [], normals: [], values: [] }
+    for i in 0..n {
+        let own = to[i].to_u64() == i
+        if own {
+            for k in 0..3 {
+                out.vertices.push(s.vertices[i * 3 + k].to_f32().to_f64())
+                out.normals.push(s.normals[i * 3 + k])
+            }
+            out.values.push(s.values[i])
+        }
+        at.push((std.num.max(out.values.len(), 1) - 1).to_u32())
+    }
+    for t in 0..kept.len() {
+        if kept[t] { for k in 0..3 { out.faces.push(at[to[s.faces[t * 3 + k].to_u64()].to_u64()]) } }
+    }
+    out
+}
+
+priv fn spot(p: [f64], a: u64, b: u64) -> bool {
+    p[a * 3].to_f32() == p[b * 3].to_f32() && p[a * 3 + 1].to_f32() == p[b * 3 + 1].to_f32()
+        && p[a * 3 + 2].to_f32() == p[b * 3 + 2].to_f32()
+}
+
+// The cell being looked at, and what has been found so far. Corners and edges:
+//
+//         7 ________ 6           _____6__
+//         /|       /|         7/|       /|
+//       /  |     /  |        /  |     /5 |
+//   4 /_______ /    |      /__4____ /    10
+//    |     |  |5    |     |    11  |     |
+//    |    3|__|_____|2    |     |__|__2__|
+//    |    /   |    /      8   3/   9    /
+//    |  /     |  /        |  /     |  /1
+//    |/_______|/          |/___0___|/
+//   0          1
+priv struct Cell {
+    nx: u64
+    step: u64
+    x: u64
+    y: u64
+    z: u64
+    v: [f64; 8]
+    /// The gradient at each corner, three numbers each.
+    g: [f64; 24]
+    range: f64
+    /// Vertices of this layer of cells and of the next: along x, along y, along z and the middle of each cell; -1 for none.
+    near: Vec<i32>
+    far: Vec<i32>
+    vertices: Vec<f32>
+    normals: Vec<f32>
+    values: Vec<f32>
+    faces: Vec<u32>
+}
+
+priv fn Cell.new(nx: u64, ny: u64, step: u64) -> Cell {
+    let near = Vec.with_capacity<i32>(nx * ny * 4)
+    for _ in 0..nx * ny * 4 { near.push(-1) }
+    let far = near.clone()
+    Cell {
+        nx, step, x: 0, y: 0, z: 0, v: [0.0; 8], g: [0.0; 24], range: 0.0
+        near: move near, far: move far, vertices: [], normals: [], values: [], faces: []
+    }
+}
+
+priv fn Cell.next_layer(mut c: Cell) {
+    std.mem.swap(mut c.near, mut c.far)
+    for slot in mut c.far { slot = -1 }
+}
+
+priv fn Cell.enter(mut c: Cell, x: u64, y: u64, z: u64, v: [f64; 8]) {
+    c.x = x
+    c.y = y
+    c.z = z
+    c.v = v
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    for i in 0..8 {
+        if v[i] > hi { hi = v[i] }
+        if v[i] < lo { lo = v[i] }
+    }
+    c.range = hi - lo
+    let x01 = v[0] - v[1]
+    let x32 = v[3] - v[2]
+    let x45 = v[4] - v[5]
+    let x76 = v[7] - v[6]
+    let y03 = v[0] - v[3]
+    let y12 = v[1] - v[2]
+    let y47 = v[4] - v[7]
+    let y56 = v[5] - v[6]
+    let z04 = v[0] - v[4]
+    let z15 = v[1] - v[5]
+    let z26 = v[2] - v[6]
+    let z37 = v[3] - v[7]
+    c.g = [
+        x01, y03, z04, x01, y12, z15, x32, y12, z26, x32, y03, z37,
+        x45, y47, z04, x45, y56, z15, x76, y56, z26, x76, y47, z37,
+    ]
+}
+
+priv fn strength(v: f64) -> f64 { 1.0 / (EPSILON + (if v >= 0.0 { v } else { -v })) }
+
+priv fn Cell.corner(mut c: Cell, at: u64) {
+    c.faces.push(at.to_u32())
+    if c.range > c.values[at].to_f64() { c.values[at] = c.range.to_f32() }
+}
+
+priv fn Cell.lean(mut c: Cell, at: u64, from: u64, by: f64) {
+    let by32 = by.to_f32().to_f64()
+    for k in 0..3 { c.normals[at * 3 + k] = c.normals[at * 3 + k] + (c.g[from * 3 + k] * by32).to_f32() }
+}
+
+// The corners an edge joins, in the order in which the original adds them up.
+priv const FROM: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
+priv const TO: [u8; 12] = [1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7]
+// The original fills its table of gradients in the order of the corners above, but looks them up along edges by
+// x + 2y + 4z, so corners 2 and 3 trade places, and 6 and 7. Kept, so that the normals are the same.
+priv const GRADIENT_OF: [u8; 8] = [0, 1, 3, 2, 4, 5, 7, 6]
+priv const CX: [f64; 8] = [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+priv const CY: [f64; 8] = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+priv const CZ: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+
+/// Adds the vertex on an edge (12: in the middle of the cell) as the next corner of a triangle.
+priv fn Cell.edge(mut c: Cell, edge: u64) {
+    let here = c.nx * c.y + c.x
+    let down = c.nx * c.step
+    let slot = 4 * (match edge {
+        1 | 5 | 9 => here + c.step
+        2 | 6 | 11 => here + down
+        10 => here + down + c.step
+        _ => here
+    }) + (if edge == 12 { 3 } else if edge >= 8 { 2 } else { edge % 2 })
+    let above = edge >= 4 && edge < 8
+    let known = if above { c.far[slot] } else { c.near[slot] }
+    if edge == 12 {
+        c.middle(slot, known)
+        return
+    }
+    let a = FROM[edge].to_u64()
+    let b = TO[edge].to_u64()
+    let fa = strength(c.v[a])
+    let fb = strength(c.v[b])
+    let at = if known >= 0 { known.to_u64() } else {
+        let sum = fa + fb
+        let step = c.step.to_f64()
+        let made = c.values.len()
+        c.vertices.push((c.x.to_f64() + step * (CX[a] * fa + CX[b] * fb) / sum).to_f32())
+        c.vertices.push((c.y.to_f64() + step * (CY[a] * fa + CY[b] * fb) / sum).to_f32())
+        c.vertices.push((c.z.to_f64() + step * (CZ[a] * fa + CZ[b] * fb) / sum).to_f32())
+        c.blank()
+        if above { c.far[slot] = made.to_i32() } else { c.near[slot] = made.to_i32() }
+        made
+    }
+    c.corner(at)
+    c.lean(at, GRADIENT_OF[a].to_u64(), fa)
+    c.lean(at, GRADIENT_OF[b].to_u64(), fb)
+}
+
+priv fn Cell.blank(mut c: Cell) {
+    for _ in 0..3 { c.normals.push(0.0) }
+    c.values.push(0.0)
+}
+
+priv fn Cell.middle(mut c: Cell, slot: u64, known: i32) {
+    let sum: f64 = 0.0
+    let p: [f64; 3] = [0.0; 3]
+    let g: [f64; 3] = [0.0; 3]
+    for i in 0..8 {
+        let f = strength(c.v[i])
+        sum += f
+        p[0] = p[0] + CX[i] * f
+        p[1] = p[1] + CY[i] * f
+        p[2] = p[2] + CZ[i] * f
+        for k in 0..3 { g[k] = g[k] + f * c.g[i * 3 + k] }
+    }
+    let at = if known >= 0 { known.to_u64() } else {
+        let step = c.step.to_f64()
+        let made = c.values.len()
+        c.vertices.push((c.x.to_f64() + step * p[0] / sum).to_f32())
+        c.vertices.push((c.y.to_f64() + step * p[1] / sum).to_f32())
+        c.vertices.push((c.z.to_f64() + step * p[2] / sum).to_f32())
+        c.blank()
+        c.near[slot] = made.to_i32()
+        made
+    }
+    c.corner(at)
+    for k in 0..3 { c.normals[at * 3 + k] = c.normals[at * 3 + k] + g[k].to_f32() }
+}
+
+/// `count` triangles whose edges stand in `table` from `at` on.
+priv fn Cell.add(mut c: Cell, table: [i8], at: u64, count: u64) {
+    for i in 0..count * 3 { c.edge(table[at + i].to_u64()) }
+}
+
+priv fn Cell.lorensen(mut c: Cell, index: u64) {
+    let at = index * 16
+    while CASESCLASSIC[at] != -1 {
+        c.add(CASESCLASSIC, at, 1)
+        at += 3
+    }
+}
+
+priv fn Cell.lewiner(mut c: Cell, index: u64) {
+    let i = CASES[index * 2 + 1].to_u64()
+    match CASES[index * 2] {
+        1 => c.add(TILING1, i * 3, 1)
+        2 => c.add(TILING2, i * 6, 2)
+        3 => if c.face(TEST3[i]) { c.add(TILING3_2, i * 12, 4) } else { c.add(TILING3_1, i * 6, 2) }
+        4 => if c.across(TEST4[i]) { c.add(TILING4_1, i * 6, 2) } else { c.add(TILING4_2, i * 18, 6) }
+        5 => c.add(TILING5, i * 9, 3)
+        6 => {
+            if c.face(TEST6[i * 3]) { c.add(TILING6_2, i * 15, 5) }
+            else if c.along(TEST6[i * 3 + 2], TEST6[i * 3 + 1]) { c.add(TILING6_1_1, i * 9, 3) }
+            else { c.add(TILING6_1_2, i * 27, 9) }
+        }
+        7 => c.seven(i)
+        8 => c.add(TILING8, i * 6, 2)
+        9 => c.add(TILING9, i * 12, 4)
+        10 => {
+            let first = c.face(TEST10[i * 3])
+            let second = c.face(TEST10[i * 3 + 1])
+            if first && second { c.add(TILING10_1_1_, i * 12, 4) }
+            else if first { c.add(TILING10_2, i * 24, 8) }
+            else if second { c.add(TILING10_2_, i * 24, 8) }
+            else if c.across(TEST10[i * 3 + 2]) { c.add(TILING10_1_1, i * 12, 4) }
+            else { c.add(TILING10_1_2, i * 24, 8) }
+        }
+        11 => c.add(TILING11, i * 12, 4)
+        12 => {
+            let first = c.face(TEST12[i * 4])
+            let second = c.face(TEST12[i * 4 + 1])
+            if first && second { c.add(TILING12_1_1_, i * 12, 4) }
+            else if first { c.add(TILING12_2, i * 24, 8) }
+            else if second { c.add(TILING12_2_, i * 24, 8) }
+            else if c.along(TEST12[i * 4 + 3], TEST12[i * 4 + 2]) { c.add(TILING12_1_1, i * 12, 4) }
+            else { c.add(TILING12_1_2, i * 24, 8) }
+        }
+        13 => c.thirteen(i)
+        14 => c.add(TILING14, i * 12, 4)
+        _ => {}
+    }
+}
+
+priv fn Cell.seven(mut c: Cell, i: u64) {
+    let sub: u64 = 0
+    for k in 0..3 { if c.face(TEST7[i * 5 + k]) { sub |= 1u64 << k } }
+    match sub {
+        0 => c.add(TILING7_1, i * 9, 3)
+        1 => c.add(TILING7_2, i * 45, 5)
+        2 => c.add(TILING7_2, i * 45 + 15, 5)
+        3 => c.add(TILING7_3, i * 81, 9)
+        4 => c.add(TILING7_2, i * 45 + 30, 5)
+        5 => c.add(TILING7_3, i * 81 + 27, 9)
+        6 => c.add(TILING7_3, i * 81 + 54, 9)
+        _ => if c.along(TEST7[i * 5 + 4], TEST7[i * 5 + 3]) { c.add(TILING7_4_2, i * 27, 9) } else { c.add(TILING7_4_1, i * 15, 5) }
+    }
+}
+
+priv fn Cell.thirteen(mut c: Cell, i: u64) {
+    let faces: u64 = 0
+    for k in 0..6 { if c.face(TEST13[i * 7 + k]) { faces |= 1u64 << k } }
+    let sub = SUBCONFIG13[faces]
+    if sub < 0 { return }
+    let s = sub.to_u64()
+    if s == 0 { c.add(TILING13_1, i * 12, 4) }
+    else if s < 7 { c.add(TILING13_2, i * 108 + (s - 1) * 18, 6) }
+    else if s < 19 { c.add(TILING13_3, i * 360 + (s - 7) * 30, 10) }
+    else if s < 23 { c.add(TILING13_4, i * 144 + (s - 19) * 36, 12) }
+    else if s < 27 {
+        let k = s - 23
+        let at = i * 72 + k * 18
+        if c.along(TILING13_5_1[at], TEST13[i * 7 + 6]) { c.add(TILING13_5_1, at, 6) } else { c.add(TILING13_5_2, i * 120 + k * 30, 10) }
+    }
+    else if s < 39 { c.add(TILING13_3_, i * 360 + (s - 27) * 30, 10) }
+    else if s < 45 { c.add(TILING13_2_, i * 108 + (s - 39) * 18, 6) }
+    else { c.add(TILING13_1_, i * 12, 4) }
+}
+
+/// Whether the surface joins the two corners of an ambiguous face through its middle.
+priv fn Cell.face(c: Cell, face: i8) -> bool {
+    let v = c.v
+    let (p, q, r, s): (f64, f64, f64, f64) = match face {
+        1 | -1 => (v[0], v[4], v[5], v[1])
+        2 | -2 => (v[1], v[5], v[6], v[2])
+        3 | -3 => (v[2], v[6], v[7], v[3])
+        4 | -4 => (v[3], v[7], v[4], v[0])
+        5 | -5 => (v[0], v[3], v[2], v[1])
+        6 | -6 => (v[4], v[7], v[6], v[5])
+        _ => (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    }
+    let d = p * r - q * s
+    if d > -EPSILON && d < EPSILON { return face >= 0 }
+    face.to_f64() * p * d >= 0.0
+}
+
+/// Whether the surface is joined inside the cell, for the cases with an ambiguous axis.
+priv fn Cell.across(c: Cell, s: i8) -> bool {
+    let v = c.v
+    let a = (v[4] - v[0]) * (v[6] - v[2]) - (v[7] - v[3]) * (v[5] - v[1])
+    let b = v[2] * (v[4] - v[0]) + v[0] * (v[6] - v[2]) - v[1] * (v[7] - v[3]) - v[3] * (v[5] - v[1])
+    let t = -b / (2.0 * a + EPSILON)
+    if t < 0.0 || t > 1.0 { return s > 0 }
+    joined(v[0] + (v[4] - v[0]) * t, v[3] + (v[7] - v[3]) * t, v[2] + (v[6] - v[2]) * t, v[1] + (v[5] - v[1]) * t, s)
+}
+
+// For each edge: its two ends, then the ends of the three edges parallel to it, going round.
+priv const PARALLEL: [u8; 96] = [
+    0, 1, 3, 2, 7, 6, 4, 5, 1, 2, 0, 3, 4, 7, 5, 6, 2, 3, 1, 0, 5, 4, 6, 7, 3, 0, 2, 1, 6, 5, 7, 4,
+    4, 5, 7, 6, 3, 2, 0, 1, 5, 6, 4, 7, 0, 3, 1, 2, 6, 7, 5, 4, 1, 0, 2, 3, 7, 4, 6, 5, 2, 1, 3, 0,
+    0, 4, 3, 7, 2, 6, 1, 5, 1, 5, 0, 4, 3, 7, 2, 6, 2, 6, 1, 5, 0, 4, 3, 7, 3, 7, 2, 6, 1, 5, 0, 4,
+]
+
+/// The same for the cases judged from a reference edge.
+priv fn Cell.along(c: Cell, edge: i8, s: i8) -> bool {
+    let at = edge.to_u64() * 8
+    let v: [f64; 8] = [0.0; 8]
+    for k in 0..8 { v[k] = c.v[PARALLEL[at + k].to_u64()] }
+    let t = v[0] / (v[0] - v[1] + EPSILON)
+    joined(0.0, v[2] + (v[3] - v[2]) * t, v[4] + (v[5] - v[4]) * t, v[6] + (v[7] - v[6]) * t, s)
+}
+
+priv fn joined(a: f64, b: f64, c: f64, d: f64, s: i8) -> bool {
+    let signs: u64 = (if a >= 0.0 { 1u64 } else { 0u64 }) + (if b >= 0.0 { 2u64 } else { 0u64 })
+        + (if c >= 0.0 { 4u64 } else { 0u64 }) + (if d >= 0.0 { 8u64 } else { 0u64 })
+    match signs {
+        5 => a * c - b * d < EPSILON && s > 0
+        10 => a * c - b * d >= EPSILON && s > 0
+        7 | 11 | 13 | 14 | 15 => s < 0
+        _ => s > 0
+    }
+}

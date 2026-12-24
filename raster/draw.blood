@@ -1,0 +1,511 @@
+namespace raster
+
+// A port of OpenCV's modules/imgproc/src/drawing.cpp (Apache 2.0, see LICENSE). Places are fixed-point: 16 bits of fraction.
+
+/// Bytes of one channel, row by row. Lines and polygons in it have smooth edges.
+pub struct Mask { pub width: u64, pub height: u64, pub data: Vec<u8> }
+pub fn Mask.new(width: u64, height: u64) -> Mask { Mask { width, height, data: std.Vec.filled(width * height, 0u8) } }
+
+/// Numbers in single precision, row by row; `channels` of them (1..4) make a pixel. Lines and polygons in it have hard edges.
+pub struct Image { pub width: u64, pub height: u64, pub channels: u64, pub data: Vec<f32> }
+pub fn Image.new(width: u64, height: u64, channels: u64) -> Image { Image { width, height, channels, data: std.Vec.filled(width * height * channels, 0.0f32) } }
+
+/// What can be drawn on.
+pub trait Canvas {
+    fn size(c: Self) -> (i64, i64);
+    /// Whether edges are smooth.
+    fn smooth(c: Self) -> bool;
+    /// Fills a row from `from` to `to`, both among them and inside.
+    fn span(mut c: Self, y: i64, from: i64, to: i64, ink: Ink);
+    /// Mixes the ink into a pixel; `share` is of 256.
+    fn blend(mut c: Self, x: i64, y: i64, share: i64, ink: Ink);
+}
+/// A colour: as many of the numbers count as the canvas has channels. In a mask 0..255.
+@derive(Copy)
+pub struct Ink { pub v: [f32; 4] }
+pub fn grey(x: f32) -> Ink { Ink { v: [x, x, x, x] } }
+
+impl Canvas for Mask {
+    @inline fn size(c: Self) -> (i64, i64) { (c.width.to_i64(), c.height.to_i64()) }
+    fn smooth(_c: Self) -> bool { true }
+    fn span(mut c: Self, y: i64, from: i64, to: i64, ink: Ink) {
+        let row = y.to_u64() * c.width
+        let v = ink.v[0].to_u8()
+        for x in from..to + 1 { c.data[row + x.to_u64()] = v }
+    }
+    @inline fn blend(mut c: Self, x: i64, y: i64, share: i64, ink: Ink) {
+        if x < 0 || y < 0 || x >= c.width.to_i64() || y >= c.height.to_i64() { return }
+        let at = y.to_u64() * c.width + x.to_u64()
+        let v = c.data[at].to_i64()
+        for _ in 0..2 { v += ((ink.v[0].to_i64() - v) * share + 127) >> 8 }
+        c.data[at] = v.to_u8()
+    }
+}
+impl Canvas for Image {
+    @inline fn size(c: Self) -> (i64, i64) { (c.width.to_i64(), c.height.to_i64()) }
+    fn smooth(_c: Self) -> bool { false }
+    fn span(mut c: Self, y: i64, from: i64, to: i64, ink: Ink) {
+        let at = (y.to_u64() * c.width + from.to_u64()) * c.channels
+        for _ in from..to + 1 {
+            for k in 0..c.channels {
+                c.data[at] = ink.v[k]
+                at += 1
+            }
+        }
+    }
+    fn blend(mut c: Self, x: i64, y: i64, _share: i64, ink: Ink) { c.span(y, x, x, ink) }
+}
+
+/// A place; with `shift` bits of fraction.
+@derive(Copy, Eq)
+pub struct Pt { pub x: i64, pub y: i64 }
+
+const SHIFT: i64 = 16
+const ONE: i64 = 65536
+const HALF: i64 = 32768
+
+@inline priv fn far(x: i64) -> i64 { if x < 0 { -x } else { x } }
+@inline fn rint(x: f64) -> i64 {
+    let f = std.f64.floor(x)
+    let d = x - f
+    let i = f.to_i64()
+    if d < 0.5 || (d == 0.5 && i % 2 == 0) { i } else { i + 1 }
+}
+@inline fn grown(p: Pt, shift: i64) -> Pt {
+    let k = 1i64 << (SHIFT - shift)
+    Pt { x: p.x * k, y: p.y * k }
+}
+
+/// The part of a line inside a picture of w x h, if there is any.
+priv fn clipped(w: i64, h: i64, p: Pt, q: Pt) -> Option<(Pt, Pt)> {
+    let right = w - 1
+    let bottom = h - 1
+    let a = p
+    let b = q
+    let c1 = side(a.x, right) + side(a.y, bottom) * 4
+    let c2 = side(b.x, right) + side(b.y, bottom) * 4
+    if (c1 & c2) == 0 && (c1 | c2) != 0 {
+        if (c1 & 12) != 0 {
+            let to = if c1 < 8 { 0 } else { bottom }
+            a.x += ((to - a.y).to_f64() * (b.x - a.x).to_f64() / (b.y - a.y).to_f64()).to_i64()
+            a.y = to
+            c1 = side(a.x, right)
+        }
+        if (c2 & 12) != 0 {
+            let to = if c2 < 8 { 0 } else { bottom }
+            b.x += ((to - b.y).to_f64() * (b.x - a.x).to_f64() / (b.y - a.y).to_f64()).to_i64()
+            b.y = to
+            c2 = side(b.x, right)
+        }
+        if (c1 & c2) == 0 && (c1 | c2) != 0 {
+            if c1 != 0 {
+                let to = if c1 == 1 { 0 } else { right }
+                a.y += ((to - a.x).to_f64() * (b.y - a.y).to_f64() / (b.x - a.x).to_f64()).to_i64()
+                a.x = to
+                c1 = 0
+            }
+            if c2 != 0 {
+                let to = if c2 == 1 { 0 } else { right }
+                b.y += ((to - b.x).to_f64() * (b.y - a.y).to_f64() / (b.x - a.x).to_f64()).to_i64()
+                b.x = to
+                c2 = 0
+            }
+        }
+    }
+    if (c1 | c2) == 0 { .Some((a, b)) } else { .None }
+}
+@inline priv fn side(x: i64, last: i64) -> i64 { if x < 0 { 1 } else if x > last { 2 } else { 0 } }
+
+/// Bresenham's line between two pixels.
+priv fn thin<C: Canvas>(mut c: C, p: Pt, q: Pt, ink: Ink) {
+    let (w, h) = c.size()
+    let ends = clipped(w, h, p, q)
+    if ends is .Some(e) {
+        let a = e.0
+        let b = e.1
+        if b.x < a.x { std.mem.swap(mut a, mut b) }
+        let dx = b.x - a.x
+        let dy = far(b.y - a.y)
+        let down = if b.y < a.y { -1i64 } else { 1i64 }
+        let steep = dy > dx
+        let long = std.num.max(dx, dy)
+        let short = std.num.min(dx, dy)
+        let left = long - 2 * short
+        for _ in 0..long + 1 {
+            c.span(a.y, a.x, a.x, ink)
+            let turn = left < 0
+            left += -2 * short + (if turn { 2 * long } else { 0 })
+            if steep {
+                a.y += down
+                if turn { a.x += 1 }
+            } else {
+                a.x += 1
+                if turn { a.y += down }
+            }
+        }
+    }
+}
+
+/// A line between two places, one pixel wide, with hard edges.
+priv fn hard<C: Canvas>(mut c: C, p: Pt, q: Pt, ink: Ink) {
+    let (w, h) = c.size()
+    let ends = clipped(w * ONE, h * ONE, p, q)
+    if ends is .Some(e) {
+        let a = e.0
+        let b = e.1
+        let flat = far(b.x - a.x) > far(b.y - a.y)
+        if (if flat { b.x < a.x } else { b.y < a.y }) { std.mem.swap(mut a, mut b) }
+        let step = if flat { (b.y - a.y) * ONE / ((b.x - a.x) | 1) } else { (b.x - a.x) * ONE / ((b.y - a.y) | 1) }
+        let count = (if flat { b.x - a.x } else { b.y - a.y }) >> SHIFT
+        a.x += HALF
+        a.y += HALF
+        dot(mut c, (b.x + HALF) >> SHIFT, (b.y + HALF) >> SHIFT, ink)
+        let i = (if flat { a.x } else { a.y }) >> SHIFT
+        let j = if flat { a.y } else { a.x }
+        for _ in 0..count + 1 {
+            if flat { dot(mut c, i, j >> SHIFT, ink) } else { dot(mut c, j >> SHIFT, i, ink) }
+            i += 1
+            j += step
+        }
+    }
+}
+@inline priv fn dot<C: Canvas>(mut c: C, x: i64, y: i64, ink: Ink) {
+    let (w, h) = c.size()
+    if x >= 0 && y >= 0 && x < w && y < h { c.span(y, x, x, ink) }
+}
+
+/// By how much a slanted line is wider than a level one, in 256ths.
+priv const SLANT: [i64; 32] = [
+    181, 181, 181, 182, 182, 183, 184, 185, 187, 188, 190, 192, 194, 196, 198, 201
+    203, 206, 209, 211, 214, 218, 221, 224, 227, 231, 235, 238, 242, 246, 250, 254
+]
+/// The bell that smooths the edges.
+priv const BELL: [i64; 64] = [
+    168, 177, 185, 194, 202, 210, 218, 224, 231, 236, 241, 246, 249, 252, 254, 254
+    254, 254, 252, 249, 246, 241, 236, 231, 224, 218, 210, 202, 194, 185, 177, 168
+    158, 149, 140, 131, 122, 114, 105, 97, 89, 82, 75, 68, 62, 56, 50, 45
+    40, 36, 32, 28, 25, 22, 19, 16, 14, 12, 11, 9, 8, 7, 5, 5
+]
+/// A line between two places, one pixel wide, with smooth edges.
+priv fn soft<C: Canvas>(mut c: C, p: Pt, q: Pt, ink: Ink) {
+    let (w, h) = c.size()
+    let ends = clipped(w * ONE, h * ONE, p, q)
+    if ends is .Some(e) {
+        let flat = far(e.1.x - e.0.x) > far(e.1.y - e.0.y)
+        // i goes along the line, j across it
+        let a = if flat { e.0 } else { Pt { x: e.0.y, y: e.0.x } }
+        let b = if flat { e.1 } else { Pt { x: e.1.y, y: e.1.x } }
+        if b.x < a.x { std.mem.swap(mut a, mut b) }
+        let step = (b.y - a.y) * ONE / ((b.x - a.x) | 1)
+        b.x += ONE
+        let left = (b.x >> SHIFT) - (a.x >> SHIFT)
+        let j = a.y + ((step * -(a.x & (ONE - 1))) >> SHIFT) + HALF
+        let slant = (step >> (SHIFT - 5)) & 0x3f
+        if step < 0 { slant ^= 0x3f }
+        let full = if (slant & 0x20) != 0 { 0x100 } else { SLANT[slant.to_u64()] }
+        // how much of the first and last two pixels the line covers
+        let from = (a.x >> (SHIFT - 7)) & 0x78
+        let to = (b.x >> (SHIFT - 7)) & 0x78
+        let t0 = full << 7
+        let t1 = ((0x78 - from) | 4) * full
+        let t2 = (to | 4) * full
+        let both = ((((to - from) & 0x78) | 4) * full >> 8) & 0x1ff
+        let covers: [i64; 9] = [
+            0, both, (t1 >> 8) & 0x1ff, both, (((to - from + 0x80) | 4) * full >> 8) & 0x1ff
+            ((t1 + t0) >> 8) & 0x1ff, (t2 >> 8) & 0x1ff, ((t2 + t0) >> 8) & 0x1ff, full
+        ]
+        let i = a.x >> SHIFT
+        let done: i64 = 0
+        while left >= 0 {
+            let cover = covers[(std.num.min(done, 2) * 3 + std.num.min(left, 2)).to_u64()]
+            let near = (j >> (SHIFT - 5)) & 31
+            let at = (j >> SHIFT) - 1
+            for k in 0i64..3 {
+                let bell = BELL[(if k == 0 { near + 32 } else if k == 1 { near } else { 63 - near }).to_u64()]
+                let share = (cover * bell >> 8) & 0xff
+                if flat { c.blend(i, at + k, share, ink) } else { c.blend(at + k, i, share, ink) }
+            }
+            i += 1
+            j += step
+            done += 1
+            left -= 1
+        }
+    }
+}
+
+priv fn edge_line<C: Canvas>(mut c: C, p: Pt, q: Pt, ink: Ink) { if c.smooth() { soft(mut c, p, q, ink) } else { hard(mut c, p, q, ink) } }
+
+@derive(Copy)
+priv struct Flank { at: i64, by: i64, x: i64, dx: i64, end: i64 }
+/// Fills a convex polygon; its points have all bits of fraction.
+priv fn convex<C: Canvas>(mut c: C, v: [Pt], ink: Ink) {
+    let n = v.len().to_i64()
+    let (w, h) = c.size()
+    let lo = v[0]
+    let hi = v[0]
+    let top: i64 = 0
+    let before = v[v.len() - 1]
+    for i in 0..v.len() {
+        let p = v[i]
+        if p.y < lo.y {
+            lo.y = p.y
+            top = i.to_i64()
+        }
+        hi.y = std.num.max(hi.y, p.y)
+        hi.x = std.num.max(hi.x, p.x)
+        lo.x = std.num.min(lo.x, p.x)
+        edge_line(mut c, before, p, ink)
+        before = p
+    }
+    let first = (lo.y + HALF) >> SHIFT
+    let last = (hi.y + HALF) >> SHIFT
+    if n < 3 || (hi.x + HALF) >> SHIFT < 0 || last < 0 || (lo.x + HALF) >> SHIFT >= w || first >= h { return }
+    last = std.num.min(last, h - 1)
+    let flanks: [Flank; 2] = [Flank { at: top, by: 1, x: -ONE, dx: 0, end: first }, Flank { at: top, by: n - 1, x: -ONE, dx: 0, end: first }]
+    let edges = n
+    let smooth = c.smooth()
+    let y = first
+    while true {
+        if !smooth || y < last || y == first {
+            for k in 0..2 {
+                let f = flanks[k]
+                if y < f.end { continue }
+                let from = f.at
+                let to = (from + f.by) % n
+                while edges > 0 {
+                    edges -= 1
+                    let end = (v[to.to_u64()].y + HALF) >> SHIFT
+                    if end > y {
+                        let x = v[from.to_u64()].x
+                        flanks[k] = Flank { at: to, by: f.by, x, dx: ((v[to.to_u64()].x - x) * 2 + (end - y)) / (2 * (end - y)), end }
+                        // one edge has been used, none of them is over
+                        edges += 1
+                        break
+                    }
+                    from = to
+                    to = (to + f.by) % n
+                }
+                edges -= 1
+            }
+        }
+        if edges < 0 { break }
+        if y >= 0 {
+            let a = std.num.min(flanks[0].x, flanks[1].x)
+            let b = std.num.max(flanks[0].x, flanks[1].x)
+            let x1 = (a + (if smooth { ONE - 1 } else { HALF })) >> SHIFT
+            let x2 = (b + (if smooth { 0 } else { HALF })) >> SHIFT
+            if x2 >= 0 && x1 < w { c.span(y, std.num.max(x1, 0), std.num.min(x2, w - 1), ink) }
+        }
+        for k in 0..2 { flanks[k].x += flanks[k].dx }
+        y += 1
+        if y > last { break }
+    }
+}
+
+/// A line of round ends `thick` pixels wide. `first`: whether its beginning is round too.
+priv fn stroke<C: Canvas>(mut c: C, p: Pt, q: Pt, thick: i64, first: bool, ink: Ink) {
+    if thick <= 1 {
+        if c.smooth() { soft(mut c, p, q, ink) } else { thin(mut c, Pt { x: (p.x + HALF) >> SHIFT, y: (p.y + HALF) >> SHIFT }, Pt { x: (q.x + HALF) >> SHIFT, y: (q.y + HALF) >> SHIFT }, ink) }
+        return
+    }
+    let dx = (p.x - q.x).to_f64() / 65536.0
+    let dy = (q.y - p.y).to_f64() / 65536.0
+    let r = dx * dx + dy * dy
+    let half = thick * HALF
+    if r > 2.220446049250313e-16 {
+        let k = (half.to_f64() + (thick & 1).to_f64() * 65536.0 * 0.5) / std.f64.sqrt(r)
+        let d = Pt { x: rint(dy * k), y: rint(dx * k) }
+        convex(mut c, [Pt { x: p.x + d.x, y: p.y + d.y }, Pt { x: p.x - d.x, y: p.y - d.y }, Pt { x: q.x - d.x, y: q.y - d.y }, Pt { x: q.x + d.x, y: q.y + d.y }], ink)
+    }
+    if first { cap(mut c, p, half, ink) }
+    cap(mut c, q, half, ink)
+}
+priv fn cap<C: Canvas>(mut c: C, p: Pt, half: i64, ink: Ink) {
+    if c.smooth() { round(mut c, p, half, ink) } else { whole_disc(mut c, (p.x + HALF) >> SHIFT, (p.y + HALF) >> SHIFT, (half + HALF) >> SHIFT, ink) }
+}
+
+/// A filled circle about the middle of a pixel.
+priv fn whole_disc<C: Canvas>(mut c: C, x: i64, y: i64, r: i64, ink: Ink) {
+    let (w, h) = c.size()
+    let err: i64 = 0
+    let dx = r
+    let dy: i64 = 0
+    let plus: i64 = 1
+    let minus = 2 * r - 1
+    while dx >= dy {
+        for q in [(dy, dx), (dx, dy)] {
+            let from = std.num.max(x - q.1, 0)
+            let to = std.num.min(x + q.1, w - 1)
+            if from > to { continue }
+            for row in [y - q.0, y + q.0] { if row >= 0 && row < h { c.span(row, from, to, ink) } }
+        }
+        dy += 1
+        err += plus
+        plus += 2
+        if err > 0 {
+            err -= minus
+            dx -= 1
+            minus -= 2
+        }
+    }
+}
+/// A filled circle about any place, as a polygon.
+priv fn round<C: Canvas>(mut c: C, p: Pt, r: i64, ink: Ink) {
+    let pixels = (r + HALF) >> SHIFT
+    let step: i64 = if pixels < 3 { 90 } else if pixels < 10 { 30 } else if pixels < 15 { 18 } else { 5 }
+    let v = Vec.new<Pt>()
+    let a: i64 = 0
+    while a < 360 + step {
+        let x = p.x.to_f64() + r.to_f64() * sine(450 - a)
+        let y = p.y.to_f64() + r.to_f64() * sine(a)
+        let q = Pt { x: placed(x), y: placed(y) }
+        if v.len() == 0 || v[v.len() - 1] != q { v.push(q) }
+        a += step
+    }
+    if v.len() > 1 { convex(mut c, v, ink) }
+}
+priv fn placed(x: f64) -> i64 {
+    let whole = rint(x / 65536.0) * ONE
+    whole + rint(x - whole.to_f64())
+}
+/// Sine of whole degrees, to 7 digits.
+priv fn sine(degrees: i64) -> f64 { (rint(std.f64.sin(degrees.to_f64() * (3.141592653589793 / 180.0)) * 1e7).to_f64() / 1e7).to_f32().to_f64() }
+
+/// A chain of lines `thick` pixels wide with round joints; the points have `shift` bits of fraction.
+pub fn polyline<C: Canvas>(mut c: C, pts: [Pt], closed: bool, thick: i64, shift: i64, ink: Ink) {
+    let n = pts.len()
+    if n == 0 { return }
+    let before = grown(if closed { pts[n - 1] } else { pts[0] }, shift)
+    let from: u64 = if closed { 0 } else { 1 }
+    for i in from..n {
+        let p = grown(pts[i], shift)
+        stroke(mut c, before, p, thick, !closed && i == 1, ink)
+        before = p
+    }
+}
+pub fn line<C: Canvas>(mut c: C, p: Pt, q: Pt, thick: i64, shift: i64, ink: Ink) { stroke(mut c, grown(p, shift), grown(q, shift), thick, true, ink) }
+/// A filled circle; `at` and `r` have `shift` bits of fraction.
+pub fn disc<C: Canvas>(mut c: C, at: Pt, r: i64, shift: i64, ink: Ink) { round(mut c, grown(at, shift), r << (SHIFT - shift), ink) }
+
+@derive(Copy)
+priv struct Edge { top: i64, end: i64, x: i64, dx: i64, next: u64 }
+priv const NONE: u64 = 0xffff_ffff
+
+/// The place with all bits of fraction along x, on the nearest row.
+@inline priv fn on_row(p: Pt, shift: i64) -> Pt { Pt { x: p.x * (1i64 << (SHIFT - shift)), y: (p.y + ((1i64 << shift) >> 1)) >> shift } }
+
+/// Fills a polygon, holes where it crosses itself; the points have `shift` bits of fraction.
+pub fn polygon<C: Canvas>(mut c: C, pts: [Pt], shift: i64, ink: Ink) {
+    let (w, h) = c.size()
+    let n = pts.len()
+    if n == 0 { return }
+    let edges = Vec.with_capacity<Edge>(n + 2)
+    let p = on_row(pts[n - 1], shift)
+    for i in 0..n {
+        let q = on_row(pts[i], shift)
+        let a = p
+        let b = q
+        if c.smooth() { soft(mut c, Pt { x: p.x, y: p.y * ONE }, Pt { x: q.x, y: q.y * ONE }, ink) } else {
+            let s = Pt { x: (p.x + HALF) >> SHIFT, y: p.y }
+            let t = Pt { x: (q.x + HALF) >> SHIFT, y: q.y }
+            thin(mut c, s, t, ink)
+            // the ends of the part that is seen
+            let inside = clipped(w, h, s, t)
+            if inside is .Some(e) {
+                if e.0.y != e.1.y {
+                    a.y = e.0.y
+                    b.y = e.1.y
+                }
+                a.x = e.0.x * ONE
+                b.x = e.1.x * ONE
+            } else {
+                a.x = s.x * ONE
+                b.x = t.x * ONE
+            }
+        }
+        if p.y != q.y {
+            let dx = (b.x - a.x) / (b.y - a.y)
+            edges.push(if p.y < q.y { Edge { top: p.y, end: q.y, x: a.x + (p.y - a.y) * dx, dx, next: NONE } } else { Edge { top: q.y, end: p.y, x: b.x + (q.y - b.y) * dx, dx, next: NONE } })
+        }
+        p = q
+    }
+    fill(mut c, mut edges, ink)
+}
+priv fn fill<C: Canvas>(mut c: C, mut edges: Vec<Edge>, ink: Ink) {
+    let (w, h) = c.size()
+    let total = edges.len()
+    if total < 2 { return }
+    edges.sort_by({ a, b => if a.top != b.top { a.top.cmp(b.top) } else if a.x != b.x { a.x.cmp(b.x) } else { a.dx.cmp(b.dx) } })
+    let bottom = edges[0].end
+    let right = edges[0].x
+    let left = edges[0].x
+    for e in edges {
+        let x = e.x + (e.end - e.top) * e.dx
+        bottom = std.num.max(bottom, e.end)
+        right = std.num.max(right, std.num.max(e.x, x))
+        left = std.num.min(left, std.num.min(e.x, x))
+    }
+    if bottom < 0 || edges[0].top >= h || right < 0 || left >= w * ONE { return }
+    // the one after the last, never reached; then the head of the list of those that are crossed
+    edges.push(Edge { top: 0x7fff_ffff, end: 0, x: 0, dx: 0, next: NONE })
+    let head = edges.len()
+    edges.push(Edge { top: 0, end: 0, x: 0, dx: 0, next: NONE })
+    let new: u64 = 0
+    for y in edges[0].top..std.num.min(bottom, h) {
+        let before = head
+        let at = edges[head].next
+        let draw = false
+        while at != NONE || edges[new].top == y {
+            if at != NONE && edges[at].end == y {
+                at = edges[at].next
+                edges[before].next = at
+                continue
+            }
+            let other = before
+            if at != NONE && (edges[new].top > y || edges[at].x < edges[new].x) {
+                before = at
+                at = edges[at].next
+            } else if new < total {
+                edges[before].next = new
+                edges[new].next = at
+                before = new
+                new += 1
+            } else { break }
+            if draw {
+                if y >= 0 {
+                    let a = std.num.min(edges[other].x, edges[before].x)
+                    let b = std.num.max(edges[other].x, edges[before].x)
+                    let x1 = std.num.max((a + ONE - 1) >> SHIFT, 0)
+                    let x2 = std.num.min(b >> SHIFT, w - 1)
+                    if x1 <= x2 { c.span(y, x1, x2, ink) }
+                }
+                edges[other].x += edges[other].dx
+                edges[before].x += edges[before].dx
+            }
+            draw = !draw
+        }
+        // those that have crossed change places
+        let sorted = NONE
+        while true {
+            let before = head
+            let at = edges[head].next
+            let changed = NONE
+            while at != sorted && at != NONE && edges[at].next != NONE {
+                let next = edges[at].next
+                if edges[at].x > edges[next].x {
+                    edges[before].next = next
+                    edges[at].next = edges[next].next
+                    edges[next].next = at
+                    before = next
+                    changed = next
+                } else {
+                    before = at
+                    at = next
+                }
+            }
+            if changed == NONE { break }
+            sorted = changed
+            if sorted == edges[head].next || sorted == head { break }
+        }
+    }
+}

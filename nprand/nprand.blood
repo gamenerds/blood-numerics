@@ -1,0 +1,219 @@
+namespace nprand
+
+// A port of numpy's SeedSequence, PCG64 and the parts of Generator that give uniform, normal and whole numbers.
+// C compilers join a * b + c into one rounding on arm64, where numpy's own numbers come from; so do the calls of fma.
+
+/// Mixes the words of a seed into any number of well spread ones.
+pub struct SeedSequence { priv pool: [u32; 4] }
+
+@overflow(wrap)
+pub fn SeedSequence.new(entropy: [u32]) -> SeedSequence {
+    let pool: [u32; 4] = [0; 4]
+    let k: u32 = 0x43b0d7e5
+    for i in 0..4 { pool[i] = hashmix(if i < entropy.len() { entropy[i] } else { 0 }, mut k) }
+    for from in 0..4 { for to in 0..4 { if from != to { pool[to] = mix(pool[to], hashmix(pool[from], mut k)) } } }
+    for i in 4..entropy.len() { for to in 0..4 { pool[to] = mix(pool[to], hashmix(entropy[i], mut k)) } }
+    SeedSequence { pool }
+}
+@overflow(wrap)
+priv fn hashmix(value: u32, mut k: u32) -> u32 {
+    let v = value ^ k
+    k = k * 0x931e8875
+    v = v * k
+    v ^ (v >> 16)
+}
+@overflow(wrap)
+priv fn mix(x: u32, y: u32) -> u32 {
+    let r = 0xca01f9dd * x - 0x4973f715 * y
+    r ^ (r >> 16)
+}
+/// The first `n` words of the state.
+@overflow(wrap)
+pub fn SeedSequence.words(q: SeedSequence, n: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(n)
+    let k: u32 = 0x8b51f9dd
+    for i in 0..n {
+        let v = q.pool[i % 4] ^ k
+        k = k * 0x58f38ded
+        v = v * k
+        out.push(v ^ (v >> 16))
+    }
+    out
+}
+
+/// PCG64 (XSL-RR 128/64) and what is drawn from it.
+pub struct Generator {
+    priv hi: u64
+    priv lo: u64
+    priv inc_hi: u64
+    priv inc_lo: u64
+    /// The upper half of a number whose lower half has been given out by `next_u32`.
+    priv spare: Option<u32>
+}
+
+pub fn default_rng(seed: u64) -> Generator {
+    let low = (seed & 0xffff_ffff).to_u32()
+    let high = (seed >> 32).to_u32()
+    Generator.new(if high == 0 { SeedSequence.new([low]) } else { SeedSequence.new([low, high]) })
+}
+@overflow(wrap)
+pub fn Generator.new(seed: SeedSequence) -> Generator {
+    let w = seed.words(8)
+    let at = [0u64; 4]
+    for i in 0..4 { at[i] = w[2 * i].to_u64() | (w[2 * i + 1].to_u64() << 32) }
+    let g = Generator { hi: 0, lo: 0, inc_hi: (at[2] << 1) | (at[3] >> 63), inc_lo: (at[3] << 1) | 1, spare: .None }
+    g.step()
+    let lo = g.lo + at[1]
+    g.hi = g.hi + at[0] + (if lo < at[1] { 1u64 } else { 0u64 })
+    g.lo = lo
+    g.step()
+    g
+}
+@inline @overflow(wrap)
+priv fn Generator.step(mut g: Generator) {
+    let m = g.lo.mul_wide(0x4385df649fccf645)
+    let hi = m.hi + g.hi * 0x4385df649fccf645 + g.lo * 0x2360ed051fc65da4
+    let lo = m.lo + g.inc_lo
+    g.hi = hi + g.inc_hi + (if lo < m.lo { 1u64 } else { 0u64 })
+    g.lo = lo
+}
+
+/// 64 random bits.
+@inline
+pub fn Generator.next_u64(mut g: Generator) -> u64 {
+    g.step()
+    let x = g.hi ^ g.lo
+    let turn = g.hi >> 58
+    if turn == 0 { x } else { (x >> turn) | (x << (64 - turn)) }
+}
+/// 32 random bits: every number of 64 serves for two.
+pub fn Generator.next_u32(mut g: Generator) -> u32 {
+    if g.spare is .Some(high) {
+        g.spare = .None
+        return high
+    }
+    let x = g.next_u64()
+    g.spare = .Some((x >> 32).to_u32())
+    (x & 0xffff_ffff).to_u32()
+}
+
+/// From 0 up to 1, without 1.
+@inline
+pub fn Generator.random(mut g: Generator) -> f64 { (g.next_u64() >> 11).to_f64() * (1.0 / 9007199254740992.0) }
+pub fn Generator.uniform(mut g: Generator, low: f64, high: f64) -> f64 { std.f64.fma(high - low, g.random(), low) }
+
+/// A normal number, by the ziggurat.
+pub fn Generator.standard_normal(mut g: Generator) -> f64 {
+    while true {
+        let r = g.next_u64()
+        let i = r & 0xff
+        let far = (r >> 9) & 0x000f_ffff_ffff_ffff
+        let x = far.to_f64() * WI[i]
+        if (r >> 8) & 1 == 1 { x = -x }
+        if far < KI[i] { return x }
+        if i == 0 {
+            while true {
+                let a = -0.27366123732975827203338247596 * std.f64.log1p(-g.random())
+                let b = -std.f64.log1p(-g.random())
+                if b + b > a * a { return if (far >> 8) & 1 == 1 { -(EDGE + a) } else { EDGE + a } }
+            }
+        }
+        if std.f64.fma(FI[i - 1] - FI[i], g.random(), FI[i]) < std.f64.exp(-0.5 * x * x) { return x }
+    }
+    0.0
+}
+priv const EDGE: f64 = 3.6541528853610087963519472518
+pub fn Generator.normal(mut g: Generator, mean: f64, spread: f64) -> f64 { std.f64.fma(spread, g.standard_normal(), mean) }
+
+/// A normal number in single precision, as `standard_normal(dtype=float32)`.
+pub fn Generator.standard_normal_f32(mut g: Generator) -> f32 {
+    while true {
+        let r = g.next_u32()
+        let i = (r & 0xff).to_u64()
+        let far = r >> 9
+        let x = far.to_f32() * WF[i]
+        if (r >> 8) & 1 == 1 { x = -x }
+        if far < KF[i] { return x }
+        if i == 0 {
+            while true {
+                let a = -0.27366123732975827203338247596 * std.f64.log1p(-g.fraction_f32().to_f64()).to_f32()
+                let b = -std.f64.log1p(-g.fraction_f32().to_f64()).to_f32()
+                if b + b > a * a { return if (far >> 8) & 1 == 1 { -(EDGE.to_f32() + a) } else { EDGE.to_f32() + a } }
+            }
+        }
+        let wide = x.to_f64()
+        if std.f32.fma(FF[i - 1] - FF[i], g.fraction_f32(), FF[i]).to_f64() < std.f64.exp(-0.5 * wide * wide) { return x }
+    }
+    0.0
+}
+priv fn Generator.fraction_f32(mut g: Generator) -> f32 { (g.next_u32() >> 8).to_f32() * (1.0 / 16777216.0) }
+
+/// An exponential number with the mean `scale`, by the ziggurat.
+pub fn Generator.exponential(mut g: Generator, scale: f64) -> f64 {
+    while true {
+        let r = g.next_u64() >> 3
+        let i = r & 0xff
+        let far = r >> 8
+        let x = far.to_f64() * WE[i]
+        if far < KE[i] { return scale * x }
+        if i == 0 { return scale * (7.6971174701310497140446280481 - std.f64.log1p(-g.random())) }
+        if std.f64.fma(FE[i - 1] - FE[i], g.random(), FE[i]) < std.f64.exp(-x) { return scale * x }
+    }
+    0.0
+}
+
+/// A whole number from `low` up to `high`, without `high`; the range must be narrower than 2^32.
+pub fn Generator.integers(mut g: Generator, low: i64, high: i64) -> i64 {
+    assert high > low && high - low < 0x1_0000_0000
+    let n = (high - low).to_u64()
+    if n == 1 { return low }
+    let m = g.next_u32().to_u64() * n
+    if (m & 0xffff_ffff) < n {
+        let least = (0x1_0000_0000 - n) % n
+        while (m & 0xffff_ffff) < least { m = g.next_u32().to_u64() * n }
+    }
+    low + (m >> 32).to_i64()
+}
+/// A place in `shares`, each as likely as its share.
+pub fn Generator.choice(mut g: Generator, shares: [f64]) -> u64 {
+    let sum: f64 = 0.0
+    for p in shares { sum += p }
+    let r = g.random()
+    let upto: f64 = 0.0
+    for i in 0..shares.len() {
+        upto += shares[i]
+        if r < upto / sum { return i }
+    }
+    shares.len() - 1
+}
+/// `count` different numbers below `n`, as `choice(n, count, replace=False)`.
+pub fn Generator.sample(mut g: Generator, n: u64, count: u64) -> Vec<u64> {
+    assert count <= n
+    if n > 10000 && count > n / 50 {
+        let all = Vec.with_capacity<u64>(n)
+        for i in 0..n { all.push(i) }
+        g.shuffle_down_to(mut all, std.num.max(n - count, 1))
+        return all[n - count..n].to_vec()
+    }
+    let taken = std.Set.new<u64>()
+    let out = Vec.with_capacity<u64>(count)
+    for j in n - count..n {
+        let x = g.integers(0, j.to_i64() + 1).to_u64()
+        if taken.contains(x) { x = j }
+        taken.insert(x)
+        out.push(x)
+    }
+    g.shuffle_down_to(mut out, 1)
+    out
+}
+/// Puts the places from `first` on in random order, the last one first.
+priv fn Generator.shuffle_down_to(mut g: Generator, mut v: Vec<u64>, first: u64) {
+    let i = v.len()
+    while i > first {
+        i -= 1
+        let j = g.integers(0, i.to_i64() + 1).to_u64()
+        let x = v[j]
+        v[j] = v[i]
+        v[i] = x
+    }
+}
