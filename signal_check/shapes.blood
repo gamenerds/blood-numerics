@@ -201,9 +201,7 @@ fn shapes(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
             replay.vf(splines(c, c.f(name)?)?)
         }
         "whittaker_henderson" => {
-            let o = signal.Whittaker { order: count_or(c, "order", 2)?, weights: weights_of(c, "weights")? }
-            if c.has("lamb") { if c.get("lamb")? is .Text(_) {} else { o.lamb = .Some(c.get("lamb")?.num()?) } }
-            let r = signal.whittaker_henderson(row_f(c, "signal")?, o)?
+            let r = smoothed(c, row_f(c, "signal")?)?
             .List([.Text("x"), replay.vf(r.x), .Text("lamb"), .Num(r.lamb)])
         }
         "czt" | "zoom_fft" | "czt_points" => chirped(c)?,
@@ -240,8 +238,12 @@ fn phase_noise(c: replay.Case) -> f64 fails { replay.Skip } {
     for _ in h.len()..n { x.push(0.0) }
     let size = nd.fft(nd.list(x).to_complex()).map { z => nd.c_abs(z) }
     let most = size.max()
-    // the method "hilbert" lifts the lowest point to 0 itself
-    let share: f64 = if c.text("method", "homomorphic")? == "hilbert" { 1.0 } else { 0.0 }
+    if c.text("method", "homomorphic")? == "hilbert" {
+        // here the lowest point is lifted to 0 itself, and the root of what rounding leaves there stands against 1e-10:
+        // with scipy's own filter from scipy.fft or from numpy.fft its answers are 5e-5 apart
+        return 4.0 * std.f64.ln(1.0 + std.f64.sqrt(4.0 * std.f64.EPSILON * most) / 1e-10) / n.to_f64()
+    }
+    let share: f64 = 0.0
     for y in size.data { share += std.f64.min(1.0, std.f64.EPSILON * most / y) }
     10.0 * share / n.to_f64()
 }
@@ -250,4 +252,43 @@ fn smooth_noise(c: replay.Case) -> f64 fails { replay.Skip } {
     let given = c.has("lamb") && !(c.get("lamb")? is .Text(_))
     if !given { return 0.0 }
     std.f64.min(1e-3, c.num("lamb", 0.0)? * std.f64.pow(4.0, count_or(c, "order", 2)?.to_f64()) * std.f64.EPSILON) * largest(c, ["signal"])
+}
+
+fn smoothed(c: replay.Case, y: [f64]) -> signal.Smoothed fails { replay.Skip, linalg.Error } {
+    let o = signal.Whittaker { order: count_or(c, "order", 2)?, weights: weights_of(c, "weights")? }
+    if c.has("lamb") { if c.get("lamb")? is .Text(_) {} else { o.lamb = .Some(c.get("lamb")?.num()?) } }
+    signal.whittaker_henderson(y, o)?
+}
+/// The numbers with the last digit of every third or so changed, another way for each k.
+fn nudged(x: [f64], k: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    let seed = k + 1
+    for v in x {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(v * (1.0 + ((seed / 65536 % 3).to_f64() - 1.0) * std.f64.EPSILON))
+    }
+    out
+}
+/// The best lamb lies in a flat valley, and where the signal is nearly a polynomial it has no end: there a last digit of the signal moves lamb
+/// a thousand times, in scipy too. So the recorded answer has to lie among those from signals that differ in the last digit.
+fn among_nudged(c: replay.Case) -> bool fails { replay.Skip } {
+    let .List(l) = c.want else { return false }
+    let want = l[1].f()?.data.clone()
+    want.push(l[3].num()?)
+    let y = row_f(c, "signal")?
+    let low = std.Vec.filled(want.len(), std.f64.INFINITY)
+    let high = std.Vec.filled(want.len(), -std.f64.INFINITY)
+    for k in 0..24 {
+        let r = smoothed(c, nudged(y, k)) ?? return false
+        for i in 0..want.len() {
+            let v = if i + 1 == want.len() { r.lamb } else { r.x.data[i] }
+            low[i] = std.f64.min(low[i], v)
+            high[i] = std.f64.max(high[i], v)
+        }
+    }
+    for i in 0..want.len() {
+        let room = high[i] - low[i] + 1e-5 * std.f64.abs(want[i])
+        if want[i] < low[i] - room || want[i] > high[i] + room { return false }
+    }
+    true
 }

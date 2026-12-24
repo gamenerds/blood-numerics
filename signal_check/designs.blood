@@ -121,10 +121,15 @@ fn real_num(c: replay.Case, name: str) -> f64 fails { replay.Skip } {
     if z.len() != 1 || z[0].im != 0.0 { fail .Skip }
     z[0].re
 }
-fn moved_zpk(c: replay.Case) -> signal.Zpk fails { replay.Skip } {
+/// A complex gain is only a factor: the filter is moved with a gain of 1 and takes it back afterwards.
+fn moved_gain(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = moved_zpk(c, 1.0)?
+    .List([vec_c(in_order_of(f.z, wanted(c, 0)?)), vec_c(in_order_of(f.p, wanted(c, 1)?)), replay.vc(nd.scalar(row_c(c, "k")?[0].scale(f.k)))])
+}
+fn grown_response(r: signal.Response, k: fourier.Complex) -> replay.Val { response(signal.Response { w: r.w.clone(), h: r.h.map { z => z.mul(k) } }) }
+fn moved_zpk(c: replay.Case, k: f64) -> signal.Zpk fails { replay.Skip } {
     let z = row_c(c, "z")?
     let p = row_c(c, "p")?
-    let k = real_num(c, "k")?
     match c.name {
         "lp2lp_zpk" => signal.lp2lp_zpk(z, p, k, c.num("wo", 1.0)?),
         "lp2hp_zpk" => signal.lp2hp_zpk(z, p, k, c.num("wo", 1.0)?),
@@ -145,6 +150,18 @@ fn moved_ba(c: replay.Case) -> signal.Ba fails { replay.Skip } {
         "normalize" => signal.normalize(b, a),
         _ => signal.bilinear(b, a, c.num("fs", 1.0)?),
     }
+}
+fn moved_complex(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let b = row_c(c, "b")?
+    let a = row_c(c, "a")?
+    two_c(match c.name {
+        "lp2lp" => signal.lp2lp_complex(b, a, c.num("wo", 1.0)?),
+        "lp2hp" => signal.lp2hp_complex(b, a, c.num("wo", 1.0)?),
+        "lp2bp" => signal.lp2bp_complex(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "lp2bs" => signal.lp2bs_complex(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "normalize" => signal.normalize_complex(b, a),
+        _ => signal.bilinear_complex(b, a, c.num("fs", 1.0)?),
+    })
 }
 /// The matrix of sections, also from a plain row of six.
 fn sos_of(c: replay.Case) -> nd.Array<f64> fails { replay.Skip } {
@@ -186,12 +203,8 @@ fn forms(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
         }
         "zpk2sos" => replay.vf(signal.zpk2sos(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, sections_of(c)?)),
         "cplxpair" => replay.vc(signal.cplxpair(row_c(c, "z")?)),
-        "lp2lp_zpk" | "lp2hp_zpk" | "lp2bp_zpk" | "lp2bs_zpk" | "bilinear_zpk" => zpk_as(c, moved_zpk(c)?)?,
-        "bilinear" => {
-            if any_complex(c, ["b", "a"]) { return two_c(signal.bilinear_complex(row_c(c, "b")?, row_c(c, "a")?, c.num("fs", 1.0)?)) }
-            ba_list(moved_ba(c)?)
-        }
-        "lp2lp" | "lp2hp" | "lp2bp" | "lp2bs" | "normalize" => ba_list(moved_ba(c)?),
+        "lp2lp_zpk" | "lp2hp_zpk" | "lp2bp_zpk" | "lp2bs_zpk" | "bilinear_zpk" => if any_complex(c, ["k"]) { moved_gain(c)? } else { zpk_as(c, moved_zpk(c, real_num(c, "k")?)?)? },
+        "bilinear" | "lp2lp" | "lp2hp" | "lp2bp" | "lp2bs" | "normalize" => if any_complex(c, ["b", "a"]) { moved_complex(c)? } else { ba_list(moved_ba(c)?) },
         "buttap" => zpk_list(signal.buttap(count(c, "N")?)),
         "cheb1ap" => zpk_list(signal.cheb1ap(count(c, "N")?, c.get("rp")?.num()?)),
         "cheb2ap" => zpk_list(signal.cheb2ap(count(c, "N")?, c.get("rs")?.num()?)),
@@ -240,10 +253,10 @@ fn has_shape(c: replay.Case, name: str, rank: u64) -> bool {
 fn responded(c: replay.Case) -> replay.Val fails { replay.Skip } {
     let o = signal.Freqz { worN: points_of(c, "worN", 512)?, whole: c.flag("whole", false)?, fs: c.num("fs", 2.0 * std.f64.PI)?, include_nyquist: c.flag("include_nyquist", false)? }
     match c.name {
-        "freqz_zpk" => response(signal.freqz_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, o)),
+        "freqz_zpk" => if any_complex(c, ["k"]) { grown_response(signal.freqz_zpk(row_c(c, "z")?, row_c(c, "p")?, 1.0, o), row_c(c, "k")?[0]) } else { response(signal.freqz_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, o)) },
         "freqz_sos" => response(signal.freqz_sos(sos_of(c)?, o)),
         "sosfreqz" => {
-            let .List(l) = c.get("*")? else { fail .Skip }
+            let .List(l) = if c.has("*") { c.get("*")? } else { c.get("args")? } else { fail .Skip }
             response(signal.sosfreqz(l[0].f()?, o))
         }
         "group_delay" => {
@@ -280,7 +293,7 @@ fn responses(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
             let at = points_of(c, "worN", 200)?
             if any_complex(c, ["b", "a"]) { response(signal.freqs(row_c(c, "b")?, row_c(c, "a")?, at)?) } else { response(signal.freqs(row_f(c, "b")?, row_f(c, "a")?, at)?) }
         }
-        "freqs_zpk" => response(signal.freqs_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, points_of(c, "worN", 200)?)?),
+        "freqs_zpk" => if any_complex(c, ["k"]) { grown_response(signal.freqs_zpk(row_c(c, "z")?, row_c(c, "p")?, 1.0, points_of(c, "worN", 200)?)?, row_c(c, "k")?[0]) } else { response(signal.freqs_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, points_of(c, "worN", 200)?)?) },
         "findfreqs" => replay.vf(signal.findfreqs(row_c(c, "num")?, row_c(c, "den")?, count(c, "N")?, if c.text("kind", "ba")? == "zp" { .Zp } else { .Ba })?),
         "freqz" | "freqz_zpk" | "freqz_sos" | "sosfreqz" | "group_delay" => responded(c)?,
         _ => fail replay.Skip.Skip,
@@ -362,3 +375,5 @@ fn rebuilt(v: replay.Val) -> replay.Val fails { replay.Skip } {
     let f = signal.zpk2tf_complex(l[0].c()?.data, l[1].c()?.data, l[2].c()?.data[0])
     two_c(f)
 }
+/// Sections as the polynomials they make: a zero that comes three times is known to five digits, and what is given with it follows.
+fn multiplied(v: replay.Val) -> replay.Val fails { replay.Skip } { ba_list(signal.sos2tf(v.f()?)) }
