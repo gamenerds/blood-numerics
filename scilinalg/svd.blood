@@ -1,0 +1,229 @@
+namespace scilinalg
+
+/// A = U diag(s) V^H with `few` singular values, the largest first. U is m by few, `vh` few by n.
+struct Thin<T> { u: Vec<T>, s: Vec<f64>, vh: Vec<T>, few: u64 }
+
+priv fn of_reals<T: Scalar + Copy>(a: [f64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(a.len())
+    for x in a { out.push(real(x)) }
+    out
+}
+/// A = Q B P^H for m >= n, where Q and P are still mirrors. A tall matrix is brought to its R first.
+struct Bared<T> { m: u64, n: u64, tall: Vec<T>, taus: Vec<T>, a: Vec<T>, b: Two_diagonals<T>, scale: f64 }
+priv fn bared<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64) -> Bared<T> {
+    let most: f64 = 0.0
+    for x in a { most = std.f64.max(most, Scalar.size(x)) }
+    let scale = if most > 1e140 || most < 1e-140 && most > 0.0 { 1.0 / most } else { 1.0 }
+    if scale != 1.0 { for i in 0..a.len() { a[i] = Scalar.scaled(a[i], scale) } }
+    if 5 * m < 8 * n {
+        let b = to_bidiagonal(mut a, m, n)
+        return Bared { m, n, tall: Vec.new(), taus: Vec.new(), a, b, scale }
+    }
+    let taus = factor_qr(mut a, m, n)
+    let r = std.Vec.filled(n * n, zero<T>())
+    for i in 0..n { for j in i..n { r[i * n + j] = Scalar.own(a[i * n + j]) } }
+    let b = to_bidiagonal(mut r, n, n)
+    Bared { m, n, tall: a, taus, a: r, b, scale }
+}
+/// c = Q c, or Q^H c when `back`; c has m rows of `cols` numbers.
+fn Bared.left<T: Scalar + Copy>(f: Bared<T>, back: bool, mut c: [T], cols: u64) {
+    if f.taus.len() == 0 { return apply_q(f.a, f.b.left, f.m, f.n, back, mut c, cols) }
+    if back { apply_q(f.tall, f.taus, f.m, f.n, true, mut c, cols) }
+    apply_q(f.a, f.b.left, f.n, f.n, back, mut c[0..f.n * cols], cols)
+    if !back { apply_q(f.tall, f.taus, f.m, f.n, false, mut c, cols) }
+}
+/// c = P c, or P^H c when `back`; c has n rows of `cols` numbers.
+fn Bared.right<T: Scalar + Copy>(f: Bared<T>, back: bool, mut c: [T], cols: u64) {
+    let n = f.n
+    if n < 2 { return }
+    // the mirrors lie in the rows of a, one place to the right of the diagonal
+    let k = n - 1
+    let rows = std.Vec.filled(k * k, zero<T>())
+    for j in 0..k { for i in j + 1..k { rows[i * k + j] = Scalar.own(f.a[j * n + i + 1]) } }
+    apply_q(rows, f.b.right, k, k, back, mut c[cols..n * cols], cols)
+}
+/// Like `thin_svd`, but U is m by m and `vh` n by n when `full`.
+priv fn svd_of<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64, full: bool) -> Thin<T> fails { Error } {
+    let few = std.num.min(m, n)
+    if few == 0 { return Thin { u: if full { eye(m) } else { Vec.new() }, s: Vec.new(), vh: if full { eye(n) } else { Vec.new() }, few } }
+    if m < n {
+        let t = svd_of(turned_h(a, m, n), n, m, full)?
+        return Thin { u: turned_h(t.vh, few, m), s: t.s.clone(), vh: turned_h(t.u, n, if full { n } else { few }), few }
+    }
+    finite(a)?
+    let f = bared(a, m, n)
+    let g = bidiagonal_svd(f.b.d, f.b.e, n, true)?
+    let wide = if full { m } else { n }
+    let u = std.Vec.filled(m * wide, zero<T>())
+    for i in 0..n { for j in 0..n { u[i * wide + j] = real(g.u[i * n + j]) } }
+    for i in n..wide { u[i * wide + i] = one() }
+    f.left(false, mut u, wide)
+    let v: Vec<T> = of_reals(g.v)
+    f.right(false, mut v, n)
+    let s = g.d
+    if f.scale != 1.0 { for i in 0..n { s[i] /= f.scale } }
+    Thin { u, s, vh: turned_h(v, n, n), few }
+}
+priv fn thin_svd<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> Thin<T> fails { Error } { svd_of(copied(a), m, n, false)? }
+priv fn values_of_svd<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64) -> Vec<f64> fails { Error } {
+    if m == 0 || n == 0 { return Vec.new() }
+    finite(a)?
+    let f = if m < n { bared(turned_h(a, m, n), n, m) } else { bared(a, m, n) }
+    let s = bidiagonal_svd(f.b.d, f.b.e, f.n, false)?.d
+    if f.scale != 1.0 { for i in 0..s.len() { s[i] /= f.scale } }
+    s
+}
+/// The ratio of the smallest and the largest singular value; 0 for an empty matrix or one that is 0.
+priv fn least_share<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> f64 fails { Error } {
+    let s = values_of_svd(copied(a), m, n)?
+    if s.len() == 0 || s[0] == 0.0 { 0.0 } else { s[s.len() - 1] / s[0] }
+}
+/// How many of the values are above a share of the largest one.
+priv fn rank_of(s: [f64], share: f64, floor: f64 = 0.0) -> u64 {
+    let out: u64 = 0
+    if s.len() > 0 { for x in s { if x > floor + s[0] * share { out += 1 } } }
+    out
+}
+
+pub struct Svd<T> { pub u: nd.Array<T>, pub s: nd.Array<f64>, pub vh: nd.Array<T> }
+/// A = U diag(s) V^H, the largest value first. U and V^H are square with `full_matrices`, else they have min(m, n) columns and rows.
+pub fn svd<T: Scalar + Copy>(a: nd.Array<T>, full_matrices: bool = true) -> Svd<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let few = std.num.min(m, n)
+    let u = Vec.new<T>()
+    let s = Vec.new<f64>()
+    let vh = Vec.new<T>()
+    for i in 0..st.many {
+        let f = svd_of(st.part(a, 2, i), m, n, full_matrices)?
+        u.append_move(f.u)
+        s.append_move(f.s)
+        vh.append_move(f.vh)
+    }
+    Svd { u: nd.of(st.shape([m, if full_matrices { m } else { few }]), u), s: nd.of(st.shape([few]), s), vh: nd.of(st.shape([if full_matrices { n } else { few }, n]), vh) }
+}
+pub fn svdvals<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<f64> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let s = Vec.new<f64>()
+    for i in 0..st.many { s.append_move(values_of_svd(st.part(a, 2, i), m, n)?) }
+    nd.of(st.shape([std.num.min(m, n)]), s)
+}
+/// The m by n matrix with s on its diagonal; s has m or n numbers.
+pub fn diagsvd<T: Scalar + Copy>(s: nd.Array<T>, m: u64, n: u64) -> nd.Array<T> {
+    let st = stack_of(s.shape, 1)
+    let long = s.shape[s.shape.len() - 1]
+    assert long == m && n >= m || long == n && m >= n
+    let out = Vec.new<T>()
+    for i in 0..st.many {
+        let part = std.Vec.filled(m * n, zero<T>())
+        for j in 0..long { part[j * n + j] = Scalar.own(s.data[i * long + j]) }
+        out.append_move(move part)
+    }
+    nd.of(st.shape([m, n]), out)
+}
+/// Columns of length 1 at right angles that span what A reaches. Singular values up to `rcond` times the largest count as 0;
+/// without it, up to max(m, n) rounding errors. The matrices of a stack must have the same rank.
+pub fn orth<T: Scalar + Copy>(a: nd.Array<T>, rcond: Option<f64> = .None) -> nd.Array<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    let rank: u64 = 0
+    for i in 0..st.many {
+        let q = orth_one(st.part(a, 2, i), m, n, rcond)?
+        assert i == 0 || q.1 == rank
+        rank = q.1
+        out.append_move(q.0)
+    }
+    nd.of(st.shape([m, rank]), out)
+}
+priv fn orth_one<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64, rcond: Option<f64>) -> (Vec<T>, u64) fails { Error } {
+    let f = svd_of(a, m, n, false)?
+    let rank = rank_of(f.s, rcond ?? EPS * std.num.max(m, n).to_f64())
+    (cut(f.u, f.few, 0, m, 0, rank), rank)
+}
+/// Columns of length 1 at right angles that span what A takes to 0.
+pub fn null_space<T: Scalar + Copy>(a: nd.Array<T>, rcond: Option<f64> = .None) -> nd.Array<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    let wide: u64 = 0
+    for i in 0..st.many {
+        let f = svd_of(st.part(a, 2, i), m, n, true)?
+        let left = n - rank_of(f.s, rcond ?? EPS * std.num.max(m, n).to_f64())
+        assert i == 0 || left == wide
+        wide = left
+        out.append_move(turned_h(f.vh[(n - left) * n..n * n], left, n))
+    }
+    nd.of(st.shape([n, wide]), out)
+}
+/// The angles between the spaces that the columns of a and of b span, the largest first. Knyazev and Argentati.
+pub fn subspace_angles<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> nd.Array<f64> fails { Error } {
+    let (m, p) = sides(a.shape)
+    let (rows, q) = sides(b.shape)
+    assert rows == m
+    let st = stack_of(a.shape, 2).with(b.shape, 2)
+    let out = Vec.new<f64>()
+    let long: u64 = 0
+    for i in 0..st.many {
+        let (x, k) = orth_one(st.part(a, 2, i), m, p, .None)?
+        let (y, l) = orth_one(st.part(b, 2, i), m, q, .None)?
+        let both = mul_h(x, y, k, m, l)
+        let cosines = values_of_svd(copied(both), k, l)?
+        // what is left of the smaller space without its part in the other: small angles are exact there
+        let rest = if k >= l { copied(y) } else { copied(x) }
+        if k >= l { Scalar.add_product(mut rest, 0, l, real(-1.0), at(x, 0, k), at(both, 0, l), m, k, l) } else { Scalar.add_product(mut rest, 0, k, real(-1.0), at(y, 0, l), at_h(both, 0, l), m, l, k) }
+        let few = std.num.min(k, l)
+        let sines = values_of_svd(rest, m, few)?
+        for j in 0..few {
+            let c = cosines[few - 1 - j]
+            out.push(if c * c >= 0.5 { std.f64.asin(std.f64.min(sines[j], 1.0)) } else { std.f64.acos(std.f64.min(c, 1.0)) })
+        }
+        assert i == 0 || few == long
+        long = few
+    }
+    nd.of(st.shape([long]), out)
+}
+/// The orthogonal R that brings A R nearest to B, and the sum of the singular values of A^H B.
+pub struct Procrustes<T> { pub r: nd.Array<T>, pub scale: nd.Array<f64> }
+pub fn orthogonal_procrustes<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>) -> Procrustes<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    assert sides(b.shape) == (m, n)
+    let st = stack_of(a.shape, 2).with(b.shape, 2)
+    let r = Vec.new<T>()
+    let scale = Vec.new<f64>()
+    for i in 0..st.many {
+        let f = svd_of(mul_h(st.part(a, 2, i), st.part(b, 2, i), n, m, n), n, n, true)?
+        let sum: f64 = 0.0
+        for x in f.s { sum += x }
+        r.append_move(mul(f.u, f.vh, n, n, n))
+        scale.push(sum)
+    }
+    Procrustes { r: nd.of(st.shape([n, n]), r), scale: nd.of(st.front, scale) }
+}
+@derive(Copy, Eq)
+pub enum Side {
+    /// A = U P
+    Right
+    /// A = P U
+    Left
+}
+/// U has columns (or rows) of length 1 at right angles, P is Hermitian with no eigenvalue below 0.
+pub struct Polar<T> { pub u: nd.Array<T>, pub p: nd.Array<T> }
+pub fn polar<T: Scalar + Copy>(a: nd.Array<T>, side: Side = .Right) -> Polar<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let st = stack_of(a.shape, 2)
+    let u = Vec.new<T>()
+    let p = Vec.new<T>()
+    let k = if side is .Right { n } else { m }
+    for i in 0..st.many {
+        let f = svd_of(st.part(a, 2, i), m, n, false)?
+        u.append_move(mul(f.u, f.vh, m, f.few, n))
+        // P = W diag(s) W^H for the vectors W of that side as columns
+        let w = if side is .Right { turned_h(f.vh, f.few, n) } else { copied(f.u) }
+        let ws = copied(w)
+        for r in 0..k { for c in 0..f.few { ws[r * f.few + c] = Scalar.scaled(ws[r * f.few + c], f.s[c]) } }
+        p.append_move(mul_by_h(ws, w, k, f.few, k))
+    }
+    Polar { u: nd.of(st.shape([m, n]), u), p: nd.of(st.shape([k, k]), p) }
+}

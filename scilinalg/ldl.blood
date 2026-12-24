@@ -1,0 +1,112 @@
+namespace scilinalg
+
+/// `lower` names the half of A that is read and the kind of triangle. A complex matrix with `hermitian: false` is equal to its
+/// transpose, not to its conjugate transpose.
+pub struct LdlOptions { pub lower: bool = true, pub hermitian: bool = true }
+/// A = L D L^H. D has blocks of one or two rows, and L[perm] is a triangle with ones on its diagonal.
+pub struct Ldl<T> { pub lu: nd.Array<T>, pub d: nd.Array<T>, pub perm: nd.Array<i64> }
+pub fn ldl<T: Scalar + Copy>(a: nd.Array<T>, o: LdlOptions = LdlOptions {}) -> Ldl<T> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let (lu, d) = (Vec.new<T>(), Vec.new<T>())
+    let perm = Vec.new<i64>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        fill_half(mut x, n, o.lower, o.hermitian)
+        // an upper triangle is a lower one with rows and columns in opposite order
+        if !o.lower { x.reverse() }
+        let (l, blocks, order) = bunch_kaufman(mut x, n, o.hermitian, !o.lower)
+        if !o.lower {
+            l.reverse()
+            blocks.reverse()
+        }
+        lu.append_move(move l)
+        d.append_move(move blocks)
+        for j in 0..n { perm.push((if o.lower { order[j] } else { n - 1 - order[n - 1 - j] }).to_i64()) }
+    }
+    Ldl { lu: nd.of(a.shape, lu), d: nd.of(a.shape, d), perm: nd.of(st.shape([n]), perm) }
+}
+@inline
+priv fn other<T: Scalar + Copy>(x: T, hermitian: bool) -> T { if hermitian { Scalar.conj(x) } else { Scalar.own(x) } }
+/// L with its rows in their old places, D, and the row of A that each row of the triangle was. Of equal candidates for a pivot
+/// the first counts, or the last. LAPACK's sytf2 and hetf2.
+priv fn bunch_kaufman<T: Scalar + Copy>(mut a: [T], n: u64, hermitian: bool, last: bool) -> (Vec<T>, Vec<T>, Vec<u64>) {
+    let share = (1.0 + std.f64.sqrt(17.0)) / 8.0
+    let l = eye<T>(n)
+    let d = std.Vec.filled(n * n, zero<T>())
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let k: u64 = 0
+    while k < n {
+        let here = size1(a[k * n + k])
+        let imax = k
+        let colmax: f64 = 0.0
+        for i in k + 1..n {
+            let s = size1(a[i * n + k])
+            if s > colmax || last && s == colmax {
+                colmax = s
+                imax = i
+            }
+        }
+        let p = k
+        let two = false
+        if std.f64.max(here, colmax) > 0.0 && here < share * colmax {
+            let rowmax: f64 = 0.0
+            for j in k..n { if j != imax { rowmax = std.f64.max(rowmax, size1(a[imax * n + j])) } }
+            if here < share * colmax * (colmax / rowmax) {
+                p = imax
+                two = size1(a[imax * n + imax]) < share * rowmax
+            }
+        }
+        let at_ = if two { k + 1 } else { k }
+        if p != at_ {
+            // both halves are kept, so whole rows and columns change places
+            for j in 0..n { a.swap(at_ * n + j, p * n + j) }
+            for i in 0..n { a.swap(i * n + at_, i * n + p) }
+            for j in 0..k { l.swap(at_ * n + j, p * n + j) }
+            order.swap(at_, p)
+        }
+        if !two {
+            let pivot = Scalar.own(a[k * n + k])
+            d[k * n + k] = Scalar.own(pivot)
+            if !is_zero(pivot) {
+                for i in k + 1..n {
+                    let x = Scalar.over(a[i * n + k], pivot)
+                    l[i * n + k] = x
+                    if !is_zero(x) { Scalar.add_run(mut a, neg(x), k * n + k + 1, i * n + k + 1, n - k - 1) }
+                }
+            }
+            k += 1
+            continue
+        }
+        let x = Scalar.own(a[k * n + k])
+        let b = Scalar.own(a[(k + 1) * n + k])
+        let y = Scalar.own(a[(k + 1) * n + k + 1])
+        d[k * n + k] = x
+        d[(k + 1) * n + k] = b
+        d[k * n + k + 1] = other(b, hermitian)
+        d[(k + 1) * n + k + 1] = y
+        // the numbers of D over b, so that the determinant neither overflows nor vanishes
+        let xb = Scalar.over(x, other(b, hermitian))
+        let yb = Scalar.over(y, b)
+        let det = Scalar.minus(Scalar.times(xb, yb), one<T>())
+        for i in k + 2..n {
+            let p = Scalar.own(a[i * n + k])
+            let q = Scalar.own(a[i * n + k + 1])
+            // (p, q) D^-1
+            let u = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(p, yb), q), det), other(b, hermitian))
+            let v = Scalar.over(Scalar.over(Scalar.minus(Scalar.times(q, xb), p), det), b)
+            l[i * n + k] = u
+            l[i * n + k + 1] = v
+            Scalar.add_run(mut a, neg(u), k * n + k + 2, i * n + k + 2, n - k - 2)
+            Scalar.add_run(mut a, neg(v), (k + 1) * n + k + 2, i * n + k + 2, n - k - 2)
+        }
+        k += 2
+    }
+    let back = std.Vec.filled(n * n, zero<T>())
+    for i in 0..n { for j in 0..n { back[order[i] * n + j] = Scalar.own(l[i * n + j]) } }
+    let perm = std.Vec.filled(n, 0u64)
+    for i in 0..n { perm[i] = order[i] }
+    (back, d, perm)
+}

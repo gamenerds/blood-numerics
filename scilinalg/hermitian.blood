@@ -1,0 +1,276 @@
+namespace scilinalg
+
+/// Q^H A Q = T with a real T of three diagonals, d and e. A is Hermitian and full; it is used up. LAPACK's hetrd.
+struct Narrow<T> { d: Vec<f64>, e: Vec<f64>, q: Vec<Panel<T>> }
+priv fn to_tridiagonal<T: Scalar + Copy>(mut a: [T], n: u64) -> Narrow<T> {
+    let d = Vec.with_capacity<f64>(n)
+    let e = Vec.with_capacity<f64>(n)
+    let q = Vec.new<Panel<T>>()
+    let k0: u64 = 0
+    while k0 + 1 < n {
+        let nb = std.num.min(n - 1 - k0, if n - k0 > 80 { 24 } else { 12 })
+        let top = k0 + 1
+        let rows = n - top
+        let wide = nb
+        let v = std.Vec.filled(rows * wide, zero<T>())
+        let w = std.Vec.filled(rows * wide, zero<T>())
+        let t = std.Vec.filled(wide * wide, zero<T>())
+        for i in 0..nb {
+            let j = k0 + i
+            // column j from its diagonal on, brought up to date
+            let x = cut(a, n, j, n, j, j + 1)
+            if i > 0 {
+                let r = (i - 1) * wide
+                let vb = Vec.with_capacity<T>(i)
+                let wb = Vec.with_capacity<T>(i)
+                for p in 0..i {
+                    vb.push(Scalar.conj(v[r + p]))
+                    wb.push(Scalar.conj(w[r + p]))
+                }
+                for p in 0..x.len() { x[p] = Scalar.minus(x[p], Scalar.plus(Scalar.dot_run(v, r + p * wide, wb, 0, i, false), Scalar.dot_run(w, r + p * wide, vb, 0, i, false))) }
+            }
+            d.push(Scalar.re(x[0]))
+            let u = copied(x[1..x.len()])
+            let (kept, tau) = mirror(mut u)
+            e.push(Scalar.re(kept))
+            for p in 0..u.len() { v[(i + p) * wide + i] = Scalar.own(u[p]) }
+            let gv = std.Vec.filled(i + 1, zero<T>())
+            let gw = std.Vec.filled(i + 1, zero<T>())
+            for p in 0..u.len() {
+                for s in 0..i {
+                    gv[s] = Scalar.plus(gv[s], Scalar.times(Scalar.conj(v[(i + p) * wide + s]), u[p]))
+                    gw[s] = Scalar.plus(gw[s], Scalar.times(Scalar.conj(w[(i + p) * wide + s]), u[p]))
+                }
+            }
+            let y = Vec.with_capacity<T>(u.len())
+            let half = zero<T>()
+            for p in 0..u.len() {
+                let s = Scalar.dot_run(a, (j + 1 + p) * n + j + 1, u, 0, u.len(), false)
+                if i > 0 { s = Scalar.minus(s, Scalar.plus(Scalar.dot_run(v, (i + p) * wide, gw, 0, i, false), Scalar.dot_run(w, (i + p) * wide, gv, 0, i, false))) }
+                s = Scalar.times(tau, s)
+                half = Scalar.plus(half, Scalar.times(Scalar.conj(s), u[p]))
+                y.push(s)
+            }
+            let back = Scalar.scaled(Scalar.times(tau, half), -0.5)
+            for p in 0..u.len() { w[(i + p) * wide + i] = Scalar.plus(y[p], Scalar.times(back, u[p])) }
+            for r in 0..i { t[r * wide + i] = neg(Scalar.times(tau, Scalar.dot_run(t, r * wide + r, gv, r, i - r, false))) }
+            t[i * wide + i] = tau
+        }
+        let left = rows - (nb - 1)
+        let from = (k0 + nb) * n + k0 + nb
+        let r = (nb - 1) * wide
+        Scalar.add_product(mut a, from, n, real(-1.0), at(v, r, wide), at_h(w, r, wide), left, wide, left)
+        Scalar.add_product(mut a, from, n, real(-1.0), at(w, r, wide), at_h(v, r, wide), left, wide, left)
+        q.push(Panel { top, rows, k: wide, v, t })
+        k0 += nb
+    }
+    if n > 0 { d.push(Scalar.re(a[n * n - 1])) }
+    Narrow { d, e, q }
+}
+/// The picked eigenvalues of a full Hermitian matrix and, when asked for, the vectors as columns.
+priv fn hermitian_eigen<T: Scalar + Copy>(mut a: [T], n: u64, pick: Pick, vectors: bool) -> (Vec<f64>, Vec<T>) fails { Error } {
+    let most: f64 = 0.0
+    for x in a { most = std.f64.max(most, Scalar.size(x)) }
+    let scale = if most > 1e140 || most < 1e-140 && most > 0.0 { 1.0 / most } else { 1.0 }
+    if scale != 1.0 { for i in 0..n * n { a[i] = Scalar.scaled(a[i], scale) } }
+    let t = to_tridiagonal(mut a, n)
+    let inner = if pick is .Between(x, y) { Pick.Between(x * scale, y * scale) } else { pick }
+    let w = Vec.new<f64>()
+    let v = Vec.new<T>()
+    if vectors {
+        let (values, rows) = tridiagonal_picked(t.d, t.e, n, inner)?
+        v = of_reals(turned(rows, values.len(), n))
+        apply_panels(t.q, false, mut v, values.len())
+        w = values
+    } else { w = if pick is .All { tridiagonal_eigen(t.d, t.e, n, false)?.0 } else { picked_values(t.d, t.e, n, inner).0 } }
+    if scale != 1.0 { for i in 0..w.len() { w[i] /= scale } }
+    (w, v)
+}
+/// The equation with a second matrix B, which must be positive definite.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A v = w B v
+    AvBv
+    /// A B v = w v
+    ABv
+    /// B A v = w v
+    BAv
+}
+/// `lower` names the half of A and B that is read, `pick` the eigenvalues that are wanted.
+pub struct Hermitian { pub lower: bool = true, pub kind: Kind = .AvBv, pub pick: Pick = .All }
+/// Eigenvalues from the smallest, and vectors, of a Hermitian matrix A, or of A and B. The vectors have V^H V = 1, with a
+/// B V^H B V = 1 (V^H B^-1 V = 1 for `BAv`).
+pub fn eigh<T: Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>> = .None, o: Hermitian = Hermitian {}) -> Eigh<T> fails { Error } {
+    let (w, v) = hermitian_all(a, b, o, true)?
+    Eigh { w, v }
+}
+/// Only the values.
+pub fn eigvalsh<T: Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>> = .None, o: Hermitian = Hermitian {}) -> nd.Array<f64> fails { Error } { hermitian_all(a, b, o, false)?.0 }
+priv fn hermitian_all<T: Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>>, o: Hermitian, vectors: bool) -> (nd.Array<f64>, nd.Array<T>) fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    if b is .Some(m) {
+        assert square_of(m.shape) == n
+        s = s.with(m.shape, 2)
+    }
+    if o.pick is .Index(x, y) { assert x <= y && y < n }
+    let w = Vec.new<f64>()
+    let v = Vec.new<T>()
+    let many = n
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        fill_half(mut x, n, o.lower, true)
+        finite(x)?
+        let l = Vec.new<T>()
+        if b is .Some(m) {
+            l = s.part(m, 2, i)
+            fill_half(mut l, n, o.lower, true)
+            finite(l)?
+            factor_cholesky(mut l, n)?
+            for r in 0..n { for c in r + 1..n { l[r * n + c] = zero() } }
+            if o.kind is .AvBv {
+                // L^-1 A L^-H
+                solve_triangle(at(l, 0, n), true, false, n, mut x, 0, n, n)
+                x = turned_h(x, n, n)
+                solve_triangle(at(l, 0, n), true, false, n, mut x, 0, n, n)
+            } else { x = mul_h(l, mul(x, l, n, n, n), n, n, n) }
+            fill_half(mut x, n, true, true)
+        }
+        let (values, vecs) = hermitian_eigen(mut x, n, o.pick, vectors)?
+        assert i == 0 || values.len() == many
+        many = values.len()
+        if vectors && b is .Some(_) { if o.kind is .BAv { vecs = mul(l, vecs, n, n, many) } else { solve_triangle(at_h(l, 0, n), false, false, n, mut vecs, 0, many, many) } }
+        w.append_move(move values)
+        v.append_move(move vecs)
+    }
+    let shape = if vectors { s.shape([n, many]) } else { [0u64].to_vec() }
+    (nd.of(s.shape([many]), w), nd.of(shape, v))
+}
+/// Which half a band holds, and the eigenvalues that are wanted.
+pub struct Banded { pub lower: bool = false, pub pick: Pick = .All }
+/// The same for a Hermitian matrix with few diagonals. Rows of `ab` are the diagonals: a[i, j] is ab[u + i - j, j] for the upper
+/// half with u diagonals above the main one, and ab[i - j, j] for the lower half.
+pub fn eig_banded<T: Scalar + Copy>(ab: nd.Array<T>, o: Banded = Banded {}) -> Eigh<T> fails { Error } {
+    let (w, v) = banded_all(ab, o, true)?
+    Eigh { w, v }
+}
+/// Only the values.
+pub fn eigvals_banded<T: Scalar + Copy>(ab: nd.Array<T>, o: Banded = Banded {}) -> nd.Array<f64> fails { Error } { banded_all(ab, o, false)?.0 }
+priv fn banded_all<T: Scalar + Copy>(ab: nd.Array<T>, o: Banded, vectors: bool) -> (nd.Array<f64>, nd.Array<T>) fails { Error } {
+    let (rows, n) = sides(ab.shape)
+    assert rows > 0 || n == 0
+    let s = stack_of(ab.shape, 2)
+    let w = Vec.new<f64>()
+    let v = Vec.new<T>()
+    let many = n
+    let b = std.num.max(rows, 1) - 1
+    for i in 0..s.many {
+        let x = s.part(ab, 2, i)
+        // row r of l: a[r, r - b - 1 ..= r], with a place for the number that a turn pushes out of the band
+        let wide = b + 2
+        let l = std.Vec.filled(n * wide, zero<T>())
+        for r in 0..n {
+            for k in 0..std.num.min(r, b) + 1 {
+                let v = if o.lower { Scalar.own(x[k * n + r - k]) } else { Scalar.conj(x[(b - k) * n + r]) }
+                l[r * wide + wide - 1 - k] = if k == 0 { real(Scalar.re(v)) } else { v }
+            }
+        }
+        finite(l)?
+        let most: f64 = 0.0
+        for x in l { most = std.f64.max(most, Scalar.size(x)) }
+        let scale = if most > 1e140 || most < 1e-140 && most > 0.0 { 1.0 / most } else { 1.0 }
+        for k in 0..l.len() { l[k] = Scalar.scaled(l[k], scale) }
+        let turns = if vectors { eye<T>(n) } else { Vec.new<T>() }
+        band_to_tridiagonal(mut l, n, b, mut turns, if vectors { n } else { 0 })
+        let d = Vec.with_capacity<f64>(n)
+        let e = Vec.with_capacity<f64>(n)
+        for r in 0..n {
+            d.push(Scalar.re(l[r * wide + wide - 1]))
+            if r > 0 {
+                // the numbers beside the diagonal lose their phases
+                let y = if b > 0 { Scalar.own(l[r * wide + wide - 2]) } else { zero<T>() }
+                let size = Scalar.size(y)
+                e.push(if Scalar.is_complex(y) { size } else { Scalar.re(y) })
+                if size > 0.0 && Scalar.is_complex(y) {
+                    let phase = Scalar.scaled(y, 1.0 / size)
+                    // row r of Q^H times conj(phase), and what stands below it in the band times the phase
+                    if vectors { Scalar.scale_run(mut turns, Scalar.conj(phase), r * n, n) }
+                    if r + 1 < n { l[(r + 1) * wide + wide - 2] = Scalar.times(l[(r + 1) * wide + wide - 2], phase) }
+                }
+            }
+        }
+        let inner = if o.pick is .Between(x, y) { Pick.Between(x * scale, y * scale) } else { o.pick }
+        if n > 0 { if o.pick is .Index(x, y) { assert x <= y && y < n } }
+        let values = Vec.new<f64>()
+        if vectors {
+            let (found, at_) = tridiagonal_picked(d, e, n, inner)?
+            values = found
+            // A = Q T Q^H, and the rows of `turns` are Q^H
+            let y: Vec<T> = of_reals(at_)
+            let z = mul(y, turns, values.len(), n, n)
+            v.append_move(turned_h(z, values.len(), n))
+        } else { values = if o.pick is .All { tridiagonal_eigen(d, e, n, false)?.0 } else { picked_values(d, e, n, inner).0 } }
+        for k in 0..values.len() { values[k] /= scale }
+        assert i == 0 || values.len() == many
+        many = values.len()
+        w.append_move(move values)
+    }
+    let shape = if vectors { s.shape([n, many]) } else { [0u64].to_vec() }
+    (nd.of(s.shape([many]), w), nd.of(shape, v))
+}
+/// Turns of neighbouring rows and columns take the outer diagonals away one by one; each pushes a number out of the band, which
+/// further turns chase to the end. Schwarz's method, as LAPACK's sbtrd.
+priv fn band_to_tridiagonal<T: Scalar + Copy>(mut l: [T], n: u64, b: u64, mut q: [T], long: u64) {
+    let wide = b + 2
+    let width = b
+    while width > 1 {
+        for j in 0..n {
+            // a[r, c] with r - c = width goes, then the number pushed out at r + width
+            let r = j + width
+            let c = j
+            while r < n {
+                let x = Scalar.own(l[(r - 1) * wide + wide - 1 - (r - 1 - c)])
+                let y = Scalar.own(l[r * wide + wide - 1 - (r - c)])
+                if is_zero(y) { break }
+                let (cos, sin, kept) = turn_of(x, y)
+                l[(r - 1) * wide + wide - 1 - (r - 1 - c)] = kept
+                l[r * wide + wide - 1 - (r - c)] = zero()
+                turn_band(mut l, wide, n, r - 1, c + 1, std.num.min(n, r + width + 1), cos, sin)
+                if long > 0 { Scalar.turn_runs(mut q, (r - 1) * long, r * long, long, cos, sin) }
+                c = r - 1
+                r += width
+            }
+        }
+        width -= 1
+    }
+}
+/// Rows and columns p and p + 1 of the Hermitian band become G A G^H, between column `left` and row `below`.
+priv fn turn_band<T: Scalar + Copy>(mut l: [T], wide: u64, n: u64, p: u64, left: u64, below: u64, c: f64, s: T) {
+    let rp = p * wide + wide - 1 - p
+    let rq = (p + 1) * wide + wide - 1 - (p + 1)
+    let back = Scalar.conj(s)
+    for k in left..p {
+        let x = Scalar.own(l[rp + k])
+        let y = Scalar.own(l[rq + k])
+        l[rp + k] = Scalar.plus(Scalar.scaled(x, c), Scalar.times(s, y))
+        l[rq + k] = Scalar.minus(Scalar.scaled(y, c), Scalar.times(back, x))
+    }
+    // the corner [a, conj(b); b, d]
+    let a = Scalar.re(l[rp + p])
+    let b = Scalar.own(l[rq + p])
+    let d = Scalar.re(l[rq + p + 1])
+    let sb = Scalar.re(Scalar.times(s, b))
+    let ss = square(s)
+    l[rp + p] = real(c * c * a + 2.0 * c * sb + ss * d)
+    l[rq + p + 1] = real(c * c * d - 2.0 * c * sb + ss * a)
+    let mixed = Scalar.scaled(Scalar.times(back, Scalar.times(back, Scalar.conj(b))), -1.0)
+    l[rq + p] = Scalar.plus(Scalar.plus(Scalar.scaled(b, c * c), mixed), Scalar.scaled(back, c * (d - a)))
+    for r in p + 2..below {
+        let row = r * wide + wide - 1 - r
+        // a turn of the last kind reaches one place beyond the band
+        let x = Scalar.own(l[row + p])
+        let y = Scalar.own(l[row + p + 1])
+        l[row + p] = Scalar.plus(Scalar.scaled(x, c), Scalar.times(y, back))
+        l[row + p + 1] = Scalar.minus(Scalar.scaled(y, c), Scalar.times(x, s))
+    }
+}

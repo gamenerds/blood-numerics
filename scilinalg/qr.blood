@@ -1,0 +1,116 @@
+namespace scilinalg
+
+@derive(Copy, Eq)
+pub enum QrMode {
+    /// Q is m by m and R is m by n.
+    Full
+    /// Q has min(m, n) columns, R as many rows.
+    Economic
+    /// Only R, m by n.
+    R
+    /// Q still as mirrors, packed below R, with their factors in `tau`.
+    Raw
+}
+/// With `pivoting` the columns are taken in the order `p` that puts the longest one left first: A[:, p] = Q R.
+pub struct QrOptions { pub mode: QrMode = .Full, pub pivoting: bool = false }
+/// What was not asked for holds no numbers.
+pub struct Qr<T> { pub q: nd.Array<T>, pub r: nd.Array<T>, pub tau: nd.Array<T>, pub p: nd.Array<i64> }
+/// A = Q R with Q^H Q = 1 and an upper triangle R.
+pub fn qr<T: Scalar + Copy>(a: nd.Array<T>, o: QrOptions = QrOptions {}) -> Qr<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let few = std.num.min(m, n)
+    let st = stack_of(a.shape, 2)
+    let (q, r) = (Vec.new<T>(), Vec.new<T>())
+    let tau = Vec.new<T>()
+    let p = Vec.new<i64>()
+    let rows = if o.mode is .Economic | .Raw { few } else { m }
+    let wide = if o.mode is .Full { m } else { few }
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        let (taus, order) = factored(mut x, m, n, o.pivoting)
+        for j in order { p.push(j.to_i64()) }
+        r.append_move(triangle_of(x, rows, n))
+        if o.mode is .Raw {
+            q.append_move(move x)
+            tau.append_move(move taus)
+        } else if !(o.mode is .R) { q.append_move(form_q(x, taus, m, n, wide)) }
+    }
+    let none = [0u64].to_vec()
+    Qr {
+        q: nd.of(match o.mode { .R => none.clone(), .Raw => a.shape.clone(), _ => st.shape([m, wide]) }, q),
+        r: nd.of(st.shape([rows, n]), r),
+        tau: nd.of(if o.mode is .Raw { st.shape([few]) } else { none.clone() }, tau),
+        p: nd.of(if o.pivoting { st.shape([n]) } else { none }, p),
+    }
+}
+/// The order of the columns is empty without pivoting.
+priv fn factored<T: Scalar + Copy>(mut a: [T], m: u64, n: u64, pivoting: bool) -> (Vec<T>, Vec<u64>) { if pivoting { factor_qr_pivoted(mut a, m, n) } else { (factor_qr(mut a, m, n), Vec.new<u64>()) } }
+priv fn triangle_of<T: Scalar + Copy>(a: [T], rows: u64, n: u64) -> Vec<T> {
+    let out = std.Vec.filled(rows * n, zero<T>())
+    for i in 0..std.num.min(rows, n) { for j in i..n { out[i * n + j] = Scalar.own(a[i * n + j]) } }
+    out
+}
+/// `side` is where Q stands beside c. With `conjugate` it is the conjugate of Q.
+pub struct QrMultiply { pub side: Side = .Right, pub pivoting: bool = false, pub conjugate: bool = false }
+/// c Q (or Q c) with the first min(m, n) columns of Q, and R (min(m, n) rows) of A = Q R, without Q itself. A list c counts as a row (column).
+/// On the left, c may also have m rows: then all columns of Q are meant. `qr.q` holds the product.
+pub fn qr_multiply<T: Scalar + Copy>(a: nd.Array<T>, c: nd.Array<T>, o: QrMultiply = QrMultiply {}) -> Qr<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    let few = std.num.min(m, n)
+    let own = side_rank(c.shape)
+    let st = stack_of(a.shape, 2).with(c.shape, own)
+    let long = c.shape[c.shape.len() - 1]
+    let right = o.side is .Right
+    let (rows, cols) = if own == 2 { sides(c.shape) } else if right { (1u64, long) } else { (long, 1u64) }
+    assert if right { cols == m } else { rows == few || rows == m }
+    let (q, r) = (Vec.new<T>(), Vec.new<T>())
+    let p = Vec.new<i64>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        let (taus, order) = factored(mut x, m, n, o.pivoting)
+        for j in order { p.push(j.to_i64()) }
+        r.append_move(triangle_of(x, few, n))
+        let y = st.part(c, own, i)
+        finite(y)?
+        if o.conjugate { y = conj_of(y) }
+        let out = if right {
+            // c Q = (Q^H c^H)^H
+            let t = turned_h(y, rows, cols)
+            apply_q(x, taus, m, n, true, mut t, rows)
+            turned_h(t[0..few * rows], few, rows)
+        } else {
+            let t = std.Vec.filled(m * cols, zero<T>())
+            for k in 0..y.len() { t[k] = Scalar.own(y[k]) }
+            apply_q(x, taus, m, n, false, mut t, cols)
+            t
+        }
+        q.append_move(if o.conjugate { conj_of(out) } else { out })
+    }
+    let shape = if own == 1 { [if right { few } else { m }].to_vec() } else if right { [rows, few].to_vec() } else { [m, cols].to_vec() }
+    Qr { q: nd.of(st.shape(shape), q), r: nd.of(st.shape([few, n]), r), tau: nd.of([0], Vec.new<T>()), p: nd.of(if o.pivoting { st.shape([n]) } else { [0u64].to_vec() }, p) }
+}
+pub struct Rq<T> { pub r: nd.Array<T>, pub q: nd.Array<T> }
+/// A = R Q with an upper triangle R, which stands at the right when A is wide. `Economic` leaves out what is 0 there; `R` gives no Q.
+pub fn rq<T: Scalar + Copy>(a: nd.Array<T>, mode: QrMode = .Full) -> Rq<T> fails { Error } {
+    assert mode != .Raw
+    let (m, n) = sides(a.shape)
+    let few = std.num.min(m, n)
+    let st = stack_of(a.shape, 2)
+    let (r, q) = (Vec.new<T>(), Vec.new<T>())
+    let cols = if mode is .Economic { few } else { n }
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        // the QR form of A^H with rows and columns in opposite order
+        x.reverse()
+        let y = turned_h(x, m, n)
+        let taus = factor_qr(mut y, n, m)
+        for i in 0..m { for j in n - cols..n { r.push(if n - 1 - j <= m - 1 - i { Scalar.conj(y[(n - 1 - j) * m + m - 1 - i]) } else { zero() }) } }
+        if mode is .R { continue }
+        let u = form_q(y, taus, n, m, cols)
+        for i in 0..cols { for j in 0..n { q.push(Scalar.conj(u[(n - 1 - j) * cols + cols - 1 - i])) } }
+    }
+    Rq { r: nd.of(st.shape([m, cols]), r), q: nd.of(if mode is .R { [0u64].to_vec() } else { st.shape([cols, n]) }, q) }
+}
