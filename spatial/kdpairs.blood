@@ -1,0 +1,225 @@
+namespace spatial
+
+/// What is done with pairs of nodes, one of each tree, that are near enough.
+trait Visit {
+    /// Whether to look at the halves of these two; false when nothing is left to do.
+    fn enter(mut v: Self, a: KDTree, b: KDTree, t: Track, i: u64, j: u64) -> bool from {};
+    /// Two leaves.
+    fn meet(mut v: Self, a: KDTree, b: KDTree, r: Ruler, t: Track, i: u64, j: u64);
+    /// After the halves, for each `enter` that said true.
+    fn leave(mut v: Self);
+    /// Whether each two nodes of one tree are to be met only once.
+    fn once(v: Self) -> bool from {};
+}
+priv fn walk<V: Visit>(a: KDTree, b: KDTree, r: Ruler, mut t: Track, i: u64, j: u64, mut v: V) {
+    if !Visit.enter(mut v, a, b, t, i, j) { return }
+    let x = a.nodes[i]
+    let y = b.nodes[j]
+    if x.split_dim < 0 && y.split_dim < 0 { Visit.meet(mut v, a, b, r, t, i, j) } else if x.split_dim < 0 {
+        for up in [false, true] {
+            t.push(r, true, up, y)
+            walk(a, b, r, mut t, i, if up { y.greater } else { y.less }, mut v)
+            t.pop()
+        }
+    } else {
+        for up in [false, true] {
+            t.push(r, false, up, x)
+            let half = if up { x.greater } else { x.less }
+            if y.split_dim < 0 { walk(a, b, r, mut t, half, j, mut v) } else {
+                for over in [false, true] {
+                    if up && !over && i == j && Visit.once(v) { continue }
+                    t.push(r, true, over, y)
+                    walk(a, b, r, mut t, half, if over { y.greater } else { y.less }, mut v)
+                    t.pop()
+                }
+            }
+            t.pop()
+        }
+    }
+    Visit.leave(mut v)
+}
+priv fn walked<V: Visit>(a: KDTree, b: KDTree, p: f64, mut v: V) {
+    assert a.m == b.m
+    let r = a.ruler(p)
+    let t = Track.new(r, a.mins, a.maxes, b.mins, b.maxes)
+    walk(a, b, r, mut t, 0, 0, mut v)
+}
+@inline
+fn KDTree.point(t: KDTree, i: u64) -> [f64] { t.points[i * t.m..(i + 1) * t.m] }
+
+/// For each point the ones of the other tree in reach.
+struct Reach { bound: f64, slack: f64, found: Vec<Vec<i64>> }
+impl Visit for Reach {
+    fn enter(mut v: Self, a: KDTree, b: KDTree, t: Track, i: u64, j: u64) -> bool {
+        if t.least > v.bound * v.slack { return false }
+        if t.most < v.bound / v.slack {
+            let x = a.nodes[i]
+            let y = b.nodes[j]
+            for e in x.start_idx..x.end_idx { for f in y.start_idx..y.end_idx { v.found[a.indices[e]].push(b.indices[f].to_i64()) } }
+            return false
+        }
+        true
+    }
+    fn meet(mut v: Self, a: KDTree, b: KDTree, r: Ruler, t: Track, i: u64, j: u64) {
+        let y = b.nodes[j]
+        for e in a.nodes[i].start_idx..a.nodes[i].end_idx {
+            for f in y.start_idx..y.end_idx { if r.apart(a.point(e), b.point(f), v.bound) <= v.bound { v.found[a.indices[e]].push(b.indices[f].to_i64()) } }
+        }
+    }
+    fn leave(mut v: Self) {}
+    fn once(v: Self) -> bool { false }
+}
+/// For each point of this tree the rows of the points of the other that are at most `r` away, in rising order.
+pub fn KDTree.query_ball_tree(t: KDTree, other: KDTree, r: f64, o: Ball = Ball {}) -> Vec<Vec<i64>> {
+    let rule = t.ruler(o.p)
+    let v = Reach { bound: rule.limit(r), slack: rule.slack(o.eps), found: [] }
+    for _ in 0..t.n { v.found.push([]) }
+    walked(t, other, o.p, mut v)
+    for i in 0..t.n { std.slice.sort_i64(mut v.found[i]) }
+    v.found
+}
+
+struct Pairs { bound: f64, slack: f64, found: Vec<i64> }
+fn Pairs.add(mut v: Pairs, i: u64, j: u64) {
+    v.found.push(std.num.min(i, j).to_i64())
+    v.found.push(std.num.max(i, j).to_i64())
+}
+impl Visit for Pairs {
+    fn enter(mut v: Self, a: KDTree, b: KDTree, t: Track, i: u64, j: u64) -> bool {
+        if t.least > v.bound * v.slack { return false }
+        if t.most < v.bound / v.slack {
+            let x = a.nodes[i]
+            let y = b.nodes[j]
+            for e in x.start_idx..x.end_idx { for f in (if i == j { e + 1 } else { y.start_idx })..y.end_idx { v.add(a.indices[e], a.indices[f]) } }
+            return false
+        }
+        true
+    }
+    fn meet(mut v: Self, a: KDTree, b: KDTree, r: Ruler, t: Track, i: u64, j: u64) {
+        let y = b.nodes[j]
+        for e in a.nodes[i].start_idx..a.nodes[i].end_idx {
+            for f in (if i == j { e + 1 } else { y.start_idx })..y.end_idx { if r.apart(a.point(e), a.point(f), v.bound) <= v.bound / v.slack { v.add(a.indices[e], a.indices[f]) } }
+        }
+    }
+    fn leave(mut v: Self) {}
+    fn once(v: Self) -> bool { true }
+}
+/// All pairs of points at most `r` apart, one a row with the smaller number first, in no order.
+pub fn KDTree.query_pairs(t: KDTree, r: f64, o: Ball = Ball {}) -> nd.Array<i64> {
+    let rule = t.ruler(o.p)
+    let v = Pairs { bound: rule.limit(r), slack: rule.slack(o.eps), found: [] }
+    walked(t, t, o.p, mut v)
+    let Pairs { found, .. } = v
+    nd.of([found.len() / 2, 2], found)
+}
+
+/// The distances that are not above a limit: `v[k]` is that of row `i[k]` of one tree and `j[k]` of the other. `shape` has the numbers of points.
+pub struct Entries { pub i: Vec<i64>, pub j: Vec<i64>, pub v: Vec<f64>, pub shape: (u64, u64) }
+struct Close { bound: f64, out: Entries }
+impl Visit for Close {
+    fn enter(mut v: Self, a: KDTree, b: KDTree, t: Track, i: u64, j: u64) -> bool { !(t.least > v.bound) }
+    fn meet(mut v: Self, a: KDTree, b: KDTree, r: Ruler, t: Track, i: u64, j: u64) {
+        let y = b.nodes[j]
+        for e in a.nodes[i].start_idx..a.nodes[i].end_idx {
+            for f in y.start_idx..y.end_idx {
+                let d = r.apart(a.point(e), b.point(f), v.bound)
+                if d <= v.bound {
+                    v.out.i.push(a.indices[e].to_i64())
+                    v.out.j.push(b.indices[f].to_i64())
+                    v.out.v.push(r.down(d))
+                }
+            }
+        }
+    }
+    fn leave(mut v: Self) {}
+    fn once(v: Self) -> bool { false }
+}
+/// The distances between the points of two trees as far as they are at most `max_distance`, in no order. Distances of 0 are among them.
+pub fn KDTree.sparse_distance_matrix(t: KDTree, other: KDTree, max_distance: f64, p: f64 = 2.0) -> Entries {
+    let v = Close { bound: t.ruler(p).limit(max_distance), out: Entries { i: [], j: [], v: [], shape: (t.n, other.n) } }
+    walked(t, other, p, mut v)
+    let Close { out, .. } = v
+    out
+}
+
+/// How many pairs, or how much weight, falls below each of the rising limits `r`, or between it and the one before.
+/// `spans` has the limits still open at each level of the walk; those outside are settled for all pairs of the two nodes.
+struct Tally { r: Vec<f64>, cumulative: bool, wa: Vec<f64>, wb: Vec<f64>, na: Vec<f64>, nb: Vec<f64>, spans: Vec<(u64, u64)>, out: Vec<f64> }
+/// The first place of a rising list from `from` to `to` that is not below x.
+priv fn lower(r: [f64], from: u64, to: u64, x: f64) -> u64 {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+impl Visit for Tally {
+    fn enter(mut v: Self, a: KDTree, b: KDTree, t: Track, i: u64, j: u64) -> bool {
+        let (from, to) = v.spans[v.spans.len() - 1]
+        let lo = lower(v.r, from, to, t.least)
+        let hi = lower(v.r, from, to, t.most)
+        let all = v.na[i] * v.nb[j]
+        if v.cumulative { for k in hi..to { v.out[k] += all } } else if lo == hi { v.out[lo] += all }
+        if lo == hi { return false }
+        v.spans.push((lo, hi))
+        true
+    }
+    fn meet(mut v: Self, a: KDTree, b: KDTree, r: Ruler, t: Track, i: u64, j: u64) {
+        let (from, to) = v.spans[v.spans.len() - 1]
+        let y = b.nodes[j]
+        for e in a.nodes[i].start_idx..a.nodes[i].end_idx {
+            for f in y.start_idx..y.end_idx {
+                let d = r.apart(a.point(e), b.point(f), t.most)
+                let k = lower(v.r, from, to, d)
+                let w = v.wa[a.indices[e]] * v.wb[b.indices[f]]
+                if v.cumulative { for q in k..to { v.out[q] += w } } else { v.out[k] += w }
+            }
+        }
+    }
+    fn leave(mut v: Self) { v.spans.truncate(v.spans.len() - 1) }
+    fn once(v: Self) -> bool { false }
+}
+/// The weight of each node.
+fn KDTree.heavy(t: KDTree, w: [f64]) -> Vec<f64> {
+    assert w.len() == t.n
+    let out = std.Vec.filled(t.nodes.len(), 0.0f64)
+    // the halves of a node come after it
+    for back in 0..t.nodes.len() {
+        let i = t.nodes.len() - 1 - back
+        let node = t.nodes[i]
+        if node.split_dim < 0 { for k in node.start_idx..node.end_idx { out[i] += w[t.indices[k]] } } else { out[i] = out[node.less] + out[node.greater] }
+    }
+    out
+}
+pub struct Count {
+    pub p: f64 = 2.0
+    /// Count the pairs up to each limit; otherwise those above the limit before it.
+    pub cumulative: bool = true
+}
+/// For each limit in `r` the number of pairs, a point of this tree and one of the other, that are at most so far apart.
+pub fn KDTree.count_neighbors(t: KDTree, other: KDTree, r: [f64], o: Count = Count {}) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(r.len())
+    for x in t.count_weighted(other, r, std.Vec.filled(t.n, 1.0f64), std.Vec.filled(other.n, 1.0f64), o) { out.push(x.to_i64()) }
+    out
+}
+/// The same with weights: each pair counts as the product of those of its two points.
+pub fn KDTree.count_weighted(t: KDTree, other: KDTree, r: [f64], own: [f64], others: [f64], o: Count = Count {}) -> Vec<f64> {
+    let rule = t.ruler(o.p)
+    if !o.cumulative { for i in 1..r.len() { assert r[i - 1] <= r[i] } }
+    let limits = Vec.new<f64>()
+    for x in nd.unique(nd.list(r)).data { limits.push(x) }
+    let raised = Vec.with_capacity<f64>(limits.len())
+    for x in limits { raised.push(rule.limit(x)) }
+    let k = limits.len()
+    let v = Tally { r: raised, cumulative: o.cumulative, wa: own.to_vec(), wb: others.to_vec(), na: t.heavy(own), nb: other.heavy(others), spans: [(0, k)], out: std.Vec.filled(k + 1, 0.0f64) }
+    walked(t, other, o.p, mut v)
+    let out = Vec.with_capacity<f64>(r.len())
+    for i in 0..r.len() {
+        // between two equal limits there is nothing
+        let again = !o.cumulative && i > 0 && r[i] == r[i - 1]
+        out.push(if again { 0.0 } else { v.out[lower(limits, 0, k, r[i])] })
+    }
+    out
+}

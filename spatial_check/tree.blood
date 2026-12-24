@@ -1,0 +1,161 @@
+namespace spatial_check
+
+/// A tree from the arguments of its constructor, which a call has as `self.name` and a tree given as an argument as name and value in turn.
+fn tree_from(get: |str| -> Option<replay.Val> from {}) -> spatial.KDTree fails { replay.Skip } {
+    let .Some(data) = get("data") else { fail .Skip }
+    let x = data.f()?
+    let o = spatial.Build {}
+    if get("leafsize") is .Some(v) { o.leafsize = v.int()?.to_u64() }
+    if get("compact_nodes") is .Some(v) { o.compact_nodes = v.flags()?.data[0] }
+    if get("balanced_tree") is .Some(v) { o.balanced_tree = v.flags()?.data[0] }
+    if get("boxsize") is .Some(v) { if !(v is .None) { o.boxsize = v.f()?.data.clone() } }
+    spatial.KDTree.new(if x.shape.len() == 1 { x.reshape([-1, 1]) } else { x }, o)
+}
+fn own_tree(c: replay.Case) -> spatial.KDTree fails { replay.Skip } {
+    tree_from({ name =>
+        let out: Option<replay.Val> = .None
+        for a in c.args { if a.name == "self.$name" { out = .Some(a.val.clone()) } }
+        out
+    })?
+}
+fn other_tree(c: replay.Case) -> spatial.KDTree fails { replay.Skip } {
+    let v = c.get("other")?
+    let .List(l) = v else { fail .Skip }
+    tree_from({ name =>
+        let out: Option<replay.Val> = .None
+        for i in 0..l.len() / 2 { if l[2 * i + 1] is .Text(t) { if t == "self.$name" { out = .Some(l[2 * i + 2].clone()) } } }
+        out
+    })?
+}
+fn lists(x: [Vec<i64>]) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for v in x { out.push(replay.vi(nd.list(v))) }
+    .List(out)
+}
+/// Neighbours of one distance may come in any order, and the last ones of a row be others as far away.
+fn neighbours(c: replay.Case) -> replay.Verdict fails { replay.Skip } {
+    only_besides_self(c, ["x", "k", "eps", "p", "distance_upper_bound", "workers"])?
+    let t = own_tree(c)?
+    let x = c.f("x")?
+    let o = spatial.Near { eps: c.num("eps", 0.0)?, p: c.num("p", 2.0)?, distance_upper_bound: c.num("distance_upper_bound", std.f64.INFINITY)? }
+    let single = true
+    if c.has("k") { if c.get("k")? is .Arr(a) { single = a.shape().len() == 0 } }
+    let r = if !c.has("k") { t.query(x, 1, o) } else if single { t.query(x, c.int("k", 1)?.to_u64(), o) } else { t.query_ranks(x, c.get("k")?.shape()?, o) }
+    let .List(w) = c.want else { fail .Skip }
+    if !replay.matches(replay.vf(r.d), w[0]) { return .Differs(replay.difference(replay.vf(r.d), w[0]), "distances") }
+    let i = w[1].ints()?
+    if i.shape != r.i.shape { return .Differs("shape of the rows", "") }
+    let width = if x.shape.len() == r.i.shape.len() { r.i.shape[r.i.shape.len() - 1] } else { 1 }
+    for e in 0..i.data.len() {
+        let mine = r.i.data[e]
+        if mine == i.data[e] { continue }
+        let row = e / width
+        if mine >= t.n.to_i64() || i.data[e] >= t.n.to_i64() { return .Differs("$mine for ${i.data[e]}", "") }
+        // the row that I name must be as far away as I say, and be named once
+        let at = mine.to_u64()
+        let d = spatial.KDTree.new(nd.of([1, t.m], t.data.data[at * t.m..(at + 1) * t.m].to_vec()), spatial.Build { boxsize: t.boxsize.clone() }).query(nd.of([t.m], x.data[row * t.m..(row + 1) * t.m].to_vec()), 1, spatial.Near { p: o.p })
+        if !(std.f64.abs(d.d.data[0] - r.d.data[e]) <= 1e-12 * d.d.data[0]) { return .Differs("$mine is not as far as it says", "") }
+        for f in row * width..(row + 1) * width { if f != e && r.i.data[f] == mine { return .Differs("$mine twice", "") } }
+    }
+    .Agrees
+}
+fn only_besides_self(c: replay.Case, names: [str]) fails { replay.Skip } {
+    for a in c.args {
+        if a.name.starts_with("self.") { continue }
+        let fine = a.val is .None
+        for n in names { if a.name == n { fine = true } }
+        if !fine { fail .Skip }
+    }
+}
+fn ball_of(c: replay.Case) -> spatial.Ball fails { replay.Skip } { spatial.Ball { p: c.num("p", 2.0)?, eps: c.num("eps", 0.0)?, sorted: true } }
+/// The rows of one point, which scipy gives as a list of numbers; in rising order when it leaves them unsorted.
+fn rows_of_one(v: replay.Val, sorted: bool) -> replay.Val fails { replay.Skip } {
+    let out = Vec.new<i64>()
+    if v is .List(l) { for x in l { out.push(x.int()?) } } else { out = v.list()? }
+    replay.vi(nd.list(if sorted { out } else { nd.sorted(out) }))
+}
+fn sorted_rows(x: nd.Array<i64>) -> nd.Array<i64> {
+    if x.shape[0] == 0 { return x.clone() }
+    let columns = x.unstack(1)
+    x.take(nd.lexsort([columns[1].clone(), columns[0].clone()]).data, 0)
+}
+fn tree(c: replay.Case) -> replay.Verdict fails { replay.Skip } {
+    if c.name == "KDTree.query" { return neighbours(c)? }
+    let t = own_tree(c)?
+    let want = c.want.clone()
+    let got: replay.Val = match c.name {
+        "KDTree.query_ball_point" => {
+            only_besides_self(c, ["x", "r", "p", "eps", "workers", "return_sorted", "return_length"])?
+            let x = c.f("x")?
+            let r = c.f("r")?
+            let front = x.shape[0..x.shape.len() - 1].to_vec()
+            let each = if r.data.len() == 1 { r.data.clone() } else { r.broadcast_to(front).data.clone() }
+            let o = ball_of(c)?
+            if c.flag("return_length", false)? { replay.vi(t.query_ball_count(x, each, o)) } else {
+                let found = t.query_ball_point(x, each, o)
+                let sorted = c.flag("return_sorted", x.shape.len() > 1)?
+                if x.shape.len() == 1 {
+                    want = rows_of_one(want, sorted)?
+                    replay.vi(nd.list(found[0]))
+                } else {
+                    if !sorted {
+                        let .List(w) = want else { fail .Skip }
+                        let each = Vec.new<replay.Val>()
+                        for v in w { each.push(rows_of_one(v, false)?) }
+                        want = .List(each)
+                    }
+                    lists(found)
+                }
+            }
+        }
+        "KDTree.query_ball_tree" => {
+            only_besides_self(c, ["other", "r", "p", "eps"])?
+            lists(t.query_ball_tree(other_tree(c)?, c.num("r", 0.0)?, ball_of(c)?))
+        }
+        "KDTree.query_pairs" => {
+            only_besides_self(c, ["r", "p", "eps", "output_type"])?
+            want = replay.vi(sorted_rows(want.ints()?))
+            replay.vi(sorted_rows(t.query_pairs(c.num("r", 0.0)?, ball_of(c)?)))
+        }
+        "KDTree.count_neighbors" => {
+            only_besides_self(c, ["other", "r", "p", "weights", "cumulative"])?
+            let r = c.f("r")?
+            let o = spatial.Count { p: c.num("p", 2.0)?, cumulative: c.flag("cumulative", true)? }
+            let b = other_tree(c)?
+            if !c.has("weights") { replay.vi(nd.of(r.shape, t.count_neighbors(b, r.data, o))) } else {
+                let w = c.get("weights")?
+                let own = std.Vec.filled(t.n, 1.0f64)
+                let others = std.Vec.filled(b.n, 1.0f64)
+                if w is .List(l) {
+                    if !(l[0] is .None) { own = l[0].f()?.data.clone() }
+                    if !(l[1] is .None) { others = l[1].f()?.data.clone() }
+                } else {
+                    let a = w.f()?
+                    // a pair of lists of one length was written down as one array
+                    own = if a.shape.len() == 2 { a.slice([.At(0)]).data.clone() } else { a.data.clone() }
+                    others = if a.shape.len() == 2 { a.slice([.At(1)]).data.clone() } else { a.data.clone() }
+                }
+                replay.vf(nd.of(r.shape, t.count_weighted(b, r.data, own, others, o)))
+            }
+        }
+        "KDTree.sparse_distance_matrix" => {
+            only_besides_self(c, ["other", "max_distance", "p", "output_type"])?
+            let .List(w) = want else { fail .Skip }
+            let e = t.sparse_distance_matrix(other_tree(c)?, c.num("max_distance", 0.0)?, c.num("p", 2.0)?)
+            if c.text("output_type", "dok_matrix")? == "dict" {
+                if w.len() != 2 * e.v.len() { return .Differs("${e.v.len()} for ${w.len() / 2}", "") }
+                for k in 0..e.v.len() {
+                    let found = false
+                    for q in 0..e.v.len() { if w[2 * q] is .Text(t) { if t == "(${e.i[k]}, ${e.j[k]})" { found = std.f64.abs(w[2 * q + 1].num()? - e.v[k]) <= 1e-12 * e.v[k] } } }
+                    if !found { return .Differs("(${e.i[k]}, ${e.j[k]})", "") }
+                }
+                return .Agrees
+            }
+            let order = nd.lexsort([nd.list(e.j), nd.list(e.i)]).data
+            let v = nd.list(e.v).take(order, 0)
+            .List([w[0].clone(), replay.vi(nd.list([e.shape.0.to_i64(), e.shape.1.to_i64()])), replay.vi(nd.stack([nd.list(e.i).take(order, 0), nd.list(e.j).take(order, 0)], 0)), replay.vf(v)])
+        }
+        _ => fail .Skip,
+    }
+    if replay.matches(got, want) { .Agrees } else { .Differs(replay.difference(got, want), "") }
+}
