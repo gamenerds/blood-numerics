@@ -191,10 +191,10 @@ Of the 66 timings the slowest against scipy are `hyp1f1` with 2.3 to 2.8 times i
 - `float32` as a type of its own.
 - The second names of `roots_*`: `p_roots`, `t_roots` and so on.
 - Full digits everywhere. These gaps are known. In most of them scipy is wrong too:
-  - `hyp2f1` with parameters beyond 40 can be off by more than 1e-9, and gives `nan` where no way leaves four digits. scipy gives a number there, right or wrong. `hyp2f1(61.8, -79.22031297, -5.00717189, 0.8162524625233253)` is off by 2.6e-8. Of 9,200 calls with the true answers, 24 are off or `nan` here.
+  - `hyp2f1` with parameters beyond 40 can be off by more than 1e-9, gives `nan` where no way leaves four digits, and in one call near 65 it was `-inf` for 7.6e139. scipy gives a number there, right or wrong. `hyp2f1(61.8, -79.22031297, -5.00717189, 0.8162524625233253)` is off by 2.6e-8. Of 9,200 calls with the true answers, 24 are off or `nan` here.
   - `hyp1f1` for polynomials of a high degree with b below 0 can be `nan`: `hyp1f1(-180, -38.369, 7.022)`.
   - `hyperu` is `nan` where a is so close to a whole number below 0 that the digits of a do not fix the answer: `hyperu(-22.000000000000913, 23, 0.1614)`. For a below 0 it is also `nan` beyond a = -1e6 and b = 1e6.
-  - `pbdv` and `pbvv` are `nan` for orders of 1e7 and more.
+  - `pbdv` and `pbvv` are `nan` for orders of 1e7 and more. The derivative of `pbdv` is off by 6e-9 where order and argument are both almost 0.
   - `hyp0f1_complex` is `nan` for v above 171.
   - `hyp2f1_complex` can be wrong for large parameters, see above. The complex `eval_` functions of a degree that is not whole use it.
   - `eval_legendre` and `eval_gegenbauer` of a degree that is not whole can be infinite where the value is above 1e298.
