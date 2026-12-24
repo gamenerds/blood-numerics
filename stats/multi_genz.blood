@@ -1,0 +1,350 @@
+namespace stats
+
+// Integrals of the normal and t densities over boxes: Alan Genz, "Numerical computation of rectangular bivariate and trivariate
+// normal and t probabilities" (2004), and "Numerical computation of multivariate normal probabilities" (1992), with a lattice rule
+// built component by component. His licence is in LICENSE.
+
+// Gauss-Legendre weights and points for 6, 12 and 20 places.
+priv const BVN_W: [f64; 19] = [
+    0.1713244923791705, 0.3607615730481384, 0.4679139345726904,
+    0.04717533638651177, 0.1069393259953183, 0.1600783285433464, 0.2031674267230659, 0.2334925365383547, 0.2491470458134029,
+    0.01761400713915212, 0.04060142980038694, 0.06267204833410906, 0.08327674157670475, 0.1019301198172404, 0.1181945319615184,
+    0.1316886384491766, 0.1420961093183821, 0.1491729864726037, 0.1527533871307259,
+]
+priv const BVN_X: [f64; 19] = [
+    0.9324695142031522, 0.6612093864662647, 0.2386191860831970,
+    0.9815606342467191, 0.9041172563704750, 0.7699026741943050, 0.5873179542866171, 0.3678314989981802, 0.1252334085114692,
+    0.9931285991850949, 0.9639719272779138, 0.9122344282513259, 0.8391169718222188, 0.7463319064601508, 0.6360536807265150,
+    0.5108670019508271, 0.3737060887154196, 0.2277858511416451, 0.07652652113349733,
+]
+/// P(X > h, Y > k) for standard normal X and Y with correlation r.
+priv fn bvn_upper(h: f64, k: f64, r: f64) -> f64 {
+    let inf = std.f64.INFINITY
+    if h == inf || k == inf { return 0.0 }
+    if h == -inf { return if k == -inf { 1.0 } else { special.ndtr(-k) } }
+    if k == -inf { return special.ndtr(-h) }
+    if r == 0.0 { return special.ndtr(-h) * special.ndtr(-k) }
+    let size = std.f64.abs(r)
+    let (from, to) = if size < 0.3 { (0u64, 3u64) } else if size < 0.75 { (3u64, 9u64) } else { (9u64, 19u64) }
+    let turn = 2.0 * std.f64.PI
+    let hk = h * k
+    let p: f64 = 0.0
+    if size < 0.925 {
+        let hs = (h * h + k * k) / 2.0
+        let asr = std.f64.asin(r) / 2.0
+        for i in from..to {
+            for x in [1.0 - BVN_X[i], 1.0 + BVN_X[i]] {
+                let sn = std.f64.sin(asr * x)
+                p += std.f64.exp((sn * hk - hs) / (1.0 - sn * sn)) * BVN_W[i]
+            }
+        }
+        p = p * asr / turn + special.ndtr(-h) * special.ndtr(-k)
+    } else {
+        let k = if r < 0.0 { -k } else { k }
+        let hk = if r < 0.0 { -hk } else { hk }
+        if size < 1.0 {
+            let left = 1.0 - r * r
+            let a = std.f64.sqrt(left)
+            let bs = (h - k) * (h - k)
+            let asr = -(bs / left + hk) / 2.0
+            let c = (4.0 - hk) / 8.0
+            let d = (12.0 - hk) / 80.0
+            if asr > -100.0 { p = a * std.f64.exp(asr) * (1.0 - c * (bs - left) * (1.0 - d * bs) / 3.0 + c * d * left * left) }
+            if hk > -100.0 {
+                let b = std.f64.sqrt(bs)
+                let sp = std.f64.sqrt(turn) * special.ndtr(-b / a)
+                p -= std.f64.exp(-hk / 2.0) * sp * b * (1.0 - c * bs * (1.0 - d * bs) / 3.0)
+            }
+            a /= 2.0
+            let sum: f64 = 0.0
+            for i in from..to {
+                for x in [1.0 - BVN_X[i], 1.0 + BVN_X[i]] {
+                    let xs = (a * x) * (a * x)
+                    let asr = -(bs / xs + hk) / 2.0
+                    if asr <= -100.0 { continue }
+                    let sp = 1.0 + c * xs * (1.0 + 5.0 * d * xs)
+                    let rs = std.f64.sqrt(1.0 - xs)
+                    let ep = std.f64.exp(-(hk / 2.0) * xs / ((1.0 + rs) * (1.0 + rs))) / rs
+                    sum += BVN_W[i] * std.f64.exp(asr) * (sp - ep)
+                }
+            }
+            p = (a * sum - p) / turn
+        }
+        if r > 0.0 {
+            p += special.ndtr(-std.num.max(h, k))
+        } else if h >= k {
+            p = -p
+        } else {
+            p = (if h < 0.0 { special.ndtr(k) - special.ndtr(h) } else { special.ndtr(-h) - special.ndtr(-k) }) - p
+        }
+    }
+    if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+}
+/// The normal of two dimensions over a box.
+priv fn bvn_box(low: [f64], high: [f64], cov: [f64]) -> f64 {
+    let s1 = std.f64.sqrt(cov[0])
+    let s2 = std.f64.sqrt(cov[3])
+    let r = cov[1] / (s1 * s2)
+    let (xl, xu) = (low[0] / s1, high[0] / s1)
+    let (yl, yu) = (low[1] / s2, high[1] / s2)
+    let p = bvn_upper(xl, yl, r) - bvn_upper(xu, yl, r) - bvn_upper(xl, yu, r) + bvn_upper(xu, yu, r)
+    if p > 1.0 { 1.0 } else if p > 0.0 { p } else { 0.0 }
+}
+
+/// The Cholesky factor with rows and limits put in the order that leaves the least to integrate, each row divided by its diagonal.
+priv struct Ordered { n: u64, l: Vec<f64>, low: Vec<f64>, high: Vec<f64> }
+priv fn ordered_cholesky(cov: [f64], low: [f64], high: [f64]) -> Ordered {
+    let tol = 1e-10
+    let n = low.len()
+    let l = cov.to_vec()
+    let lo = low.to_vec()
+    let hi = high.to_vec()
+    let size = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let s = std.f64.sqrt(std.num.max(cov[i * n + i], 0.0))
+        size.push(if s == 0.0 { 1.0 } else { s })
+        lo[i] /= size[i]
+        hi[i] /= size[i]
+    }
+    for i in 0..n { for j in 0..n { l[i * n + j] = l[i * n + j] / size[j] / size[i] } }
+    let y = Vec.filled(n, 0.0f64)
+    for k in 0..n {
+        let im = k
+        let ck: f64 = 0.0
+        let least: f64 = 1.0
+        let lo_m: f64 = 0.0
+        let hi_m: f64 = 0.0
+        for i in k..n {
+            if l[i * n + i] <= tol { continue }
+            let ci = std.f64.sqrt(l[i * n + i])
+            let s: f64 = 0.0
+            for j in 0..k { s += l[i * n + j] * y[j] }
+            let lo_i = (lo[i] - s) / ci
+            let hi_i = (hi[i] - s) / ci
+            let de = special.ndtr(hi_i) - special.ndtr(lo_i)
+            if de <= least {
+                ck = ci
+                least = de
+                lo_m = lo_i
+                hi_m = hi_i
+                im = i
+            }
+        }
+        if im > k {
+            l[im * n + im] = l[k * n + k]
+            for j in 0..k { l.swap(im * n + j, k * n + j) }
+            for i in im + 1..n { l.swap(i * n + im, i * n + k) }
+            for i in k + 1..im { l.swap(i * n + k, im * n + i) }
+            lo.swap(k, im)
+            hi.swap(k, im)
+        }
+        if ck > (k + 1).to_f64() * tol {
+            l[k * n + k] = ck
+            for j in k + 1..n { l[k * n + j] = 0.0 }
+            for i in k + 1..n {
+                l[i * n + k] /= ck
+                for j in k + 1..i + 1 { l[i * n + j] -= l[i * n + k] * l[j * n + k] }
+            }
+            y[k] = if std.f64.abs(least) > tol {
+                (std.f64.exp(-lo_m * lo_m / 2.0) - std.f64.exp(-hi_m * hi_m / 2.0)) / (ROOT_2PI * least)
+            } else if lo_m < -10.0 { hi_m } else if hi_m > 10.0 { lo_m } else { (lo_m + hi_m) / 2.0 }
+            for j in 0..k + 1 { l[k * n + j] /= ck }
+            lo[k] /= ck
+            hi[k] /= ck
+        } else {
+            for i in k..n { l[i * n + k] = 0.0 }
+            y[k] = (lo[k] + hi[k]) / 2.0
+        }
+    }
+    Ordered { n, l, low: lo, high: hi }
+}
+
+/// The steps of a lattice rule with a prime number of points.
+priv struct Lattice { asked: u64, points: u64, step: Vec<f64> }
+priv fn power_mod(x: u64, power: u64, m: u64) -> u64 {
+    let out: u64 = 1
+    let by = x % m
+    let left = power
+    while left > 0 {
+        if left & 1 == 1 { out = out * by % m }
+        by = by * by % m
+        left >>= 1
+    }
+    out
+}
+priv fn primitive_root(p: u64) -> u64 {
+    let factors = Vec.new<u64>()
+    let left = p - 1
+    let f: u64 = 2
+    while f * f <= left {
+        if left % f == 0 { factors.push(f) }
+        while left % f == 0 { left /= f }
+        f += 1
+    }
+    if left > 1 { factors.push(left) }
+    let r: u64 = 2
+    while factors.any({ f => power_mod(r, (p - 1) / f, p) == 1 }) { r += 1 }
+    r
+}
+/// Nuyens and Cools: each step is the one of least error next to those before it, found for all candidates at once by a Fourier transform.
+priv fn Lattice.new(dims: u64, asked: u64) -> Lattice {
+    let points = std.num.max(asked, 3)
+    while !is_prime(points) { points -= 1 }
+    let p = points.to_f64()
+    let m = (points - 1) / 2
+    let root = primitive_root(points)
+    let perm = Vec.with_capacity<u64>(m)
+    let at: u64 = 1
+    for _ in 0..m {
+        perm.push(std.num.min(points - at, at))
+        at = root * at % points
+    }
+    let c = nd.zeros([m])
+    for i in 0..m {
+        let x = perm[i].to_f64() / p
+        c.data[i] = x * x - x + 1.0 / 6.0
+    }
+    let fc = nd.rfft(c)
+    let q = nd.ones([m])
+    let w: u64 = 0
+    let step = Vec.with_capacity<f64>(dims)
+    step.push(1.0 / p)
+    let weight: f64 = 1.0
+    for s in 1..dims {
+        for i in 0..m {
+            let turned = if i <= w { w - i } else { m + w - i }
+            q.data[i] *= 1.0 + weight * c.data[turned]
+        }
+        weight = std.f64.pow(0.8, (s - 1).to_f64())
+        w = nd.irfft(fc.mul(nd.rfft(q)), n: .Some(m)).argmin()
+        step.push(perm[w].to_f64() / p)
+    }
+    Lattice { asked, points, step }
+}
+/// Lattices already made: a batch of points asks for the same ones again.
+priv struct Lattices { dims: u64, have: Vec<Lattice> }
+priv fn Lattices.get(mut l: Lattices, asked: u64) -> Lattice {
+    for one in l.have { if one.asked == asked { return one.clone() } }
+    let made = Lattice.new(l.dims, asked)
+    l.have.push(made.clone())
+    made
+}
+/// The mean of batches as they come, and three standard errors of it.
+priv struct Batches { mean: f64, spread: f64, count: u64 }
+priv fn Batches.add(mut b: Batches, x: f64) {
+    let j = b.count.to_f64()
+    let by = (x - b.mean) / (j + 1.0)
+    b.mean += by
+    b.spread = (j - 1.0) * b.spread / (j + 1.0) + by * by
+    b.count += 1
+}
+priv fn Batches.error(b: Batches) -> f64 { 3.0 * std.f64.sqrt(b.spread) }
+priv const BATCHES: u64 = 10
+
+/// A place of the shifted lattice, folded so that the integrand has no jump at the ends.
+@inline
+priv fn lattice_place(step: f64, k: u64, shift: f64) -> f64 {
+    let z = step * k.to_f64() + shift
+    std.f64.abs(2.0 * (z - std.f64.trunc(z)) - 1.0)
+}
+priv fn m_shifts<R: nprand.Draws>(n: u64, mut g: R) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(BATCHES * n)
+    for _ in 0..BATCHES * n { out.push(g.uniform_draw()) }
+    out
+}
+/// The normal over a box, by about `m` places.
+priv fn qmvn<R: nprand.Draws>(m: u64, cov: [f64], low: [f64], high: [f64], mut known: Lattices, mut g: R) -> (f64, f64, u64) {
+    let o = ordered_cholesky(cov, low, high)
+    let n = o.n
+    let lattice = known.get(std.num.max(m / BATCHES, 1))
+    let shift = m_shifts(n, mut g)
+    let first = o.l[0]
+    let c0 = special.ndtr(o.low[0] / first)
+    let d0 = special.ndtr(o.high[0] / first) - c0
+    let y = Vec.filled(n, 0.0f64)
+    let batches = Batches { mean: 0.0, spread: 0.0, count: 0 }
+    for j in 0..BATCHES {
+        let sum: f64 = 0.0
+        for k in 1..lattice.points + 1 {
+            let c = c0
+            let dc = d0
+            let p = d0
+            for i in 1..n {
+                let x = lattice_place(lattice.step[i - 1], k, shift[j * n + i])
+                let at = special.ndtri(c + x * dc)
+                y[i - 1] = if at == std.f64.INFINITY { 1e100 } else if at == -std.f64.INFINITY { -1e100 } else { at }
+                let s: f64 = 0.0
+                for ii in 0..i { s += o.l[i * n + ii] * y[ii] }
+                let ct = o.l[i * n + i]
+                c = special.ndtr((o.low[i] - s) / ct)
+                dc = special.ndtr((o.high[i] - s) / ct) - c
+                p *= dc
+            }
+            sum += p
+        }
+        batches.add(sum / lattice.points.to_f64())
+    }
+    (batches.mean, batches.error(), lattice.points * BATCHES)
+}
+@inline
+priv fn ndtr_cut(x: f64) -> f64 { if x < -9.0 { 0.0 } else if x < 9.0 { special.ndtr(x) } else { 1.0 } }
+/// The t distribution over a box, by about `m` places. The first shift also draws the radius.
+priv fn qmvt<R: nprand.Draws>(m: u64, nu: f64, cov: [f64], low: [f64], high: [f64], mut known: Lattices, mut g: R) -> f64 {
+    let size = std.num.max(1.0, std.f64.sqrt(nu))
+    let small = low.to_vec()
+    let large = high.to_vec()
+    for i in 0..low.len() {
+        small[i] /= size
+        large[i] /= size
+    }
+    let o = ordered_cholesky(cov, small, large)
+    let n = o.n
+    let lattice = known.get(std.num.max(m / BATCHES, 1))
+    let shift = m_shifts(n, mut g)
+    let s = Vec.filled(n, 0.0f64)
+    let batches = Batches { mean: 0.0, spread: 0.0, count: 0 }
+    for j in 0..BATCHES {
+        let sum: f64 = 0.0
+        for k in 1..lattice.points + 1 {
+            let r = std.f64.sqrt(2.0 * special.gammaincinv(nu / 2.0, lattice_place(lattice.step[0], k, shift[j * n])))
+            for i in 0..n { s[i] = 0.0 }
+            let c: f64 = 1.0
+            let dc: f64 = 0.0
+            let p: f64 = 1.0
+            for i in 0..n {
+                if i > 0 {
+                    let y = special.ndtri(c + lattice_place(lattice.step[i], k, shift[j * n + i]) * dc)
+                    for ii in i..n { s[ii] += o.l[ii * n + i - 1] * y }
+                }
+                c = ndtr_cut(o.low[i] * r - s[i])
+                dc = ndtr_cut(o.high[i] * r - s[i]) - c
+                p *= dc
+            }
+            sum += p
+        }
+        batches.add(sum / lattice.points.to_f64())
+    }
+    batches.mean
+}
+/// The normal over a box: exact in one and two dimensions, else with more places until three standard errors are below `error`.
+priv fn mvn_box<R: nprand.Draws>(cov: [f64], low: [f64], high: [f64], error: f64, limit: u64, mut known: Lattices, mut g: R) -> f64 {
+    let n = low.len()
+    if n == 1 {
+        let s = std.f64.sqrt(cov[0])
+        return special.ndtr(high[0] / s) - special.ndtr(low[0] / s)
+    }
+    if n == 2 { return bvn_box(low, high, cov) }
+    let m = std.num.min(limit, n * 1000)
+    let used: u64 = 0
+    let p: f64 = 0.0
+    let have: f64 = 1.0
+    while have > error && used < limit {
+        m = std.f64.round_ties_even(std.f64.sqrt(2.0) * m.to_f64()).to_u64()
+        let (pi, ei, ni) = qmvn(m, cov, low, high, mut known, mut g)
+        used += ni
+        let weight = 1.0 / (1.0 + (ei / have) * (ei / have))
+        p += weight * (pi - p)
+        have = std.f64.sqrt(weight) * ei
+    }
+    p
+}

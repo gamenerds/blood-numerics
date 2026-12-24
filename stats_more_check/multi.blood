@@ -1,0 +1,473 @@
+namespace stats_more_check
+
+/// Either generator: one of the lists holds it.
+struct Source { new: Vec<nprand.Generator> = [], old: Vec<nprand.RandomState> = [] }
+impl nprand.Draws for Source {
+    fn uniform_draw(mut g: Self) -> f64 { if g.new.len() > 0 { g.new[0].uniform_draw() } else { g.old[0].uniform_draw() } }
+    fn normal_draw(mut g: Self) -> f64 { if g.new.len() > 0 { g.new[0].normal_draw() } else { g.old[0].normal_draw() } }
+    fn gamma_draw(mut g: Self, shape: f64) -> f64 { if g.new.len() > 0 { g.new[0].gamma_draw(shape) } else { g.old[0].gamma_draw(shape) } }
+    fn chisquare_draw(mut g: Self, df: f64) -> f64 { if g.new.len() > 0 { g.new[0].chisquare_draw(df) } else { g.old[0].chisquare_draw(df) } }
+    fn beta_draw(mut g: Self, a: f64, b: f64) -> f64 { if g.new.len() > 0 { g.new[0].beta_draw(a, b) } else { g.old[0].beta_draw(a, b) } }
+    fn vonmises_draw(mut g: Self, mu: f64, kappa: f64) -> f64 { if g.new.len() > 0 { g.new[0].vonmises_draw(mu, kappa) } else { g.old[0].vonmises_draw(mu, kappa) } }
+    fn dirichlet_draw(mut g: Self, alpha: [f64]) -> Vec<f64> { if g.new.len() > 0 { g.new[0].dirichlet_draw(alpha) } else { g.old[0].dirichlet_draw(alpha) } }
+    fn whole_draw(mut g: Self, most: u64) -> u64 { if g.new.len() > 0 { g.new[0].whole_draw(most) } else { g.old[0].whole_draw(most) } }
+}
+fn source_of(v: replay.Val) -> Source fails { replay.Skip } {
+    match v {
+        .Int(i) => Source { old: [nprand.RandomState.new(i.to_u32())] },
+        _ => Source { new: [generator(v)?] },
+    }
+}
+/// What the call draws from. A plain number seeds the old generator.
+fn source(c: replay.Case) -> Source fails { replay.Skip } {
+    for name in ["random_state", "seed", "rng", "self.seed"] { if c.has(name) { return source_of(c.get(name)?)? } }
+    fail .Skip
+}
+/// An argument of the call, or of the object it belongs to.
+fn own(c: replay.Case, name: str) -> Option<replay.Val> {
+    if c.has(name) { return .Some(c.get(name) ?? replay.Val.None) }
+    if c.has("self.$name") { return .Some(c.get("self.$name") ?? replay.Val.None) }
+    .None
+}
+fn own_f(c: replay.Case, name: str) -> nd.Array<f64> fails { replay.Skip } {
+    let v = own(c, name) ?? fail .Skip
+    v.f()?
+}
+/// An argument that may be absent or None.
+fn given(c: replay.Case, name: str) -> Option<nd.Array<f64>> fails { replay.Skip } {
+    let v = own(c, name) ?? replay.Val.None
+    if v is .None { .None } else { .Some(v.f()?) }
+}
+fn own_num(c: replay.Case, name: str, other: f64) -> f64 fails { replay.Skip } { if own(c, name) is .Some(v) { v.num()? } else { other } }
+fn own_flag(c: replay.Case, name: str) -> bool fails { replay.Skip } { if own(c, name) is .Some(v) { v.flags()?.data[0] } else { false } }
+/// Dimensions of one element come and go in SciPy's answers. With those aside the shapes have to be the same.
+fn like(c: replay.Case, a: nd.Array<f64>) -> replay.Val {
+    if (try { c.want.f()? }) is .Ok(want) { if want.squeeze().shape == a.squeeze().shape { return replay.vf(nd.of(want.shape.clone(), a.data.clone())) } }
+    replay.vf(a)
+}
+fn like_i(c: replay.Case, a: nd.Array<i64>) -> replay.Val {
+    if (try { c.want.f()? }) is .Ok(want) { if want.squeeze().shape == a.squeeze().shape { return replay.vi(nd.of(want.shape.clone(), a.data.clone())) } }
+    replay.vi(a)
+}
+fn like_c(c: replay.Case, a: nd.Array<fourier.Complex>) -> replay.Val {
+    if (try { c.want.c()? }) is .Ok(want) { if want.squeeze().shape == a.squeeze().shape { return replay.vc(nd.of(want.shape.clone(), a.data.clone())) } }
+    replay.vc(a)
+}
+fn size_of(c: replay.Case) -> Vec<u64> fails { replay.Skip } {
+    if !c.has("size") { return [] }
+    c.get("size")?.shape()?
+}
+/// A matrix given as a number, a diagonal or itself.
+fn square(a: nd.Array<f64>, n: u64) -> nd.Array<f64> fails { replay.Skip } {
+    match a.shape.len() {
+        0 => nd.eye(n, n, 0).with(.Mul, a.data[0]),
+        1 => if a.data.len() == 1 && n == 1 { nd.of([1, 1], a.data.clone()) } else { nd.diag(a.data, 0) },
+        2 => a.clone(),
+        _ => fail .Skip,
+    }
+}
+fn done<T>(move r: Result<T, linalg.Error>) -> T fails { replay.Skip } { if r is .Ok(x) { x } else { fail .Skip } }
+
+fn covariance_in(o: replay.Case) -> stats.Covariance fails { replay.Skip } {
+    match o.name {
+        "CovViaDiagonal" => stats.Covariance.from_diagonal(o.f("self.diagonal")?.data),
+        "CovViaCholesky" => stats.Covariance.from_cholesky(square(o.f("self.cholesky")?, 1)?),
+        "CovViaPrecision" => {
+            let p = square(o.f("self.precision")?, 1)?
+            let whole: Option<nd.Array<f64>> = if o.has("self.covariance") { .Some(square(o.f("self.covariance")?, 1)?) } else { .None }
+            done(try { stats.Covariance.from_precision(p, whole)? })?
+        }
+        "CovViaEigendecomposition" => {
+            let .List(l) = o.get("self.eigendecomposition")? else { fail .Skip }
+            let v = square(l[1].f()?, 1)?
+            stats.Covariance.from_eigendecomposition(l[0].f()?.broadcast_to([v.shape[0]]).data, v)
+        }
+        _ => fail .Skip,
+    }
+}
+fn is_object(v: replay.Val) -> bool {
+    if v is .List(l) { if l.len() > 0 { if l[0] is .Text(t) { return t.starts_with("obj:") } } }
+    false
+}
+/// The middle and the covariance of a normal or t distribution, with SciPy's rules for what is left out.
+fn place(c: replay.Case, middle: str, spread: str, singular: bool) -> (Vec<f64>, stats.Covariance) fails { replay.Skip } {
+    let m = given(c, middle)?
+    let s = own(c, spread) ?? replay.Val.Int(1)
+    if is_object(s) {
+        let cov = covariance_in(object(s)?)?
+        let (n, _) = cov.shape()
+        let mean = (m ?? nd.zeros([1])).broadcast_to([n]).data
+        return (mean, cov)
+    }
+    let spread = if s is .None { nd.scalar(1.0f64) } else { s.f()? }
+    let n = if m is .Some(x) { x.data.len() } else if spread.shape.len() < 2 { 1 } else { spread.shape[0] }
+    let a = square(spread, n)?
+    if a.shape[0] != n { fail .Skip }
+    let cov = done(try { stats.Covariance.from_matrix(a, singular)? })?
+    (if m is .Some(x) { x.data.clone() } else { Vec.filled(n, 0.0f64) }, cov)
+}
+fn points(c: replay.Case, n: u64) -> nd.Array<f64> fails { replay.Skip } {
+    let x = c.f("x")?
+    let rank = x.shape.len()
+    if rank > 0 && n > 1 && x.shape[rank - 1] == 1 { return x.repeat(n, -1) }
+    if rank == 0 && n > 1 { return nd.full([n], x.data[0]) }
+    x
+}
+fn box_options(c: replay.Case) -> stats.MultivariateCdf fails { replay.Skip } {
+    let o = stats.MultivariateCdf {}
+    if own(c, "abseps") is .Some(v) { o.abseps = v.num()? }
+    if own(c, "maxpts") is .Some(v) { o.maxpts = .Some(v.num()?.to_u64()) }
+    if c.has("lower_limit") { o.lower_limit = .Some(c.f("lower_limit")?) }
+    o
+}
+/// An estimate of an integral hardly depends on the seed, so a call without one gets some.
+fn some_source(c: replay.Case) -> Source { source(c) ?? Source { new: [nprand.default_rng(1)] } }
+/// The recorded object of a marginal distribution with our numbers in it.
+fn filled(c: replay.Case, middle: str, m: [f64], spread: str, s: nd.Array<f64>) -> replay.Val fails { replay.Skip } {
+    let .List(want) = c.want.clone() else { fail .Skip }
+    let out = want.clone()
+    let i: u64 = 3
+    while i + 1 < out.len() {
+        let .Text(name) = out[i].clone() else { fail .Skip }
+        if name == middle { out[i + 1] = replay.vl(m) }
+        if name == spread { out[i + 1] = replay.vf(s) }
+        i += 2
+    }
+    .List(out)
+}
+fn on_normal(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    if method == "fit" {
+        let x = c.f("x")?
+        let o = stats.MultivariateNormalFit {}
+        if c.has("fix_mean") { o.fix_mean = .Some(floats(c, "fix_mean")?) }
+        if c.has("fix_cov") { o.fix_cov = .Some(square(c.f("fix_cov")?, x.shape[1])?) }
+        let (mean, cov) = done(try { stats.multivariate_normal_fit(x, o)? })?
+        return .List([replay.vl(mean), replay.vf(cov)])
+    }
+    let singular = own_flag(c, "allow_singular")? || method == "rvs" || method == "entropy"
+    let (mean, cov) = place(c, "mean", "cov", singular)?
+    let d = stats.multivariate_normal(mean, cov)
+    match method {
+        "pdf" => like(c, done(try { d.pdf(points(c, mean.len()) ?? fail linalg.Error.Singular)? })?),
+        "logpdf" => like(c, done(try { d.logpdf(points(c, mean.len()) ?? fail linalg.Error.Singular)? })?),
+        "cdf" => like(c, d.cdf(points(c, mean.len())?, mut some_source(c), box_options(c)?)),
+        "logcdf" => like(c, d.logcdf(points(c, mean.len())?, mut some_source(c), box_options(c)?)),
+        "rvs" => {
+            let g = source(c)?
+            let size = size_of(c)?
+            like(c, done(try { d.rvs(size, mut g)? })?)
+        }
+        "entropy" => .Num(d.entropy()),
+        "marginal" => {
+            let dims = c.get("dimensions")?.list()?
+            let part = done(try { d.marginal(dims)? })?
+            filled(c, "mean", part.mean, "cov", part.cov.covariance())?
+        }
+        _ => fail .Skip,
+    }
+}
+fn on_t(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let singular = own_flag(c, "allow_singular")? || method == "logpdf" || method == "entropy" || method == "rvs"
+    let (loc, shape) = place(c, "loc", "shape", singular)?
+    let d = stats.multivariate_t(loc, shape, own_num(c, "df", 1.0)?)
+    match method {
+        "pdf" => like(c, done(try { d.pdf(points(c, loc.len()) ?? fail linalg.Error.Singular)? })?),
+        "logpdf" => like(c, done(try { d.logpdf(points(c, loc.len()) ?? fail linalg.Error.Singular)? })?),
+        "cdf" => like(c, d.cdf(points(c, loc.len())?, mut some_source(c), box_options(c)?)),
+        "rvs" => {
+            let g = source(c)?
+            let size = size_of(c)?
+            like(c, done(try { d.rvs(size, mut g)? })?)
+        }
+        "entropy" => .Num(d.entropy()),
+        "marginal" => {
+            let dims = c.get("dimensions")?.list()?
+            let part = done(try { d.marginal(dims)? })?
+            filled(c, "loc", part.loc, "shape", part.shape.covariance())?
+        }
+        _ => fail .Skip,
+    }
+}
+/// The mean and the two spreads of a distribution of matrices.
+fn sides(c: replay.Case, left: str, right: str) -> (nd.Array<f64>, nd.Array<f64>, nd.Array<f64>) fails { replay.Skip } {
+    let mean = given(c, "mean")?
+    let l = if own(c, left) is .Some(v) { v.f()? } else { nd.scalar(1.0f64) }
+    let r = if own(c, right) is .Some(v) { v.f()? } else { nd.scalar(1.0f64) }
+    if mean is .Some(m) {
+        if m.shape.len() != 2 { fail .Skip }
+        return (m.clone(), square(l, m.shape[0])?, square(r, m.shape[1])?)
+    }
+    let l = square(l, 1)?
+    let r = square(r, 1)?
+    (nd.zeros([l.shape[0], r.shape[0]]), l, r)
+}
+fn on_matrix_normal(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let (mean, l, r) = sides(c, "rowcov", "colcov")?
+    let d = done(try { stats.matrix_normal(mean, l, r)? })?
+    if method == "entropy" { return .Num(d.entropy()) }
+    if method == "rvs" {
+        let g = source(c)?
+        let n = count_of(c, "size", 1)?
+        return like(c, done(try { d.rvs(n, mut g)? })?)
+    }
+    let x = c.f("X")?
+    match method {
+        "pdf" => like(c, done(try { d.pdf(x)? })?),
+        "logpdf" => like(c, done(try { d.logpdf(x)? })?),
+        _ => fail .Skip,
+    }
+}
+fn on_matrix_t(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let (mean, l, r) = sides(c, "row_spread", "col_spread")?
+    let df = own_num(c, "df", 1.0)?
+    let d = done(try { stats.matrix_t(mean, l, r, df)? })?
+    if method == "rvs" {
+        let g = source(c)?
+        let n = count_of(c, "size", 1)?
+        return like(c, done(try { d.rvs(n, mut g)? })?)
+    }
+    let x = c.f("X")?
+    match method {
+        "pdf" => like(c, done(try { d.pdf(x)? })?),
+        "logpdf" => like(c, done(try { d.logpdf(x)? })?),
+        _ => fail .Skip,
+    }
+}
+/// Matrices, which SciPy wants in the first two dimensions.
+fn matrices(c: replay.Case, n: u64) -> nd.Array<f64> fails { replay.Skip } {
+    let x = c.f("x")?
+    match x.shape.len() {
+        0 => square(x, n)?,
+        1 => if n == 1 { nd.of([x.data.len(), 1, 1], x.data.clone()) } else { nd.diag(x.data, 0) },
+        2 => x,
+        3 => x.moveaxis(2, 0),
+        _ => fail .Skip,
+    }
+}
+fn maybe_like(c: replay.Case, a: Option<nd.Array<f64>>) -> replay.Val { if a is .Some(x) { like(c, x) } else { .None } }
+fn on_wishart(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let scale = if own(c, "scale") is .Some(v) { if v is .None { nd.ones([1, 1]) } else { square(v.f()?, 1)? } } else { nd.ones([1, 1]) }
+    let n = scale.shape[0]
+    let df = if own(c, "df") is .Some(v) { if v is .None { n.to_f64() } else { v.num()? } } else { n.to_f64() }
+    if c.name.starts_with("inv") {
+        let d = done(try { stats.invwishart(df, scale)? })?
+        return match method {
+            "pdf" => like(c, done(try { d.pdf(matrices(c, n) ?? fail linalg.Error.Singular)? })?),
+            "logpdf" => like(c, done(try { d.logpdf(matrices(c, n) ?? fail linalg.Error.Singular)? })?),
+            "mean" => maybe_like(c, d.mean()),
+            "mode" => like(c, d.mode()),
+            "var" => maybe_like(c, d.var()),
+            "entropy" => .Num(d.entropy()),
+            "rvs" => like(c, d.rvs(size_of(c)?, mut source(c)?)),
+            _ => fail .Skip,
+        }
+    }
+    let d = done(try { stats.wishart(df, scale)? })?
+    match method {
+        "pdf" => like(c, done(try { d.pdf(matrices(c, n) ?? fail linalg.Error.Singular)? })?),
+        "logpdf" => like(c, done(try { d.logpdf(matrices(c, n) ?? fail linalg.Error.Singular)? })?),
+        "mean" => like(c, d.mean()),
+        "mode" => maybe_like(c, d.mode()),
+        "var" => like(c, d.var()),
+        "entropy" => .Num(d.entropy()),
+        "rvs" => like(c, d.rvs(size_of(c)?, mut source(c)?)),
+        _ => fail .Skip,
+    }
+}
+fn on_dirichlet(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let d = stats.dirichlet(own_f(c, "alpha")?.data)
+    match method {
+        "pdf" => like(c, d.pdf(c.f("x")?.moveaxis(0, -1))),
+        "logpdf" => like(c, d.logpdf(c.f("x")?.moveaxis(0, -1))),
+        "mean" => like(c, nd.list(d.mean())),
+        "var" => like(c, nd.list(d.var())),
+        "cov" => like(c, d.cov()),
+        "entropy" => .Num(d.entropy()),
+        "rvs" => like(c, d.rvs(size_of(c)?, mut source(c)?)),
+        _ => fail .Skip,
+    }
+}
+/// Row i of a stack spread over `front`.
+fn row_at(a: nd.Array<f64>, front: [u64], i: u64) -> Vec<f64> {
+    let k = a.shape[a.shape.len() - 1]
+    let shape = front.to_vec()
+    shape.push(k)
+    a.broadcast_to(shape).data[i * k..i * k + k].to_vec()
+}
+fn whole(x: [f64]) -> Vec<i64> fails { replay.Skip } {
+    let out = Vec.new<i64>()
+    for v in x {
+        if v != std.f64.floor(v) { fail .Skip }
+        out.push(v.to_i64())
+    }
+    out
+}
+/// Distributions of counts, one at a time for each place of parameters that SciPy takes in arrays.
+fn on_counts(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let kind = c.name.split(".")[0]
+    let p = own_f(c, match kind { "multinomial" => "p", "dirichlet_multinomial" => "alpha", _ => "m" })?.atleast_1d()
+    let n = own_f(c, "n")?
+    let k = p.shape[p.shape.len() - 1]
+    let front = nd.broadcast_shapes(p.shape[0..p.shape.len() - 1], n.shape)
+    if method == "rvs" {
+        let g = source(c)?
+        if g.new.len() == 0 || front.len() > 0 { fail .Skip }
+        let size = size_of(c)?
+        return match kind {
+            "multinomial" => like_i(c, stats.multinomial(n.data[0].to_i64(), p.data).rvs(size, mut g.new[0])),
+            "multivariate_hypergeom" => like_i(c, stats.multivariate_hypergeom(whole(p.data)?, n.data[0].to_i64()).rvs(size, mut g.new[0])),
+            _ => fail .Skip,
+        }
+    }
+    let by_x = method == "pmf" || method == "logpmf"
+    let x = if by_x { c.f("x")? } else { nd.zeros([k]) }
+    if by_x { front = nd.broadcast_shapes(front, x.shape[0..x.shape.len() - 1]) }
+    let all_n = n.broadcast_to(front).data
+    let out = Vec.new<f64>()
+    for i in 0..nd.count(front) {
+        let row = row_at(p, front, i)
+        let at = if by_x { nd.list(whole(row_at(x, front, i))?) } else { nd.full([k], 0i64) }
+        let ni = all_n[i].to_i64()
+        let one: nd.Array<f64> = match kind {
+            "multinomial" => {
+                let d = stats.multinomial(ni, row)
+                match method {
+                    "pmf" => d.pmf(at),
+                    "logpmf" => d.logpmf(at),
+                    "mean" => nd.list(d.mean()),
+                    "cov" => d.cov(),
+                    "entropy" => nd.scalar(d.entropy()),
+                    _ => fail .Skip,
+                }
+            }
+            "dirichlet_multinomial" => {
+                let d = stats.dirichlet_multinomial(row, ni.to_u64())
+                match method {
+                    "pmf" => d.pmf(at),
+                    "logpmf" => d.logpmf(at),
+                    "mean" => nd.list(d.mean()),
+                    "var" => nd.list(d.var()),
+                    "cov" => d.cov(),
+                    _ => fail .Skip,
+                }
+            }
+            _ => {
+                let d = stats.multivariate_hypergeom(whole(row)?, ni)
+                match method {
+                    "pmf" => d.pmf(at),
+                    "logpmf" => d.logpmf(at),
+                    "mean" => nd.list(d.mean()),
+                    "var" => nd.list(d.var()),
+                    "cov" => d.cov(),
+                    _ => fail .Skip,
+                }
+            }
+        }
+        out.append_copy(one.data)
+    }
+    let shape = front.clone()
+    if !by_x && method != "entropy" { shape.push(k) }
+    if method == "cov" { shape.push(k) }
+    like(c, nd.of(shape, out))
+}
+fn on_table(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let d = stats.random_table(whole(own_f(c, "row")?.data)?, whole(own_f(c, "col")?.data)?)
+    if method == "mean" { return like(c, d.mean()) }
+    if method == "rvs" {
+        let how: stats.TableMethod = match c.text("method", "")? { "boyett" => .Boyett, "patefield" => .Patefield, _ => .Auto }
+        return like_i(c, d.rvs(size_of(c)?, mut source(c)?, how))
+    }
+    let x = c.f("x")?
+    let at = nd.of(x.shape.clone(), whole(x.data)?)
+    match method {
+        "pmf" => like(c, d.pmf(at)),
+        "logpmf" => like(c, d.logpmf(at)),
+        _ => fail .Skip,
+    }
+}
+fn on_groups(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    if method != "rvs" { fail .Skip }
+    let g = source(c)?
+    let size = size_of(c)?
+    if c.name == "random_correlation.rvs" {
+        let d = stats.random_correlation(own_f(c, "eigs")?.data, own_num(c, "tol", 1e-13)?, own_num(c, "diag_tol", 1e-7)?)
+        return like(c, done(try { d.rvs(mut g)? })?)
+    }
+    let dim = own_num(c, "dim", 1.0)?.to_u64()
+    match c.name.split(".")[0] {
+        "ortho_group" => like(c, stats.ortho_group(dim).rvs(size, mut g)),
+        "special_ortho_group" => like(c, stats.special_ortho_group(dim).rvs(size, mut g)),
+        "unitary_group" => like_c(c, stats.unitary_group(dim).rvs(size, mut g)),
+        "uniform_direction" => like(c, stats.uniform_direction(dim).rvs(size, mut g)),
+        _ => fail .Skip,
+    }
+}
+fn on_directions(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    if method == "fit" {
+        let x = c.f("x")?
+        let .Ok(d) = try { stats.vonmises_fisher_fit(x)? } else { fail .Skip }
+        return .List([replay.vl(d.mu), .Num(d.kappa)])
+    }
+    let d = stats.vonmises_fisher(own_f(c, "mu")?.data, own_num(c, "kappa", 1.0)?)
+    match method {
+        "pdf" => like(c, d.pdf(c.f("x")?)),
+        "logpdf" => like(c, d.logpdf(c.f("x")?)),
+        "entropy" => .Num(d.entropy()),
+        "rvs" => like(c, d.rvs(size_of(c)?, mut source(c)?)),
+        _ => fail .Skip,
+    }
+}
+fn on_gamma_pair(c: replay.Case, method: str) -> replay.Val fails { replay.Skip } {
+    let names = ["mu", "lmbda", "a", "b"]
+    let parts = Vec.new<nd.Array<f64>>()
+    for i in 0..4 { parts.push(if own(c, names[i]) is .Some(v) { v.f()? } else { nd.scalar(if i == 0 { 0.0f64 } else { 1.0 }) }) }
+    let by_x = method == "pdf" || method == "logpdf"
+    if by_x {
+        parts.push(c.f("x")?)
+        parts.push(c.f("s2")?)
+    }
+    let shape = Vec.new<u64>()
+    for p in parts { shape = nd.broadcast_shapes(shape, p.shape) }
+    if method == "rvs" {
+        let size = if c.has("size") { size_of(c)? } else { shape.clone() }
+        let g = source(c)?
+        if nd.count(shape) != 1 { fail .Skip }
+        let (x, s2) = stats.normal_inverse_gamma(parts[0].data[0], parts[1].data[0], parts[2].data[0], parts[3].data[0]).rvs(size, mut g)
+        return .List([replay.vf(x), replay.vf(s2)])
+    }
+    let all = parts.map { p => p.broadcast_to(shape).data }
+    let first = Vec.new<f64>()
+    let second = Vec.new<f64>()
+    for i in 0..nd.count(shape) {
+        let d = stats.normal_inverse_gamma(all[0][i], all[1][i], all[2][i], all[3][i])
+        let (one, two): (f64, f64) = match method {
+            "pdf" => (d.pdf(all[4][i], all[5][i]), 0.0),
+            "logpdf" => (d.logpdf(all[4][i], all[5][i]), 0.0),
+            "mean" => d.mean(),
+            "var" => d.var(),
+            _ => fail .Skip,
+        }
+        first.push(one)
+        second.push(two)
+    }
+    if by_x { return replay.vf(nd.of(shape, first)) }
+    .List([replay.vf(nd.of(shape.clone(), first)), replay.vf(nd.of(shape, second))])
+}
+fn on_multi(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.has("self.past") { fail .Skip }
+    let parts = c.name.split(".")
+    let method = parts[1].clone()
+    match parts[0] {
+        "multivariate_normal" => on_normal(c, method)?,
+        "multivariate_t" => on_t(c, method)?,
+        "matrix_normal" => on_matrix_normal(c, method)?,
+        "matrix_t" => on_matrix_t(c, method)?,
+        "wishart" | "invwishart" => on_wishart(c, method)?,
+        "dirichlet" => on_dirichlet(c, method)?,
+        "multinomial" | "dirichlet_multinomial" | "multivariate_hypergeom" => on_counts(c, method)?,
+        "random_table" => on_table(c, method)?,
+        "vonmises_fisher" => on_directions(c, method)?,
+        "normal_inverse_gamma" => on_gamma_pair(c, method)?,
+        _ => on_groups(c, method)?,
+    }
+}
