@@ -1,0 +1,246 @@
+namespace interpolate
+
+/// The knots of a curve of degree `k` through points at `x` that has no knot at the points next to its ends.
+fn not_a_knot(x: [f64], k: u64) -> Vec<f64> {
+    let n = x.len()
+    let t = std.Vec.filled(k + 1, x[0])
+    let half = (k + 1) / 2
+    if k % 2 == 1 { for i in half..std.num.max(half, n.saturating_sub(half)) { t.push(x[i]) } } else {
+        for i in half..std.num.max(half, (n - 1).saturating_sub(half)) { t.push((x[i + 1] + x[i]) / 2.0) }
+    }
+    for _ in 0..k + 1 { t.push(x[n - 1]) }
+    t
+}
+/// The places as knots, both ends `k` times more.
+fn with_ends(x: [f64], k: u64) -> Vec<f64> {
+    let t = std.Vec.filled(k, x[0])
+    for v in x { t.push(v) }
+    for _ in 0..k { t.push(x[x.len() - 1]) }
+    t
+}
+/// The knots of a closed curve: those beyond an end lie as far apart as those before the other end.
+fn periodic_knots(x: [f64], k: u64) -> Vec<f64> {
+    let n = x.len()
+    let own = x.to_vec()
+    if k % 2 == 0 { for i in 1..n - 1 { own[i] -= (x[i] - x[i - 1]) / 2.0 } }
+    let t = std.Vec.filled(n + 2 * k, 0.0f64)
+    for i in 0..n { t[k + i] = own[i] }
+    for i in 0..k {
+        let j = i % (n - 1)
+        t[k - i - 1] = t[k - i] - (own[n - 1 - j] - own[n - 2 - j])
+        t[n + k + i] = t[n + k + i - 1] + (own[j + 1] - own[j])
+    }
+    t
+}
+fn ends_meet<T: nd.Num + nd.Field + Copy>(y: [T], r: u64) -> bool {
+    for q in 0..r {
+        let last = y[y.len() - r + q].clone()
+        if nd.Field.size(less(y[q], last)) > 1e-15 + 1e-5 * nd.Field.size(last) { return false }
+    }
+    true
+}
+/// Numbers as pairs of their halves where they are complex, and as they are otherwise.
+fn width<T: nd.Field + Copy>() -> u64 { if nd.Field.halves(nd.Field.join<T>(0.0, 1.0)).1 == 1.0 { 2 } else { 1 } }
+fn flattened<T: nd.Field + Copy>(a: [T]) -> Vec<f64> {
+    let two = width<T>() == 2
+    let out = Vec.with_capacity<f64>(a.len() * width<T>())
+    for v in a {
+        let (re, im) = nd.Field.halves(v.clone())
+        out.push(re)
+        if two { out.push(im) }
+    }
+    out
+}
+fn unflattened<T: nd.Field + Copy>(a: [f64]) -> Vec<T> {
+    let w = width<T>()
+    let out = Vec.with_capacity<T>(a.len() / w)
+    for i in 0..a.len() / w { out.push(nd.Field.join(a[i * w], if w == 2 { a[i * w + 1] } else { 0.0 })) }
+    out
+}
+
+/// `t` are the knots; they are chosen when none are given. `bc_start` and `bc_end` make up for the knots that are more than
+/// the points can settle. A closed curve chooses its own knots.
+pub struct Interp<T> { pub k: u64 = 3, pub t: Vec<f64> = [], pub bc_start: Bc<T> = .NotAKnot, pub bc_end: Bc<T> = .NotAKnot, pub axis: i64 = 0 }
+priv fn plain_interp<T>() -> Interp<T> { Interp {} }
+
+/// The derivatives that hold at an end, one row of numbers for each.
+fn conditions<T: nd.Num + nd.Field + Copy>(b: Bc<T>, k: u64, rest: [u64]) -> (Vec<u64>, Vec<T>) {
+    let r = nd.count(rest)
+    match b {
+        .Clamped => ([1], std.Vec.filled(r, nd.Num.zero<T>())),
+        .Natural => ([2], std.Vec.filled(r, nd.Num.zero<T>())),
+        .Given(all) => {
+            let orders = Vec.new<u64>()
+            let values = Vec.new<T>()
+            for (nu, v) in all {
+                assert nu <= k && v.data.len() == r
+                orders.push(nu)
+                for z in v.data { values.push(z.clone()) }
+            }
+            (orders, values)
+        }
+        _ => (Vec.new<u64>(), Vec.new<T>()),
+    }
+}
+/// The curve of B-splines through the points.
+pub fn make_interp_spline<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, o: Interp<T> = plain_interp<T>()) -> BSpline<T> fails { Error } {
+    let k = o.k
+    let axis = nd.axis_of(o.axis, y.shape.len())
+    let n = x.len()
+    assert n > 0 && y.shape[axis] == n
+    if !all_finite(x) || !all_finite(y.data) || !all_finite(o.t) { fail .NotFinite }
+    for i in 1..n { if x[i] <= x[i - 1] { fail .Order } }
+    let y = if axis == 0 { y.clone() } else { y.moveaxis(axis.to_i64(), 0) }
+    let rest = y.shape[1..y.shape.len()].to_vec()
+    let r = nd.count(rest)
+    let closed = o.bc_start is .Periodic
+    if closed && !ends_meet(y.data, r) { fail .Open }
+    let free = o.bc_start is .NotAKnot && o.bc_end is .NotAKnot
+    if k == 0 {
+        assert o.t.len() == 0 && (free || closed)
+        let t = x.to_vec()
+        t.push(x[n - 1])
+        return BSpline { t, c: y, k, axis }
+    }
+    if k == 1 && o.t.len() == 0 {
+        assert free || closed
+        return BSpline { t: with_ends(x, 1), c: y, k, axis }
+    }
+    assert !closed || o.t.len() == 0
+    if closed { return closed_spline(x, y, k, axis)? }
+    let t = if o.t.len() > 0 { o.t.clone() } else if free { not_a_knot(x, k) } else { with_ends(x, k) }
+    assert t.len() >= n + k + 1
+    if !in_order(t) { fail .Order }
+    if x[0] < t[k] || x[n - 1] > t[t.len() - k] { fail .Outside }
+    let (left, left_values) = conditions(o.bc_start, k, rest)
+    let (right, right_values) = conditions(o.bc_end, k, rest)
+    let count = t.len() - k - 1
+    assert count == n + left.len() + right.len()
+    let m = Banded.new(count, k, k)
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    for i in 0..left.len() { m.row_of_basis(i, t, k, x[0], k, left[i], mut h)? }
+    let l = k
+    for i in 0..n { l = m.row_of_basis(left.len() + i, t, k, x[i], l, 0, mut h)? }
+    for i in 0..right.len() { m.row_of_basis(left.len() + n + i, t, k, x[n - 1], k, right[i], mut h)? }
+    let b = flattened(left_values)
+    for v in flattened(y.data) { b.push(v) }
+    for v in flattened(right_values) { b.push(v) }
+    m.solve(mut b, r * width<T>())?
+    let shape: Vec<u64> = [count]
+    for s in rest { shape.push(s) }
+    BSpline { t, c: nd.of(shape, unflattened(b)), k, axis }
+}
+/// Row i: the B-splines, or their `nu`th derivatives, at x. Returns the knot span of x.
+fn Banded.row_of_basis(mut m: Banded, i: u64, t: [f64], k: u64, x: f64, last: u64, nu: u64, mut h: [f64]) -> u64 fails { Error } {
+    let l = find_span(t, k, x, last, false) ?? fail .Outside
+    basis(t, x, k, l, nu, mut h)
+    // points that lie too far from their B-splines leave some of these without a value
+    for a in 0..k + 1 { if !m.set(i, l - k + a, h[a]) { fail .Singular } }
+    l
+}
+/// The curve through the points that goes on from its end to its start with all derivatives below `k`.
+fn closed_spline<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, k: u64, axis: u64) -> BSpline<T> fails { Error } {
+    let n = x.len()
+    let r = nd.count(y.shape[1..y.shape.len()]) * width<T>()
+    let t = periodic_knots(x, k)
+    let values = flattened(y.data)
+    let c = if n <= k { few_closed(x, values, r, t, k)? } else { many_closed(x, values, r, t, k)? }
+    let shape = y.shape.clone()
+    shape[0] = n + k - 1
+    BSpline { t, c: nd.of(shape, unflattened(c)), k, extrapolate: .Periodic, axis }
+}
+/// The derivatives at both ends are set equal one by one; the equations fill their matrix.
+fn few_closed(x: [f64], y: [f64], r: u64, t: [f64], k: u64) -> Vec<f64> fails { Error } {
+    let n = x.len()
+    let m = n + k - 1
+    let a = std.Vec.filled(m * m, 0.0f64)
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    for i in 0..k - 1 {
+        basis(t, x[0], k, k, i + 1, mut h)
+        for j in 0..k + 1 { a[i * m + j] += h[j] }
+        basis(t, x[n - 1], k, m, i + 1, mut h)
+        for j in 0..k { a[i * m + m - k + j] -= h[j] }
+    }
+    let l = k
+    for i in 0..n {
+        while l + 1 < m && t[l + 1] < x[i] { l += 1 }
+        basis(t, x[i], k, l, 0, mut h)
+        for j in 0..k + 1 { a[(i + k - 1) * m + l - k + j] = h[j] }
+    }
+    let b = std.Vec.filled((k - 1) * r, 0.0f64)
+    for v in y { b.push(v) }
+    linalg.solve(a, b, m, r) ?? fail .Singular
+}
+/// The last `k` coefficients repeat the first ones, so that a band of equations is left with a corner at each end. The
+/// corners are put right by Woodbury's formula.
+fn many_closed(x: [f64], y: [f64], r: u64, t: [f64], k: u64) -> Vec<f64> fails { Error } {
+    let n = x.len() - 1
+    let half = k / 2
+    let m = Banded.new(n, half, half)
+    // the corners: columns 0..half stand for the first unknowns, the others for the last ones
+    let corners = std.Vec.filled(n * 2 * half, 0.0f64)
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let l = k
+    for i in 0..n {
+        l = find_span(t, k, x[i], l, false) ?? fail .Outside
+        basis(t, x[i], k, l, 0, mut h)
+        // for an odd degree the last one is 0 at its knot
+        for a in 0..k + 1 - k % 2 {
+            let at = l - k + a
+            if at < half { corners[i * 2 * half + half + at] += h[a] } else if at >= n + half { corners[i * 2 * half + at - n - half] += h[a] } else if !m.set(i, at - half, h[a]) { fail .Singular }
+        }
+    }
+    let u = corners.clone()
+    let b = y[0..n * r].to_vec()
+    let f = m.factored()?
+    f.solve(mut u, 2 * half)
+    f.solve(mut b, r)
+    // (1 + V u) z = V b, where V picks the first and the last unknowns
+    let s = 2 * half
+    let small = std.Vec.filled(s * s, 0.0f64)
+    let right = std.Vec.filled(s * r, 0.0f64)
+    for i in 0..s {
+        let row = if i < half { i } else { n - s + i }
+        for j in 0..s { small[i * s + j] = u[row * s + j] + (if i == j { 1.0 } else { 0.0 }) }
+        for q in 0..r { right[i * r + q] = b[row * r + q] }
+    }
+    let z = linalg.solve(small, right, s, r) ?? fail .Singular
+    for i in 0..n { for j in 0..s { for q in 0..r { b[i * r + q] -= u[i * s + j] * z[j * r + q] } } }
+    let out = Vec.with_capacity<f64>((n + k) * r)
+    for i in 0..n + k {
+        let from = (i + n - half) % n
+        for q in 0..r { out.push(b[from * r + q]) }
+    }
+    out
+}
+
+pub struct Basis<T> { pub bc: Bc<T> = .NotAKnot }
+priv fn plain_basis<T>() -> Basis<T> { Basis {} }
+/// The same curve in B-splines. `bc` is what held at the ends when the pieces, those of a CubicSpline, were made.
+pub fn BSpline.from_power_basis<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, o: Basis<T> = plain_basis<T>()) -> BSpline<T> {
+    let k = p.c.shape[0] - 1
+    let n = p.x.len()
+    assert n >= 2
+    let t = match o.bc {
+        .NotAKnot => not_a_knot(p.x, k),
+        .Periodic => periodic_knots(p.x, k),
+        _ => with_ends(p.x, k),
+    }
+    let count = t.len() - k - 1
+    let (r, step) = sizes(p.c)
+    let c = std.Vec.filled(count * r, nd.Num.zero<T>())
+    for i in 0..count {
+        let j = std.num.min(i, n - 2)
+        // the sums of the products of the distances from the knots, by the number of factors (de Boor and Fix)
+        let sums = std.Vec.filled(k + 1, 0.0f64)
+        sums[0] = 1.0
+        for a in 1..k + 1 { for b in 0..a { sums[a - b] += sums[a - b - 1] * (p.x[j] - t[i + a]) } }
+        for m in 0..k + 1 {
+            let by = sign_of(k - m) * factorial(k - m) * factorial(m) / factorial(k) * sums[k - m]
+            for q in 0..r { c[i * r + q] = more(c[i * r + q], p.c.data[m * step + j * r + q], by) }
+        }
+    }
+    let shape: Vec<u64> = [count]
+    for s in p.c.shape[2..p.c.shape.len()] { shape.push(s) }
+    BSpline { t, c: nd.of(shape, c), k, extrapolate: p.extrapolate, axis: p.axis }
+}

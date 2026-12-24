@@ -1,0 +1,114 @@
+namespace interpolate
+
+/// Solves in place equations with three unknowns each, swapping neighbours where that is safer (LAPACK's dgtsv).
+/// below[i], own[i] and above[i] belong to equation i; `b` has `r` columns.
+fn solve_tridiagonal<T: nd.Num + nd.Field + Copy>(below: [f64], own: [f64], above: [f64], mut b: Vec<T>, r: u64) fails { Error } {
+    let n = own.len()
+    let d = own.to_vec()
+    let u = above.to_vec()
+    // a second number to the right appears where two equations were swapped
+    let far = std.Vec.filled(n, 0.0f64)
+    for i in 0..n - 1 {
+        let l = below[i + 1]
+        if std.f64.abs(d[i]) >= std.f64.abs(l) {
+            if d[i] == 0.0 { fail .Singular }
+            let by = l / d[i]
+            d[i + 1] -= by * u[i]
+            for q in 0..r { b[(i + 1) * r + q] = more(b[(i + 1) * r + q], b[i * r + q], -by) }
+        } else {
+            let by = d[i] / l
+            d[i] = l
+            let t = d[i + 1]
+            d[i + 1] = u[i] - by * t
+            u[i] = t
+            if i + 2 < n {
+                far[i] = u[i + 1]
+                u[i + 1] = -by * far[i]
+            }
+            for q in 0..r {
+                let t = b[i * r + q].clone()
+                b[i * r + q] = b[(i + 1) * r + q].clone()
+                b[(i + 1) * r + q] = more(t, b[i * r + q], -by)
+            }
+        }
+    }
+    if d[n - 1] == 0.0 { fail .Singular }
+    for back in 1..n + 1 {
+        let i = n - back
+        for q in 0..r {
+            let v = b[i * r + q].clone()
+            if i + 1 < n { v = more(v, b[(i + 1) * r + q], -u[i]) }
+            if i + 2 < n { v = more(v, b[(i + 2) * r + q], -far[i]) }
+            b[i * r + q] = nd.Field.shared(v, d[i])
+        }
+    }
+}
+
+/// Equations whose unknowns lie near the diagonal: `below` places under it and `above` over it. Each row has room for the
+/// numbers that swapping rows brings in.
+struct Banded { a: Vec<f64>, n: u64, below: u64, above: u64 }
+fn Banded.new(n: u64, below: u64, above: u64) -> Banded { Banded { a: std.Vec.filled(n * (2 * below + above + 1), 0.0f64), n, below, above } }
+/// False when the place lies outside of the band and the number is not 0.
+@inline
+fn Banded.set(mut m: Banded, row: u64, col: u64, v: f64) -> bool {
+    if col + m.below < row || col > row + m.above { return v == 0.0 }
+    m.a[row * (2 * m.below + m.above + 1) + col + m.below - row] = v
+    true
+}
+/// The matrix split in two triangles, the rows swapped so that each pivot is the largest (LAPACK's gbtrf).
+struct BandedLu { a: Vec<f64>, by: Vec<f64>, swaps: Vec<u64>, n: u64, below: u64, above: u64 }
+fn Banded.factored(m: Banded) -> BandedLu fails { Error } {
+    let n = m.n
+    let below = m.below
+    let wide = 2 * below + m.above + 1
+    let a = m.a.clone()
+    // here a row starts at its first number that may be other than 0
+    for i in 0..std.num.min(below, n) {
+        let gap = below - i
+        for j in 0..wide { a[i * wide + j] = if j + gap < wide { a[i * wide + j + gap] } else { 0.0 } }
+    }
+    let by = std.Vec.filled(n * below, 0.0f64)
+    let swaps = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let last = std.num.min(i + below, n - 1)
+        let best = i
+        for j in i + 1..last + 1 { if std.f64.abs(a[j * wide]) > std.f64.abs(a[best * wide]) { best = j } }
+        swaps.push(best)
+        let pivot = a[best * wide]
+        if pivot == 0.0 { fail .Singular }
+        if best != i { for j in 0..wide { a.swap(i * wide + j, best * wide + j) } }
+        for j in i + 1..last + 1 {
+            let f = a[j * wide] / pivot
+            by[i * below + j - i - 1] = f
+            shift_row(mut a, i * wide, j * wide, wide, f)
+        }
+    }
+    BandedLu { a, by, swaps, n, below, above: m.above }
+}
+@inline
+@overflow(wrap)
+fn shift_row(mut a: [f64], from: u64, to: u64, wide: u64, f: f64) {
+    for q in 1..wide { a[to + q - 1] = a[to + q] - f * a[from + q] }
+    a[to + wide - 1] = 0.0
+}
+/// Solves in place for `r` columns.
+fn BandedLu.solve(f: BandedLu, mut b: Vec<f64>, r: u64) {
+    let wide = 2 * f.below + f.above + 1
+    for i in 0..f.n {
+        let p = f.swaps[i]
+        if p != i { for q in 0..r { b.swap(i * r + q, p * r + q) } }
+        for j in i + 1..std.num.min(i + f.below, f.n - 1) + 1 {
+            let by = f.by[i * f.below + j - i - 1]
+            if by != 0.0 { for q in 0..r { b[j * r + q] -= by * b[i * r + q] } }
+        }
+    }
+    for back in 1..f.n + 1 {
+        let i = f.n - back
+        for j in 1..std.num.min(wide, f.n - i) {
+            let by = f.a[i * wide + j]
+            if by != 0.0 { for q in 0..r { b[i * r + q] -= by * b[(i + j) * r + q] } }
+        }
+        for q in 0..r { b[i * r + q] /= f.a[i * wide] }
+    }
+}
+fn Banded.solve(m: Banded, mut b: Vec<f64>, r: u64) fails { Error } { m.factored()?.solve(mut b, r) }

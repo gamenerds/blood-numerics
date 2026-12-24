@@ -1,0 +1,169 @@
+namespace interpolate_check
+
+fn show_pp<T: nd.Num + nd.Field + Shown + Copy>(p: interpolate.PPoly<T>) -> replay.Val {
+    .List([.Text("c"), Shown.shown(p.c), .Text("x"), replay.vl(p.x), .Text("extrapolate"), how_text(p.extrapolate), .Text("axis"), .Int(p.axis.to_i64())])
+}
+fn show_bp<T: nd.Num + nd.Field + Shown + Copy>(p: interpolate.BPoly<T>) -> replay.Val { show_pp(interpolate.PPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }) }
+fn show_np<T: nd.Num + nd.Field + Shown + Copy>(p: interpolate.NdPPoly<T>) -> replay.Val {
+    let x = Vec.new<replay.Val>()
+    for v in p.x { x.push(replay.vl(v)) }
+    .List([.Text("c"), Shown.shown(p.c), .Text("x"), .List(x), .Text("extrapolate"), .Flag(p.extrapolate)])
+}
+fn read_pp<T: Copy>(v: replay.Val, move co: nd.Array<T>) -> interpolate.PPoly<T> fails { replay.Skip } {
+    interpolate.PPoly { c: co, x: field(v, "x")?.f()?.data.clone(), extrapolate: how(field(v, "extrapolate")?)?, axis: field(v, "axis")?.int()?.to_u64() }
+}
+fn count_of(c: replay.Case, name: str, other: i64) -> i64 fails { replay.Skip } { c.int(name, other)? }
+fn pp_call<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case, p: interpolate.PPoly<T>, method: str) -> replay.Val fails { replay.Skip } {
+    let e = how_of(c, "extrapolate")?
+    match method {
+        "__call__" => Shown.shown(p.at(c.f("x")?, nu: c.int("nu", 0)?.to_u64(), extrapolate: e)),
+        "derivative" | "antiderivative" => {
+            let nu = c.int("nu", 1)?
+            let up = (method == "antiderivative") == (nu >= 0)
+            show_pp(if up { p.antiderivative(std.num.max(nu, -nu).to_u64()) } else { p.derivative(std.num.max(nu, -nu).to_u64()) })
+        }
+        "integrate" => Shown.shown(p.integrate(c.num("a", 0.0)?, c.num("b", 0.0)?, extrapolate: e)),
+        _ => fail .Skip,
+    }
+}
+fn bp_call<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case, p: interpolate.BPoly<T>, method: str) -> replay.Val fails { replay.Skip } {
+    let e = how_of(c, "extrapolate")?
+    match method {
+        "__call__" => Shown.shown(p.at(c.f("x")?, nu: c.int("nu", 0)?.to_u64(), extrapolate: e)),
+        "derivative" | "antiderivative" => {
+            let nu = c.int("nu", 1)?
+            let up = (method == "antiderivative") == (nu >= 0)
+            show_bp(if up { p.antiderivative(std.num.max(nu, -nu).to_u64()) } else { p.derivative(std.num.max(nu, -nu).to_u64()) })
+        }
+        "integrate" => Shown.shown(p.integrate(c.num("a", 0.0)?, c.num("b", 0.0)?, extrapolate: e)),
+        _ => fail .Skip,
+    }
+}
+fn np_call<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case, p: interpolate.NdPPoly<T>, method: str) -> replay.Val fails { replay.Skip } {
+    let e: Option<bool> = if c.has("extrapolate") { .Some(c.flag("extrapolate", true)?) } else { .None }
+    match method {
+        "__call__" => {
+            let at = points_of(c.get("x")?)?
+            Shown.shown(p.at(at, nu: if c.has("nu") { c.get("nu")?.shape()? } else { [] }, extrapolate: e))
+        }
+        "derivative" | "antiderivative" => {
+            // SciPy takes numbers below 0 for the other direction
+            let (down, up) = (Vec.new<u64>(), Vec.new<u64>())
+            for v in c.get("nu")?.ints()?.data {
+                let n = if method == "derivative" { v } else { -v }
+                down.push(std.num.max(n, 0).to_u64())
+                up.push(std.num.max(-n, 0).to_u64())
+            }
+            show_np(p.derivative(down).antiderivative(up))
+        }
+        "integrate_1d" => {
+            let out = p.integrate_1d(c.num("a", 0.0)?, c.num("b", 0.0)?, c.int("axis", 0)?, extrapolate: e)
+            if out.x.len() == 0 { Shown.shown(out.c) } else { show_np(out) }
+        }
+        "integrate" => {
+            let r = c.f("ranges")?
+            let ranges = Vec.new<(f64, f64)>()
+            for i in 0..r.shape[0] { ranges.push((r.data[2 * i], r.data[2 * i + 1])) }
+            Shown.shown(p.integrate(ranges, extrapolate: e))
+        }
+        _ => fail .Skip,
+    }
+}
+/// Points as an array with their numbers along the last dimension, from that or from a tuple of one array for each number.
+fn points_of(v: replay.Val) -> nd.Array<f64> fails { replay.Skip } {
+    if v is .List(l) {
+        let parts = Vec.new<nd.Array<f64>>()
+        let shape = Vec.new<u64>()
+        for x in l { shape = nd.broadcast_shapes(shape, x.f()?.shape) }
+        for x in l { parts.push(x.f()?.broadcast_to(shape)) }
+        return nd.stack(parts, -1)
+    }
+    v.f()?
+}
+fn lists_of(v: replay.Val) -> Vec<Vec<f64>> fails { replay.Skip } {
+    let out = Vec.new<Vec<f64>>()
+    for a in v.arrays()? { out.push(a.data.clone()) }
+    out
+}
+fn options(c: replay.Case) -> interpolate.Pieces fails { replay.Skip } {
+    interpolate.Pieces { extrapolate: if c.has("extrapolate") { how(c.get("extrapolate")?)? } else { .Yes }, axis: c.int("axis", 0)?.to_u64() }
+}
+/// The lists as scipy lays them out: nested by the dimensions of the curves.
+fn root_lists(l: [Vec<f64>], shape: [u64]) -> replay.Val {
+    if shape.len() == 0 { return replay.vl(l[0]) }
+    let out = Vec.new<replay.Val>()
+    let each = l.len() / shape[0]
+    for i in 0..shape[0] { out.push(root_lists(l[i * each..(i + 1) * each], shape[1..shape.len()])) }
+    .List(out)
+}
+fn pieces(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let me = object(c, "state.")
+    let words = c.name.split(".")
+    let method = if words.len() > 1 { words[1].clone() } else { "" }
+    match c.name {
+        "PPoly" => { let k = c.get("c")?; let o = options(c)?; let x = c.f("x")?.data; return if is_complex(k) { show_pp(interpolate.PPoly.new(k.c()?, x, extrapolate: o.extrapolate, axis: o.axis)) } else { show_pp(interpolate.PPoly.new(k.f()?, x, extrapolate: o.extrapolate, axis: o.axis)) } }
+        "BPoly" => { let k = c.get("c")?; let o = options(c)?; let x = c.f("x")?.data; return if is_complex(k) { show_bp(interpolate.BPoly.new(k.c()?, x, extrapolate: o.extrapolate, axis: o.axis)) } else { show_bp(interpolate.BPoly.new(k.f()?, x, extrapolate: o.extrapolate, axis: o.axis)) } }
+        "NdPPoly" => { let k = c.get("c")?; let x = lists_of(c.get("x")?)?; let e = c.flag("extrapolate", true)?; return if is_complex(k) { show_np(interpolate.NdPPoly.new(k.c()?, x, extrapolate: e)) } else { show_np(interpolate.NdPPoly.new(k.f()?, x, extrapolate: e)) } }
+        "PPoly.solve" | "PPoly.roots" => {
+            let p = read_pp(me, field(me, "c")?.f()?)?
+            let o = interpolate.Solve { discontinuity: c.flag("discontinuity", true)?, extrapolate: how_of(c, "extrapolate")? }
+            let all = if method == "roots" { p.roots(discontinuity: o.discontinuity, extrapolate: o.extrapolate) ?? return refused() } else { p.solve(c.num("y", 0.0)?, discontinuity: o.discontinuity, extrapolate: o.extrapolate) ?? return refused() }
+            return root_lists(all, p.c.shape[2..p.c.shape.len()])
+        }
+        "PPoly.extend" | "BPoly.extend" => {
+            let k = field(me, "c")?
+            let k2 = c.get("c")?
+            if is_complex(k) || is_complex(k2) {
+                let p = read_pp(me, k.c()?)?
+                if words[0] == "PPoly" { p.extend(k2.c()?, c.f("x")?.data); return show_pp(p) }
+                let b = interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }
+                b.extend(k2.c()?, c.f("x")?.data)
+                return show_bp(b)
+            }
+            let p = read_pp(me, k.f()?)?
+            if words[0] == "PPoly" { p.extend(k2.f()?, c.f("x")?.data); return show_pp(p) }
+            let b = interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }
+            b.extend(k2.f()?, c.f("x")?.data)
+            return show_bp(b)
+        }
+        "PPoly.from_bernstein_basis" | "BPoly.from_power_basis" => {
+            let v = c.get(if words[0] == "PPoly" { "bp" } else { "pp" })?
+            let e = how_of(c, "extrapolate")?
+            let k = field(v, "c")?
+            if is_complex(k) {
+                let p = read_pp(v, k.c()?)?
+                return if words[0] == "BPoly" { show_bp(interpolate.BPoly.from_power_basis(p, extrapolate: e)) } else { show_pp(interpolate.PPoly.from_bernstein_basis(interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }, extrapolate: e)) }
+            }
+            let p = read_pp(v, k.f()?)?
+            return if words[0] == "BPoly" { show_bp(interpolate.BPoly.from_power_basis(p, extrapolate: e)) } else { show_pp(interpolate.PPoly.from_bernstein_basis(interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }, extrapolate: e)) }
+        }
+        "BPoly.from_derivatives" => {
+            let v = c.get("yi")?
+            let e = how_of(c, "extrapolate")? ?? interpolate.Extrapolate.Yes
+            let orders = Vec.new<u64>()
+            if c.has("orders") { orders = c.get("orders")?.shape()? }
+            let some = is_complex(v)
+            if v is .List(l) { for x in l { some = some || is_complex(x) } }
+            if some {
+                let y = Vec.new<nd.Array<fourier.Complex>>()
+                if v is .List(l) { for x in l { y.push(x.c()?) } } else { y = v.c()?.unstack(0) }
+                return show_bp(interpolate.BPoly.from_derivatives(c.f("xi")?.data, y, orders: orders, extrapolate: e) ?? return refused())
+            }
+            return show_bp(interpolate.BPoly.from_derivatives(c.f("xi")?.data, v.arrays()?, orders: orders, extrapolate: e) ?? return refused())
+        }
+        _ => {}
+    }
+    if me is .List(l) { if l.len() == 0 { fail .Skip } }
+    let k = field(me, "c")?
+    if words[0] == "NdPPoly" {
+        let x = lists_of(field(me, "x")?)?
+        let e = field(me, "extrapolate")?.flags()?.data[0]
+        return if is_complex(k) { np_call(c, interpolate.NdPPoly { c: k.c()?, x, extrapolate: e }, method)? } else { np_call(c, interpolate.NdPPoly { c: k.f()?, x, extrapolate: e }, method)? }
+    }
+    if is_complex(k) {
+        let p = read_pp(me, k.c()?)?
+        return if words[0] == "PPoly" { pp_call(c, p, method)? } else { bp_call(c, interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }, method)? }
+    }
+    let p = read_pp(me, k.f()?)?
+    if words[0] == "PPoly" { pp_call(c, p, method)? } else { bp_call(c, interpolate.BPoly { c: p.c.clone(), x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }, method)? }
+}

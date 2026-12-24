@@ -1,0 +1,252 @@
+namespace interpolate
+
+/// A curve of polynomials written as sums of Bernstein's: c[a] times choose(k, a) s^a (1 - s)^(k - a), where s runs from 0 to 1 along
+/// each piece. Its dimensions are those of a PPoly.
+pub struct BPoly<T> {
+    pub c: nd.Array<T>
+    pub x: Vec<f64>
+    pub extrapolate: Extrapolate = .Yes
+    pub axis: u64 = 0
+}
+pub fn BPoly.new<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, x: [f64], o: Pieces = Pieces {}) -> BPoly<T> {
+    BPoly { c: pieces_of(c, x, o.axis), x: x.to_vec(), extrapolate: o.extrapolate, axis: o.axis }
+}
+/// The values at `at`, whose dimensions stand in the answer where those of the places stood.
+pub fn BPoly.at<T: nd.Num + nd.Field + Copy>(p: BPoly<T>, at: nd.Array<f64>, o: Eval = Eval {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? p.extrapolate
+    let places = if how == .Periodic { wrapped(at.data, p.x[0], p.x[p.x.len() - 1]) } else { at.data.clone() }
+    let (r, step) = sizes(p.c)
+    let k = p.c.shape[0]
+    let c: [T] = p.c.data
+    let which = pieces_at(p.x, places, how == .Yes)
+    let out = Vec.with_capacity<T>(places.len() * r)
+    // the polynomials have `left` numbers after they were differentiated, each a sum of `nu` + 1 neighbours
+    let left = if o.nu < k { k - o.nu } else { 0 }
+    let falling: f64 = 1.0
+    for a in 0..o.nu { falling *= (k - 1).to_f64() - a.to_f64() }
+    let signs = Vec.new<f64>()
+    for j in 0..o.nu + 1 { signs.push(sign_of(j + o.nu) * choose(o.nu, j) * falling) }
+    let powers = std.Vec.filled(left, 0.0f64)
+    for i in 0..places.len() {
+        let j = which[i]
+        if j == OUTSIDE {
+            for _ in 0..r { out.push(no_number()) }
+            continue
+        }
+        let long = p.x[j + 1] - p.x[j]
+        bernstein(mut powers, (places[i] - p.x[j]) / long)
+        let shrink: f64 = 1.0
+        for _ in 0..o.nu { shrink *= long }
+        for q in 0..r {
+            let sum = nd.Num.zero<T>()
+            for a in 0..left {
+                if o.nu == 0 { sum = more(sum, c[a * step + j * r + q], powers[a]) } else { for e in 0..signs.len() { sum = more(sum, c[(a + e) * step + j * r + q], powers[a] * signs[e] / shrink) } }
+            }
+            out.push(sum)
+        }
+    }
+    laid(out, at.shape, p.c.shape[2..p.c.shape.len()], p.axis)
+}
+/// The values of Bernstein's polynomials of degree out.len() - 1 at `s`.
+@inline
+fn bernstein(mut out: Vec<f64>, s: f64) {
+    let n = out.len()
+    let z: f64 = 1.0
+    let many: f64 = 1.0
+    for a in 0..n {
+        out[a] = many * z
+        z *= s
+        many = many * (n - 1 - a).to_f64() / (a + 1).to_f64()
+    }
+    let t: f64 = 1.0
+    for back in 1..n + 1 {
+        out[n - back] *= t
+        t *= 1.0 - s
+    }
+}
+/// The curve of the `nu`th derivatives.
+pub fn BPoly.derivative<T: nd.Num + nd.Field + Copy>(p: BPoly<T>, nu: u64) -> BPoly<T> {
+    let (r, step) = sizes(p.c)
+    let now = p.c.clone()
+    for _ in 0..nu {
+        let k = now.shape[0]
+        let shape = now.shape.clone()
+        shape[0] = std.num.max(k - 1, 1)
+        let next = nd.full(shape, nd.Num.zero<T>())
+        for a in 0..k - 1 {
+            for i in 0..step {
+                let long = p.x[i / r + 1] - p.x[i / r]
+                next.data[a * step + i] = nd.Field.shared(nd.Field.grown(less(now.data[(a + 1) * step + i], now.data[a * step + i]), (k - 1).to_f64()), long)
+            }
+        }
+        now = next
+    }
+    BPoly { c: now, x: p.x.clone(), extrapolate: p.extrapolate, axis: p.axis }
+}
+/// The curve whose `nu`th derivative this one is. It is 0 at the first place, and so are its derivatives below `nu`.
+pub fn BPoly.antiderivative<T: nd.Num + nd.Field + Copy>(p: BPoly<T>, nu: u64) -> BPoly<T> {
+    let (r, step) = sizes(p.c)
+    let now = p.c.clone()
+    for _ in 0..nu {
+        let k = now.shape[0]
+        let shape = now.shape.clone()
+        shape[0] = k + 1
+        let next = nd.full(shape, nd.Num.zero<T>())
+        for i in 0..step {
+            let long = p.x[i / r + 1] - p.x[i / r]
+            let sum = nd.Num.zero<T>()
+            for a in 0..k {
+                sum = nd.Num.plus(sum, now.data[a * step + i].clone())
+                next.data[(a + 1) * step + i] = nd.Field.grown(nd.Field.shared(sum.clone(), k.to_f64()), long)
+            }
+        }
+        // each piece starts where the one before ended; the polynomials add up to 1, so all numbers of a piece rise alike
+        for i in r..step {
+            let start = next.data[k * step + i - r].clone()
+            for a in 0..k + 1 { next.data[a * step + i] = nd.Num.plus(next.data[a * step + i].clone(), start.clone()) }
+        }
+        now = next
+    }
+    BPoly { c: now, x: p.x.clone(), extrapolate: if nu > 0 && p.extrapolate == .Periodic { .No } else { p.extrapolate }, axis: p.axis }
+}
+/// The integral of each curve from a to b.
+pub fn BPoly.integrate<T: nd.Num + nd.Field + Copy>(p: BPoly<T>, a: f64, b: f64, o: Beyond = Beyond {}) -> nd.Array<T> {
+    let how = o.extrapolate ?? p.extrapolate
+    let whole = p.antiderivative(1)
+    let rest = p.c.shape[2..p.c.shape.len()].to_vec()
+    let r = nd.count(rest)
+    let sum = std.Vec.filled(r, nd.Num.zero<T>())
+    if how != .Periodic {
+        let ends = whole.at(nd.list([a, b]), extrapolate: .Some(how))
+        let flat = if whole.axis == 0 { ends } else { ends.moveaxis(whole.axis.to_i64(), 0) }
+        for i in 0..r { sum[i] = less(flat.data[r + i], flat.data[i]) }
+        return nd.of(rest, sum)
+    }
+    let from = p.x[0]
+    let to = p.x[p.x.len() - 1]
+    let period = to - from
+    let low = std.f64.min(a, b)
+    let turns = std.f64.floor((std.f64.max(a, b) - low) / period)
+    let left = std.f64.max(a, b) - low - turns * period
+    let start = from + nd.modulo(low - from, period)
+    let sign: f64 = if a <= b { 1.0 } else { -1.0 }
+    let places = if start + left <= to { [from, to, start, start + left, from, from] } else { [from, to, start, to, from, from + left + start - to] }
+    let ends = whole.at(nd.list(places))
+    let flat = if whole.axis == 0 { ends } else { ends.moveaxis(whole.axis.to_i64(), 0) }
+    for e in 0..3 { for i in 0..r { sum[i] = more(sum[i], less(flat.data[(2 * e + 1) * r + i], flat.data[2 * e * r + i]), if e == 0 { sign * turns } else { sign }) } }
+    nd.of(rest, sum)
+}
+/// Puts more pieces before or after those that are there, as PPoly.extend.
+pub fn BPoly.extend<T: nd.Num + nd.Field + Copy>(mut p: BPoly<T>, c: nd.Array<T>, x: [f64]) {
+    let k = std.num.max(c.shape[0], p.c.shape[0])
+    let (joined, places) = with_more(lifted(p.c, k), p.x, lifted(c, k), x)
+    p.c = joined
+    p.x = places
+}
+/// The same sums written with Bernstein's polynomials of a higher degree, `k` numbers in all.
+fn lifted<T: nd.Num + nd.Field + Copy>(c: nd.Array<T>, k: u64) -> nd.Array<T> {
+    let n = c.shape[0]
+    if n == k { return c.clone() }
+    let step = c.data.len() / n
+    let shape = c.shape.clone()
+    shape[0] = k
+    let out = nd.full(shape, nd.Num.zero<T>())
+    for a in 0..n {
+        for j in 0..k - n + 1 {
+            let by = choose(n - 1, a) * choose(k - n, j) / choose(k - 1, a + j)
+            for i in 0..step { out.data[(a + j) * step + i] = more(out.data[(a + j) * step + i], c.data[a * step + i], by) }
+        }
+    }
+    out
+}
+/// The same curve in powers.
+pub fn PPoly.from_bernstein_basis<T: nd.Num + nd.Field + Copy>(p: BPoly<T>, o: Beyond = Beyond {}) -> PPoly<T> {
+    let (r, step) = sizes(p.c)
+    let k = p.c.shape[0]
+    let c = nd.full(p.c.shape, nd.Num.zero<T>())
+    for a in 0..k {
+        for s in a..k {
+            let first = sign_of(a) * choose(k - 1, a)
+            let second = sign_of(s) * choose(k - 1 - a, s - a)
+            for i in 0..step {
+                let to = (k - 1 - s) * step + i
+                // the steps in this order: with short pieces the high powers are what rounding leaves
+                let v = nd.Field.grown(nd.Field.grown(p.c.data[a * step + i].clone(), first), second)
+                c.data[to] = nd.Num.plus(c.data[to].clone(), nd.Field.shared(v, std.f64.pow(p.x[i / r + 1] - p.x[i / r], s.to_f64())))
+            }
+        }
+    }
+    PPoly { c, x: p.x.clone(), extrapolate: o.extrapolate ?? p.extrapolate, axis: p.axis }
+}
+fn power(x: f64, n: u64) -> f64 {
+    let out: f64 = 1.0
+    for _ in 0..n { out *= x }
+    out
+}
+/// The same curve in Bernstein's polynomials.
+pub fn BPoly.from_power_basis<T: nd.Num + nd.Field + Copy>(p: PPoly<T>, o: Beyond = Beyond {}) -> BPoly<T> {
+    let (r, step) = sizes(p.c)
+    let k = p.c.shape[0]
+    let c = nd.full(p.c.shape, nd.Num.zero<T>())
+    for a in 0..k {
+        let s = k - 1 - a
+        for j in s..k {
+            let by = choose(j, s) / choose(k - 1, s)
+            for i in 0..step { c.data[j * step + i] = more(c.data[j * step + i], p.c.data[a * step + i], by * power(p.x[i / r + 1] - p.x[i / r], s)) }
+        }
+    }
+    BPoly { c, x: p.x.clone(), extrapolate: o.extrapolate ?? p.extrapolate, axis: p.axis }
+}
+/// `orders`: the degree of each piece, or one for all of them; as high as the numbers allow when empty.
+pub struct Orders { pub orders: Vec<u64> = [], pub extrapolate: Extrapolate = .Yes }
+/// The curve that has at the place x[i] the value y[i][0], the slope y[i][1], the second derivative y[i][2] and so on.
+pub fn BPoly.from_derivatives<T: nd.Num + nd.Field + Copy>(x: [f64], y: [nd.Array<T>], o: Orders = Orders {}) -> BPoly<T> fails { Error } {
+    assert x.len() == y.len() && x.len() > 1
+    let pieces = x.len() - 1
+    for i in 0..pieces { if !(x[i + 1] > x[i]) { fail .Order } }
+    let k: u64 = 0
+    for i in 0..pieces { k = std.num.max(k, y[i].shape[0] + y[i + 1].shape[0]) }
+    for n in o.orders {
+        assert n > 0
+        k = std.num.max(k, n)
+    }
+    let rest = y[0].shape[1..y[0].shape.len()].to_vec()
+    let r = nd.count(rest)
+    let parts = Vec.with_capacity<nd.Array<T>>(pieces)
+    for i in 0..pieces {
+        assert y[i + 1].shape[1..y[i + 1].shape.len()].to_vec() == rest
+        let left = y[i].shape[0]
+        let right = y[i + 1].shape[0]
+        if o.orders.len() > 0 {
+            let n = o.orders[if o.orders.len() == 1 { 0 } else { i }] + 1
+            let most = right
+            right = std.num.min(n - std.num.min(n / 2, left), most)
+            left = std.num.min(n - right, left)
+            assert left + right == n
+        }
+        parts.push(lifted(nd.of([left + right, r], between(x[i + 1] - x[i], y[i].data[0..left * r], y[i + 1].data[0..right * r], r)), k))
+    }
+    let shape: Vec<u64> = [k, pieces]
+    for s in rest { shape.push(s) }
+    BPoly { c: shaped(nd.stack(parts, 1), shape), x: x.to_vec(), extrapolate: o.extrapolate, axis: 0 }
+}
+/// Bernstein's numbers of the polynomial over a piece with these derivatives at its start and its end.
+fn between<T: nd.Num + nd.Field + Copy>(long: f64, start: [T], end: [T], r: u64) -> Vec<T> {
+    let na = start.len() / r
+    let nb = end.len() / r
+    let n = na + nb
+    let c = std.Vec.filled(n * r, nd.Num.zero<T>())
+    for i in 0..r {
+        for q in 0..na {
+            let v = nd.Field.grown(nd.Field.shared(start[q * r + i].clone(), rising(n - q, q)), power(long, q))
+            for j in 0..q { v = more(v, c[j * r + i], -sign_of(j + q) * choose(q, j)) }
+            c[q * r + i] = v
+        }
+        for q in 0..nb {
+            let v = nd.Field.grown(nd.Field.shared(end[q * r + i].clone(), rising(n - q, q)), sign_of(q) * power(long, q))
+            for j in 0..q { v = more(v, c[(n - q + j) * r + i], sign_of(j) * choose(q, j + 1)) }
+            c[(n - 1 - q) * r + i] = v
+        }
+    }
+    c
+}

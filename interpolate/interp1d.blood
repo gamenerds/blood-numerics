@@ -1,0 +1,167 @@
+namespace interpolate
+
+pub enum Kind {
+    Linear
+    /// The value of the nearest point; in the middle, that of the lower one.
+    Nearest
+    /// The same, but in the middle that of the upper one.
+    NearestUp
+    /// The value of the last point before, or of the next one after.
+    Previous
+    Next
+    Zero
+    Slinear
+    Quadratic
+    Cubic
+    /// A spline of any degree.
+    Spline(u64)
+}
+/// The values outside of the points.
+pub enum Fill<T> {
+    Nan
+    /// The curve runs on.
+    Extrapolate
+    /// These numbers, one for each curve or fewer.
+    Value(nd.Array<T>)
+    /// Numbers for the places below all points, and for those above.
+    Sides(nd.Array<T>, nd.Array<T>)
+}
+/// Places outside of the points are refused unless `bounds_error` is false or the curve runs on.
+pub struct Interp1dOptions<T> { pub kind: Kind = .Linear, pub axis: i64 = -1, pub bounds_error: Option<bool> = .None, pub fill_value: Fill<T> = .Nan, pub assume_sorted: bool = false }
+priv fn plain_interp1d<T>() -> Interp1dOptions<T> { Interp1dOptions {} }
+pub struct Interp1d<T> {
+    pub x: Vec<f64>
+    /// The values, one row for each point.
+    pub y: Vec<T>
+    pub rest: Vec<u64>
+    pub axis: u64
+    priv kind: Kind
+    priv spline: Option<BSpline<T>>
+    priv no_answer: bool
+    priv below: Vec<T>
+    priv above: Vec<T>
+    priv strict: bool
+    priv fills: bool
+}
+
+/// How many of the numbers come before `v`; with `right` those that are the same count too. nan comes after all others.
+fn rank_of(list: [f64], v: f64, right: bool) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let u = list[mid]
+        let before = u < v || (v != v && u == u) || (right && (u == v || (v != v && u != u)))
+        if before { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+fn filled_for<T: nd.Num + nd.Field + Copy>(a: nd.Array<T>, rest: [u64]) -> Vec<T> {
+    let shape = if rest.len() == 0 { std.Vec.filled(1, 1u64) } else { rest.to_vec() }
+    a.broadcast_to(shape).data.clone()
+}
+/// A curve through the points (x, y), whose places may come in any order.
+pub fn interp1d<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, o: Interp1dOptions<T> = plain_interp1d<T>()) -> Interp1d<T> fails { Error } {
+    let n = x.len()
+    assert n > 0
+    let (values, rest, axis) = to_front(y, n, o.axis)
+    let r = nd.count(rest)
+    let places = x.to_vec()
+    if !o.assume_sorted {
+        let order = nd.lexsort([nd.list(x)])
+        places = nd.list(x).take(order.data, 0).data.clone()
+        values = nd.of([n, r], values).take(order.data, 0).data.clone()
+    }
+    let runs_on = o.fill_value is .Extrapolate
+    assert !(runs_on && (o.bounds_error ?? false))
+    let nan = std.Vec.filled(std.num.max(r, 1), no_number<T>())
+    let (below, above) = match o.fill_value {
+        .Value(v) => (filled_for(v, rest), filled_for(v, rest)),
+        .Sides(u, v) => (filled_for(u, rest), filled_for(v, rest)),
+        // steps do not run on against their direction
+        .Extrapolate => match o.kind {
+            .Previous => (nan.clone(), values[(n - 1) * r..n * r].to_vec()),
+            .Next => (values[0..r].to_vec(), nan.clone()),
+            _ => (nan.clone(), nan.clone()),
+        },
+        _ => (nan.clone(), nan.clone()),
+    }
+    let steps = o.kind is .Previous || o.kind is .Next
+    let degree: Option<u64> = match o.kind {
+        .Zero => .Some(0),
+        .Slinear => .Some(1),
+        .Quadratic => .Some(2),
+        .Cubic => .Some(3),
+        .Spline(k) => .Some(k),
+        _ => .None,
+    }
+    let out = Interp1d { x: places, y: values, rest, axis, kind: o.kind.clone(), spline: .None, no_answer: false, below, above, strict: o.bounds_error ?? !runs_on, fills: !runs_on || steps }
+    if degree is .Some(k) {
+        assert n > k
+        for i in 1..n { if out.x[i] <= out.x[i - 1] { fail .Order } }
+        let rows = nd.of([n, r], out.y.clone())
+        if k > 1 && !(numbers_only(out.x) && numbers_only(out.y)) { out.no_answer = true } else if k == 0 {
+            let t = out.x.clone()
+            t.push(t[n - 1])
+            out.spline = .Some(BSpline { t, c: rows, k })
+        } else if k == 1 { out.spline = .Some(BSpline { t: with_ends(out.x, 1), c: rows, k }) } else { out.spline = .Some(make_interp_spline(out.x, rows, k: k)?) }
+    }
+    out
+}
+fn numbers_only<T: nd.Field + Copy>(a: [T]) -> bool {
+    for v in a {
+        let (re, im) = nd.Field.halves(v.clone())
+        if re != re || im != im { return false }
+    }
+    true
+}
+/// The values at `at`, whose dimensions stand in the answer where those of the points stood.
+pub fn Interp1d.at<T: nd.Num + nd.Field + Copy>(p: Interp1d<T>, at: nd.Array<f64>) -> nd.Array<T> fails { Error } {
+    let n = p.x.len()
+    let r = nd.count(p.rest)
+    let (from, to) = (p.x[0], p.x[n - 1])
+    if p.fills && p.strict { for v in at.data { if v < from || v > to { fail .Outside } } }
+    let out = if p.no_answer { std.Vec.filled(at.data.len() * r, no_number<T>()) } else if p.spline is .Some(b) { spline_values(b.t, b.c.data, r, b.k, at.data, 0, true) } else if p.kind is .Linear {
+        if p.fills && p.rest.len() == 0 && width<T>() == 1 { unflattened(nd.interp(at, p.x, flattened(p.y)).data) } else { p.lines(at.data) }
+    } else { p.steps(at.data) }
+    if p.fills {
+        for i in 0..at.data.len() {
+            let v = at.data[i]
+            if v < from { for q in 0..r { out[i * r + q] = p.below[q].clone() } }
+            if v > to { for q in 0..r { out[i * r + q] = p.above[q].clone() } }
+        }
+    }
+    laid(out, at.shape, p.rest, p.axis)
+}
+fn Interp1d.lines<T: nd.Num + nd.Field + Copy>(p: Interp1d<T>, at: [f64]) -> Vec<T> {
+    let n = p.x.len()
+    let r = nd.count(p.rest)
+    let out = Vec.with_capacity<T>(at.len() * r)
+    assert n > 1
+    for v in at {
+        let i = std.num.min(std.num.max(rank_of(p.x, v, false), 1), n - 1)
+        let h = p.x[i] - p.x[i - 1]
+        let up = (v - p.x[i - 1]) / h
+        let down = (p.x[i] - v) / h
+        for q in 0..r { out.push(more(nd.Field.grown(p.y[i * r + q].clone(), up), p.y[(i - 1) * r + q], down)) }
+    }
+    out
+}
+/// The value of one of the points next to each place.
+fn Interp1d.steps<T: nd.Num + nd.Field + Copy>(p: Interp1d<T>, at: [f64]) -> Vec<T> {
+    let n = p.x.len()
+    let r = nd.count(p.rest)
+    let middles = Vec.with_capacity<f64>(n - 1)
+    for i in 1..n { middles.push(p.x[i] / 2.0 + p.x[i - 1] / 2.0) }
+    let out = Vec.with_capacity<T>(at.len() * r)
+    for v in at {
+        let i = match p.kind {
+            .Nearest => rank_of(middles, v, false),
+            .NearestUp => rank_of(middles, v, true),
+            .Previous => std.num.max(rank_of(p.x, v, true), 1) - 1,
+            _ => std.num.min(rank_of(p.x, v, false), n - 1),
+        }
+        for q in 0..r { out.push(p.y[i * r + q].clone()) }
+    }
+    out
+}

@@ -1,0 +1,154 @@
+namespace interpolate_check
+
+fn show_spline<T: Shown + Copy>(b: interpolate.BSpline<T>) -> replay.Val { shown_with(b, how_text(b.extrapolate)) }
+fn shown_with<T: Shown + Copy>(b: interpolate.BSpline<T>, how: replay.Val) -> replay.Val {
+    .List([.Text("t"), replay.vl(b.t), .Text("c"), Shown.shown(b.c), .Text("k"), .Int(b.k.to_i64()), .Text("extrapolate"), how.clone(), .Text("axis"), .Int(b.axis.to_i64())])
+}
+/// A spline that was written down as [name, value, ...]. It is taken as it is: some have more rows than they need.
+fn spline_in<T: Shown + Copy>(v: replay.Val) -> interpolate.BSpline<T> fails { replay.Skip } {
+    interpolate.BSpline {
+        t: field(v, "t")?.f()?.data,
+        c: Shown.seen<T>(field(v, "c")?)?,
+        k: field(v, "k")?.int()?.to_u64(),
+        extrapolate: truly(field(v, "extrapolate")?)?,
+        axis: field(v, "axis")?.int()?.to_u64(),
+    }
+}
+fn none_given(c: replay.Case, name: str) -> bool {
+    for a in c.args { if a.name == name { return a.val is .None } }
+    false
+}
+/// Splines read None as False.
+fn truly(v: replay.Val) -> interpolate.Extrapolate fails { replay.Skip } { if v is .None { .No } else { how(v)? } }
+fn show_csr(m: interpolate.Csr) -> replay.Val {
+    let rows = Vec.new<i64>()
+    let cols = Vec.new<i64>()
+    for i in 0..m.rows { for j in m.indptr[i]..m.indptr[i + 1] {
+        rows.push(i.to_i64())
+        cols.push(m.indices[j].to_i64())
+    } }
+    let shape: Vec<i64> = [m.rows.to_i64(), m.cols.to_i64()]
+    .List([.Text("sparse:csr"), replay.vi(nd.list(shape)), replay.vi(nd.of([2, rows.len()], nd.concat([nd.list(rows), nd.list(cols)], 0).data.clone())), replay.vl(m.data)])
+}
+fn splines(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let some = false
+    for a in c.args { if a.name != "x" && a.name != "t" && number_within(a.val) { some = true } }
+    if some { splines_of<fourier.Complex>(c)? } else { splines_of<f64>(c)? }
+}
+fn splines_of<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let e = how_of(c, "extrapolate")?
+    match c.name {
+        "make_interp_spline" => {
+            let (from, to) = ends_of<T>(c)?
+            let t = if c.has("t") { c.f("t")?.data } else { Vec.new<f64>() }
+            return show_spline(interpolate.make_interp_spline(c.f("x")?.data, Shown.seen<T>(c.get("y")?)?, k: c.int("k", 3)?.to_u64(), t: t, bc_start: from, bc_end: to, axis: c.int("axis", 0)?) ?? return refused())
+        }
+        "make_lsq_spline" => {
+            let w = if c.has("w") { c.f("w")?.data } else { Vec.new<f64>() }
+            let method = if c.text("method", "qr")? == "qr" { interpolate.LsqMethod.Qr } else { interpolate.LsqMethod.NormEq }
+            return show_spline(interpolate.make_lsq_spline(c.f("x")?.data, Shown.seen<T>(c.get("y")?)?, c.f("t")?.data, k: c.int("k", 3)?.to_u64(), w: w, axis: c.int("axis", 0)?, method: method) ?? return refused())
+        }
+        "BSpline.basis_element" => return show_spline(interpolate.BSpline.basis_element(c.f("t")?.data, extrapolate: e)),
+        "BSpline.design_matrix" => return show_csr(interpolate.BSpline.design_matrix(c.f("x")?.data, c.f("t")?.data, c.int("k", 3)?.to_u64(), extrapolate: e) ?? return refused()),
+        "BSpline.from_power_basis" => {
+            let v = c.get("pp")?
+            let p = interpolate.PPoly.new(Shown.seen<T>(field(v, "c")?)?, field(v, "x")?.f()?.data, extrapolate: how(field(v, "extrapolate")?)?)
+            p.axis = field(v, "axis")?.int()?.to_u64()
+            let bc: interpolate.Bc<T> = if c.has("bc_type") { end_of(c.get("bc_type")?)? } else { .NotAKnot }
+            return show_spline(interpolate.BSpline.from_power_basis(p, bc: bc))
+        }
+        "PPoly.from_spline" => {
+            let v = c.get("tck")?
+            let p = if v is .List(l) { if l.len() == 3 { interpolate.PPoly.from_spline(interpolate.BSpline { t: l[0].f()?.data, c: Shown.seen<T>(l[1])?, k: l[2].int()?.to_u64() }) } else { interpolate.PPoly.from_spline(spline_in<T>(v)?) } } else { fail .Skip }
+            if e is .Some(x) { p.extrapolate = x }
+            return show_pp(p)
+        }
+        "BSpline" => return show_spline(interpolate.BSpline.new(c.f("t")?.data, Shown.seen<T>(c.get("c")?)?, c.int("k", 3)?.to_u64(), extrapolate: if none_given(c, "extrapolate") { .No } else { e ?? interpolate.Extrapolate.Yes }, axis: c.int("axis", 0)?) ?? return refused()),
+        _ => {}
+    }
+    let b = spline_in<T>(object(c, "state."))?
+    match method_of(c) {
+        "__call__" => Shown.shown(b.at(c.f("x")?, nu: c.int("nu", 0)?.to_u64(), extrapolate: e)),
+        "derivative" => show_spline(b.derivative(c.int("nu", 1)?.to_u64()) ?? return refused()),
+        "antiderivative" => show_spline(b.antiderivative(c.int("nu", 1)?.to_u64())),
+        "integrate" => Shown.shown(b.integrate(c.num("a", 0.0)?, c.num("b", 0.0)?, extrapolate: e)),
+        "insert_knot" => {
+            let v = b.insert_knot(c.num("x", 0.0)?, m: c.int("m", 1)?.to_u64()) ?? return refused()
+            // SciPy hands None on
+            if c.get("state.extrapolate")? is .None { shown_with(v, .None) } else { show_spline(v) }
+        }
+        _ => fail .Skip,
+    }
+}
+fn fit_of(c: replay.Case) -> interpolate.Fit fails { replay.Skip } {
+    let o = interpolate.Fit { k: c.int("k", 3)?.to_u64(), s: c.num("s", 0.0)?, periodic: c.text("bc_type", "")? == "periodic" }
+    if c.has("w") { o.w = c.f("w")?.data }
+    if c.has("t") { o.t = c.f("t")?.data }
+    if c.has("nest") { o.nest = .Some(c.int("nest", 0)?.to_u64()) }
+    if c.has("xb") { o.xb = .Some(c.num("xb", 0.0)?) }
+    if c.has("xe") { o.xe = .Some(c.num("xe", 0.0)?) }
+    if c.has("ub") { o.xb = .Some(c.num("ub", 0.0)?) }
+    if c.has("ue") { o.xe = .Some(c.num("ue", 0.0)?) }
+    o
+}
+/// Curves one after the other, or one array of them.
+fn rows_of(v: replay.Val) -> nd.Array<f64> fails { replay.Skip } {
+    if v is .List(l) {
+        let all = Vec.new<nd.Array<f64>>()
+        for x in l { all.push(x.f()?) }
+        return nd.stack(all, 0)
+    }
+    v.f()?
+}
+fn fits(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "make_smoothing_spline" => {
+            let w = if c.has("w") { c.f("w")?.data } else { Vec.new<f64>() }
+            let lam: Option<f64> = if c.has("lam") { .Some(c.num("lam", 0.0)?) } else { .None }
+            show_spline(interpolate.make_smoothing_spline(c.f("x")?.data, c.f("y")?, w: w, lam: lam, axis: c.int("axis", 0)?) ?? return refused())
+        }
+        "make_splrep" => show_spline((interpolate.make_splrep(c.f("x")?.data, c.f("y")?, fit_of(c)?) ?? return refused()).spline),
+        "make_splprep" => {
+            let u = if c.has("u") { c.f("u")?.data } else { Vec.new<f64>() }
+            let q = interpolate.make_splprep(rows_of(c.get("x")?)?, u, fit_of(c)?) ?? return refused()
+            .List([show_spline(q.spline), replay.vl(q.u)])
+        }
+        "generate_knots" => {
+            let out = Vec.new<replay.Val>()
+            for t in interpolate.generate_knots(c.f("x")?.data, c.f("y")?, fit_of(c)?) ?? return refused() { out.push(replay.vl(t)) }
+            .List(out)
+        }
+        _ => fail .Skip,
+    }
+}
+fn fill_of<T: Shown + Copy>(v: replay.Val) -> interpolate.Fill<T> fails { replay.Skip } {
+    match v {
+        .Text(_) => .Extrapolate,
+        .List(l) => .Sides(Shown.seen<T>(l[0])?, Shown.seen<T>(l[1])?),
+        _ => .Value(Shown.seen<T>(v)?),
+    }
+}
+fn interp1ds<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let m = makers(c)
+    let y = Shown.seen<T>(m.get("y")?)?
+    let kind: interpolate.Kind = if m.has("kind") { match m.get("kind")? {
+        .Text(t) => match t {
+            "linear" => .Linear,
+            "nearest" => .Nearest,
+            "nearest-up" => .NearestUp,
+            "previous" => .Previous,
+            "next" => .Next,
+            "zero" => .Zero,
+            "slinear" => .Slinear,
+            "quadratic" => .Quadratic,
+            "cubic" => .Cubic,
+            _ => fail .Skip,
+        },
+        _ => .Spline(m.int("kind", 0)?.to_u64()),
+    } } else { .Linear }
+    let axis = m.int("axis", -1)?
+    let fill: interpolate.Fill<T> = if m.has("fill_value") { fill_of(m.get("fill_value")?)? } else { .Nan }
+    let strict: Option<bool> = if m.has("bounds_error") { .Some(m.flag("bounds_error", false)?) } else { .None }
+    let p = interpolate.interp1d(m.f("x")?.data, y, kind: kind, axis: axis, bounds_error: strict, fill_value: fill, assume_sorted: m.flag("assume_sorted", false)?) ?? return refused()
+    Shown.shown(p.at(c.f("x")?) ?? return refused())
+}

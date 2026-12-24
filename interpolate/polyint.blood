@@ -1,0 +1,317 @@
+namespace interpolate
+
+/// One polynomial through all points, in Newton's form (Krogh 1970). A place that stands k times in `x` has the derivatives
+/// below k: its value first, then the slope and so on.
+pub struct KroghInterpolator<T> {
+    pub x: Vec<f64>
+    /// The divided differences, one row for each point.
+    pub c: Vec<T>
+    pub rest: Vec<u64>
+    pub axis: u64
+}
+pub struct OnAxis { pub axis: i64 = 0 }
+fn to_front<T: Copy>(y: nd.Array<T>, n: u64, axis: i64) -> (Vec<T>, Vec<u64>, u64) {
+    let a = nd.axis_of(axis, y.shape.len())
+    assert y.shape[a] == n
+    let front = if a == 0 { y.clone() } else { y.moveaxis(a.to_i64(), 0) }
+    (front.data.clone(), front.shape[1..front.shape.len()].to_vec(), a)
+}
+
+pub fn KroghInterpolator.new<T: nd.Num + nd.Field + Copy>(xi: [f64], yi: nd.Array<T>, o: OnAxis = OnAxis {}) -> KroghInterpolator<T> fails { Error } {
+    let n = xi.len()
+    assert n > 0
+    let (y, rest, axis) = to_front(yi, n, o.axis)
+    let r = nd.count(rest)
+    let c = y[0..r].to_vec()
+    let v = std.Vec.filled(n * r, nd.Num.zero<T>())
+    for k in 1..n {
+        let same: u64 = 0
+        while same < k && xi[k - same - 1] == xi[k] { same += 1 }
+        for i in 0..k - same { if xi[i] == xi[k] { fail .Order } }
+        for q in 0..r {
+            v[q] = nd.Field.shared(y[k * r + q].clone(), factorial(same))
+            for i in 0..k - same {
+                let from = if same == 0 { c[i * r + q].clone() } else { v[(i + 1) * r + q].clone() }
+                v[(i + 1) * r + q] = nd.Field.shared(less(from, v[i * r + q]), xi[i] - xi[k])
+            }
+        }
+        for q in 0..r { c.push(v[(k - same) * r + q].clone()) }
+    }
+    KroghInterpolator { x: xi.to_vec(), c, rest, axis }
+}
+/// The values at `at`, whose dimensions stand in the answer where those of the points stood.
+pub fn KroghInterpolator.at<T: nd.Num + nd.Field + Copy>(p: KroghInterpolator<T>, at: nd.Array<f64>) -> nd.Array<T> {
+    let r = nd.count(p.rest)
+    let n = p.x.len()
+    let out = std.Vec.filled(at.data.len() * r, nd.Num.zero<T>())
+    let w = std.Vec.filled(n, 1.0f64)
+    for i in 0..at.data.len() {
+        for k in 1..n { w[k] = (at.data[i] - p.x[k - 1]) * w[k - 1] }
+        for q in 0..r {
+            let sum = nd.Num.zero<T>()
+            for k in 0..n { sum = more(sum, p.c[k * r + q], w[k]) }
+            out[i * r + q] = sum
+        }
+    }
+    laid(out, at.shape, p.rest, p.axis)
+}
+/// The value and the derivatives below `der`, one after the other along a new first dimension.
+pub fn KroghInterpolator.derivatives<T: nd.Num + nd.Field + Copy>(p: KroghInterpolator<T>, at: nd.Array<f64>, der: u64) -> nd.Array<T> {
+    let r = nd.count(p.rest)
+    let n = p.x.len()
+    let m = at.data.len()
+    let out = std.Vec.filled(der * m * r, nd.Num.zero<T>())
+    let w = std.Vec.filled(n, 0.0f64)
+    let z = std.Vec.filled(n, 1.0f64)
+    for i in 0..m {
+        z[0] = 1.0
+        for k in 1..n {
+            w[k - 1] = at.data[i] - p.x[k - 1]
+            z[k] = w[k - 1] * z[k - 1]
+        }
+        for k in 0..std.num.min(der, n) {
+            if k > 0 { for j in 1..n - k { z[j] = w[k + j - 1] * z[j - 1] + z[j] } }
+            for q in 0..r {
+                let sum = nd.Num.zero<T>()
+                for j in 0..n - k { sum = more(sum, p.c[(k + j) * r + q], z[j]) }
+                out[(k * m + i) * r + q] = nd.Field.grown(sum, factorial(k))
+            }
+        }
+    }
+    each_laid(out, der, at.shape, p.rest, p.axis)
+}
+/// The `der`th derivative.
+pub fn KroghInterpolator.derivative<T: nd.Num + nd.Field + Copy>(p: KroghInterpolator<T>, at: nd.Array<f64>, der: u64) -> nd.Array<T> { p.derivatives(at, der + 1).slice([.At(der.to_i64())]) }
+/// Several answers of one shape, one after the other along a new first dimension.
+fn each_laid<T: Copy>(out: [T], many: u64, asked: [u64], rest: [u64], axis: u64) -> nd.Array<T> {
+    let each = nd.count(asked) * nd.count(rest)
+    let parts = Vec.with_capacity<nd.Array<T>>(many)
+    for d in 0..many { parts.push(laid(out[d * each..(d + 1) * each].to_vec(), asked, rest, axis)) }
+    nd.stack(parts, 0)
+}
+/// The values at `at` of the polynomial through the points, or of its derivative.
+pub fn krogh_interpolate<T: nd.Num + nd.Field + Copy>(xi: [f64], yi: nd.Array<T>, at: nd.Array<f64>, o: Derived = Derived {}) -> nd.Array<T> fails { Error } {
+    let p = KroghInterpolator.new(xi, yi, axis: o.axis)?
+    if o.der == 0 { p.at(at) } else { p.derivative(at, o.der) }
+}
+
+/// One polynomial through all points, in the barycentric form (Berrut and Trefethen 2004). It takes time only in proportion to the number
+/// of points for each place, and points can be added later.
+pub struct BarycentricInterpolator<T> {
+    pub x: Vec<f64>
+    /// The values, one row for each point.
+    pub y: Vec<T>
+    pub weights: Vec<f64>
+    pub rest: Vec<u64>
+    pub axis: u64
+    priv scale: f64
+}
+/// `weights` are those of the points when they are known already.
+pub struct Barycentric { pub axis: i64 = 0, pub weights: Vec<f64> = [] }
+
+pub fn BarycentricInterpolator.new<T: nd.Num + nd.Field + Copy>(xi: [f64], yi: nd.Array<T>, o: Barycentric = Barycentric {}) -> BarycentricInterpolator<T> fails { Error } {
+    let n = xi.len()
+    assert n > 0
+    let (y, rest, axis) = to_front(yi, n, o.axis)
+    let low = xi[0]
+    let high = xi[0]
+    for v in xi {
+        low = std.f64.min(low, v)
+        high = std.f64.max(high, v)
+    }
+    // the distances are measured so that their products stay near 1
+    let scale = 4.0 / (high - low)
+    if o.weights.len() > 0 {
+        assert o.weights.len() == n
+        return BarycentricInterpolator { x: xi.to_vec(), y, weights: o.weights.clone(), rest, axis, scale }
+    }
+    let weights = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let product: f64 = 1.0
+        let twos: i64 = 0
+        for j in 0..n {
+            if j == i { continue }
+            product *= scale * (xi[i] - xi[j])
+            let (part, e) = nd.frexp(product)
+            product = part
+            twos += e
+        }
+        if product == 0.0 { fail .Order }
+        weights.push(nd.ldexp(1.0 / product, -twos))
+    }
+    BarycentricInterpolator { x: xi.to_vec(), y, weights, rest, axis, scale }
+}
+/// Other values at the same places.
+pub fn BarycentricInterpolator.set_yi<T: nd.Num + nd.Field + Copy>(mut p: BarycentricInterpolator<T>, yi: nd.Array<T>, o: OnAxis = OnAxis {}) {
+    let (y, rest, axis) = to_front(yi, p.x.len(), o.axis)
+    p.y = y
+    p.rest = rest
+    p.axis = axis
+}
+/// More points. `yi` has the shape of the first ones but for their number.
+pub fn BarycentricInterpolator.add_xi<T: nd.Num + nd.Field + Copy>(mut p: BarycentricInterpolator<T>, xi: [f64], yi: nd.Array<T>) fails { Error } {
+    let (y, rest, _) = to_front(yi, xi.len(), p.axis.to_i64())
+    assert rest == p.rest
+    for v in xi { for u in p.x { if u == v { fail .Order } } }
+    for v in xi {
+        let own: f64 = 1.0
+        for j in 0..p.x.len() {
+            p.weights[j] /= p.scale * (v - p.x[j])
+            own *= p.scale * (p.x[j] - v)
+        }
+        if own == 0.0 { fail .Order }
+        p.x.push(v)
+        p.weights.push(1.0 / own)
+    }
+    for v in y { p.y.push(v.clone()) }
+}
+fn barycentric_values<T: nd.Num + nd.Field + Copy>(x: [f64], y: [T], weights: [f64], r: u64, at: [f64]) -> Vec<T> {
+    let n = x.len()
+    let out = std.Vec.filled(at.len() * r, nd.Num.zero<T>())
+    let c = std.Vec.filled(n, 0.0f64)
+    for i in 0..at.len() {
+        let on = OUTSIDE
+        let total: f64 = 0.0
+        for j in 0..n {
+            let d = at[i] - x[j]
+            if d == 0.0 { on = j }
+            c[j] = weights[j] / d
+            total += c[j]
+        }
+        for q in 0..r {
+            if on != OUTSIDE {
+                out[i * r + q] = y[on * r + q].clone()
+                continue
+            }
+            let sum = nd.Num.zero<T>()
+            for j in 0..n { sum = more(sum, y[j * r + q], c[j]) }
+            out[i * r + q] = nd.Field.shared(sum, total)
+        }
+    }
+    out
+}
+/// The values at `at`, whose dimensions stand in the answer where those of the points stood.
+pub fn BarycentricInterpolator.at<T: nd.Num + nd.Field + Copy>(p: BarycentricInterpolator<T>, at: nd.Array<f64>) -> nd.Array<T> {
+    laid(barycentric_values(p.x, p.y, p.weights, nd.count(p.rest), at.data), at.shape, p.rest, p.axis)
+}
+/// The derivatives of the polynomial at its own points, from the values there.
+fn BarycentricInterpolator.slopes<T: nd.Num + nd.Field + Copy>(p: BarycentricInterpolator<T>, y: [T]) -> Vec<T> {
+    let n = p.x.len()
+    let r = nd.count(p.rest)
+    let out = std.Vec.filled(n * r, nd.Num.zero<T>())
+    for i in 0..n {
+        let own: f64 = 0.0
+        for j in 0..n {
+            if j == i { continue }
+            let by = p.weights[j] / ((p.x[i] - p.x[j]) * p.weights[i])
+            own -= by
+            for q in 0..r { out[i * r + q] = more(out[i * r + q], y[j * r + q], by) }
+        }
+        for q in 0..r { out[i * r + q] = more(out[i * r + q], y[i * r + q], own) }
+    }
+    out
+}
+/// The value and the derivatives below `der`, one after the other along a new first dimension.
+pub fn BarycentricInterpolator.derivatives<T: nd.Num + nd.Field + Copy>(p: BarycentricInterpolator<T>, at: nd.Array<f64>, der: u64) -> nd.Array<T> {
+    let r = nd.count(p.rest)
+    let out = Vec.with_capacity<T>(der * at.data.len() * r)
+    let y = p.y.clone()
+    for d in 0..der {
+        if d >= p.x.len() {
+            for _ in 0..at.data.len() * r { out.push(nd.Num.zero()) }
+            continue
+        }
+        if d > 0 { y = p.slopes(y) }
+        for v in barycentric_values(p.x, y, p.weights, r, at.data) { out.push(v.clone()) }
+    }
+    each_laid(out, der, at.shape, p.rest, p.axis)
+}
+/// The `der`th derivative.
+pub fn BarycentricInterpolator.derivative<T: nd.Num + nd.Field + Copy>(p: BarycentricInterpolator<T>, at: nd.Array<f64>, der: u64) -> nd.Array<T> { p.derivatives(at, der + 1).slice([.At(der.to_i64())]) }
+/// The values at `at` of the polynomial through the points, or of its derivative.
+pub fn barycentric_interpolate<T: nd.Num + nd.Field + Copy>(xi: [f64], yi: nd.Array<T>, at: nd.Array<f64>, o: Derived = Derived {}) -> nd.Array<T> fails { Error } {
+    let p = BarycentricInterpolator.new(xi, yi, axis: o.axis)?
+    if o.der == 0 { p.at(at) } else { p.derivative(at, o.der) }
+}
+
+pub struct Taylor { pub order: Option<u64> = .None }
+/// The first powers (the highest first) of a polynomial that lies near `f` around `x`, no further than `scale` away.
+/// It is fitted with `order` powers, as many as `degree` if none is given.
+pub fn approximate_taylor_polynomial(f: |f64| -> f64 from { f }, x: f64, degree: u64, scale: f64, o: Taylor = Taylor {}) -> Vec<f64> fails { Error } {
+    let n = (o.order ?? degree) + 1
+    let places = Vec.with_capacity<f64>(n)
+    let values = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        places.push(scale * std.f64.cos(std.f64.PI * i.to_f64() / n.to_f64()) + x)
+        values.push(f(places[i]))
+    }
+    let d = KroghInterpolator.new(places, nd.list(values))?.derivatives(nd.scalar(x), degree + 1)
+    let out = Vec.with_capacity<f64>(degree + 1)
+    for back in 0..degree + 1 { out.push(d.data[degree - back] / factorial(degree - back)) }
+    without_zeros(out)
+}
+/// A polynomial, the highest power first, without powers that have no part in it.
+fn without_zeros<T: nd.Num + nd.Field + Copy>(c: [T]) -> Vec<T> {
+    let skip: u64 = 0
+    while skip + 1 < c.len() && nd.Field.size(c[skip].clone()) == 0.0 { skip += 1 }
+    c[skip..c.len()].to_vec()
+}
+pub struct Top { pub n: Option<u64> = .None }
+/// The fraction p / q whose Taylor series starts with the numbers `an`; q has degree `m` and p has `n`, or what the numbers allow.
+/// Both have the highest power first.
+pub fn pade<T: nd.Num + nd.Field + Copy>(an: [T], m: u64, o: Top = Top {}) -> (Vec<T>, Vec<T>) fails { Error } {
+    assert m < an.len()
+    let n = o.n ?? (an.len() - 1 - m)
+    assert m + n < an.len()
+    // powers above n of p have to vanish, which settles q; then p is their product cut off
+    let q = [nd.Num.one<T>()].to_vec()
+    if n == 0 {
+        for i in 1..m + 1 {
+            let v = nd.Num.zero<T>()
+            for j in 0..i { v = less(v, nd.Num.times(an[i - j].clone(), q[j].clone())) }
+            q.push(nd.Num.times(v, inverse(an[0])?))
+        }
+    } else if m > 0 {
+        let a = nd.full([m, m], nd.Num.zero<T>())
+        let b = Vec.with_capacity<T>(m)
+        for i in 0..m {
+            for j in 0..std.num.min(m, n + 1 + i) { a.data[i * m + j] = an[n + i - j].clone() }
+            b.push(nd.Field.grown(an[n + 1 + i].clone(), -1.0))
+        }
+        for v in (nd.solve(a, nd.list(b)) ?? fail .Singular).data { q.push(v.clone()) }
+    }
+    let p = Vec.with_capacity<T>(n + 1)
+    for i in 0..n + 1 {
+        let v = nd.Num.zero<T>()
+        for j in 0..std.num.min(i, m) + 1 { v = nd.Num.plus(v, nd.Num.times(an[i - j].clone(), q[j].clone())) }
+        p.push(v)
+    }
+    p.reverse()
+    q.reverse()
+    (without_zeros(p), without_zeros(q))
+}
+fn inverse<T: nd.Num + nd.Field + Copy>(x: T) -> T fails { Error } {
+    let size = nd.Field.square(x.clone())
+    if size == 0.0 { fail .Singular }
+    nd.Field.shared(nd.Field.mirror(x.clone()), size)
+}
+/// The polynomial through the points, the highest power first. It loses digits fast: twenty points are too many.
+pub fn lagrange(x: [f64], w: [f64]) -> Vec<f64> {
+    let n = x.len()
+    assert w.len() == n
+    let sum = std.Vec.filled(std.num.max(n, 1), 0.0f64)
+    for j in 0..n {
+        let p = [w[j]].to_vec()
+        for k in 0..n {
+            if k == j { continue }
+            let next = std.Vec.filled(p.len() + 1, 0.0f64)
+            for i in 0..p.len() {
+                next[i] += p[i] / (x[j] - x[k])
+                next[i + 1] -= p[i] * x[k] / (x[j] - x[k])
+            }
+            p = next
+        }
+        for i in 0..n { sum[i] += p[i] }
+    }
+    without_zeros(sum)
+}

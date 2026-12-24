@@ -1,0 +1,354 @@
+namespace interpolate
+
+/// Weighted least squares for the coefficients of a spline, by Givens rotations that work in one row of data after the
+/// other (Dierckx, Curve and Surface Fitting with Splines, 1993). `y` has `d` numbers for each place.
+struct Data { x: Vec<f64>, y: Vec<f64>, w: Vec<f64>, d: u64 }
+
+/// The rotation that turns (f, g) into (r, 0).
+@inline(always)
+fn givens(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 { return (1.0, 0.0, f) }
+    if f == 0.0 { return (0.0, if g < 0.0 { -1.0 } else { 1.0 }, std.f64.abs(g)) }
+    // a square of a very large or a very small number would be lost
+    let big = std.f64.max(std.f64.abs(f), std.f64.abs(g))
+    let scale = if big > 1e150 || big < 1e-150 { big } else { 1.0 }
+    let (a, b) = (f / scale, g / scale)
+    let r = std.f64.sqrt(a * a + b * b) * (if f < 0.0 { -1.0 } else { 1.0 })
+    (a / r, b / r, r * scale)
+}
+/// Rotates `n` numbers of a from `i` on with those of b from `j` on.
+@inline
+@overflow(wrap)
+fn turn(mut a: [f64], i: u64, mut b: [f64], j: u64, n: u64, c: f64, s: f64) {
+    for q in 0..n {
+        let (p, r) = (a[i + q], b[j + q])
+        a[i + q] = c * p + s * r
+        b[j + q] = c * r - s * p
+    }
+}
+/// The same for two rows of one matrix.
+@inline
+@overflow(wrap)
+fn turn_rows(mut a: [f64], i: u64, j: u64, n: u64, c: f64, s: f64) {
+    for q in 0..n {
+        let (p, r) = (a[i + q], a[j + q])
+        a[i + q] = c * p + s * r
+        a[j + q] = c * r - s * p
+    }
+}
+/// The same but for the first numbers, and what was the second row moves one place to the left.
+@inline
+@overflow(wrap)
+fn turn_on(mut a: [f64], i: u64, j: u64, n: u64, c: f64, s: f64) {
+    for q in 1..n {
+        let (p, r) = (a[i + q], a[j + q])
+        a[i + q] = c * p + s * r
+        a[j + q - 1] = c * r - s * p
+    }
+    a[j + n - 1] = 0.0
+}
+/// A matrix whose rows have `wide` numbers each, the first of them in the column `from`.
+struct Rows { a: Vec<f64>, from: Vec<u64>, wide: u64 }
+
+/// The values of the B-splines at the places, times the weights.
+fn observed(x: [f64], w: [f64], t: [f64], k: u64) -> Rows fails { Error } {
+    let a = Vec.with_capacity<f64>(x.len() * (k + 1))
+    let from = Vec.with_capacity<u64>(x.len())
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let l = k
+    for i in 0..x.len() {
+        l = find_span(t, k, x[i], l, false) ?? fail .Outside
+        basis(t, x[i], k, l, 0, mut h)
+        from.push(l - k)
+        for j in 0..k + 1 { a.push(h[j] * w[i]) }
+    }
+    Rows { a, from, wide: k + 1 }
+}
+fn weighted(p: Data) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(p.y.len())
+    for i in 0..p.y.len() { out.push(p.y[i] * p.w[i / p.d]) }
+    out
+}
+/// The size under which what is left of a row no longer changes a digit of the triangle. Rows of jumps fade as they are
+/// turned in, and without this each would run through all columns.
+fn faint(a: [f64], wide: u64, rows: u64) -> f64 {
+    let least = std.f64.INFINITY
+    for i in 0..rows { least = std.f64.min(least, std.f64.abs(a[i * wide])) }
+    least * 1e-20
+}
+@inline
+fn all_within(a: [f64], from: u64, to: u64, most: f64) -> bool {
+    for i in from..to { if !(std.f64.abs(a[i]) <= most) { return false } }
+    true
+}
+/// Turns the rows from `start` on into the triangle of those above. A row of the triangle begins at its diagonal.
+@overflow(wrap)
+fn into_triangle(mut m: Rows, cols: u64, mut y: Vec<f64>, d: u64, start: u64) {
+    let wide = m.wide
+    let cut = if start == 0 { 0.0 } else { faint(m.a, wide, cols) }
+    for i in start..m.from.len() {
+        for j in m.from[i]..std.num.min(i, cols) {
+            if all_within(m.a, i * wide, (i + 1) * wide, cut) { break }
+            let (c, s, r) = givens(m.a[j * wide], m.a[i * wide])
+            m.a[j * wide] = r
+            turn_on(mut m.a, j * wide, i * wide, wide, c, s)
+            turn_rows(mut y, j * d, i * d, d, c, s)
+        }
+        if i < cols { m.from[i] = i }
+    }
+}
+/// The solution of the triangle's equations.
+fn from_triangle(m: Rows, cols: u64, y: [f64], d: u64) -> Vec<f64> {
+    let wide = m.wide
+    let c = y[0..cols * d].to_vec()
+    for back in 1..cols + 1 {
+        let i = cols - back
+        for q in 0..d {
+            let sum = c[i * d + q]
+            for j in 1..std.num.min(wide, cols - i) { sum -= m.a[i * wide + j] * c[(i + j) * d + q] }
+            c[i * d + q] = sum / m.a[i * wide]
+        }
+    }
+    c
+}
+/// The squares of the weighted distances of the points from the curve. As in FITPACK the span moves on by at most one knot
+/// from a point to the next.
+fn squares(p: Data, t: [f64], c: [f64], k: u64) -> Vec<f64> {
+    let d = p.d
+    let out = Vec.with_capacity<f64>(p.x.len())
+    let h = std.Vec.filled(2 * k + 2, 0.0f64)
+    let own = t.len() - k - 1
+    let first: u64 = 0
+    let l = k
+    for i in 0..p.x.len() {
+        if p.x[i] >= t[first + k + 1] && first + k + 1 < own { first += 1 }
+        l = find_span(t, k, p.x[i], l, true) ?? l
+        basis(t, p.x[i], k, l, 0, mut h)
+        let sum: f64 = 0.0
+        for q in 0..d {
+            let v: f64 = 0.0
+            for j in 0..k + 1 { v += c[(first + j) * d + q] * h[j] }
+            let e = p.w[i] * (v - p.y[i * d + q])
+            sum += e * e
+        }
+        out.push(sum)
+    }
+    out
+}
+fn total(a: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in a { sum += v }
+    sum
+}
+/// The triangle for the `n` unknowns of a closed curve: `a` near the diagonal, and `b` with the last `far` columns, which are
+/// full. A row of `a` has far + 1 numbers. `left` is the sum of the squares that no curve can take away.
+struct Closed { a: Vec<f64>, b: Vec<f64>, z: Vec<f64>, far: u64, n: u64, d: u64, left: f64 }
+
+/// The weighted B-splines at the places of a closed curve of degree k, whose last k coefficients are its first ones. The last
+/// place, where the curve starts again, is not used.
+fn closed_triangle(p: Data, t: [f64], k: u64) -> Closed fails { Error } {
+    let d = p.d
+    let n = t.len() - 2 * k - 1
+    let m = observed(p.x, p.w, t, k)?
+    let wide = k + 1
+    let out = Closed { a: std.Vec.filled((n + k) * wide, 0.0f64), b: std.Vec.filled(n * k, 0.0f64), z: std.Vec.filled((n + k) * d, 0.0f64), far: k, n, d, left: 0.0 }
+    let started = false
+    let near = std.Vec.filled(wide, 0.0f64)
+    let far = std.Vec.filled(k, 0.0f64)
+    let y = std.Vec.filled(d, 0.0f64)
+    for i in 0..p.x.len() - 1 {
+        for q in 0..d { y[q] = p.y[i * d + q] * p.w[i] }
+        let at = m.from[i]
+        let own = m.a[i * wide..(i + 1) * wide].to_vec()
+        if at + k >= n {
+            if !started {
+                // what the triangle holds of the last columns moves over
+                for j in 0..k { for l in 0..wide { if n + j >= k + l { out.b[(n + j - k - l) * k + j] = out.a[(n + j - k - l) * wide + l] } } }
+                started = true
+            }
+            spread(own, at, n, k, mut near, mut far)
+            out.add_row(0, mut near, mut far, mut y, 0.0)
+        } else {
+            for j in 0..wide {
+                let row = at + j
+                let (c, s, r) = givens(out.a[row * wide], own[j])
+                out.a[row * wide] = r
+                turn(mut out.z, row * d, mut y, 0, d, c, s)
+                turn(mut out.a, row * wide + 1, mut own, j + 1, k - j, c, s)
+            }
+        }
+        for q in 0..d { out.left += y[q] * y[q] }
+    }
+    out
+}
+/// Turns one more row into the triangle: `near` starts in the column `from`, `far` holds the last columns.
+/// Numbers of `near` up to `cut` count as 0.
+fn Closed.add_row(mut m: Closed, from: u64, mut near: [f64], mut far: [f64], mut y: [f64], cut: f64) {
+    let free = m.n.saturating_sub(m.far)
+    let wide = m.far + 1
+    for j in from..free {
+        if all_within(near, 0, wide, cut) { break }
+        let (c, s, r) = givens(m.a[j * wide], near[0])
+        m.a[j * wide] = r
+        turn(mut m.z, j * m.d, mut y, 0, m.d, c, s)
+        turn(mut m.b, j * m.far, mut far, 0, m.far, c, s)
+        let more = std.num.min(free - 1 - j, m.far)
+        turn(mut m.a, j * wide + 1, mut near, 1, more, c, s)
+        for l in 0..more { near[l] = near[l + 1] }
+        near[more] = 0.0
+    }
+    for j in 0..m.far {
+        if m.n + j < m.far { continue }
+        let row = m.n + j - m.far
+        let (c, s, r) = givens(m.b[row * m.far + j], far[j])
+        m.b[row * m.far + j] = r
+        turn(mut m.z, row * m.d, mut y, 0, m.d, c, s)
+        turn(mut m.b, row * m.far + j + 1, mut far, j + 1, m.far - j - 1, c, s)
+    }
+}
+/// Turns in a row of far + 1 numbers that starts in the column `at`. `near` and `far` are room to work in.
+fn Closed.add_spline_row(mut m: Closed, own: [f64], at: u64, mut near: [f64], mut far: [f64], mut y: [f64], cut: f64) {
+    if at + m.far < m.n {
+        let free = m.n - m.far
+        for j in 0..own.len() { near[j] = if at + j < free { own[j] } else { 0.0 } }
+        for j in 0..m.far { far[j] = if free + j >= at && free + j - at < own.len() { own[free + j - at] } else { 0.0 } }
+        m.add_row(at, mut near, mut far, mut y, cut)
+    } else {
+        spread(own, at, m.n, m.far, mut near, mut far)
+        m.add_row(0, mut near, mut far, mut y, cut)
+    }
+}
+/// A row of numbers that starts in the column `at` and may run over the end: `near` holds what falls on the first unknowns,
+/// `far` what falls on the last k of them.
+fn spread(own: [f64], at: u64, n: u64, k: u64, mut near: [f64], mut far: [f64]) {
+    for i in 0..near.len() { near[i] = 0.0 }
+    for i in 0..far.len() { far[i] = 0.0 }
+    for i in 0..own.len() {
+        // counted from the first of the last k unknowns
+        let j = at + k + i - n + 1
+        while j > std.num.max(k, n) { j -= n }
+        if j > k { near[j - k - 1] = own[i] } else { far[j - 1] += own[i] }
+    }
+}
+/// The solution of the triangle's equations, the first `k` rows repeated at the end.
+fn Closed.solved(m: Closed, k: u64) -> Vec<f64> {
+    let (n, d, far) = (m.n, m.d, m.far)
+    let c = m.z[0..(n + k) * d].to_vec()
+    let free = n.saturating_sub(far)
+    for i in 0..std.num.min(far, n) {
+        let row = n - 1 - i
+        let col = far - 1 - i
+        for q in 0..d {
+            let v = c[row * d + q]
+            for j in 1..i + 1 { v -= c[(row + j) * d + q] * m.b[row * far + col + j] }
+            c[row * d + q] = v / m.b[row * far + col]
+        }
+    }
+    for back in 1..free + 1 {
+        let i = free - back
+        for q in 0..d {
+            let v = c[i * d + q]
+            for j in 0..far { v -= c[(free + j) * d + q] * m.b[i * far + j] }
+            for j in 1..std.num.min(back - 1, far) + 1 { v -= c[(i + j) * d + q] * m.a[i * (far + 1) + j] }
+            c[i * d + q] = v / m.a[i * (far + 1)]
+        }
+    }
+    for i in 0..k * d { c[n * d + i] = c[i] }
+    c
+}
+/// The coefficients that lie nearest to the points for the knots `t`, the squares of what is left, and their sum.
+fn nearest(p: Data, t: [f64], k: u64, closed: bool) -> (Vec<f64>, Vec<f64>, f64) fails { Error } {
+    if closed {
+        let q = closed_triangle(p, t, k)?
+        let c = q.solved(k)
+        let left = squares(p, t, c, k)
+        return (c, left, q.left)
+    }
+    let c = {
+        let m = observed(p.x, p.w, t, k)?
+        let y = weighted(p)
+        let cols = t.len() - k - 1
+        into_triangle(mut m, cols, mut y, p.d, 0)
+        from_triangle(m, cols, y, p.d)
+    }
+    let left = squares(p, t, c, k)
+    let sum = total(left)
+    (c, left, sum)
+}
+
+@derive(Copy, Eq)
+pub enum LsqMethod {
+    /// Rotations: safe also when the equations are nearly the same.
+    Qr
+    /// The normal equations: faster.
+    NormEq
+}
+/// `w` are the weights of the points, 1 where none are given.
+pub struct LeastSquares { pub k: u64 = 3, pub w: Vec<f64> = [], pub axis: i64 = 0, pub method: LsqMethod = .Qr }
+fn or_ones(w: [f64], n: u64) -> Vec<f64> {
+    assert w.len() == 0 || w.len() == n
+    if w.len() == 0 { std.Vec.filled(n, 1.0f64) } else { w.to_vec() }
+}
+/// The curve of B-splines on the knots `t` that lies nearest to the points.
+pub fn make_lsq_spline<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, t: [f64], o: LeastSquares = LeastSquares {}) -> BSpline<T> fails { Error } {
+    let k = o.k
+    let n = x.len()
+    let axis = nd.axis_of(o.axis, y.shape.len())
+    assert y.shape[axis] == n && n > k && t.len() >= 2 * k + 2
+    let w = or_ones(o.w, n)
+    if !all_finite(x) || !all_finite(y.data) || !all_finite(t) || !all_finite(w) { fail .NotFinite }
+    if !in_order(t) || !in_order(x) { fail .Order }
+    let y = if axis == 0 { y.clone() } else { y.moveaxis(axis.to_i64(), 0) }
+    let rest = y.shape[1..y.shape.len()].to_vec()
+    let p = Data { x: x.to_vec(), y: flattened(y.data), w, d: nd.count(rest) * width<T>() }
+    let c = if o.method == .Qr { nearest(p, t, k, false)?.0 } else {
+        for i in 1..n { if x[i] == x[i - 1] { fail .Order } }
+        normal_equations(p, t, k)?
+    }
+    let shape: Vec<u64> = [t.len() - k - 1]
+    for s in rest { shape.push(s) }
+    BSpline { t: t.to_vec(), c: nd.of(shape, unflattened(c)), k, axis }
+}
+fn normal_equations(p: Data, t: [f64], k: u64) -> Vec<f64> fails { Error } {
+    let cols = t.len() - k - 1
+    let wide = k + 1
+    let m = observed(p.x, p.w, t, k)?
+    // the lower half: number j of row i belongs to the column i - j
+    let a = std.Vec.filled(cols * wide, 0.0f64)
+    let b = std.Vec.filled(cols * p.d, 0.0f64)
+    for i in 0..p.x.len() {
+        for r in 0..wide {
+            let row = m.from[i] + r
+            let v = m.a[i * wide + r]
+            for s in 0..r + 1 { a[row * wide + r - s] += v * m.a[i * wide + s] }
+            for q in 0..p.d { b[row * p.d + q] += v * p.w[i] * p.y[i * p.d + q] }
+        }
+    }
+    cholesky_band(mut a, cols, wide)?
+    for i in 0..cols { for q in 0..p.d {
+        let v = b[i * p.d + q]
+        for j in 1..std.num.min(wide, i + 1) { v -= a[i * wide + j] * b[(i - j) * p.d + q] }
+        b[i * p.d + q] = v / a[i * wide]
+    } }
+    for back in 1..cols + 1 { for q in 0..p.d {
+        let i = cols - back
+        let v = b[i * p.d + q]
+        for j in 1..std.num.min(wide, back) { v -= a[(i + j) * wide + j] * b[(i + j) * p.d + q] }
+        b[i * p.d + q] = v / a[i * wide]
+    } }
+    b
+}
+/// The triangle L with L L' = a, in place. Number j of row i belongs to the column i - j.
+fn cholesky_band(mut a: [f64], n: u64, wide: u64) fails { Error } {
+    for i in 0..n {
+        for back in 0..std.num.min(wide, i + 1) {
+            let j = std.num.min(wide, i + 1) - 1 - back
+            let v = a[i * wide + j]
+            for l in j + 1..std.num.min(wide, i + 1) { if l - j < wide { v -= a[i * wide + l] * a[(i - j) * wide + l - j] } }
+            if j > 0 { a[i * wide + j] = v / a[(i - j) * wide] } else {
+                if !(v > 0.0) { fail .Singular }
+                a[i * wide] = std.f64.sqrt(v)
+            }
+        }
+    }
+}
