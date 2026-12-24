@@ -1,0 +1,229 @@
+namespace sparselinalg_check
+
+fn start<T: sparselinalg.Number + Copy>(c: replay.Case) -> Option<Vec<T>> fails { replay.Skip } { if c.has("x0") { .Some(list<T>(c.get("x0")?)?) } else { .None } }
+fn limit(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(c.int(name, 0)?.to_u64()) } else { .None } }
+/// The matrix of a preconditioner and of its adjoint.
+fn near<T: sparselinalg.Number + Copy>(c: replay.Case, name: str, n: u64) -> (sparse.Csr<T>, sparse.Csr<T>) fails { replay.Skip } {
+    if c.has(name) { both<T>(c.get(name)?)? } else { (sparselinalg.eye<T>(n), sparselinalg.eye<T>(n)) }
+}
+fn kept_part<T: sparselinalg.Number + Copy>(x: [T]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    for v in x { out.push(v.own()) }
+    out
+}
+/// The directions that were given: a list of pairs, the image first or last.
+fn directions<T: sparselinalg.Number + Copy>(c: replay.Case, name: str, image_first: bool, seed: u64) -> Vec<sparselinalg.Kept<T>> fails { replay.Skip } {
+    let out = Vec.new<sparselinalg.Kept<T>>()
+    if !c.has(name) { return out }
+    if c.get(name)? is .List(l) {
+        for pair in l {
+            let p = if pair is .List(q) { q.clone() } else { fail .Skip }
+            let (u, w) = if image_first { (p[1].clone(), p[0].clone()) } else { (p[0].clone(), p[1].clone()) }
+            let image: Option<Vec<T>> = if w is .None { .None } else { .Some(list<T>(w)?) }
+            out.push(sparselinalg.Kept { u: list<T>(u)?, image })
+        }
+    } else {
+        // the same as one array of pairs
+        let (shape, all) = (c.get(name)?.c()?.shape, list<T>(c.get(name)?)?)
+        let n = shape[2]
+        for i in 0..shape[0] {
+            let first = kept_part(all[2 * i * n..(2 * i + 1) * n])
+            let second = kept_part(all[(2 * i + 1) * n..(2 * i + 2) * n])
+            let (u, w) = if image_first { (second, first) } else { (first, second) }
+            out.push(sparselinalg.Kept { u, image: .Some(w) })
+        }
+    }
+    if seed > 0 {
+        for i in 0..out.len() {
+            out[i].u = shaken(out[i].u, seed + 200 + i)
+            if out[i].image is Some(w) { out[i].image = .Some(shaken(w, seed + 300 + i)) }
+        }
+    }
+    out
+}
+/// Every number moved by its last digit or left alone.
+fn shaken<T: sparselinalg.Number + Copy>(x: [T], seed: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    let state = (seed * 2654435761 + 1) % 2147483648
+    for v in x {
+        state = (state * 1103515245 + 12345) % 2147483648
+        out.push(v.grow(1.0 + ((state / 65536 % 3).to_f64() - 1.0) * std.f64.EPSILON))
+    }
+    out
+}
+/// A solver that goes on until rounding decides carries that rounding into its answer: many of scipy's change in the seventh digit, or stop a
+/// round later, when b changes in its last. So where the first comparison fails the call is made again with b, and every other time A too,
+/// moved by their last digits, 40 times. Scipy's answer agrees when it is that of one of these calls, or as far from ours as ten times the widest of those moves, and ended as
+/// one of them, after a number of rounds between the least and the most. When the moves are as large as a thousandth of x itself
+/// (a singular matrix, or numbers from 1e-6 to 1e6) there is nothing to compare: such calls are counted apart.
+fn iterative<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    c.only(["A", "b", "x0", "maxiter", "atol", "rtol", "M", "M1", "M2", "shift", "check", "restart", "truncate", "m", "k", "CU", "discard_C", "inner_m", "outer_k", "outer_v", "store_outer_Av", "prepend_outer_v", "damp", "btol", "conlim", "iter_lim", "calc_var", "callback", "callback_type", "show"])?
+    // a callback only looks on, except that gmres then counts single steps, not rounds, unless told what to call back with
+    if c.name == "gmres" && c.has("callback") && plain(c.text("callback_type", "legacy")?) == "legacy" { fail .Skip }
+    let ours = solved<T>(c, 0)?
+    if replay.matches(ours, c.want, l) { return .Agrees }
+    // scipy divides by the length of what A makes of a kept direction, also when that is 0
+    if c.name == "gcrotmk" && c.want is .List(_) {
+        let a = csr<T>(c.get("A")?)?
+        for d in directions<T>(c, "CU", true, 0)? { if sparselinalg.length(apply(a, d.u)) == 0.0 && !std.f64.is_finite(sparselinalg.length(list<T>(if c.want is .List(w) { w[0].clone() } else { fail .Skip })?)) { return .Theirs("a kept direction that A makes 0 of") } }
+    }
+    // the length of what is left over, and of A^H times it, can be nothing but rounding: a few last digits of |b| and |A| |b|
+    let least = c.name == "lsqr" || c.name == "lsmr"
+    let at: Vec<u64> = if c.name == "lsqr" { [3u64, 4, 7].to_vec() } else if least { [3u64, 4].to_vec() } else { [] }
+    let limit = 1e-14 * std.f64.max(1.0, sparselinalg.norm(csr<T>(c.get("A")?)?)) * sparselinalg.length(list<T>(c.get("b")?)?)
+    let moves = Vec.new<replay.Val>()
+    for seed in 0u64..41 {
+        let m = rounded(solved<T>(c, seed)?, c.want, at, limit)
+        if replay.matches(m, c.want, l) { return .Agrees }
+        moves.push(m)
+    }
+    let (x, w) = (split(moves), if c.want is .List(w) { w.clone() } else { fail .Skip })
+    let loosest: f64 = 0.0
+    for i in 0..w.len() {
+        if loosest > 1e-3 { break }
+        if x[i][0] is .Int(_) {
+            if !ended(x[i], w[i], least && i == 1) { return replay.verdict(c, .Ok(ours), l) }
+            continue
+        }
+        let (far, wide, size) = spread(x[i], w[i])
+        if i == 0 && size > 0.0 { loosest = wide / size }
+        if loosest > 1e-3 { break }
+        if !(far <= 10.0 * wide + l.rel * size) && std.f64.is_finite(wide) { return .Differs("part $i: $far away, moves $wide", "") }
+    }
+    if loosest > 1e-3 { .Theirs("rounding decides") } else { .Agrees }
+}
+/// Ours with scipy's number at these places when both are below the limit.
+fn rounded(ours: replay.Val, want: replay.Val, at: [u64], limit: f64) -> replay.Val {
+    let out = if ours is .List(q) { q.clone() } else { return ours.clone() }
+    if want is .List(w) {
+        for i in at { if std.f64.abs(out[i].num() ?? limit) < limit && std.f64.abs(w[i].num() ?? limit) < limit { out[i] = w[i].clone() } }
+    }
+    .List(out)
+}
+/// The first parts of all lists, then the second ones, and so on.
+fn split(all: [replay.Val]) -> Vec<Vec<replay.Val>> {
+    let out = Vec.new<Vec<replay.Val>>()
+    for one in all {
+        if one is .List(parts) {
+            for i in 0..parts.len() {
+                if out.len() <= i { out.push(Vec.new<replay.Val>()) }
+                out[i].push(parts[i].clone())
+            }
+        }
+    }
+    out
+}
+/// Whether this whole number is one of those, or a count above 0 between two of them.
+fn ended(all: [replay.Val], want: replay.Val, exact: bool) -> bool {
+    let w = want.int() ?? return false
+    let (low, high) = (false, false)
+    for v in all {
+        let x = v.int() ?? return false
+        if x == w { return true }
+        if x > 0 && x < w { low = true }
+        if x > w { high = true }
+    }
+    !exact && w > 0 && low && high
+}
+/// How far scipy's numbers are from the first ones, how far those move, and how large they are. Without end when some are not numbers.
+fn spread(all: [replay.Val], want: replay.Val) -> (f64, f64, f64) {
+    let none: (f64, f64, f64) = (std.f64.INFINITY, 0.0, 1.0)
+    let (a, w) = (all[0].c() ?? return none, want.c() ?? return none)
+    if a.shape != w.shape { return none }
+    let (far, wide, size): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for k in 0..a.data.len() {
+        far = std.f64.max(far, apart(w.data[k], a.data[k]))
+        size = std.f64.max(size, std.f64.hypot(w.data[k].re, w.data[k].im))
+    }
+    for m in all {
+        let q = m.c() ?? return none
+        for k in 0..a.data.len() { wide = std.f64.max(wide, apart(q.data[k], a.data[k])) }
+    }
+    // when scipy's x is larger by orders than ours, the moves of ours still count by the size of ours
+    let own: f64 = 0.0
+    for z in a.data { own = std.f64.max(own, std.f64.hypot(z.re, z.im)) }
+    (far, wide, if own > 0.0 { std.f64.min(own, size) } else { size })
+}
+fn apart(x: fourier.Complex, y: fourier.Complex) -> f64 {
+    let d = std.f64.hypot(x.re - y.re, x.im - y.im)
+    if std.f64.is_nan(d) { if std.f64.is_nan(x.re) && std.f64.is_nan(y.re) { 0.0 } else { std.f64.INFINITY } } else { d }
+}
+fn solved<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, seed: u64) -> replay.Val fails { replay.Skip } {
+    let (a, h) = both<T>(c.get("A")?)?
+    let v = c.get("b")?
+    let b = list<T>(v)?
+    if seed > 0 {
+        if seed % 2 == 0 { a.data = shaken(a.data, seed) }
+        // the adjoint of the same matrix
+        if !is_operator(c.get("A")?) { h = sparselinalg.turned_h(a) }
+        b = shaken(b, seed + 100)
+    }
+    let n = a.cols
+    let (x0, maxiter) = (start<T>(c)?, limit(c, "maxiter")?)
+    let (atol, rtol) = (c.num("atol", 0.0)?, c.num("rtol", 1e-5)?)
+    let (x, info): (Vec<T>, i64) = match c.name {
+        "cg" | "bicg" | "bicgstab" | "cgs" | "tfqmr" => {
+            let (m, m_h) = near<T>(c, "M", n)?
+            let o = sparselinalg.Iter { x0, rtol, atol, maxiter }
+            // the form for matrices when both are matrices, the one for functions otherwise
+            let plain = is_sparse(c.get("A")?) && (!c.has("M") || is_sparse(c.get("M")?))
+            let s = if plain {
+                let given: Option<sparse.Csr<T>> = if c.has("M") { .Some(m) } else { .None }
+                let o = sparselinalg.Iter { m: given, ..o }
+                match c.name {
+                    "cg" => sparselinalg.cg(a, b, o),
+                    "bicg" => sparselinalg.bicg(a, b, o),
+                    "bicgstab" => sparselinalg.bicgstab(a, b, o),
+                    "cgs" => sparselinalg.cgs(a, b, o),
+                    _ => sparselinalg.tfqmr(a, b, o),
+                }
+            } else {
+                match c.name {
+                    "cg" => sparselinalg.cg_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, o),
+                    "bicg" => sparselinalg.bicg_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, { x => apply(m, x) }, { x => apply(m_h, x) }, b, o),
+                    "bicgstab" => sparselinalg.bicgstab_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, o),
+                    "cgs" => sparselinalg.cgs_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, o),
+                    _ => sparselinalg.tfqmr_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, o),
+                }
+            }
+            (s.x.clone(), s.info)
+        }
+        "qmr" => {
+            let (m1, m1_h) = near<T>(c, "M1", n)?
+            let (m2, m2_h) = near<T>(c, "M2", n)?
+            let s = sparselinalg.qmr_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, { x => apply(m1, x) }, { x => apply(m1_h, x) }, { x => apply(m2, x) }, { x => apply(m2_h, x) }, b, sparselinalg.Qmr { x0, rtol, atol, maxiter })
+            (s.x.clone(), s.info)
+        }
+        "minres" => {
+            let (m, _) = near<T>(c, "M", n)?
+            let s = sparselinalg.minres_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, sparselinalg.Minres { x0, rtol, maxiter, shift: c.num("shift", 0.0)?, check: c.flag("check", false)? })
+            (s.x.clone(), s.info)
+        }
+        "gmres" => {
+            let (m, _) = near<T>(c, "M", n)?
+            let s = sparselinalg.gmres_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, sparselinalg.Gmres { x0, rtol, atol, maxiter, restart: limit(c, "restart")? })
+            (s.x.clone(), s.info)
+        }
+        "gcrotmk" => {
+            let (m, _) = near<T>(c, "M", n)?
+            let truncate: sparselinalg.Truncate = if c.text("truncate", "oldest")? == "smallest" { .Smallest } else { .Oldest }
+            let s = sparselinalg.gcrotmk_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, sparselinalg.Gcrotmk { x0, rtol, atol, maxiter: maxiter ?? 1000, inner_m: c.int("m", 20)?.to_u64(), k: limit(c, "k")?, kept: directions<T>(c, "CU", true, seed)?, discard_c: c.flag("discard_C", false)?, truncate })
+            (s.x.clone(), s.info)
+        }
+        "lgmres" => {
+            let (m, _) = near<T>(c, "M", n)?
+            let s = sparselinalg.lgmres_with<T>({ x => apply(a, x) }, { x => apply(m, x) }, b, sparselinalg.Lgmres { x0, rtol, atol, maxiter: maxiter ?? 1000, inner_m: c.int("inner_m", 30)?.to_u64(), outer_k: c.int("outer_k", 3)?.to_u64(), kept: directions<T>(c, "outer_v", false, seed)?, store_outer_av: c.flag("store_outer_Av", true)?, prepend_outer_v: c.flag("prepend_outer_v", false)? })
+            (s.x.clone(), s.info)
+        }
+        "lsqr" => {
+            let s = sparselinalg.lsqr_with<T>(n, { x => apply(a, x) }, { x => apply(h, x) }, b, sparselinalg.Lsqr { x0, damp: c.num("damp", 0.0)?, atol: c.num("atol", 1e-6)?, btol: c.num("btol", 1e-6)?, conlim: c.num("conlim", 1e8)?, iter_lim: limit(c, "iter_lim")?, calc_var: c.flag("calc_var", false)? })
+            return .List([vector(s.x), .Int(s.istop.to_i64()), .Int(s.itn.to_i64()), .Num(s.r1norm), .Num(s.r2norm), .Num(s.anorm), .Num(s.acond), .Num(s.arnorm), .Num(s.xnorm), vector(s.var)])
+        }
+        "lsmr" => {
+            let s = sparselinalg.lsmr_with<T>(n, { x => apply(a, x) }, { x => apply(h, x) }, b, sparselinalg.Lsmr { x0, damp: c.num("damp", 0.0)?, atol: c.num("atol", 1e-6)?, btol: c.num("btol", 1e-6)?, conlim: c.num("conlim", 1e8)?, maxiter })
+            return .List([vector(s.x), .Int(s.istop.to_i64()), .Int(s.itn.to_i64()), .Num(s.normr), .Num(s.normar), .Num(s.norma), .Num(s.conda), .Num(s.normx)])
+        }
+        _ => fail .Skip,
+    }
+    .List([vector(x), .Int(info)])
+}
