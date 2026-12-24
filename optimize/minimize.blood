@@ -12,6 +12,12 @@ pub enum Method {
     Tnc(Tnc)
     /// Sequential least squares, with constraints.
     Slsqp(Slsqp)
+    /// Linear models on a simplex, with constraints and without derivatives.
+    Cobyla(Cobyla)
+    /// Quadratic models inside a sphere, with constraints and without derivatives.
+    Cobyqa(Cobyqa)
+    /// Sequential quadratic programming inside a sphere, with a barrier for inequalities; uses the derivatives of the constraints.
+    TrustConstr(TrustConstr)
     /// Powell's dogleg; the Hessian must be positive definite.
     Dogleg(TrustRegion)
     /// Conjugate gradients inside a sphere of trust.
@@ -101,6 +107,29 @@ priv fn Minimize.settled(o: Minimize) -> Method {
             q.ub = o.ub.clone()
             .Slsqp(q)
         }
+        .Cobyla(p) => {
+            let q = p.clone()
+            q.tol = o.tol ?? q.tol
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .Cobyla(q)
+        }
+        .Cobyqa(p) => {
+            let q = p.clone()
+            q.final_tr_radius = o.tol ?? q.final_tr_radius
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .Cobyqa(q)
+        }
+        .TrustConstr(p) => {
+            let q = p.clone()
+            q.xtol = o.tol ?? q.xtol
+            q.gtol = o.tol ?? q.gtol
+            q.barrier_tol = o.tol ?? q.barrier_tol
+            q.lb = o.lb.clone()
+            q.ub = o.ub.clone()
+            .TrustConstr(q)
+        }
         .Dogleg(p) => .Dogleg(p.with_tol(o.tol)),
         .TrustNcg(p) => .TrustNcg(p.with_tol(o.tol)),
         .TrustExact(p) => .TrustExact(p.with_tol(o.tol)),
@@ -185,30 +214,54 @@ pub fn minimize_constrained(x0: [f64], f: [f64] -> f64 from {}, con: [f64] -> Ve
 }
 
 /// Everything at once: `tell` answers whatever the options say is given.
-pub fn minimize_ask(x0: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Minimize = Minimize {}) -> OptimizeResult {
+pub fn minimize_ask(x0: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, move o: Minimize = Minimize {}) -> OptimizeResult {
     let method = o.settled()
     assert o.constraints.len() == 0 || method.takes_constraints()
     if o.lb.len() > 0 {
         let n = x0.len()
         assert o.lb.len() == n && o.ub.len() == n
         for i in 0..n { assert !(o.ub[i] < o.lb[i]) }
-        if method is .LbfgsB(_) || method is .Slsqp(_) || method is .Tnc(_) {
+        let simplex = method is .Cobyla(_) || method is .Cobyqa(_)
+        if simplex { join_close(mut o.lb, mut o.ub) }
+        if simplex || method is .LbfgsB(_) || method is .Slsqp(_) || method is .Tnc(_) {
             let free = Vec.new<u64>()
             for i in 0..n { if o.lb[i] != o.ub[i] { free.push(i) } }
-            if free.len() == 0 { return all_fixed(o, tell) }
-            let by_differences = o.jac != .Given || method is .Tnc(_)
+            if method is .Cobyqa(p) {
+                // the limits count the fixed variables too
+                let q = p.clone()
+                q.maxfev = .Some(q.maxfev ?? 500 * n)
+                q.maxiter = .Some(q.maxiter ?? 1000 * n)
+                method = .Cobyqa(q)
+            }
+            if free.len() == 0 { return all_fixed(o, method, tell) }
+            let by_differences = o.jac != .Given || simplex || method is .Tnc(_)
             for c in o.constraints { if c.jac != .Given && c.matrix.is_none() { by_differences = true } }
             if free.len() < n && by_differences { return without_fixed(x0, free, method, tell, o) }
         }
     }
     run_method(x0, method, tell, o)
 }
-priv fn Method.takes_constraints(m: Method) -> bool { m is .Slsqp(_) }
-priv fn all_fixed(o: Minimize, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> OptimizeResult {
+priv fn Method.takes_constraints(m: Method) -> bool { m is .Slsqp(_) || m is .Cobyla(_) || m is .Cobyqa(_) || m is .TrustConstr(_) }
+/// Makes bounds the same that only rounding holds apart.
+priv fn join_close(mut lb: [f64], mut ub: [f64]) {
+    let size: f64 = 1.0
+    for i in 0..lb.len() { for v in [lb[i], ub[i]] { if std.f64.is_finite(v) { size = std.f64.max(size, std.f64.abs(v)) } } }
+    let tol = 10.0 * EPS * lb.len().to_f64() * size
+    for i in 0..lb.len() {
+        if !(std.f64.abs(lb[i] - ub[i]) < tol) { continue }
+        lb[i] = held(0.5 * (lb[i] + ub[i]), lb[i], ub[i])
+        ub[i] = lb[i]
+    }
+}
+priv fn all_fixed(o: Minimize, method: Method, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> OptimizeResult {
     let x = o.lb.clone()
     let none = Vec.new<f64>()
     let fun = tell(.Value, x, mut none)
     let maxcv = worst_violation(o.constraints, all_values(o.constraints, x, tell))
+    if method is .Cobyqa(p) {
+        let ok = std.f64.is_finite(fun) && maxcv <= p.feasibility_tol
+        return OptimizeResult { x, fun, nfev: 1, success: ok, status: 2, message: "All variables are fixed by the bound constraints", maxcv }
+    }
     let message = "All independent variables were fixed by bounds."
     if o.constraints.len() > 0 { message = "All independent variables were fixed by bounds at values that satisfy the constraints." }
     if maxcv > 0.0 { message = "All independent variables were fixed by bounds, but the independent variables do not satisfy the constraints exactly. (Maximum violation: ${maxcv})." }
@@ -221,10 +274,14 @@ priv fn without_fixed(x0: [f64], free: [u64], move method: Method, tell: (Ask, [
     let less = o.clone()
     less.lb = picked(o.lb, free)
     less.ub = picked(o.ub, free)
-    less.method = .Some(method)
-    // a matrix meets the fixed variables too, so it answers as a function does
+    less.method = .Some(method.clone())
+    // a matrix meets the fixed variables too: they move its limits, or it answers as a function does
     for i in 0..less.constraints.len() {
         if less.constraints[i].matrix.is_none() { continue }
+        if method is .Cobyqa(_) {
+            less.constraints[i] = o.constraints[i].without_columns(o.lb, free)
+            continue
+        }
         less.constraints[i].matrix = .None
         less.constraints[i].jac = .Given
     }
@@ -254,6 +311,20 @@ priv fn without_fixed(x0: [f64], free: [u64], move method: Method, tell: (Ask, [
     r.lbfgs = .None
     r
 }
+/// A matrix for the free variables alone, the others being where `at` has them.
+priv fn Constraint.without_columns(c: Constraint, at: [f64], free: [u64]) -> Constraint {
+    let out = c.clone()
+    if c.matrix is .Some(a) {
+        let rows = a.shape[0]
+        let rest = at.to_vec()
+        for j in free { rest[j] = 0.0 }
+        let moved = linalg.matvec(a.data, rest, rows, at.len())
+        out.matrix = .Some(nd.of([rows, free.len()], picked_columns(a.data, at.len(), free)))
+        out.lb = std.Vec.from_fn(rows, { i => each_or_one(c.lb, i) - moved[i] })
+        out.ub = std.Vec.from_fn(rows, { i => each_or_one(c.ub, i) - moved[i] })
+    }
+    out
+}
 priv fn picked_columns(a: [f64], n: u64, which: [u64]) -> Vec<f64> {
     let out = Vec.with_capacity<f64>(a.len() / n * which.len())
     for i in 0..a.len() / n { for j in which { out.push(a[i * n + j]) } }
@@ -270,6 +341,9 @@ priv fn run_method(x0: [f64], method: Method, tell: (Ask, [f64], mut Vec<f64>) -
         .LbfgsB(p) => lbfgsb(x0, o.jac, tell, p),
         .Tnc(p) => tnc(x0, o.jac, tell, p),
         .Slsqp(p) => slsqp(x0, o.jac, o.constraints, tell, p),
+        .Cobyla(p) => cobyla(x0, o.constraints, tell, p),
+        .Cobyqa(p) => cobyqa(x0, o.constraints, tell, p),
+        .TrustConstr(p) => trust_constr(x0, o.jac, o.hess, o.constraints, tell, p),
         .Dogleg(p) => trust_minimize(x0, .Dogleg, o.hess, tell, p),
         .TrustNcg(p) => trust_minimize(x0, .Ncg, o.hess, tell, p),
         .TrustExact(p) => trust_minimize(x0, .Exact, o.hess, tell, p),
