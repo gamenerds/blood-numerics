@@ -1,10 +1,104 @@
 namespace differentiate_check
 
+fn options(c: replay.Case) -> differentiate.Derivative fails { replay.Skip } {
+    let o = differentiate.Derivative { maxiter: c.int("maxiter", 10)?.to_u64(), order: c.int("order", 8)?.to_u64(), step_factor: c.num("step_factor", 2.0)? }
+    if c.has("atol") { o.atol = c.num("atol", 0.0)? }
+    if c.has("rtol") { o.rtol = c.num("rtol", 0.0)? }
+    if c.has("initial_step") { o.initial_step = c.f("initial_step")?.data.clone() }
+    if c.has("step_direction") {
+        o.step_direction = []
+        for v in c.f("step_direction")?.data { o.step_direction.push(if v > 0.0 { .Right } else if v < 0.0 { .Left } else { .Both }) }
+    }
+    o
+}
+fn code(s: differentiate.DerivativeStatus) -> f64 { match s { .Converged => 0.0, .ErrorIncreased => -1.0, .NotConverged => -2.0, .NotFinite => -3.0, .Stopped => -4.0, .InProgress => 1.0 } }
+fn vals(v: [f64]) -> replay.Val { .Arr(.F64(nd.list(v))) }
+/// The status, the iterations and the calls of each, then the derivatives, then the errors.
+fn listed(rows: [differentiate.DerivativeResult]) -> replay.Val {
+    let (counts, df, error) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    for r in rows {
+        for v in [code(r.status), r.nit.to_f64(), r.nfev.to_f64()] { counts.push(v) }
+        df.push(r.df)
+        error.push(r.error)
+    }
+    .List([vals(counts), vals(df), vals(error)])
+}
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.text("fn", "")?
+    let p = c.f("p")?.data.clone()
+    let x = c.f("x")?.data.clone()
+    let o = options(c)?
     match c.name {
+        "derivative" => {
+            // as scipy does it for arrays: each point with a step, a direction and constants of its own
+            let rows = Vec.new<differentiate.DerivativeResult>()
+            let per = p.len() / x.len()
+            for i in 0..x.len() {
+                let each = differentiate.Derivative { atol: o.atol, rtol: o.rtol, maxiter: o.maxiter, order: o.order, step_factor: o.step_factor, initial_step: [o.initial_step[i % o.initial_step.len()]], step_direction: [o.step_direction[i % o.step_direction.len()]] }
+                let q = p[i * per..(i + 1) * per]
+                rows.push(if c.has("stop") {
+                    let last = c.int("stop", 0)?.to_u64()
+                    differentiate.derivative_while({ t => one(name, q, t) }, x[i], { r => r.nit < last }, each)
+                } else { differentiate.derivative({ t => one(name, q, t) }, x[i], each) })
+            }
+            listed(rows)
+        }
+        "many" => listed(differentiate.derivative_of_many({ t, out => many(name, t, mut out) }, 4, x[0], o)),
+        "jacobian" => {
+            let r = differentiate.jacobian({ v, out => field(name, p, v, mut out) }, c.int("rows", 1)?.to_u64(), x, o)
+            let counts = Vec.new<f64>()
+            for k in 0..r.df.data.len() { for v in [code(r.status.data[k]), r.nit.data[k].to_f64(), r.nfev.data[k].to_f64()] { counts.push(v) } }
+            .List([vals(counts), vals(r.df.data), vals(r.error.data)])
+        }
+        "hessian" => {
+            let r = differentiate.hessian({ v => scalar(name, v) }, x, o)
+            let counts = Vec.new<f64>()
+            for k in 0..r.ddf.data.len() { for v in [code(r.status.data[k]), r.nfev.data[k].to_f64()] { counts.push(v) } }
+            .List([vals(counts), vals(r.ddf.data), vals(r.error.data)])
+        }
         _ => fail .Skip,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+fn floats(v: replay.Val) -> Vec<f64> { if v is .Arr(.F64(a)) { a.data.clone() } else { [] } }
+/// The errors are differences of nearly equal numbers, so they and what depends on them, the number of iterations, are partly made of rounding errors.
+/// `slack` is how far the answers of scipy move, number by number, when each value of the function gets another rounding error; ten times that is allowed.
+/// Where the number of iterations moves so, that derivative may end otherwise and differ by twice both errors: an error is only the last change, and as
+/// the steps get shorter rounding errors double with each iteration or grow faster, so all changes together are at most twice the last one.
+fn near(got: replay.Val, want: replay.Val, slack: replay.Val) -> replay.Verdict {
+    if got is .List(g) {
+        if want is .List(w) {
+            if slack is .List(s) {
+                let (counts, wanted, moves) = (floats(g[0]), floats(w[0]), floats(s[0]))
+                let n = floats(w[1]).len()
+                if n == 0 || floats(g[1]).len() != n || counts.len() != wanted.len() { return .Differs("${floats(g[1]).len()} derivatives", "$n") }
+                let each = counts.len() / n
+                for i in 0..n {
+                    let moved = false
+                    for k in i * each..(i + 1) * each { if moves[k] > 0.0 { moved = true } }
+                    if !moved { for k in i * each..(i + 1) * each { if counts[k] != wanted[k] { return .Differs("derivative $i: ${counts[k]}", "${wanted[k]}") } } }
+                    let free = if moved { 2.0 * (floats(g[2])[i] + floats(w[2])[i]) } else { 0.0 }
+                    for part in 1..3u64 {
+                        if moved && part == 2 { continue }
+                        let (a, b) = (floats(g[part])[i], floats(w[part])[i])
+                        if !replay.matches(vals([a]), vals([b]), replay.Loose { abs: 10.0 * floats(s[part])[i] + free }) { return .Differs("part $part of $i: $a", "$b") }
+                    }
+                }
+                return .Agrees
+            }
+        }
+    }
+    .Differs(got.brief(), want.brief())
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    let got = answer(c) ?? return .NotOffered
+    let slack = c.get("slack") ?? return .NotOffered
+    let verdict = near(got, c.want, slack)
+    if verdict is .Differs(_, _) && c.has("right") {
+        let right = c.get("right") ?? return verdict
+        let right_slack = c.get("right_slack") ?? return verdict
+        if near(got, right, right_slack) is .Agrees { return .Theirs("rounding errors in the weights, in BUGS.md; with exact weights the answers agree") }
+    }
+    verdict
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

@@ -1,1 +1,188 @@
 namespace differentiate
+
+const EPS: f64 = 2.220446049250313e-16
+
+/// On which side of x the function is looked at.
+@derive(Copy, Eq)
+pub enum StepDirection { Both, Right, Left }
+pub struct Derivative {
+    /// Done when the error is below atol + rtol |derivative|.
+    pub atol: f64 = 2.2250738585072014e-308
+    pub rtol: f64 = 1.4901161193847656e-8
+    pub maxiter: u64 = 10
+    /// The formula is exact for polynomials up to this degree; an odd order counts as the next even one.
+    pub order: u64 = 8
+    /// the longest step, and by what it is divided from one iteration to the next. For `jacobian` and `hessian` the steps may be one for each unknown.
+    pub initial_step: Vec<f64> = [0.5]
+    pub step_factor: f64 = 2.0
+    /// one, or for `jacobian` one for each unknown
+    pub step_direction: Vec<StepDirection> = [.Both]
+}
+@derive(Copy, Eq)
+pub enum DerivativeStatus {
+    Converged
+    /// The error estimate grew to more than ten times that of the iteration before.
+    ErrorIncreased
+    NotConverged
+    NotFinite
+    /// The caller stopped it.
+    Stopped
+    InProgress
+}
+/// `error` is the difference to the iteration before. `nfev` counts the points at which the function was called.
+@derive(Copy)
+pub struct DerivativeResult { pub df: f64, pub error: f64, pub status: DerivativeStatus, pub nit: u64, pub nfev: u64, pub x: f64 }
+pub fn DerivativeResult.success(r: DerivativeResult) -> bool { r.status == .Converged }
+
+/// The derivative of `f` at x by finite differences, with steps that get shorter and all fit into one formula, so that each iteration needs only two new points.
+pub fn derivative(f: f64 -> f64 from { f }, x: f64, o: Derivative = Derivative {}) -> DerivativeResult { derivative_while({ t => f(t) }, x, { _ => true }, o) }
+/// The same; before the first iteration and after each one `goes_on` sees how far it is, and it ends when that says no.
+pub fn derivative_while(f: f64 -> f64 from { f }, x: f64, goes_on: DerivativeResult -> bool from { goes_on }, o: Derivative = Derivative {}) -> DerivativeResult {
+    assert o.initial_step.len() == 1 && o.step_direction.len() == 1
+    refined({ t, out => out[0] = f(t) }, 1, x, o.initial_step[0], o.step_direction[0], { r => goes_on(r[0]) }, o)[0]
+}
+/// The derivatives of a function that writes `count` numbers, each with its own error and number of iterations.
+pub fn derivative_of_many(f: (f64, mut [f64]) -> () from { f }, count: u64, x: f64, o: Derivative = Derivative {}) -> Vec<DerivativeResult> {
+    assert o.initial_step.len() == 1 && o.step_direction.len() == 1
+    refined({ t, out => f(t, mut out) }, count, x, o.initial_step[0], o.step_direction[0], { _ => true }, o)
+}
+
+/// The weights of the points h_i for the derivative at 0 of the polynomial through them and 0. The weight of 0 itself comes last.
+fn weights(h: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(h.len() + 1)
+    let rest: f64 = 0.0
+    for i in 0..h.len() {
+        let w = 1.0 / h[i]
+        for j in 0..h.len() { if j != i { w *= h[j] / (h[j] - h[i]) } }
+        out.push(w)
+        rest -= 1.0 / h[i]
+    }
+    out.push(rest)
+    out
+}
+fn refined(f: (f64, mut [f64]) -> () from { f }, count: u64, x: f64, h0: f64, direction: StepDirection, goes_on: [DerivativeResult] -> bool from { goes_on }, o: Derivative) -> Vec<DerivativeResult> {
+    assert o.atol >= 0.0 && o.rtol >= 0.0 && o.step_factor > 0.0 && o.step_factor != 1.0 && o.maxiter > 0 && o.order > 0
+    let both = direction == .Both
+    // Pairs of points on both sides have steps that shrink by the factor, points on one side by its root, so an iteration always adds two.
+    let shrink = if both { o.step_factor } else { std.f64.sqrt(o.step_factor) }
+    let terms = (o.order + 1) / 2
+    let points = if both { terms } else { 2 * terms }
+    let steps = Vec.with_capacity<f64>(2 * points)
+    for k in 0..points { steps.push(1.0 / std.f64.pow(shrink, k.to_f64())) }
+    if both { for k in 0..points { steps.push(-steps[k]) } }
+    let w = weights(steps)
+    let at_x = std.Vec.filled(count, 0.0f64)
+    f(x, mut at_x)
+    let out = std.Vec.filled(count, DerivativeResult { df: std.f64.NAN, error: std.f64.NAN, status: .InProgress, nit: 0, nfev: 1, x })
+    let h = if h0 > 0.0 { h0 } else { std.f64.NAN }
+    let sign = if direction == .Left { -1.0 } else { 1.0 }
+    // the values at the steps so far, and those on the other side
+    let (near, far) = (Vec.new<f64>(), Vec.new<f64>())
+    let there = std.Vec.filled(count, 0.0f64)
+    let (taken, nfev, left): (u64, u64, u64) = (0, 1, count)
+    let going = goes_on(out)
+    for nit in 1..=o.maxiter {
+        if !going || left == 0 { break }
+        let more: u64 = if both { 1 } else { 2 }
+        for _ in 0..(if nit == 1 { points } else { more }) {
+            let step = h / std.f64.pow(shrink, taken.to_f64())
+            f(x + sign * step, mut there)
+            for v in there { near.push(v) }
+            if both {
+                f(x - step, mut there)
+                for v in there { far.push(v) }
+            }
+            taken += 1
+            nfev += 3 - more
+        }
+        let scale = h / std.f64.pow(shrink, (taken - points).to_f64())
+        for c in 0..count {
+            if out[c].status != .InProgress { continue }
+            // for pairs the value at x has no weight, but it still has to be finite
+            let sum = at_x[c] * (if both { 0.0 } else { w[points] })
+            for k in 0..points {
+                let at = (taken - points + k) * count + c
+                sum += w[k] * (if both { near[at] - far[at] } else { near[at] })
+            }
+            let df = sign * sum / scale
+            let before = out[c]
+            let error = std.f64.abs(df - before.df)
+            let status: DerivativeStatus = if error < o.atol + o.rtol * std.f64.abs(df) { .Converged } else if !std.f64.is_finite(x) || !std.f64.is_finite(df) { .NotFinite } else if error > 10.0 * before.error { .ErrorIncreased } else { .InProgress }
+            out[c] = DerivativeResult { df: if status == .NotFinite { std.f64.NAN } else { df }, error, status, nit, nfev, x }
+            if status != .InProgress { left -= 1 }
+        }
+        going = goes_on(out)
+    }
+    for c in 0..count { if out[c].status == .InProgress { out[c].status = if going { .NotConverged } else { .Stopped } } }
+    out
+}
+
+/// A row for each value of the function and a column for each unknown.
+pub struct JacobianResult { pub df: nd.Array<f64>, pub error: nd.Array<f64>, pub status: nd.Array<DerivativeStatus>, pub nit: nd.Array<u64>, pub nfev: nd.Array<u64> }
+pub fn JacobianResult.success(r: JacobianResult) -> bool { all_converged(r.status) }
+fn all_converged(s: nd.Array<DerivativeStatus>) -> bool {
+    for v in s.data { if v != .Converged { return false } }
+    true
+}
+/// The matrix of derivatives of a function that writes `count` numbers.
+pub fn jacobian(f: ([f64], mut [f64]) -> () from { f }, count: u64, x: [f64], o: Derivative = Derivative {}) -> JacobianResult {
+    let m = x.len()
+    assert (o.initial_step.len() == 1 || o.initial_step.len() == m) && (o.step_direction.len() == 1 || o.step_direction.len() == m)
+    let columns = Vec.with_capacity<Vec<DerivativeResult>>(m)
+    for j in 0..m {
+        let moved = x.to_vec()
+        columns.push(refined({ t, out =>
+            moved[j] = t
+            f(moved, mut out[0..count])
+        }, count, x[j], o.initial_step[if o.initial_step.len() == 1 { 0 } else { j }], o.step_direction[if o.step_direction.len() == 1 { 0 } else { j }], { _ => true }, o))
+    }
+    let (df, error, status, nit, nfev) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<DerivativeStatus>(), Vec.new<u64>(), Vec.new<u64>())
+    for i in 0..count {
+        for j in 0..m {
+            let r = columns[j][i]
+            df.push(r.df)
+            error.push(r.error)
+            status.push(r.status)
+            nit.push(r.nit)
+            nfev.push(r.nfev)
+        }
+    }
+    JacobianResult { df: nd.of([count, m], df), error: nd.of([count, m], error), status: nd.of([count, m], status), nit: nd.of([count, m], nit), nfev: nd.of([count, m], nfev) }
+}
+
+pub struct HessianResult { pub ddf: nd.Array<f64>, pub error: nd.Array<f64>, pub status: nd.Array<DerivativeStatus>, pub nfev: nd.Array<u64> }
+pub fn HessianResult.success(r: HessianResult) -> bool { all_converged(r.status) }
+/// The second derivatives: in row i and column j that by the unknown i and then by the unknown j. Each comes from differences of first derivatives, which are
+/// taken a hundred times as exactly. The two halves are not made equal; how far they differ says something about the error.
+pub fn hessian(f: [f64] -> f64 from { f }, x: [f64], o: Derivative = Derivative {}) -> HessianResult {
+    let m = x.len()
+    assert (o.initial_step.len() == 1 || o.initial_step.len() == m) && o.step_direction.len() == 1 && o.step_direction[0] == .Both
+    let inner = Derivative { atol: o.atol, rtol: (if o.rtol > 0.0 { std.f64.max(o.rtol, 100.0 * EPS) } else { 0.0 }) / 100.0, maxiter: o.maxiter, order: o.order, step_factor: o.step_factor }
+    let (ddf, error, status, nfev) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<DerivativeStatus>(), Vec.new<u64>())
+    for i in 0..m {
+        for j in 0..m {
+            let moved = x.to_vec()
+            let calls: u64 = 0
+            let r = refined({ t, out =>
+                moved[j] = t
+                let first = slope_along({ v => f(v) }, moved, i, o.initial_step[if o.initial_step.len() == 1 { 0 } else { i }], inner)
+                calls += first.nfev
+                out[0] = first.df
+            }, 1, x[j], o.initial_step[if o.initial_step.len() == 1 { 0 } else { j }], .Both, { _ => true }, o)[0]
+            ddf.push(r.df)
+            error.push(r.error)
+            status.push(r.status)
+            nfev.push(calls)
+        }
+    }
+    HessianResult { ddf: nd.of([m, m], ddf), error: nd.of([m, m], error), status: nd.of([m, m], status), nfev: nd.of([m, m], nfev) }
+}
+/// The derivative by the unknown i.
+@inline(never)
+fn slope_along(f: [f64] -> f64 from { f }, x: [f64], i: u64, h: f64, o: Derivative) -> DerivativeResult {
+    let moved = x.to_vec()
+    refined({ t, out =>
+        moved[i] = t
+        out[0] = f(moved)
+    }, 1, x[i], h, .Both, { _ => true }, o)[0]
+}
