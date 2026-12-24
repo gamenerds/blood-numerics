@@ -1,0 +1,219 @@
+namespace sparse_check
+
+/// The answer to `format.op`, in numbers of the kind T.
+fn method<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str) -> replay.Val fails { replay.Skip } {
+    match mat<T>(c.get("self")?)? {
+        .Csr(a) => on_csr(c, op, a)?,
+        .Csc(a) => try { on_csc(c, op, a)? } catch { replay.Skip.Skip => on_csr(c, op, a.to_csr())? },
+        .Coo(a) => on_coo(c, op, a)?,
+        .Bsr(a) => on_bsr(c, op, a)?,
+        .Dia(a) => on_dia(c, op, a)?,
+        .Lil(a) => on_lil(c, op, a)?,
+        .Dok(a) => on_dok(c, op, a)?,
+    }
+}
+fn by_level(c: replay.Case, op: str, l: u64) -> replay.Val fails { replay.Skip } {
+    match l {
+        0 => method<bool>(c, op)?,
+        1 => method<i64>(c, op)?,
+        2 => method<f64>(c, op)?,
+        _ => method<fourier.Complex>(c, op)?,
+    }
+}
+fn level_of_type(name: str) -> u64 fails { replay.Skip } {
+    match name {
+        "bool" => 0,
+        "int64" | "int32" | "int" | "i" | "l" => 1,
+        "float64" | "float" | "d" => 2,
+        "complex128" | "complex" | "D" => 3,
+        _ => fail .Skip,
+    }
+}
+fn on_array(c: replay.Case, format: str, op: str) -> replay.Val fails { replay.Skip } {
+    if op == "new" { return made(c, format)? }
+    let v = c.get("self")?
+    let l = level(v)
+    match op {
+        "astype" => {
+            let to = level_of_type(c.text("dtype", "")?)?
+            match l {
+                0 => cast<bool>(v, to)?,
+                1 => cast<i64>(v, to)?,
+                2 => cast<f64>(v, to)?,
+                _ => cast<fourier.Complex>(v, to)?,
+            }
+        }
+        "tocsr" | "tocsc" | "tocoo" | "todia" | "tolil" | "todok" | "tobsr" | "asformat" => {
+            let to = if op == "asformat" { c.text("format", format)? } else { op[2..std.text.len(op)].clone() }
+            let block: Option<(u64, u64)> = .None
+            if c.has("blocksize") {
+                let b = as_u64(c.get("blocksize")?.list()?)
+                block = .Some((b[0], b[1]))
+            }
+            match l {
+                0 => sp(through(coo_of<bool>(v)?, to, block)?),
+                1 => sp(through(coo_of<i64>(v)?, to, block)?),
+                2 => sp(through(coo_of<f64>(v)?, to, block)?),
+                _ => sp(through(coo_of<fourier.Complex>(v)?, to, block)?),
+            }
+        }
+        "sum" => {
+            let to = if c.has("dtype") { level_of_type(c.text("dtype", "")?)? } else { std.num.max(l, 1) }
+            if to < l {
+                if l != 2 || to != 1 { fail .Skip }
+                let a = coo_of<f64>(v)?
+                a.sum_duplicates()
+                return on_coo(c, op, a.to_i64())?
+            }
+            by_level(c, op, to)?
+        }
+        "trace" => by_level(c, op, std.num.max(l, 1))?,
+        "mean" => {
+            // whole numbers and marks as the kind of a mean are not offered
+            let to = if c.has("dtype") { level_of_type(c.text("dtype", "")?)? } else { 2 }
+            if to < 2 || c.has("out") { fail .Skip }
+            by_level(c, op, std.num.max(l, to))?
+        }
+        "nnz" | "has_sorted_indices" | "has_canonical_format" | "sort_indices" | "sum_duplicates" => {
+            if format == "bsr" && op == "nnz" { if v is .List(p) { return .Int(p[4].c()?.data.len().to_i64()) } }
+            if format != "csr" && format != "csc" { return by_level(c, op, l)? }
+            let a = untidy<fourier.Complex>(v)?
+            match op {
+                "nnz" => .Int(a.nnz().to_i64()),
+                "has_sorted_indices" => .Flag(a.has_sorted_indices()),
+                "has_canonical_format" => .Flag(a.has_canonical_format()),
+                _ => {
+                    if op == "sort_indices" { a.sort_indices() } else { a.sum_duplicates() }
+                    if level_of_shape(v)? == 1 { return sp(a.row(0)) }
+                    if format == "csc" { sp(a.to_coo().t()) } else { sr(a) }
+                }
+            }
+        }
+        "divide" | "itruediv" => by_level(c, op, std.num.max(std.num.max(l, level(c.get("other")?)), 2))?,
+        "power" => by_level(c, op, std.num.max(l, level(if c.has("n") { c.get("n")? } else { c.get("*")? })))?,
+        "setitem" => by_level(c, op, l)?,
+        "real" => if l == 3 { sp(coo_of<fourier.Complex>(v)?.re()) } else { by_level(c, "copy", l)? },
+        "imag" => sp(coo_of<fourier.Complex>(v)?.im()),
+        "round" | "floor" | "ceil" | "rint" | "trunc" | "sign" | "deg2rad" | "rad2deg" => rounded(op, c.int("ndigits", 0)?, v)?,
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" | "arcsinh" | "arctanh" | "expm1" | "log1p" | "sqrt" => {
+            let f: nd.Fun = match op {
+                "sin" => .Sin,
+                "tan" => .Tan,
+                "arcsin" => .Asin,
+                "arctan" => .Atan,
+                "sinh" => .Sinh,
+                "tanh" => .Tanh,
+                "arcsinh" => .Asinh,
+                "arctanh" => .Atanh,
+                "expm1" => .Expm1,
+                "log1p" => .Log1p,
+                _ => .Sqrt,
+            }
+            if l == 3 { return sp(mapped<fourier.Complex>(v, format, f)?) }
+            sp(mapped<f64>(v, format, f)?)
+        }
+        _ => by_level(c, op, if c.has("other") { std.num.max(l, level(c.get("other")?)) } else { l })?,
+    }
+}
+fn mapped<T: sparse.Entry + Copy + Kind + nd.Maths>(v: replay.Val, format: str, f: nd.Fun) -> sparse.Coo<T> fails { replay.Skip } {
+    let a = coo_of<T>(v)?
+    if format == "csr" && a.shape.len() == 2 { return a.to_csr().through(f).to_coo() }
+    a.sum_duplicates()
+    a.through(f)
+}
+fn rounded(op: str, digits: i64, v: replay.Val) -> replay.Val fails { replay.Skip } {
+    if level(v) == 3 { fail .Skip }
+    let a = coo_of<f64>(v)?
+    a.sum_duplicates()
+    sp(match op {
+        "round" => a.round(digits),
+        "floor" => a.map { x => std.f64.floor(x) },
+        "ceil" => a.map { x => std.f64.ceil(x) },
+        "trunc" => a.map { x => std.f64.trunc(x) },
+        "rint" => a.round(0),
+        "sign" => a.map { x => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x } },
+        "deg2rad" => a.scale(std.f64.PI / 180.0),
+        _ => a.scale(180.0 / std.f64.PI),
+    })
+}
+fn cast<T: sparse.Entry + Copy + Kind>(v: replay.Val, to: u64) -> replay.Val fails { replay.Skip } {
+    let a = coo_of<T>(v)?
+    match to {
+        0 => sp(a.to_bool()),
+        1 => sp(a.to_i64()),
+        2 => sp(a.to_f64()),
+        _ => sp(a.to_complex()),
+    }
+}
+
+/// A sparse array made from a full one, from its parts, or from another.
+fn made(c: replay.Case, format: str) -> replay.Val fails { replay.Skip } {
+    let l: u64 = 2
+    for name in ["dense", "data", "from"] { if c.has(name) { l = level(c.get(name)?) } }
+    if c.has("dtype") { l = level_of_type(c.text("dtype", "")?)? }
+    match l {
+        0 => made_of<bool>(c, format)?,
+        1 => made_of<i64>(c, format)?,
+        2 => made_of<f64>(c, format)?,
+        _ => made_of<fourier.Complex>(c, format)?,
+    }
+}
+fn made_of<T: sparse.Entry + Copy + Kind>(c: replay.Case, format: str) -> replay.Val fails { replay.Skip } {
+    let block: Option<(u64, u64)> = .None
+    if c.has("blocksize") {
+        let b = as_u64(c.get("blocksize")?.list()?)
+        block = .Some((b[0], b[1]))
+    }
+    if c.has("empty") {
+        let shape = as_u64(c.get("empty")?.list()?)
+        if shape.len() == 2 {
+            if format == "csr" { return sr(sparse.empty_csr<T>(shape[0], shape[1])) }
+            if format == "dia" { return sp(sparse.empty_dia<T>(shape[0], shape[1]).to_coo()) }
+            if format == "lil" { return sp(sparse.empty_lil<T>(shape[0], shape[1]).to_coo()) }
+        }
+        if format == "dok" { return sp(sparse.empty_dok<T>(shape).to_coo()) }
+        return sp(sparse.empty_coo<T>(shape))
+    }
+    if c.has("dense") {
+        let a: nd.Array<T> = Kind.taken(c.get("dense")?.any()?)
+        if a.shape.len() == 2 && format == "csr" { return sr(sparse.from_dense(a)) }
+        return sp(through(sparse.coo_from_dense(a), format, block)?)
+    }
+    if c.has("from") { return sp(through(coo_of<T>(c.get("from")?)?, format, block)?) }
+    let x: nd.Array<T> = Kind.taken(c.get("data")?.any()?)
+    if c.has("coords") {
+        let at = c.get("coords")?.ints()?
+        let (rank, n) = (at.shape[0], at.shape[1])
+        let coords = Vec.new<Vec<u64>>()
+        for d in 0..rank { coords.push(as_u64(at.data[d * n..(d + 1) * n])) }
+        let shape = Vec.new<u64>()
+        if c.has("shape") { shape = sizes(c.get("shape")?)? } else {
+            // the smallest shape that has room for all places
+            for of in coords {
+                let most: u64 = 0
+                for i in of { most = std.num.max(most, i + 1) }
+                shape.push(most)
+            }
+        }
+        return sp(through(sparse.coo(shape, coords, x.data), format, block)?)
+    }
+    let shape = Vec.new<u64>()
+    if c.has("shape") { shape = sizes(c.get("shape")?)? } else {
+        // as many rows as there are starts, and columns up to the last one with a number
+        if format != "csr" && format != "csc" { fail .Skip }
+        let most: i64 = -1
+        for i in c.get("indices")?.list()? { most = std.num.max(most, i) }
+        let (lines, across) = (c.get("indptr")?.list()?.len() - 1, (most + 1).to_u64())
+        shape = if format == "csr" { [lines, across] } else { [across, lines] }
+    }
+    if c.has("offsets") { return sp(sparse.dia(shape[0], shape[1], c.get("offsets")?.list()?, x).to_coo()) }
+    let indptr = as_u64(c.get("indptr")?.list()?)
+    let indices = as_u64(c.get("indices")?.list()?)
+    if shape.len() == 1 { return sp(sparse.coo(shape, [indices], x.data)) }
+    match format {
+        "csr" => sr(sparse.csr(shape[0], shape[1], indptr, indices, x.data)),
+        "csc" => sc(sparse.csc(shape[0], shape[1], indptr, indices, x.data)),
+        "bsr" => sp(sparse.bsr(shape[0], shape[1], (x.shape[1], x.shape[2]), indptr, indices, x.data).to_coo()),
+        _ => fail .Skip,
+    }
+}
