@@ -127,11 +127,78 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
         _ => fail .Skip,
     }
 }
-/// Calls that SciPy answers with numbers of 32 bits all the way; here all is worked out with 64.
-fn single(c: replay.Case) -> bool { c.to == "f4" && c.name == "betainc" }
+/// For an inverse: what the function gives at x, and what it should give.
+fn back(name: str, a: Vec<f64>, x: f64) -> Option<(f64, f64)> {
+    match name {
+        "betaincinv" => .Some((special.betainc(a[0], a[1], x), a[2])),
+        "_beta_ppf" => .Some((special.betainc(a[1], a[2], x), a[0])),
+        "betainccinv" => .Some((special.betaincc(a[0], a[1], x), a[2])),
+        "fdtri" => .Some((special.fdtr(a[0], a[1], x), a[2])),
+        "bdtri" => .Some((special.bdtr(a[0], a[1], x), a[2])),
+        "nbdtri" => .Some((special.nbdtr(a[0], a[1], x), a[2])),
+        "bdtrin" => .Some((if a[2] < 1e-20 { special.pdtr(a[0], x * a[2]) } else { special.binom_cdf(a[0], x, a[2]) }, a[1])),
+        "gdtrib" => .Some((special.gdtr(a[0], x, a[2]), a[1])),
+        "stdtrit" => if x == -std.f64.INFINITY { .Some((0.0, a[1])) } else if x == std.f64.INFINITY { .Some((1.0, a[1])) } else { .Some((special.stdtr(a[0], x), a[1])) },
+        _ => .None,
+    }
+}
+/// Whether the place looked for is between the numbers next to x.
+fn between(name: str, a: Vec<f64>, x: f64) -> bool {
+    if back(name, a, x * (1.0 - 2.3e-16)) is .Some(l) && back(name, a, std.f64.min(x * (1.0 + 2.3e-16), 1.0)) is .Some(h) { (l.0 - l.1) * (h.0 - h.1) <= 0.0 && l.0 != h.0 } else { false }
+}
+/// Why a number of SciPy's is wrong, if that can be shown from the arguments `a` alone.
+fn flaw(name: str, a: Vec<f64>, mine: f64, theirs: f64) -> Option<str> {
+    if name == "powm1" && a[1] < 0.0 && std.f64.abs(a[0]) < 1.0 && a[1] * std.f64.ln(std.f64.abs(a[0])) > 709.0 && std.f64.is_infinite(mine) && theirs == 0.0 {
+        return .Some("0 where the power is beyond all numbers")
+    }
+    if name == "_nbinom_cdf" && std.f64.is_nan(a[0]) && std.f64.is_nan(mine) && theirs == 1.0 { return .Some("a chance of 1 for a nan") }
+    // at the end of the range the function has one value for all parameters
+    if ((name == "btdtrib" && a[2] == 1.0) || (name == "bdtrin" && a[2] == 1.0 && theirs == a[0]) || (name == "nbdtrin" && a[2] == 0.0)) && std.f64.is_nan(mine) && theirs <= 1e-300 + a[0] {
+        return .Some("a parameter where none leads to the argument")
+    }
+    // half of the chance lies below n - 1 failures when successes and failures are alike
+    if (name == "_nbinom_ppf" || name == "_nbinom_isf") && a[0] == 0.5 && a[2] == 0.5 && mine == a[1] - 1.0 { return .Some("one more than the least number whose chance is a half") }
+    if back(name, a, mine) is .Some(m) && back(name, a, theirs) is .Some(t) {
+        let our = std.f64.abs(m.0 - m.1) / m.1
+        let their = std.f64.abs(t.0 - t.1) / t.1
+        if (our <= 1e-9 && !(their <= 1e-9)) || (our <= 1e-7 && !(their <= 1000.0 * our)) || (between(name, a, mine) && !between(name, a, theirs)) { return .Some("our answer leads back to the argument, SciPy's does not") }
+    }
+    .None
+}
+/// The reason, if every number that differs has one; else what is wrong with the first that has none.
+fn flaws(c: replay.Case, got: replay.Val) -> Result<str, str> fails { replay.Skip } {
+    let a = stretched(c, c.args.len())?
+    let mine = got.f()?
+    let theirs = c.want.f()?
+    if mine.data.len() != theirs.data.len() { return .Err("another shape") }
+    let why = ""
+    let size: f64 = 0.0
+    for y in theirs.data { if std.f64.is_finite(y) { size = std.f64.max(size, std.f64.abs(y)) } }
+    for i in 0..mine.data.len() {
+        let x = mine.data[i]
+        let y = theirs.data[i]
+        if x == y || std.f64.abs(x - y) <= std.f64.max(1e-9 * std.f64.abs(y), 1e-12 * size) || (std.f64.is_nan(x) && std.f64.is_nan(y)) { continue }
+        let at = Vec.new<f64>()
+        for b in a { at.push(b.data[i]) }
+        if flaw(c.name, at, x, y) is .Some(w) { why = w } else {
+            let text = "at $i:"
+            for b in at { text = "$text $b" }
+            text = "$text: $x for $y"
+            if back(c.name, at, x) is .Some(m) && back(c.name, at, y) is .Some(t) { text = "$text, leads to ${m.0} for ${m.1}, theirs to ${t.0}" }
+            return .Err(text)
+        }
+    }
+    .Ok(why)
+}
 pub fn judge(c: replay.Case) -> replay.Verdict {
     let got = try { answer(c)? }
-    if single(c) && got is .Ok(v) && !replay.matches(v, c.want) && replay.matches(v, c.want, replay.Loose { rel: 2e-5 }) { return .Theirs("SciPy's 64 bit call gives our answer") }
-    replay.verdict(c, got)
+    let plain = replay.verdict(c, got)
+    if plain is .Differs(_, _) && got is .Ok(v) {
+        // SciPy answers these with numbers of 32 bits all the way; here all is worked out with 64
+        if c.to == "f4" && c.name == "betainc" && replay.matches(v, c.want, replay.Loose { rel: 2e-5 }) { return .Theirs("SciPy's 64 bit call gives our answer") }
+        let r = try { flaws(c, v)? }
+        if r is .Ok(why) { return if why is .Ok(w) { .Theirs(w.clone()) } else if why is .Err(e) { .Differs(e.clone(), "") } else { plain } }
+    }
+    plain
 }
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
