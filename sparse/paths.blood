@@ -33,13 +33,13 @@ pub enum Method {
 pub fn shortest_path(csgraph: Csr<f64>, method: Method, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
     match method {
         .FloydWarshall => floyd_warshall(csgraph, o)?,
-        .Dijkstra => dijkstra(csgraph, o),
+        .Dijkstra => dijkstra(csgraph, o)?,
         .BellmanFord => bellman_ford(csgraph, o)?,
         .Johnson => johnson(csgraph, o)?,
         .Auto => {
             if o.indices is .None && 4 * csgraph.nnz() >= csgraph.rows * csgraph.rows { return floyd_warshall(csgraph, o)? }
             for x in csgraph.data { if x < 0.0 { return johnson(csgraph, o)? } }
-            dijkstra(csgraph, o)
+            dijkstra(csgraph, o)?
         }
     }
 }
@@ -106,9 +106,11 @@ priv struct Run {
     heap: Vec<Waiting>
 }
 priv fn new_run(n: u64) -> Run { Run { dist: std.Vec.filled(n, std.f64.INFINITY), pred: std.Vec.filled(n, NO_NODE), source: std.Vec.filled(n, NO_NODE), heap: Vec.new<Waiting>() } }
-/// The nearest of the starts for every node. An edge replaces another only when the path gets shorter.
+/// The nearest of the starts for every node. An edge replaces another only when the path gets shorter. Each edge brings a node into the heap
+/// once at most, unless a weight is below 0: that can send the search to the same nodes over and over, so after many more turns than that rounds
+/// over all edges finish it, and they find a negative cycle too.
 @overflow(wrap)
-priv fn run_from(mut r: Run, g: Csr<f64>, from: [u64], limit: f64) {
+priv fn run_from(mut r: Run, g: Csr<f64>, from: [u64], limit: f64) fails { NegativeCycleError } {
     for i in 0..r.dist.len() {
         r.dist[i] = std.f64.INFINITY
         r.pred[i] = NO_NODE
@@ -120,9 +122,13 @@ priv fn run_from(mut r: Run, g: Csr<f64>, from: [u64], limit: f64) {
         r.source[s] = s.to_i64()
         enter(mut r.heap, Waiting { dist: 0.0, node: s })
     }
+    let left = 8 * (g.rows + g.data.len())
     while r.heap.len() > 0 {
         let v = leave(mut r.heap)
         if r.dist[v.node] < v.dist { continue }
+        // only a node that is searched can bring others, itself too
+        if left == 0 { return settle(mut r, g, limit)? }
+        left -= 1
         let (a, b) = (g.indptr[v.node], g.indptr[v.node + 1])
         let to = g.indices[a..b]
         let w = g.data[a..b]
@@ -138,13 +144,37 @@ priv fn run_from(mut r: Run, g: Csr<f64>, from: [u64], limit: f64) {
         }
     }
 }
-priv fn run_each(g: Csr<f64>, from: [u64], limit: f64, with_pred: bool) -> Paths {
+/// Rounds over all edges from the distances that are there: as many as there are nodes are enough where no cycle is negative.
+@overflow(wrap)
+priv fn settle(mut r: Run, g: Csr<f64>, limit: f64) fails { NegativeCycleError } {
+    for round in 0..g.rows + 1 {
+        let changed = false
+        for i in 0..g.rows {
+            for k in g.indptr[i]..g.indptr[i + 1] {
+                let next = r.dist[i] + g.data[k]
+                let j = g.indices[k]
+                if !(next <= limit && next < r.dist[j]) { continue }
+                if round == g.rows {
+                    // rounding alone can make a cycle of 0 a little shorter each time
+                    if next + SLACK < r.dist[j] { fail .NegativeCycle }
+                    continue
+                }
+                r.dist[j] = next
+                r.pred[j] = i.to_i64()
+                r.source[j] = r.source[i]
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+priv fn run_each(g: Csr<f64>, from: [u64], limit: f64, with_pred: bool) -> Paths fails { NegativeCycleError } {
     let n = g.rows
     let dist = Vec.with_capacity<f64>(from.len() * n)
     let pred = Vec.with_capacity<i64>(if with_pred { from.len() * n } else { 0 })
     let r = new_run(n)
     for s in from {
-        run_from(mut r, g, [s], limit)
+        run_from(mut r, g, [s], limit)?
         for x in r.dist { dist.push(x) }
         if with_pred { for p in r.pred { pred.push(p) } }
     }
@@ -154,15 +184,16 @@ priv fn paths(starts: u64, n: u64, move dist: Vec<f64>, move pred: Vec<i64>) -> 
     let empty = pred.len() == 0
     Paths { dist: nd.of([starts, n], dist), predecessors: nd.of(if empty { [0, n] } else { [starts, n] }, pred) }
 }
-/// For weights that are not less than 0; with others the answer may be wrong, or never come where a cycle is negative.
+/// For weights that are not less than 0. With others it is right too but can be slow; a negative cycle that a start leads to is a failure, and one
+/// that no start leads to is not noticed.
 ///
 /// E. W. Dijkstra, "A note on two problems in connexion with graphs", Numerische Mathematik 1, 1959.
-pub fn dijkstra(csgraph: Csr<f64>, o: Search = Search {}) -> Paths {
+pub fn dijkstra(csgraph: Csr<f64>, o: Search = Search {}) -> Paths fails { NegativeCycleError } {
     assert o.limit >= 0.0
     let from = starts(o, nodes(csgraph))
     let g = weighed(csgraph, o)
     if !o.directed { g = both_ways(g) }
-    run_each(g, from, o.limit, o.return_predecessors)
+    run_each(g, from, o.limit, o.return_predecessors)?
 }
 pub struct Nearest {
     pub dist: Vec<f64>
@@ -171,14 +202,14 @@ pub struct Nearest {
     pub sources: Vec<i64>
 }
 /// `dijkstra` with `min_only`: for every node the path from the nearest of the starts.
-pub fn dijkstra_min_only(csgraph: Csr<f64>, o: Search = Search {}) -> Nearest {
+pub fn dijkstra_min_only(csgraph: Csr<f64>, o: Search = Search {}) -> Nearest fails { NegativeCycleError } {
     assert o.limit >= 0.0
     let n = nodes(csgraph)
     let from = starts(o, n)
     let g = weighed(csgraph, o)
     if !o.directed { g = both_ways(g) }
     let r = new_run(n)
-    run_from(mut r, g, from, o.limit)
+    run_from(mut r, g, from, o.limit)?
     Nearest { dist: r.dist, predecessors: r.pred, sources: r.source }
 }
 /// How much shorter a path must get in the last look for a negative cycle.
@@ -249,7 +280,13 @@ priv fn heights(g: Csr<f64>, directed: bool) -> Vec<f64> fails { NegativeCycleEr
     d
 }
 priv fn lift(mut g: Csr<f64>, by: [f64]) {
-    for i in 0..g.rows { for k in g.indptr[i]..g.indptr[i + 1] { g.data[k] = g.data[k] + by[i] - by[g.indices[k]] } }
+    for i in 0..g.rows {
+        for k in g.indptr[i]..g.indptr[i + 1] {
+            let w = g.data[k] + by[i] - by[g.indices[k]]
+            // less than 0 is rounding
+            g.data[k] = if w < 0.0 { 0.0 } else { w }
+        }
+    }
 }
 /// For weights of any sign and few edges: one round of Bellman and Ford makes the weights positive for Dijkstra's algorithm.
 ///
@@ -261,7 +298,7 @@ pub fn johnson(csgraph: Csr<f64>, o: Search = Search {}) -> Paths fails { Negati
     let h = heights(g, o.directed)?
     lift(mut g, h)
     if !o.directed { g = both_ways(g) }
-    let out = run_each(g, from, std.f64.INFINITY, o.return_predecessors)
+    let out = run_each(g, from, std.f64.INFINITY, o.return_predecessors)?
     for r in 0..from.len() { for j in 0..n { out.dist.data[r * n + j] = out.dist.data[r * n + j] + h[j] - h[from[r]] } }
     out
 }
@@ -315,4 +352,51 @@ test "a detour, a negative edge and a negative cycle" {
     assert try { johnson(down)? } is .Err(.NegativeCycle)
     assert try { bellman_ford(down)? } is .Err(.NegativeCycle)
     assert try { floyd_warshall(down)? } is .Err(.NegativeCycle)
+}
+test "dijkstra and negative weights" {
+    // an edge from a node to itself, and a way there and back
+    for g in [csgraph_from_dense(nd.array([1, 1], [-1.0])), csgraph_from_dense(nd.array([2, 2], [0.0, 1.0, -1.5, 0.0]))] {
+        assert try { dijkstra(g)? } is .Err(.NegativeCycle)
+        assert try { dijkstra_min_only(g)? } is .Err(.NegativeCycle)
+        assert try { shortest_path(g, .Dijkstra)? } is .Err(.NegativeCycle)
+    }
+    // the cycle of 1 and 2 cannot be reached from 0
+    let apart = csgraph_from_dense(nd.array([4, 4], [0.0, 0.0, 0.0, 3.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert dijkstra(apart, Search { indices: .Some([0]) })?.dist.data == [0.0, std.f64.INFINITY, std.f64.INFINITY, 3.0]
+    assert try { dijkstra(apart, Search { indices: .Some([1]) })? } is .Err(.NegativeCycle)
+    // From 0 up through every node, where each long way is worth it: the search alone would take 2^40 turns.
+    let n: u64 = 41
+    let (indptr, indices, data): (Vec<u64>, Vec<u64>, Vec<f64>) = ([0], [], [])
+    for i in 0..n {
+        // node i leads to all below it; the way over the next one below is the shortest
+        for j in 0..i {
+            indices.push(j)
+            data.push(if j + 1 == i { -std.f64.pow(2.0, i.to_f64()) } else { -std.f64.pow(2.0, j.to_f64() + 1.0) })
+        }
+        indptr.push(indices.len())
+    }
+    let steep = csr<f64>(n, n, indptr, indices, data)
+    let o = Search { indices: .Some([40]) }
+    assert dijkstra(steep, o)?.dist.data == bellman_ford(steep, o)?.dist.data
+    // the same answer or the same failure as by rounds from the first
+    let (state, failed): (u64, u64) = (1, 0)
+    for _ in 0u64..1000 {
+        let w = Vec.with_capacity<f64>(25)
+        for _ in 0u64..25 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let x = state / 65536 % 16
+            w.push(if x > 8 { std.f64.INFINITY } else { x.to_f64() - 1.0 })
+        }
+        let g = csgraph_from_dense(nd.of([5, 5], w), NoEdge { null_value: .Some(std.f64.INFINITY) })
+        for start in 0i64..5 {
+            let o = Search { indices: .Some([start]) }
+            let by_rounds: Option<Paths> = try bellman_ford(g, o)
+            let ours: Option<Paths> = try dijkstra(g, o)
+            if by_rounds is .Some(p) { assert (ours ?? fail NegativeCycleError.NegativeCycle).dist.data == p.dist.data } else {
+                assert ours is .None
+                failed += 1
+            }
+        }
+    }
+    assert failed > 100
 }
