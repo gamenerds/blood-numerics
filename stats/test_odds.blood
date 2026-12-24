@@ -1,0 +1,88 @@
+namespace stats
+
+@derive(Copy, Eq)
+pub enum OddsRatioKind {
+    /// the most likely one given the margins of the table
+    Conditional
+    /// the quotient of the products across
+    Sample
+}
+pub struct OddsRatioResult { pub statistic: f64, table: Vec<f64>, kind: OddsRatioKind }
+/// The odds ratio of a table of two rows and two columns of counts.
+pub fn odds_ratio(table: nd.Array<f64>, kind: OddsRatioKind = .Conditional) -> OddsRatioResult {
+    let c = t_two_by_two(table)
+    let statistic = if t_empty_margin(c) { std.f64.NAN } else if kind == .Sample { t_sample_odds(c) } else {
+        let d = Drawing { marked: c[0] + c[1], drawn: c[0] + c[2], all: t_total(c) }
+        if c[0] == t_least(d) { 0.0 } else if c[0] == t_greatest(d) { std.f64.INFINITY } else {
+            let chances = t_log_chances(d)
+            t_solve_odds { odds => t_tilted(d, chances, odds, 0.0).0 - c[0] }
+        }
+    }
+    OddsRatioResult { statistic, table: c, kind }
+}
+priv fn t_empty_margin(c: [f64]) -> bool { c[0] + c[1] == 0.0 || c[2] + c[3] == 0.0 || c[0] + c[2] == 0.0 || c[1] + c[3] == 0.0 }
+priv fn t_sample_odds(c: [f64]) -> f64 {
+    if c[2] > 0.0 && c[1] > 0.0 { c[0] * c[3] / (c[2] * c[1]) } else if c[0] == 0.0 || c[3] == 0.0 { std.f64.NAN } else { std.f64.INFINITY }
+}
+/// The logarithms of the chances of a central draw, from the least count on.
+priv fn t_log_chances(d: Drawing) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let k = t_least(d)
+    let last: f64 = 0.0
+    while k <= t_greatest(d) {
+        out.push(last)
+        last += std.f64.ln((d.marked - k) * (d.drawn - k) / ((k + 1.0) * (d.all - d.marked - d.drawn + k + 1.0)))
+        k += 1.0
+    }
+    out
+}
+/// Fisher's noncentral hypergeometric distribution, where the marked ones are drawn `odds` times as readily: its mean, the chance of at most x, and of at least x.
+priv fn t_tilted(d: Drawing, chances: [f64], odds: f64, x: f64) -> (f64, f64, f64) {
+    let (tilt, low) = (std.f64.ln(odds), t_least(d))
+    let most = -std.f64.INFINITY
+    for i in 0..chances.len() { most = std.f64.max(most, chances[i] + tilt * i.to_f64()) }
+    let (all, mean, below, above): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..chances.len() {
+        let k = low + i.to_f64()
+        let p = std.f64.exp(chances[i] + tilt * i.to_f64() - most)
+        all += p
+        mean += k * p
+        if k <= x { below += p }
+        if k >= x { above += p }
+    }
+    (mean / all, below / all, above / all)
+}
+/// Where a function that grows with the odds is zero.
+priv fn t_solve_odds(f: f64 -> f64) -> f64 {
+    let odds: f64 = 1.0
+    let v = f(odds)
+    if v == 0.0 { return odds }
+    let up = v < 0.0
+    while if up { f(odds) < 0.0 } else { f(odds) > 0.0 } { odds = if up { odds * 2.0 } else { odds / 2.0 } }
+    let (low, high) = if up { (odds / 2.0, odds) } else { (odds, odds * 2.0) }
+    // halving keeps its digits also for odds near zero
+    for _ in 0..80 {
+        let middle = low + (high - low) / 2.0
+        if middle <= low || middle >= high { break }
+        if f(middle) < 0.0 { low = middle } else { high = middle }
+    }
+    low + (high - low) / 2.0
+}
+/// Where the odds ratio lies with this confidence, by the same way as the ratio itself: exactly given the margins, or normal for its logarithm.
+pub fn OddsRatioResult.confidence_interval(r: OddsRatioResult, confidence_level: f64 = 0.95, alternative: Alternative = .TwoSided) -> (f64, f64) requires confidence_level >= 0.0 && confidence_level <= 1.0 {
+    let c = r.table
+    if t_empty_margin(c) { return (0.0, std.f64.INFINITY) }
+    let share = if alternative == .TwoSided { (1.0 - confidence_level) / 2.0 } else { 1.0 - confidence_level }
+    let odds = t_sample_odds(c)
+    if r.kind == .Sample {
+        let z = special.ndtri(if alternative == .TwoSided { 0.5 * confidence_level + 0.5 } else { confidence_level })
+        let step = z * std.f64.sqrt(1.0 / c[0] + 1.0 / c[1] + 1.0 / c[2] + 1.0 / c[3])
+        let middle = std.f64.ln(odds)
+        return (if alternative == .Less { 0.0 } else { std.f64.exp(middle - step) }, if alternative == .Greater { std.f64.INFINITY } else { std.f64.exp(middle + step) })
+    }
+    let d = Drawing { marked: c[0] + c[1], drawn: c[0] + c[2], all: t_total(c) }
+    let chances = t_log_chances(d)
+    let low = if alternative == .Less || c[0] == t_least(d) { 0.0 } else { t_solve_odds { x => t_tilted(d, chances, x, c[0]).2 - share } }
+    let high = if alternative == .Greater || c[0] == t_greatest(d) { std.f64.INFINITY } else { t_solve_odds { x => share - t_tilted(d, chances, x, c[0]).1 } }
+    (low, high)
+}
