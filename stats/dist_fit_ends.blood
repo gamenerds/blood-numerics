@@ -1,0 +1,323 @@
+namespace stats
+
+// Largest likelihoods of distributions that begin or end where loc, scale and shapes say. As one of them moves towards the first number of the data
+// the likelihood often grows without end, so each place is weighed with what is best for the rest.
+
+fn fit_rayleigh(x: [f64], o: Fit) -> Vec<f64> fails { FitError } {
+    if o.floc is .Some(loc) {
+        if lowest(x) <= loc { fail .Outside }
+        return [loc, std.f64.sqrt(mean_of(x, { v => sq(v - loc) }) / 2.0)]
+    }
+    let right = just_below(lowest(x))
+    let left = right - 1.0
+    let wide = right - left
+    while !differ(rayleigh_slope(x, left, o.fscale), rayleigh_slope(x, right, o.fscale)) {
+        wide *= 2.0
+        left = right - wide
+        if std.f64.is_infinite(left) { fail .NotSolved }
+    }
+    let loc = solve(left, right, optimize.RootOptions {}, { l => rayleigh_slope(x, l, o.fscale) })?
+    [loc, o.fscale ?? std.f64.sqrt(mean_of(x, { v => sq(v - loc) }) / 2.0)]
+}
+fn rayleigh_slope(x: [f64], loc: f64, fscale: Option<f64>) -> f64 {
+    let y = each(x, { v => v - loc })
+    let turned = total_of(y, { v => 1.0 / v })
+    let half = if fscale is .Some(s) { s * s } else { total_of(y, { v => v * v }) / (2.0 * x.len().to_f64()) }
+    nd.Num.total(y) - half * turned
+}
+
+/// The best shape and scale for a loc.
+fn lognorm_rest(x: [f64], loc: f64, o: Fit) -> (f64, f64) {
+    let logs = each(x, { v => std.f64.ln(v - loc) })
+    let scale = o.fscale ?? std.f64.exp(mean(logs))
+    (o.f0 ?? std.f64.sqrt(mean_of(logs, { v => sq(v - std.f64.ln(scale)) })), scale)
+}
+fn lognorm_slope(x: [f64], loc: f64, o: Fit) -> f64 {
+    let (shape, scale) = lognorm_rest(x, loc, o)
+    total_of(x, { v => (1.0 + std.f64.ln((v - loc) / scale) / (shape * shape)) / (v - loc) })
+}
+fn lognorm_nnlf(x: [f64], loc: f64, o: Fit) -> f64 {
+    let (shape, scale) = lognorm_rest(x, loc, o)
+    lognorm(shape).scaled(loc, scale).nnlf(x)
+}
+fn fit_lognorm(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let least = lowest(x)
+    let loc: f64 = 0.0
+    if o.floc is .Some(l) {
+        if l >= least { fail .Outside }
+        loc = l
+    } else {
+        let gap = nd.next_after(std.f64.abs(least), std.f64.INFINITY) - std.f64.abs(least)
+        let edge = least - gap
+        let right = edge
+        let at_right = lognorm_slope(x, right, o)
+        let step = 2.0 * gap
+        while at_right >= -1e-6 {
+            right = least - step
+            at_right = lognorm_slope(x, right, o)
+            step *= 2.0
+        }
+        if !std.f64.is_finite(right) || !std.f64.is_finite(at_right) { return .None }
+        let left = std.f64.min(just_below(right), right - 1.0)
+        let at_left = lognorm_slope(x, left, o)
+        step = 2.0 * (right - left)
+        while std.f64.is_finite(left) && std.f64.is_finite(at_left) && !differ(at_left, at_right) {
+            left = right - step
+            at_left = lognorm_slope(x, left, o)
+            step *= 2.0
+        }
+        if !std.f64.is_finite(left) || !std.f64.is_finite(at_left) { return .None }
+        let root = try { solve(left, right, optimize.RootOptions {}, { l => lognorm_slope(x, l, o) })? } catch { _ => return .None }
+        // Beside the least number itself the likelihood may be larger than at the root.
+        loc = if lognorm_nnlf(x, root, o) < lognorm_nnlf(x, edge, o) { root } else { edge }
+    }
+    let (shape, scale) = lognorm_rest(x, loc, o)
+    if shape > 0.0 && scale > 0.0 { .Some([shape, loc, scale]) } else { .None }
+}
+
+fn pareto_shape(x: [f64], loc: f64, scale: f64) -> f64 { x.len().to_f64() / total_of(x, { v => std.f64.ln((v - loc) / scale) }) }
+/// By how much the likelihood gains more from the loc than from the scale, when both stay together at the least number.
+fn pareto_slope(x: [f64], scale: f64, o: Fit) -> f64 {
+    let loc = lowest(x) - scale
+    let shape = o.f0 ?? pareto_shape(x, loc, scale)
+    (shape + 1.0) * total_of(x, { v => 1.0 / (v - loc) }) - x.len().to_f64() * shape / scale
+}
+fn fit_pareto(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let least = lowest(x)
+    if o.floc is .Some(l) { if least - l < (o.fscale ?? 0.0) { fail .Outside } }
+    if o.floc.is_none() && o.fscale.is_none() {
+        let left = (o.scale ?? 1.0) / 2.0
+        let right = left * 4.0
+        while !differ(pareto_slope(x, left, o), pareto_slope(x, right, o)) && (left > 0.0 || right < std.f64.INFINITY) {
+            left /= 2.0
+            right *= 2.0
+        }
+        let scale = solve(left, right, optimize.RootOptions {}, { s => pareto_slope(x, s, o) })?
+        let loc = least - scale
+        let shape = o.f0 ?? pareto_shape(x, loc, scale)
+        if !(scale + loc < least) { scale = nd.next_after(least - loc, 0.0) }
+        return .Some([shape, loc, scale])
+    }
+    let loc = o.floc ?? least - (o.fscale ?? 0.0)
+    let scale = o.fscale ?? least - loc
+    .Some([o.f0 ?? pareto_shape(x, loc, scale), loc, scale])
+}
+
+fn powerlaw_shape(x: [f64], loc: f64, scale: f64) -> f64 {
+    let n = x.len().to_f64()
+    -n / (total_of(x, { v => std.f64.ln(v - loc) }) - n * std.f64.ln(scale))
+}
+/// The best shape for a loc, with the scale that just holds the largest number.
+fn powerlaw_at(x: [f64], loc: f64, o: Fit) -> (f64, f64) {
+    let scale = just_below(highest(x) - loc)
+    (o.f0 ?? powerlaw_shape(x, loc, scale), scale)
+}
+/// The slopes of the likelihood with the loc, and with the scale.
+fn powerlaw_slopes(x: [f64], loc: f64, o: Fit) -> (f64, f64) {
+    let (shape, scale) = powerlaw_at(x, loc, o)
+    ((shape - 1.0) * total_of(x, { v => 1.0 / (loc - v) }), -x.len().to_f64() * shape / scale)
+}
+fn powerlaw_rest(x: [f64], loc: f64, o: Fit) -> Vec<f64> {
+    let scale = just_above(highest(x) - loc)
+    [o.f0 ?? powerlaw_shape(x, loc, scale), loc, scale]
+}
+fn fit_powerlaw(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let least = lowest(x)
+    let most = highest(x)
+    if least == most { return .None }
+    if o.floc is .Some(loc) {
+        if least <= loc || most > loc + (o.fscale ?? std.f64.INFINITY) { fail .Outside }
+        let scale = o.fscale ?? most - loc
+        return .Some([o.f0 ?? powerlaw_shape(x, loc, scale), loc, scale])
+    }
+    if o.fscale is .Some(scale) {
+        if scale <= most - least { fail .Outside }
+        let below = just_below(least)
+        let above = just_above(most - scale)
+        let p: Vec<f64> = [o.f0 ?? powerlaw_shape(x, below, scale), below, scale]
+        let q: Vec<f64> = [o.f0 ?? powerlaw_shape(x, above, scale), above, scale]
+        return .Some(if powerlaw_unlikely(x, p, o) < powerlaw_unlikely(x, q, o) { p } else { q })
+    }
+    // A shape up to 1 has its peak at the least number, a larger one at the largest.
+    let falling = just_below(least)
+    if std.f64.abs(falling) < std.f64.MIN_POSITIVE { falling = std.f64.copysign(std.f64.MIN_POSITIVE, falling) }
+    if o.f0 is .Some(shape) { return .Some(powerlaw_rest(x, if shape <= 1.0 { falling } else { powerlaw_rising(x, o)? }, o)) }
+    let p = powerlaw_rest(x, falling, o)
+    let q = powerlaw_rest(x, powerlaw_rising(x, o)?, o)
+    let a = Family.Powerlaw.with(p, o).nnlf(x)
+    let b = Family.Powerlaw.with(q, o).nnlf(x)
+    if a <= b && p[0] <= 1.0 { .Some(p) } else if a > b && q[0] > 1.0 { .Some(q) } else { .None }
+}
+fn powerlaw_unlikely(x: [f64], p: [f64], o: Fit) -> f64 { Family.Powerlaw.with(p, o).unlikely(CensoredData { uncensored: x.to_vec() }) }
+/// The best loc for a shape above 1.
+fn powerlaw_rising(x: [f64], o: Fit) -> f64 fails { FitError } {
+    let least = lowest(x)
+    let right = just_below(least)
+    let step = least - right
+    while powerlaw_slopes(x, right, o).0 > 0.0 {
+        right = least - step
+        step *= 2.0
+    }
+    let left = right - 1.0
+    let wide: f64 = 1.0
+    while left != -std.f64.INFINITY && !differ(powerlaw_gain(x, left, o), powerlaw_gain(x, right, o)) {
+        left = least - wide
+        wide *= 2.0
+    }
+    just_below(solve(left, right, optimize.RootOptions {}, { l => powerlaw_gain(x, l, o) })?)
+}
+fn powerlaw_gain(x: [f64], loc: f64, o: Fit) -> f64 {
+    let (by_loc, by_scale) = powerlaw_slopes(x, loc, o)
+    by_scale - by_loc
+}
+
+/// The data of a truncated Pareto distribution whose scale ends at the least number.
+struct Cut { x: Vec<f64>, least: f64, most: f64 }
+fn Cut.width(d: Cut, loc: f64) -> f64 { (d.most - loc) / (d.least - loc) }
+/// The harmonic mean and the mean logarithm of the data for a loc and scale.
+fn Cut.means(d: Cut, loc: f64, scale: f64) -> (f64, f64) { (1.0 / mean_of(d.x, { v => 1.0 / ((v - loc) / scale) }), mean_of(d.x, { v => std.f64.ln((v - loc) / scale) })) }
+fn Cut.shape(d: Cut, c: f64, loc: f64, scale: f64) -> f64 {
+    let (harmonic, logs) = d.means(loc, scale)
+    let q = (harmonic - 1.0) / logs
+    (1.0 - (q - 1.0) / (q - (1.0 - 1.0 / c) * harmonic / std.f64.ln(c))) / logs
+}
+/// Above 0 where the best shape is.
+fn Cut.positive(d: Cut, loc: f64) -> f64 {
+    let c = d.width(loc)
+    (1.0 + 1.0 / (c - 1.0)) * std.f64.ln(c) / d.means(loc, d.least - loc).0 - 1.0
+}
+/// The slope of the likelihood with the loc.
+fn Cut.slope(d: Cut, loc: f64, fb: Option<f64>) -> f64 {
+    let scale = d.least - loc
+    let c = d.width(loc)
+    let b = fb ?? d.shape(c, loc, scale)
+    1.0 - (1.0 + (c - 1.0) / (std.f64.pow(c, b + 1.0) - c)) * (1.0 - 1.0 / (b + 1.0)) * d.means(loc, scale).0
+}
+/// The root to the left of a place: further and further away until the sign changes.
+fn root_left_of(right: f64, f: f64 -> f64 from {}) -> Option<f64> {
+    let left = right - 1.0
+    let wide: f64 = 1.0
+    let at_right = f(right)
+    while left > -std.f64.INFINITY && f(left) * at_right >= 0.0 {
+        wide *= 2.0
+        left = right - wide
+    }
+    if !(left > -std.f64.INFINITY) { return .None }
+    try { .Some(solve(left, right, optimize.RootOptions {}, f)?) } catch { _ => .None }
+}
+fn fit_truncpareto(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let d = Cut { x: x.to_vec(), least: lowest(x), most: highest(x) }
+    let loc: f64 = 0.0
+    let scale: f64 = 0.0
+    let c: f64 = 0.0
+    let b: f64 = 0.0
+    if o.f1.is_none() && o.floc.is_none() && o.fscale.is_none() {
+        if o.f0 is .Some(fb) {
+            loc = root_left_of(just_below(d.least), { l => d.slope(l, .Some(fb)) }) ?? return .None
+        } else {
+            let edge = root_left_of(just_below(d.least), { l => d.positive(l) }) ?? return .None
+            loc = root_left_of(edge - 1e-3, { l => d.slope(l, .None) }) ?? return .None
+        }
+        scale = d.least - loc
+        c = d.width(loc)
+        b = o.f0 ?? d.shape(c, loc, scale)
+        let (harmonic, logs) = d.means(loc, scale)
+        if o.f0.is_none() && !(b < std.f64.min(1.0 / logs, 1.0 / (harmonic - 1.0))) { return .None }
+    } else {
+        loc = o.floc ?? if o.fscale is .Some(s) { d.least - s } else if o.f1 is .Some(k) { (k * d.least - d.most) / (k - 1.0) } else { 0.0 }
+        scale = o.fscale ?? d.least - loc
+        c = o.f1 ?? (d.most - loc) / scale
+        if o.floc.is_some() && (d.least < loc || (o.f1.is_some() && o.fscale.is_some() && d.most > c * scale + loc)) { fail .Outside }
+        if o.f0 is .Some(fb) { b = fb } else {
+            let logs = d.means(loc, scale).1
+            let whole = std.f64.ln(c)
+            if !(2.0 * logs < whole) { return .None }
+            let right = nd.next_after(1.0 / logs, 0.0)
+            b = try { solve(1.0 / logs + 1.0 / (logs - whole), right, optimize.RootOptions {}, { b => b - std.f64.log1p(b * whole / (1.0 - b * logs)) / whole })? } catch { _ => right }
+        }
+    }
+    if !(scale + loc < d.least) { if o.fscale.is_some() { loc = just_below(loc) } else { scale = nd.next_after(d.least - loc, 0.0) } }
+    if !(c * scale + loc > d.most) { c = just_above((d.most - loc) / scale) }
+    if !(b != 0.0 && c > 1.0 && scale > 0.0) { return .None }
+    let p: Vec<f64> = [b, c, loc, scale]
+    if o.floc.is_some() || o.fscale.is_some() { return .Some(p) }
+    // Without a fixed end the equations may miss what the general search finds.
+    let other = Family.Truncpareto.search(CensoredData { uncensored: x.to_vec() }, o)?
+    if other.nnlf(x) < Family.Truncpareto.with(p, o).nnlf(x) { .None } else { .Some(p) }
+}
+
+/// Angles, turned into one round. The scale is always 1.
+fn fit_vonmises(x: [f64], o: Fit) -> Vec<f64> {
+    let turned = each(x, { v => round_from(v) })
+    let loc = o.floc ?? round_from(std.f64.atan2(total_of(turned, { v => std.f64.sin(v) }), total_of(turned, { v => std.f64.cos(v) })))
+    let kappa = o.f0 ?? vonmises_kappa(mean_of(turned, { v => std.f64.cos(loc - v) }))
+    [kappa, round_from(loc + std.f64.PI) - std.f64.PI, 1.0]
+}
+/// The kappa whose mean cosine is r: it lies between r / (1 - r^2) and twice that (D. E. Amos, Computation of modified Bessel functions and their
+/// ratios, Mathematics of Computation 28, 1974).
+fn vonmises_kappa(r: f64) -> f64 {
+    if r == 1.0 { return 1e16 }
+    if !(r > 0.0) { return std.f64.MIN_POSITIVE }
+    let low = r / (1.0 - r) / (1.0 + r)
+    if bessel_ratio(low) >= r { return low }
+    if bessel_ratio(2.0 * low) <= r { return 2.0 * low }
+    root_of_ratio(low, r)
+}
+fn bessel_ratio(k: f64) -> f64 { special.i1e(k) / special.i0e(k) }
+fn root_of_ratio(low: f64, r: f64) -> f64 { try { solve(low, 2.0 * low, optimize.RootOptions {}, { k => bessel_ratio(k) - r })? } catch { _ => low } }
+
+fn weibull_skew(c: f64) -> f64 {
+    let g1 = special.gamma(1.0 + 1.0 / c)
+    let g2 = special.gamma(1.0 + 2.0 / c)
+    let g3 = special.gamma(1.0 + 3.0 / c)
+    (2.0 * std.f64.pow(g1, 3.0) - 3.0 * g1 * g2 + g3) / std.f64.pow(g2 - g1 * g1, 1.5)
+}
+/// Past this shape the formula for the skewness has no digits left.
+const STEEPEST: f64 = 1e4
+/// Shape, loc and scale by skewness, variance and mean, where they are neither fixed nor given as a place to begin.
+fn weibull_start(x: [f64], o: Fit) -> Vec<f64> fails { FitError } {
+    let given = o.method is .Mle
+    let loc: Option<f64> = if given { o.loc } else { .None }
+    let scale: Option<f64> = if given { o.scale } else { .None }
+    let c = o.f0 ?? (if given && o.shapes.len() > 0 { o.shapes[0] } else {
+        let skew = skew_of(x)
+        let r = try { optimize.bisect(0.02, STEEPEST, { c => weibull_skew(c) - skew })? } catch { _ => fail .NotSolved }
+        r.root
+    })
+    let g1 = special.gamma(1.0 + 1.0 / c)
+    let size = o.fscale ?? scale ?? std.f64.sqrt(variance_of(x) / (special.gamma(1.0 + 2.0 / c) - g1 * g1))
+    [c, o.floc ?? loc ?? mean(x) - size * g1, size]
+}
+fn weibull_from_moments(x: [f64], o: Fit) -> Continuous fails { FitError } {
+    let whole = CensoredData { uncensored: x.to_vec() }
+    if skew_of(x) < weibull_skew(STEEPEST) && o.f0.is_none() && o.shapes.len() == 0 { return Family.WeibullMin.search(whole, o)? }
+    Family.WeibullMin.search(whole, begun(o, weibull_start(x, o)?))?
+}
+
+/// The same for the skew normal distribution, by A. Azzalini's formulas for its moments.
+fn skewnorm_start(x: [f64], o: Fit) -> Vec<f64> {
+    let given = o.method is .Mle
+    let loc: Option<f64> = if given { o.loc } else { .None }
+    let scale: Option<f64> = if given { o.scale } else { .None }
+    let a = o.f0 ?? (if given && o.shapes.len() > 0 { o.shapes[0] } else {
+        // The most a skew normal distribution can have; for a start a little less.
+        let most = if given { 0.99 } else { (4.0 - std.f64.PI) / 2.0 * std.f64.pow(2.0 / std.f64.PI, 1.5) / std.f64.pow(1.0 - 2.0 / std.f64.PI, 1.5) }
+        let s = std.f64.max(-most, std.f64.min(most, skew_of(x)))
+        let part = std.f64.pow(std.f64.abs(s), 2.0 / 3.0)
+        let d2 = std.f64.PI / 2.0 * part / (part + std.f64.pow((4.0 - std.f64.PI) / 2.0, 2.0 / 3.0))
+        if s == 0.0 { 0.0 } else { std.f64.copysign(std.f64.sqrt(d2 / (1.0 - d2)), s) }
+    })
+    let d = if std.f64.is_infinite(a) { std.f64.copysign(1.0, a) } else { a / std.f64.sqrt(1.0 + a * a) }
+    let size = o.fscale ?? scale ?? std.f64.sqrt(variance_of(x) / (1.0 - 2.0 * d * d / std.f64.PI))
+    [a, o.floc ?? loc ?? mean(x) - size * d * std.f64.sqrt(2.0 / std.f64.PI), size]
+}
+/// With a fixed loc the search begins with a scale that is the distance of the quartiles, and with the peak at the median.
+fn breitwigner_from_quartiles(x: [f64], o: Fit) -> Option<Continuous> fails { FitError } {
+    let loc = o.floc ?? return .None
+    let middle = nd.median_of(x) - loc
+    let begin = o.clone()
+    let scale = o.fscale ?? nd.quantile_of(x, 0.75, .Linear) - nd.quantile_of(x, 0.25, .Linear)
+    if o.fscale.is_none() && o.scale.is_none() { begin.scale = .Some(scale) }
+    if o.shapes.len() == 0 { begin.shapes = [middle / scale] }
+    .Some(Family.RelBreitwigner.search(CensoredData { uncensored: x.to_vec() }, begin)?)
+}

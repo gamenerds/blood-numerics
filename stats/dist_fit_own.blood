@@ -1,0 +1,281 @@
+namespace stats
+
+// Distributions whose largest likelihood has a formula, or an equation of one unknown. Formulas without another source: M. Evans, N. Hastings and
+// B. Peacock, Statistical Distributions, 3rd edition (2000).
+
+/// What the family makes of the data by itself; none when the general search is to be used.
+fn Family.special(f: Family, x: [f64], o: Fit) -> Option<Continuous> fails { FitError } {
+    if o.method is .Mm {
+        return match f {
+            .Gamma | .Erlang => .Some(f.with(gamma_moments(x, o), o)),
+            .WeibullMin => .Some(f.with(weibull_start(x, o)?, o)),
+            .Skewnorm => .Some(f.with(skewnorm_start(x, o), o)),
+            _ => .None,
+        }
+    }
+    let p: Option<Vec<f64>> = match f {
+        .Norm => {
+            let loc = o.floc ?? mean(x)
+            .Some([loc, o.fscale ?? std.f64.sqrt(mean_of(x, { v => sq(v - loc) }))])
+        }
+        .Expon => {
+            let loc = start_at(x, o.floc)?
+            .Some([loc, o.fscale ?? mean(x) - loc])
+        }
+        .Uniform => .Some(fit_uniform(x, o)?),
+        .Beta => fit_beta(x, o)?,
+        .Gamma | .Erlang => fit_gamma(x, o)?,
+        .GumbelR => .Some(fit_gumbel(x, o.floc, o)?),
+        .GumbelL => {
+            let floc: Option<f64> = if o.floc is .Some(l) { .Some(-l) } else { .None }
+            let p = fit_gumbel(each(x, { v => -v }), floc, o)?
+            .Some([-p[0], p[1]])
+        }
+        .Halfcauchy => {
+            let loc = start_at(x, o.floc)?
+            .Some([loc, o.fscale ?? halfcauchy_scale(x, loc)?])
+        }
+        .Halflogistic => {
+            let loc = start_at(x, o.floc)?
+            .Some([loc, o.fscale ?? halflogistic_scale(x, loc)])
+        }
+        .Halfnorm => {
+            let loc = start_at(x, o.floc)?
+            .Some([loc, o.fscale ?? std.f64.sqrt(mean_of(x, { v => sq(v - loc) }))])
+        }
+        .Invgauss => fit_invgauss(x, o)?,
+        .Laplace => .Some(fit_laplace(x, o.floc, o.fscale)),
+        .Loglaplace => fit_loglaplace(x, o)?,
+        .Logistic => fit_logistic(x, o),
+        .Lognorm => fit_lognorm(x, o)?,
+        .Pareto => fit_pareto(x, o)?,
+        .Powerlaw => fit_powerlaw(x, o)?,
+        .Rayleigh => .Some(fit_rayleigh(x, o)?),
+        .Truncpareto => fit_truncpareto(x, o)?,
+        .Vonmises => .Some(fit_vonmises(x, o)),
+        .WeibullMin => return .Some(weibull_from_moments(x, o)?),
+        .Skewnorm => return .Some(f.search(CensoredData { uncensored: x.to_vec() }, begun(o, skewnorm_start(x, o)))?),
+        .RelBreitwigner => return breitwigner_from_quartiles(x, o)?,
+        _ => return .None,
+    }
+    if p is .Some(q) { .Some(f.with(q, o)) } else { .None }
+}
+/// The options with a place to begin.
+fn begun(o: Fit, p: [f64]) -> Fit {
+    let n = p.len()
+    Fit { shapes: p[0..n - 2].to_vec(), loc: .Some(p[n - 2]), scale: .Some(p[n - 1]), ..o.clone() }
+}
+fn mean(x: [f64]) -> f64 { nd.Num.total(x) / x.len().to_f64() }
+fn lowest(x: [f64]) -> f64 { nd.Num.peak(x, false) }
+fn highest(x: [f64]) -> f64 { nd.Num.peak(x, true) }
+/// The number just below x.
+fn just_below(x: f64) -> f64 { nd.next_after(x, -std.f64.INFINITY) }
+fn just_above(x: f64) -> f64 { nd.next_after(x, std.f64.INFINITY) }
+/// The loc of a distribution that begins there: the least number, or the given one when no number is below it.
+fn start_at(x: [f64], floc: Option<f64>) -> f64 fails { FitError } {
+    let least = lowest(x)
+    let loc = floc ?? least
+    if least < loc { fail .Outside }
+    loc
+}
+/// The root between two places by Brent's method.
+fn solve(a: f64, b: f64, tol: optimize.RootOptions, f: f64 -> f64 from {}) -> f64 fails { FitError } {
+    let r = try { optimize.brentq(a, b, f, tol)? } catch { _ => fail .NotSolved }
+    if !r.converged { fail .NotSolved }
+    r.root
+}
+fn differ(a: f64, b: f64) -> bool { a > 0.0 != b > 0.0 || (a == 0.0) != (b == 0.0) }
+
+fn fit_uniform(x: [f64], o: Fit) -> Vec<f64> fails { FitError } {
+    let wide = highest(x) - lowest(x)
+    if o.fscale is .Some(scale) {
+        if wide > scale { fail .Outside }
+        // Every place that holds all of x is as likely; this one has it in the middle.
+        return [lowest(x) - 0.5 * (scale - wide), scale]
+    }
+    let loc = start_at(x, o.floc)?
+    [loc, highest(x) - loc]
+}
+fn fit_laplace(x: [f64], floc: Option<f64>, fscale: Option<f64>) -> Vec<f64> {
+    let loc = floc ?? nd.median_of(x)
+    [loc, fscale ?? mean_of(x, { v => std.f64.abs(v - loc) })]
+}
+/// The logarithm of such a number has a Laplace distribution.
+fn fit_loglaplace(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let loc = o.floc ?? return .None
+    if lowest(x) <= loc { fail .Outside }
+    let middle: Option<f64> = if o.fscale is .Some(s) { .Some(std.f64.ln(s)) } else { .None }
+    let wide: Option<f64> = if o.f0 is .Some(c) { .Some(1.0 / c) } else { .None }
+    let p = fit_laplace(each(x, { v => std.f64.ln(v - loc) }), middle, wide)
+    .Some([o.f0 ?? 1.0 / p[1], loc, o.fscale ?? std.f64.exp(p[0])])
+}
+/// The shapes alone, when loc and scale are fixed.
+fn fit_beta(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let loc = o.floc ?? return .None
+    let scale = o.fscale ?? return .None
+    let u = each(x, { v => (v - loc) / scale })
+    if lowest(u) <= 0.0 || highest(u) >= 1.0 { fail .Outside }
+    let n = u.len().to_f64()
+    let middle = mean(u)
+    if o.f0.is_none() && o.f1.is_none() {
+        let s1 = total_of(u, { v => std.f64.ln(v) })
+        let s2 = total_of(u, { v => std.f64.log1p(-v) })
+        let fac = middle * (1.0 - middle) / variance_of(u) - 1.0
+        let r = optimize.fsolve([middle * fac, (1.0 - middle) * fac], { (p: [f64]) -> Vec<f64> =>
+            let both = special.digamma(p[0] + p[1])
+            [s1 - n * (special.digamma(p[0]) - both), s2 - n * (special.digamma(p[1]) - both)]
+        })
+        if r.status != 1 { fail .NotSolved }
+        return .Some([r.x[0], r.x[1], loc, scale])
+    }
+    // With the first one fixed: the second of x is the first of 1 - x.
+    let known = o.f1 ?? o.f0 ?? 1.0
+    let turned = o.f0.is_some()
+    if turned {
+        u = each(u, { v => 1.0 - v })
+        middle = 1.0 - middle
+    }
+    let s1 = total_of(u, { v => std.f64.ln(v) })
+    let r = optimize.fsolve([known * middle / (1.0 - middle)], { (p: [f64]) -> Vec<f64> => [s1 - n * (special.digamma(p[0]) - special.digamma(p[0] + known))] })
+    if r.status != 1 { fail .NotSolved }
+    .Some(if turned { [known, r.x[0], loc, scale] } else { [r.x[0], known, loc, scale] })
+}
+fn gamma_moments(x: [f64], o: Fit) -> Vec<f64> {
+    let m = mean(x)
+    let var = variance_of(x)
+    let a = o.f0
+    let loc = o.floc
+    let scale = o.fscale
+    if scale.is_none() {
+        if loc is .Some(l) { if a.is_none() { scale = .Some(var / (m - l)) } } else {
+            scale = .Some(if a is .Some(k) { std.f64.sqrt(var / k) } else { mean_of(x, { v => std.f64.pow(v - m, 3.0) }) / (2.0 * var) })
+        }
+    }
+    if a.is_none() && loc.is_none() && scale is .Some(s) { a = .Some(var / (s * s)) }
+    if a is .Some(k) {
+        if scale is .Some(s) { return [k, loc ?? m - k * s, s] }
+        let from = loc ?? 0.0
+        return [k, from, (m - from) / k]
+    }
+    let from = loc ?? 0.0
+    let s = scale ?? 1.0
+    [(m - from) / s, from, s]
+}
+fn fit_gamma(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let loc = o.floc ?? return .None
+    if lowest(x) <= loc { fail .Outside }
+    let u = each(x, { v => v - loc })
+    let m = mean(u)
+    let logs = mean_of(u, { v => std.f64.ln(v) })
+    if o.fscale is .Some(scale) { return .Some([inverse_digamma(logs - std.f64.ln(scale))?, loc, scale]) }
+    if o.f0 is .Some(a) { return .Some([a, loc, m / a]) }
+    let s = std.f64.ln(m) - logs
+    let near = (3.0 - s + std.f64.sqrt(sq(s - 3.0) + 24.0 * s)) / (12.0 * s)
+    let a = solve(near * 0.6, near * 1.4, optimize.RootOptions {}, { a => std.f64.ln(a) - special.digamma(a) - s })?
+    .Some([a, loc, m / a])
+}
+fn inverse_digamma(y: f64) -> f64 fails { FitError } {
+    let x0 = if y > -0.125 { std.f64.exp(y) + 0.5 } else if y > -3.0 { std.f64.exp(y / 2.332) + 0.08661 } else { 1.0 / (-y - 0.5772156649015328606065120) }
+    if y > -0.125 && y < 10.0 {
+        let r = optimize.newton(x0, { x => special.digamma(x) - y }, optimize.Newton { tol: 1e-10 })
+        if !r.converged { fail .NotSolved }
+        return r.root
+    }
+    let r = optimize.fsolve([x0], { (p: [f64]) -> Vec<f64> => [special.digamma(p[0]) - y] }, optimize.Hybr { xtol: 1e-11 })
+    if r.status != 1 { fail .NotSolved }
+    r.x[0]
+}
+fn fit_gumbel(x: [f64], floc: Option<f64>, o: Fit) -> Vec<f64> fails { FitError } {
+    let n = x.len().to_f64()
+    let m = mean(x)
+    let scale = o.fscale ?? gumbel_scale(x, floc, m, o.scale ?? 1.0)?
+    [floc ?? -scale * (log_total(each(x, { v => -v / scale })) - std.f64.ln(n)), scale]
+}
+/// Where the likelihood no longer grows with the scale.
+fn gumbel_scale(x: [f64], floc: Option<f64>, m: f64, near: f64) -> f64 fails { FitError } {
+    let slope = GumbelSlope { x: x.to_vec(), floc, mean: m }
+    let left = near / 2.0
+    let right = near * 2.0
+    while !differ(slope.at(left), slope.at(right)) && (left > 0.0 || right < std.f64.INFINITY) {
+        left /= 2.0
+        right *= 2.0
+    }
+    solve(left, right, optimize.RootOptions { xtol: 1e-14, rtol: 1e-14 }, { s => slope.at(s) })?
+}
+struct GumbelSlope { x: Vec<f64>, floc: Option<f64>, mean: f64 }
+fn GumbelSlope.at(g: GumbelSlope, scale: f64) -> f64 {
+    if g.floc is .Some(loc) { return total_of(g.x, { v => (loc - v) * std.f64.exp((loc - v) / scale) + v }) - g.x.len().to_f64() * (loc + scale) }
+    let least = lowest(g.x)
+    let weights = each(g.x, { v => std.f64.exp((least - v) / scale) })
+    let sum: f64 = 0.0
+    for i in 0..weights.len() { sum += g.x[i] * weights[i] }
+    g.mean - sum / nd.Num.total(weights) - scale
+}
+fn log_total(x: [f64]) -> f64 {
+    let most = highest(x)
+    most + std.f64.ln(total_of(x, { v => std.f64.exp(v - most) }))
+}
+fn halfcauchy_scale(x: [f64], loc: f64) -> f64 fails { FitError } {
+    let squares = each(x, { v => sq(v - loc) })
+    let n = x.len().to_f64()
+    solve(std.f64.sqrt(std.f64.MIN_POSITIVE), highest(x) - loc, optimize.RootOptions {}, { s => 2.0 * total_of(squares, { q => q / (s * s + q) }) - n })?
+}
+/// By the fixed point of A. Asgharzadeh and others, Comparisons of methods of estimation for the half-logistic distribution (2011), equation 2.6,
+/// begun at their approximation 3.1.
+fn halflogistic_scale(x: [f64], loc: f64) -> f64 {
+    let n = x.len().to_f64()
+    let y = x.to_vec()
+    y.sort()
+    for i in 0..y.len() { y[i] -= loc }
+    let b: f64 = 0.0
+    let c: f64 = 0.0
+    for i in 1..y.len() {
+        let p = (i + 1).to_f64() / (n + 1.0)
+        let q = 1.0 - p
+        b += 2.0 * (p - 0.5 * q * (1.0 + p) * std.f64.ln((1.0 + p) / q)) * y[i]
+        c += q * (1.0 + p) * y[i] * y[i]
+    }
+    let scale = (b + std.f64.sqrt(b * b + 8.0 * n * c)) / (4.0 * n)
+    let m = mean(y)
+    loop {
+        let next = m - 2.0 / n * total_of(y, { v => v * special.expit(-v / scale) })
+        let off = std.f64.abs((scale - next) / scale)
+        scale = next
+        if !(off > 1e-8) { return scale }
+    }
+}
+fn fit_invgauss(x: [f64], o: Fit) -> Option<Vec<f64>> fails { FitError } {
+    let loc = o.floc ?? return .None
+    if o.f0.is_some() { return .None }
+    if lowest(x) < loc { fail .Outside }
+    let u = each(x, { v => v - loc })
+    let m = mean(u)
+    let scale = o.fscale ?? x.len().to_f64() / total_of(u, { v => 1.0 / v - 1.0 / m })
+    .Some([m / scale, loc, scale])
+}
+/// None where the slopes of the likelihood have no root that is found.
+fn fit_logistic(x: [f64], o: Fit) -> Option<Vec<f64>> {
+    let (loc, scale) = start_logistic(x, o)
+    if o.floc is .Some(l) {
+        let r = optimize.fsolve([scale], { (p: [f64]) -> Vec<f64> => [logistic_slopes(x, l, p[0]).1] })
+        return if r.success { .Some([l, std.f64.abs(r.x[0])]) } else { .None }
+    }
+    if o.fscale is .Some(s) {
+        let r = optimize.fsolve([loc], { (p: [f64]) -> Vec<f64> => [logistic_slopes(x, p[0], s).0] })
+        return if r.success { .Some([r.x[0], s]) } else { .None }
+    }
+    let r = optimize.fsolve([loc, scale], { (p: [f64]) -> Vec<f64> =>
+        let (a, b) = logistic_slopes(x, p[0], p[1])
+        [a, b]
+    })
+    if r.success { .Some([r.x[0], std.f64.abs(r.x[1])]) } else { .None }
+}
+fn start_logistic(x: [f64], o: Fit) -> (f64, f64) {
+    let (loc, scale) = logistic().fit_loc_scale(x)
+    (o.loc ?? loc, o.scale ?? scale)
+}
+fn logistic_slopes(x: [f64], loc: f64, scale: f64) -> (f64, f64) {
+    let c = each(x, { v => (v - loc) / scale })
+    let n = x.len().to_f64()
+    (total_of(c, { v => special.expit(v) }) - n / 2.0, total_of(c, { v => v * std.f64.tanh(v / 2.0) }) - n)
+}
