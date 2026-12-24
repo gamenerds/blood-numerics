@@ -1,0 +1,512 @@
+namespace sciio
+
+// Matrix Market files. The rules are those of fast_matrix_market, which scipy uses: what it takes, how it writes numbers, and what it refuses.
+
+pub enum Layout { Array, Coordinate }
+pub enum Field { Real, Double, Complex, Integer, UnsignedInteger, Pattern }
+pub enum Symmetry { General, Symmetric, SkewSymmetric, Hermitian }
+fn Layout.name(l: Layout) -> str { if l is .Array { "array" } else { "coordinate" } }
+pub fn Field.name(f: Field) -> str {
+    match f {
+        .Real => "real",
+        .Double => "double",
+        .Complex => "complex",
+        .Integer => "integer",
+        .UnsignedInteger => "unsigned-integer",
+        .Pattern => "pattern",
+    }
+}
+pub fn Symmetry.name(s: Symmetry) -> str {
+    match s {
+        .General => "general",
+        .Symmetric => "symmetric",
+        .SkewSymmetric => "skew-symmetric",
+        .Hermitian => "hermitian",
+    }
+}
+pub struct MarketInfo {
+    pub rows: u64
+    pub cols: u64
+    /// The numbers in the file; for an array all places, also those that symmetry leaves out.
+    pub entries: u64
+    pub format: Layout
+    pub field: Field
+    pub symmetry: Symmetry
+}
+/// A matrix by its entries. Places that come twice count as their sum.
+pub struct Coo {
+    pub shape: (u64, u64)
+    pub row: Vec<i64>
+    pub col: Vec<i64>
+    pub data: Numbers
+}
+pub enum Matrix {
+    Dense(Numbers)
+    Sparse(Coo)
+}
+/// By rows, with the entries of a place added up. A complex matrix keeps its real part.
+pub fn Coo.csr(c: Coo) -> sparse.Csr<f64> {
+    let (rows, cols) = c.shape
+    let x = c.data.a.to_f64().data
+    let order = Vec.with_capacity<u64>(x.len())
+    for i in 0..x.len() { order.push(i) }
+    std.sort.sort_by_key(mut order) { i => (c.row[i], c.col[i]) }
+    let indptr = Vec.filled(rows + 1, 0u64)
+    let indices = Vec.with_capacity<u64>(x.len())
+    let data = Vec.with_capacity<f64>(x.len())
+    let last: (i64, i64) = (-1, -1)
+    for i in order {
+        let place = (c.row[i], c.col[i])
+        if place.0 == last.0 && place.1 == last.1 { data[data.len() - 1] += x[i] } else {
+            indices.push(place.1.to_u64())
+            data.push(x[i])
+            indptr[place.0.to_u64() + 1] += 1
+            last = place
+        }
+    }
+    for i in 0..rows { indptr[i + 1] += indptr[i] }
+    sparse.Csr { rows, cols, indptr, indices, data }
+}
+/// The entries of a matrix by rows.
+pub fn coo(a: sparse.Csr<f64>) -> Coo {
+    let row = Vec.with_capacity<i64>(a.data.len())
+    let col = Vec.with_capacity<i64>(a.data.len())
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            row.push(i.to_i64())
+            col.push(a.indices[k].to_i64())
+        }
+    }
+    Coo { shape: (a.rows, a.cols), row, col, data: reals(nd.of([a.data.len()], a.data.clone())) }
+}
+
+/// The text of a file, with the place that is read next.
+priv struct Scan { b: [u8], at: u64 }
+@inline
+priv fn Scan.peek(s: Scan) -> u8 { if s.at < s.b.len() { s.b[s.at] } else { 0 } }
+@inline
+priv fn Scan.spaces(mut s: Scan) { while s.at < s.b.len() && (s.b[s.at] == 32 || s.b[s.at] == 9 || s.b[s.at] == 13) { s.at += 1 } }
+/// To the next line with something on it. False at the end.
+@inline
+priv fn Scan.next_entry(mut s: Scan) -> bool {
+    loop {
+        s.spaces()
+        if s.peek() != 10 || s.at >= s.b.len() { break }
+        s.at += 1
+    }
+    s.at < s.b.len()
+}
+@inline
+priv fn Scan.end_line(mut s: Scan) {
+    while s.at < s.b.len() && s.b[s.at] != 10 { s.at += 1 }
+    if s.at < s.b.len() { s.at += 1 }
+}
+/// A whole number: a minus and digits, no plus. `low` is the least that is allowed.
+@inline
+@overflow(wrap)
+priv fn Scan.whole(mut s: Scan, wide: bool) -> i64 fails { Error } {
+    let minus = s.peek() == 45 && !wide
+    if minus { s.at += 1 }
+    let from = s.at
+    let x: u64 = 0
+    while s.at < s.b.len() && s.b[s.at] >= 48 && s.b[s.at] <= 57 {
+        let d = (s.b[s.at] - 48).to_u64()
+        if x > 1844674407370955161 || (x == 1844674407370955161 && d > 5) { fail .Bad("a whole number that is too large") }
+        x = x * 10 + d
+        s.at += 1
+    }
+    if s.at == from { fail .Bad("a whole number is missing") }
+    if !wide && x > 9223372036854775807 + (if minus { 1u64 } else { 0 }) { fail .Bad("a whole number that is too large") }
+    let y = x.cast_signed()
+    if minus { 0 - y } else { y }
+}
+priv fn lower_is(b: [u8], at: u64, word: str) -> bool {
+    if at + std.text.len(word) > b.len() { return false }
+    for i in 0..std.text.len(word) { if (b[at + i] | 32) != std.text.byte(word, i) { return false } }
+    true
+}
+@inline
+/// A real number: digits with a point and a power, or nan and inf. What follows it is not looked at.
+priv fn Scan.real(mut s: Scan) -> f64 fails { Error } {
+    let from = s.at
+    if s.peek() == 45 { s.at += 1 }
+    if lower_is(s.b, s.at, "nan") {
+        s.at += 3
+        return std.f64.NAN
+    }
+    if lower_is(s.b, s.at, "inf") {
+        s.at += if lower_is(s.b, s.at, "infinity") { 8 } else { 3 }
+        return if s.b[from] == 45 { -std.f64.INFINITY } else { std.f64.INFINITY }
+    }
+    let digits: u64 = 0
+    while is_digit(s.peek()) {
+        s.at += 1
+        digits += 1
+    }
+    if s.peek() == 46 {
+        s.at += 1
+        while is_digit(s.peek()) {
+            s.at += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { fail .Bad("a number is missing") }
+    if (s.peek() | 32) == 101 {
+        let e = s.at + 1
+        if e < s.b.len() && (s.b[e] == 43 || s.b[e] == 45) { e += 1 }
+        if e < s.b.len() && is_digit(s.b[e]) {
+            while e < s.b.len() && is_digit(s.b[e]) { e += 1 }
+            s.at = e
+        }
+    }
+    decimal(s.b[from..s.at])?
+}
+/// The number that the digits say. Where they say more than fits, infinity or 0.
+fn decimal(b: [u8]) -> f64 fails { Error } {
+    match try { std.num.parse_f64_bytes(b)? } {
+        .Ok(x) => x,
+        .Err(_) => fail .Bad("not a number"),
+    }
+}
+/// The words of the first line and the sizes below the comments. Leaves `s` at the first entry.
+priv fn head(mut s: Scan) -> MarketInfo fails { Error } {
+    let from = s.at
+    s.end_line()
+    let line = std.text.from_utf8_lossy(s.b[from..s.at]).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    let words = Vec.new<str>()
+    for w in line.split(" ") { if w != "" { words.push(lower(w)) } }
+    if words.len() < 5 || !(line.contains("%%MatrixMarket ") || line.trim_start().starts_with("%MatrixMarket ")) || !line.trim_start().starts_with("%") { fail .Bad("not a Matrix Market file") }
+    if words[1] != "matrix" { if words[1] == "vector" { fail .Unsupported("a Matrix Market vector") } else { fail .Bad("an object ${words[1]}") } }
+    let format: Layout = match words[2] {
+        "array" => .Array,
+        "coordinate" => .Coordinate,
+        _ => fail .Bad("a format ${words[2]}"),
+    }
+    let field: Field = match words[3] {
+        "real" => .Real,
+        "double" => .Double,
+        "complex" => .Complex,
+        "integer" => .Integer,
+        "unsigned-integer" => .UnsignedInteger,
+        "pattern" => .Pattern,
+        _ => fail .Bad("a field ${words[3]}"),
+    }
+    let symmetry: Symmetry = match words[4] {
+        "general" => .General,
+        "symmetric" => .Symmetric,
+        "skew-symmetric" => .SkewSymmetric,
+        "hermitian" => .Hermitian,
+        _ => fail .Bad("a symmetry ${words[4]}"),
+    }
+    // Comments and empty lines.
+    loop {
+        if !s.next_entry() { fail .Short }
+        if s.peek() != 37 { break }
+        s.end_line()
+    }
+    let rows = s.whole(false)?
+    s.spaces()
+    let cols = s.whole(false)?
+    s.spaces()
+    if rows < 0 || cols < 0 { fail .Bad("a negative size") }
+    let entries = std.u64.saturating_mul(rows.to_u64(), cols.to_u64())
+    if format is .Coordinate {
+        let n = s.whole(false)?
+        if n < 0 { fail .Bad("a negative count of entries") }
+        entries = n.to_u64()
+        s.spaces()
+    }
+    if s.at < s.b.len() && s.peek() != 10 { fail .Bad("more on the line of sizes") }
+    s.end_line()
+    MarketInfo { rows: rows.to_u64(), cols: cols.to_u64(), entries, format, field, symmetry }
+}
+fn lower(t: str) -> str {
+    let out = ""
+    for i in 0..std.text.len(t) {
+        let c = std.text.ascii_lower(std.text.byte(t, i))
+        out.push_byte(if c < 128 { c } else { 63 })
+    }
+    out
+}
+/// What the head of a file says.
+pub fn mminfo(b: [u8]) -> MarketInfo fails { Error } {
+    let s = Scan { b, at: 0 }
+    head(mut s)?
+}
+
+/// Numbers of the sort that a field has, one after the other. Only the list for that sort is used.
+priv struct Column { f: Field, whole: Vec<i64>, real: Vec<f64>, complex: Vec<fourier.Complex> }
+priv fn Column.new(f: Field) -> Column { Column { f: f.clone(), whole: [], real: [], complex: [] } }
+priv fn Column.read(mut c: Column, mut s: Scan) fails { Error } {
+    match c.f {
+        .Integer | .UnsignedInteger => {
+            let x = s.whole(c.f is .UnsignedInteger)?
+            c.whole.push(x)
+        }
+        .Complex => {
+            let re = s.real()?
+            s.spaces()
+            let im = s.real()?
+            c.complex.push(fourier.complex(re, im))
+        }
+        .Pattern => c.real.push(1.0),
+        _ => {
+            let x = s.real()?
+            c.real.push(x)
+        }
+    }
+}
+/// Adds the number that symmetry puts across from entry `i`.
+@overflow(wrap)
+priv fn Column.mirror(mut c: Column, i: u64, y: Symmetry) {
+    let skew = y is .SkewSymmetric
+    match c.f {
+        .Integer | .UnsignedInteger => c.whole.push(if skew { 0 - c.whole[i] } else { c.whole[i] }),
+        .Complex => {
+            let z = c.complex[i]
+            c.complex.push(if skew { fourier.complex(-z.re, -z.im) } else if y is .Hermitian { fourier.complex(z.re, -z.im) } else { z })
+        }
+        _ => c.real.push(if skew { -c.real[i] } else { c.real[i] }),
+    }
+}
+priv fn Column.numbers(c: Column, shape: [u64]) -> Numbers {
+    match c.f {
+        .Integer | .UnsignedInteger => Numbers { kind: if c.f is .UnsignedInteger { .U64 } else { .I64 }, a: .I64(nd.of(shape.to_vec(), c.whole.clone())) },
+        .Complex => Numbers { kind: .C128, a: .Complex(nd.of(shape.to_vec(), c.complex.clone())) },
+        _ => Numbers { kind: .F64, a: .F64(nd.of(shape.to_vec(), c.real.clone())) },
+    }
+}
+/// Reads a matrix from the text of a file. Entries that symmetry leaves out are filled in; for a sparse matrix they come after those of the file.
+pub fn mmread(b: [u8]) -> Matrix fails { Error } {
+    let s = Scan { b, at: 0 }
+    let h = head(mut s)?
+    if h.symmetry is .SkewSymmetric && h.field is .UnsignedInteger { fail .Bad("a skew-symmetric matrix without signs") }
+    if h.format is .Array { return .Dense(full(mut s, h)?) }
+    let row = Vec.new<i64>()
+    let col = Vec.new<i64>()
+    let data = Column.new(h.field)
+    while s.next_entry() {
+        if row.len() >= h.entries { fail .Bad("more entries than the head says") }
+        let i = s.whole(false)?
+        s.spaces()
+        let j = s.whole(false)?
+        s.spaces()
+        data.read(mut s)?
+        s.end_line()
+        if i <= 0 || i.to_u64() > h.rows || j <= 0 || j.to_u64() > h.cols { fail .Bad("an entry outside the matrix") }
+        row.push(i - 1)
+        col.push(j - 1)
+    }
+    if row.len() < h.entries { fail .Short }
+    if !(h.symmetry is .General) {
+        if h.rows != h.cols { fail .Bad("a symmetric matrix that is not square") }
+        for k in 0..h.entries {
+            if row[k] != col[k] {
+                row.push(col[k])
+                col.push(row[k])
+                data.mirror(k, h.symmetry)
+            }
+        }
+    }
+    let n = row.len()
+    .Sparse(Coo { shape: (h.rows, h.cols), row, col, data: data.numbers([n]) })
+}
+/// An array, whose numbers are in the file column by column.
+priv fn full(mut s: Scan, h: MarketInfo) -> Numbers fails { Error } {
+    if h.field is .Pattern { fail .Bad("an array without numbers") }
+    let general = h.symmetry is .General
+    if !general && h.rows != h.cols { fail .Bad("a symmetric matrix that is not square") }
+    let list = Column.new(h.field)
+    // Where the entries belong.
+    let at = Vec.new<u64>()
+    let skew = h.symmetry is .SkewSymmetric
+    let row: u64 = if skew && h.rows > 0 { 1 } else { 0 }
+    let col: u64 = 0
+    while s.next_entry() {
+        if col >= h.cols || row >= h.rows { fail .Bad("more numbers than the head says") }
+        list.read(mut s)?
+        s.end_line()
+        at.push(row * h.cols + col)
+        if !general && row != col {
+            at.push(col * h.cols + row)
+            list.mirror(at.len() - 2, h.symmetry)
+        }
+        row += 1
+        if row == h.rows {
+            col += 1
+            row = if general { 0 } else if skew && col + 1 < h.rows { col + 1 } else { col }
+        }
+    }
+    // A symmetric array that ends too early has zeros in the rest, as in scipy.
+    if general && at.len() < h.entries { fail .Short }
+    // Sizes without that many numbers are not worth the memory.
+    if !general && h.entries / 4 > at.len() + 1048576 { fail .Short }
+    let shape = [h.rows, h.cols]
+    let n = h.entries
+    let zero = fourier.complex(0.0, 0.0)
+    let out = Column { f: h.field.clone(), whole: [], real: [], complex: [] }
+    match h.field {
+        .Integer | .UnsignedInteger => { out.whole = placed(list.whole, at, n, 0) }
+        .Complex => { out.complex = placed(list.complex, at, n, zero) }
+        _ => { out.real = placed(list.real, at, n, 0.0) }
+    }
+    out.numbers(shape)
+}
+priv fn placed<T: Copy + Clone>(v: [T], at: [u64], n: u64, zero: T) -> Vec<T> {
+    let out = Vec.filled(n, zero.clone())
+    for i in 0..at.len() { out[at[i]] = v[i] }
+    out
+}
+
+pub struct MarketWrite {
+    pub comment: str = ""
+    /// Writes the numbers as those of another field. `Pattern` leaves the numbers of a sparse matrix out.
+    pub field: Option<Field> = .None
+    /// Digits of each real number; without it as few as give the number back.
+    pub precision: Option<u64> = .None
+    /// Without it, a matrix with less than 100 rows and columns is searched for symmetry, and a larger one is written as general.
+    pub symmetry: Option<Symmetry> = .None
+}
+/// The matrix as text of a Matrix Market file. With a symmetry only the lower triangle is written.
+pub fn mmwrite(m: Matrix, o: MarketWrite = MarketWrite {}) -> Vec<u8> {
+    let (rows, cols) = match m {
+        .Dense(x) => {
+            let s = x.shape()
+            assert s.len() == 2 && x.fits()
+            (s[0], s[1])
+        }
+        .Sparse(c) => {
+            assert c.row.len() == c.col.len() && c.data.len() == c.row.len()
+            c.shape
+        }
+    }
+    let symmetry: Symmetry = if o.symmetry is .Some(s) { s.clone() } else if rows < 100 && cols < 100 { find_symmetry(m) } else { .General }
+    let out = Vec.new<u8>()
+    match m {
+        .Dense(x) => {
+            let y = if o.field is .Some(f) { recast(x, f) } else { x.reshaped(x.shape()) }
+            banner(mut out, .Array, field_of(y), symmetry, o.comment)
+            out.push_str("$rows $cols\n")
+            for j in 0..cols {
+                for i in (if symmetry is .General { 0 } else if symmetry is .SkewSymmetric { j + 1 } else { j })..rows {
+                    put_number(mut out, y, i * cols + j, o.precision)
+                    out.push(10)
+                }
+            }
+        }
+        .Sparse(c) => {
+            let y = if o.field is .Some(f) { recast(c.data, f) } else { c.data.reshaped([c.row.len()]) }
+            let pattern = o.field is .Some(.Pattern)
+            let kept = Vec.new<u64>()
+            for k in 0..c.row.len() { if symmetry is .General || c.row[k] >= c.col[k] { kept.push(k) } }
+            let field = if pattern && kept.len() > 0 { Field.Pattern } else if pattern { Field.Real } else { field_of(y) }
+            banner(mut out, .Coordinate, field, symmetry, o.comment)
+            out.push_str("$rows $cols ${kept.len()}\n")
+            for k in kept {
+                out.push_str("${c.row[k] + 1} ${c.col[k] + 1}")
+                if !pattern {
+                    out.push(32)
+                    put_number(mut out, y, k, o.precision)
+                }
+                out.push(10)
+            }
+        }
+    }
+    out
+}
+priv fn banner(mut out: Vec<u8>, l: Layout, f: Field, s: Symmetry, comment: str) { out.push_str("%%MatrixMarket matrix ${l.name()} ${f.name()} ${s.name()}\n%${comment.replace("\n", "\n%")}\n") }
+priv fn field_of(x: Numbers) -> Field {
+    if x.a is .Bool(_) { return .Integer }
+    match x.kind {
+        .I8 | .I16 | .I32 | .I64 => .Integer,
+        .U8 | .U16 | .U32 | .U64 => .UnsignedInteger,
+        .C64 | .C128 => .Complex,
+        _ => .Real,
+    }
+}
+priv fn recast(x: Numbers, f: Field) -> Numbers {
+    match f {
+        .Pattern => x.reshaped(x.shape()),
+        .Real | .Double => reals(x.a.to_f64()),
+        .Integer | .UnsignedInteger => {
+            let signs = f is .Integer
+            let a: nd.Any = if x.a is .I64(v) { .I64(copied(v)) } else { .I64(x.a.to_f64().map { y => if signs { y.to_i64() } else { y.to_u64().cast_signed() } }) }
+            Numbers { kind: if signs { .I64 } else { .U64 }, a }
+        }
+        .Complex => complexes(if x.a is .Complex(v) { copied(v) } else { x.a.to_f64().map { y => fourier.complex(y, 0.0) } }),
+    }
+}
+priv fn put_number(mut out: Vec<u8>, x: Numbers, i: u64, precision: Option<u64>) {
+    let single = x.kind is .F32 || x.kind is .C64
+    match x.a {
+        .F64(v) => put_real_text(mut out, v.data[i], single, precision),
+        .I64(v) => out.push_str(if x.kind is .U64 { "${v.data[i].cast_unsigned()}" } else { "${v.data[i]}" }),
+        .Bool(v) => out.push(if v.data[i] { 49 } else { 48 }),
+        .Complex(v) => {
+            put_real_text(mut out, v.data[i].re, single, precision)
+            out.push(32)
+            put_real_text(mut out, v.data[i].im, single, precision)
+        }
+    }
+}
+priv fn put_real_text(mut out: Vec<u8>, x: f64, single: bool, precision: Option<u64>) {
+    if precision is .Some(p) {
+        if std.f64.is_nan(x) {
+            out.push_str("nan")
+            return
+        }
+        if std.f64.is_finite(x) {
+            out.push_str(scientific(x, if p > 0 { p - 1 } else { 0 }))
+            return
+        }
+    }
+    put_shortest(mut out, x, single)
+}
+/// The symmetry that all entries keep: symmetric before skew-symmetric before hermitian.
+@overflow(wrap)
+priv fn find_symmetry(m: Matrix) -> Symmetry {
+    let (x, (rows, cols)) = match m {
+        .Dense(x) => (x.reshaped(x.shape()), (x.shape()[0], x.shape()[1])),
+        .Sparse(c) => (c.data.reshaped([c.data.len()]), c.shape),
+    }
+    if rows != cols { return .General }
+    let zero = fourier.complex(0.0, 0.0)
+    match x.a {
+        .I64(v) => judged(spread_out(m, v.data, 0) { a, b => a + b }, rows, false, { a => a == 0 }, { a => 0 - a }, { a => a }) { a, b => a == b },
+        .Complex(v) => judged(spread_out(m, v.data, zero) { a, b => fourier.complex(a.re + b.re, a.im + b.im) }, rows, true, { a => a.re == 0.0 && a.im == 0.0 }, { a => fourier.complex(-a.re, -a.im) }, { a => fourier.complex(a.re, -a.im) }) { a, b => a.re == b.re && a.im == b.im },
+        _ => judged(spread_out(m, x.a.to_f64().data, 0.0) { a, b => a + b }, rows, false, { a => a == 0.0 }, { a => -a }, { a => a }) { a, b => a == b },
+    }
+}
+/// All places of a matrix, row by row.
+priv fn spread_out<T: Copy + Clone>(m: Matrix, v: [T], zero: T, add: |T, T| -> T from {}) -> Vec<T> {
+    match m {
+        .Dense(_) => v.to_vec(),
+        .Sparse(c) => {
+            let n = c.shape.1
+            let out = Vec.filled(c.shape.0 * n, zero.clone())
+            for k in 0..v.len() {
+                let at = c.row[k].to_u64() * n + c.col[k].to_u64()
+                out[at] = add(out[at], v[k])
+            }
+            out
+        }
+    }
+}
+priv fn judged<T: Copy + Clone>(x: [T], n: u64, complex: bool, is_zero: |T| -> bool from {}, minus: |T| -> T from {}, conjugate: |T| -> T from {}, same: |T, T| -> bool from {}) -> Symmetry {
+    let hermitian = complex
+    let symmetric = true
+    let skew = true
+    for j in 0..n {
+        for i in j..n {
+            let a = x[i * n + j]
+            let b = x[j * n + i]
+            if skew && i == j && !is_zero(a) { skew = false } else {
+                if !same(a, b) { symmetric = false }
+                if skew && !same(a, minus(b)) { skew = false }
+                if hermitian && !same(a, conjugate(b)) { hermitian = false }
+            }
+            if !symmetric && !skew && !hermitian { return .General }
+        }
+    }
+    if symmetric { .Symmetric } else if skew { .SkewSymmetric } else { .Hermitian }
+}

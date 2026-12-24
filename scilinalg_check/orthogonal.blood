@@ -1,0 +1,202 @@
+namespace scilinalg_check
+
+fn show<T: Kind>(a: nd.Array<T>) -> replay.Val { Kind.show(a) }
+fn number(c: replay.Case, name: str) -> Option<f64> fails { replay.Skip } {
+    if !c.has(name) || c.get(name)? is .None { return .None }
+    .Some(c.get(name)?.num()?)
+}
+fn cutoff(c: replay.Case) -> scilinalg.Cutoff fails { replay.Skip } { scilinalg.Cutoff { atol: number(c, "atol")? ?? 0.0, rtol: number(c, "rtol")? } }
+fn qr_mode(c: replay.Case) -> scilinalg.QrMode fails { replay.Skip } {
+    match c.text("mode", "full")? {
+        "full" | "qr" => .Full,
+        "economic" => .Economic,
+        "r" => .R,
+        "raw" => .Raw,
+        _ => fail .Skip,
+    }
+}
+fn norm_of(c: replay.Case) -> scilinalg.Norm fails { replay.Skip } {
+    if !c.has("ord") { return .Auto }
+    let v = c.get("ord")?
+    match v {
+        .None => .Auto,
+        .Text(t) => match t { "fro" => .Fro, "nuc" => .Nuc, _ => fail .Skip },
+        _ => {
+            let p = v.num()?
+            if p == std.f64.INFINITY { .Inf } else if p == -std.f64.INFINITY { .NegInf } else { .P(p) }
+        }
+    }
+}
+/// The calls whose answers are compared number by number.
+fn plain<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "svdvals" => replay.vf(scilinalg.svdvals(take<T>(c, "a")?)?),
+        "diagsvd" => show(scilinalg.diagsvd(take<T>(c, "s")?, c.int("M", 0)?.to_u64(), c.int("N", 0)?.to_u64())),
+        "subspace_angles" => replay.vf(scilinalg.subspace_angles(take<T>(c, "A")?, take<T>(c, "B")?)?),
+        "orth" | "null_space" => reach(basis<T>(c)?),
+        "orthogonal_procrustes" => {
+            let f = scilinalg.orthogonal_procrustes(take<T>(c, "A")?, take<T>(c, "B")?)?
+            turned_by(c, f.r, replay.vf(f.scale))?
+        }
+        "polar" => {
+            let f = scilinalg.polar(take<T>(c, "a")?, if c.text("side", "right")? == "left" { scilinalg.Side.Left } else { scilinalg.Side.Right })?
+            .List([show(f.u), show(f.p)])
+        }
+        "pinv" | "pinvh" => {
+            c.only(["a", "atol", "rtol", "lower", "return_rank", "check_finite"])?
+            let a = take<T>(c, "a")?
+            let f = if c.name == "pinv" { scilinalg.pinv(a, cutoff(c)?)? } else { scilinalg.pinvh(a, scilinalg.Half { lower: c.flag("lower", true)? }, cutoff(c)?)? }
+            if c.flag("return_rank", false)? { .List([show(f.b), replay.vi(f.rank)]) } else { show(f.b) }
+        }
+        "norm" => {
+            c.only(["a", "ord", "axis", "keepdims", "check_finite"])?
+            let axes = Vec.new<i64>()
+            if c.has("axis") {
+                let v = c.get("axis")?
+                if !(v is .None) { for x in v.ints()?.data { axes.push(x) } }
+            }
+            replay.vf(scilinalg.norm(take<T>(c, "a")?, norm_of(c)?, scilinalg.NormOptions { axes, keepdims: c.flag("keepdims", false)? })?)
+        }
+        "ldl" => {
+            c.only(["A", "lower", "hermitian", "overwrite_a", "check_finite"])?
+            let f = scilinalg.ldl(square(take<T>(c, "A")?), scilinalg.LdlOptions { lower: c.flag("lower", true)?, hermitian: c.flag("hermitian", true)? })?
+            .List([show(f.lu), show(f.d), replay.vi(f.perm)])
+        }
+        "lstsq" => {
+            c.only(["a", "b", "cond", "lapack_driver", "overwrite_a", "overwrite_b", "check_finite"])?
+            let f = scilinalg.lstsq(take<T>(c, "a")?, take<T>(c, "b")?, number(c, "cond")?)?
+            // the driver by pivoted QR gives neither lengths nor singular values
+            if c.text("lapack_driver", "")? == "gelsy" { .List([show(f.x), part(c.want, 1)?, replay.vi(f.rank), part(c.want, 3)?]) } else { .List([show(f.x), replay.vf(f.residues), replay.vi(f.rank), replay.vf(f.s)]) }
+        }
+        "qr" => {
+            c.only(["a", "overwrite_a", "lwork", "mode", "pivoting", "check_finite"])?
+            let pivoting = c.flag("pivoting", false)?
+            let mode = qr_mode(c)?
+            let f = scilinalg.qr(take<T>(c, "a")?, scilinalg.QrOptions { mode, pivoting })?
+            let out = Vec.new<replay.Val>()
+            if mode is .Raw { out.push(.List([show(f.q), show(f.tau)])) } else if !(mode is .R) { out.push(show(f.q)) }
+            out.push(show(f.r))
+            if pivoting { out.push(replay.vi(f.p)) }
+            .List(out)
+        }
+        "qr_multiply" => {
+            c.only(["a", "c", "mode", "pivoting", "conjugate", "overwrite_a", "overwrite_c"])?
+            let side: scilinalg.Side = if c.text("mode", "right")? == "left" { .Left } else { .Right }
+            let pivoting = c.flag("pivoting", false)?
+            let f = scilinalg.qr_multiply(take<T>(c, "a")?, take<T>(c, "c")?, scilinalg.QrMultiply { side, pivoting, conjugate: c.flag("conjugate", false)? })?
+            let none = f.q.data.len() == 0 || f.r.data.len() == 0 && !f.q.data.any({ x => scilinalg.Scalar.size(x) != 0.0 })
+            if none && f.q.shape != read<T>(part(c.want, 0)?)?.shape { return .None }
+            if pivoting { .List([show(f.q), show(f.r), replay.vi(f.p)]) } else { .List([show(f.q), show(f.r)]) }
+        }
+        "rq" => {
+            c.only(["a", "mode", "overwrite_a", "lwork", "check_finite"])?
+            let mode = qr_mode(c)?
+            let f = scilinalg.rq(take<T>(c, "a")?, mode)?
+            if mode is .R { show(f.r) } else { .List([show(f.r), show(f.q)]) }
+        }
+        _ => fail .Skip,
+    }
+}
+/// The calls whose vectors may have other signs, or be others of the same space.
+fn spaces<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "svd" => {
+            c.only(["a", "full_matrices", "compute_uv", "overwrite_a", "check_finite", "lapack_driver"])?
+            let a = take<T>(c, "a")?
+            if !c.flag("compute_uv", true)? { return verdict(c, replay.vf(scilinalg.svdvals(a)?)) }
+            let f = scilinalg.svd(a, c.flag("full_matrices", true)?)?
+            if !alike(replay.vf(f.s), part(c.want, 1)?) { return no("values: ${replay.difference(replay.vf(f.s), part(c.want, 1)?)}") }
+            if f.u.shape != read<T>(part(c.want, 0)?)?.shape || f.vh.shape != read<T>(part(c.want, 2)?)?.shape { return no("shape") }
+            let (us, vs) = (each(f.u), each(f.vh))
+            let as_ = each(a)
+            let few = f.s.shape[f.s.shape.len() - 1]
+            for i in 0..us.len() {
+                if !unitary(us[i]) || !unitary(turn(vs[i])) { return no("vectors are not orthogonal") }
+                let middle: nd.Array<T> = scilinalg.diagsvd(row(real_as<T>(f.s), few, i), us[i].shape[1], vs[i].shape[0])
+                if few > 0 && !(off(mul(mul(us[i], middle), vs[i]), as_[i]) <= NEAR) { return no("U S V is not A") }
+            }
+            .Agrees
+        }
+        "orth" | "null_space" => {
+            c.only(["A", "rcond", "overwrite_a", "check_finite", "lapack_driver"])?
+            let q = basis<T>(c)?
+            let want = read<T>(c.want)?
+            if q.shape != want.shape { return no("shape") }
+            if q.data.len() == 0 { return .Agrees }
+            for x in each(q) { if !unitary(x) { return no("vectors are not orthogonal") } }
+            shaky_as<T>(c, reach(q), reach(want), ["A"])
+        }
+        "orthogonal_procrustes" => {
+            // where A^H B has not full rank only A R is fixed
+            let f = scilinalg.orthogonal_procrustes(take<T>(c, "A")?, take<T>(c, "B")?)?
+            for x in each(f.r) { if !unitary(x) { return no("R is not orthogonal") } }
+            shaky_as<T>(c, turned_by(c, f.r, replay.vf(f.scale))?, turned_by(c, read<T>(part(c.want, 0)?)?, part(c.want, 1)?)?, ["A", "B"])
+        }
+        "cossin" => {
+            c.only(["X", "p", "q", "separate", "swap_sign", "compute_u", "compute_vh"])?
+            let given = c.get("X")?
+            let p = c.int("p", 1)?.to_u64()
+            let q = c.int("q", 1)?.to_u64()
+            let x = if given is .List(_) {
+                let (a, b) = (read<T>(part(given, 0)?)?, read<T>(part(given, 1)?)?)
+                let r = a.shape.len()
+                p = a.shape[r - 2]
+                q = a.shape[r - 1]
+                nd.concat([nd.concat([a, b], -1), nd.concat([read<T>(part(given, 2)?)?, read<T>(part(given, 3)?)?], -1)], -2)
+            } else { read<T>(given)? }
+            let f = scilinalg.cossin(x, p, q, c.flag("swap_sign", false)?)?
+            let apart = c.flag("separate", false)?
+            let want = part(c.want, 1)?.f()?
+            // a matrix that is unitary only so far has angles only so far
+            let bent: f64 = 0.0
+            for y in each(x) { bent = std.f64.max(bent, off(mul(turn(y), y), one<T>(y.shape[0]))) }
+            let room = std.f64.max(NEAR, 10.0 * bent)
+            let l = replay.Loose { abs: room }
+            if apart { if !alike(replay.vf(f.theta), replay.vf(want), l) { return no("angles: ${replay.difference(replay.vf(f.theta), replay.vf(want))}") } } else if !alike(replay.vf(f.cs()), replay.vf(want), l) { return no("cs: ${replay.difference(replay.vf(f.cs()), replay.vf(want))}") }
+            let (us, vs) = (each(f.u()), each(f.vh()))
+            let (xs, cs) = (each(x), each(real_as<T>(f.cs())))
+            for i in 0..us.len() {
+                if !(off(mul(turn(us[i]), us[i]), one<T>(us[i].shape[0])) <= room) { return no("U is not unitary") }
+                if !(off(mul(turn(vs[i]), vs[i]), one<T>(vs[i].shape[0])) <= room) { return no("V is not unitary") }
+                let d = off(mul(mul(us[i], cs[i]), vs[i]), xs[i])
+                if !(d <= room) { return no("U CS V is not X, off by $d") }
+            }
+            .Agrees
+        }
+        "subspace_angles" => {
+            // an angle is known to some rounding errors of one radian
+            let got = scilinalg.subspace_angles(take<T>(c, "A")?, take<T>(c, "B")?)?
+            let want = c.want.f()?
+            if alike(replay.vf(got), c.want, replay.Loose { abs: 1e-14 }) { return .Agrees }
+            if got.shape != want.shape { return no("shape") }
+            let wide = got.data.any({ x => x > 0.7853981633974483 })
+            for i in 0..got.data.len() { if std.f64.abs(got.data[i] - want.data[i]) > 1e-12 && !(wide && got.data[i] < 1e-7 && want.data[i] < 1e-7) { return shaky<T>(c, replay.vf(got), ["A", "B"]) } }
+            .Theirs("a small angle beside one above 45 degrees is worked out from its cosine")
+        }
+        _ => fail .Skip,
+    }
+}
+fn basis<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> nd.Array<T> fails { replay.Skip, scilinalg.Error } {
+    let a = take<T>(c, "A")?
+    if c.name == "orth" { scilinalg.orth(a, number(c, "rcond")?)? } else { scilinalg.null_space(a, number(c, "rcond")?)? }
+}
+/// Q Q^H, which is the same for all columns that span the same space.
+fn reach<T: Kind + scilinalg.Scalar + Copy>(q: nd.Array<T>) -> replay.Val {
+    let out = Vec.new<replay.Val>()
+    for x in each(q) { out.push(show(mul(x, turn(x)))) }
+    .List(out)
+}
+fn turned_by<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, r: nd.Array<T>, scale: replay.Val) -> replay.Val fails { replay.Skip } {
+    let a = take<T>(c, "A")?
+    let shape = r.shape.clone()
+    shape[shape.len() - 2] = a.shape[a.shape.len() - 2]
+    let (xs, rs) = (each(spread(a, shape)), each(r))
+    let out = Vec.new<replay.Val>()
+    for i in 0..rs.len() { out.push(show(mul(xs[i], rs[i]))) }
+    .List([.List(out), scale.clone()])
+}
+fn real_as<T: scilinalg.Scalar + Copy>(a: nd.Array<f64>) -> nd.Array<T> {
+    let out = Vec.with_capacity<T>(a.data.len())
+    for x in a.data { out.push(scilinalg.Scalar.make(x, 0.0)) }
+    nd.of(a.shape, out)
+}

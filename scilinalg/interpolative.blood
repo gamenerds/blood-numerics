@@ -1,0 +1,357 @@
+namespace scilinalg
+
+// Matrices of low rank, written by some of their own columns. After the package ID of Martinsson, Rokhlin, Shkolnisky and Tygert.
+
+/// How good an approximation has to be.
+@derive(Copy)
+pub enum Wanted {
+    /// The error beside the size of the matrix, below 1.
+    Eps(f64)
+    /// The number of columns, at most the smaller side of the matrix.
+    Rank(u64)
+}
+/// `idx` is an order of the columns of A in which the first k give the others: A[:, idx[k..]] = A[:, idx[..k]] proj, nearly.
+pub struct Interp<T> { pub k: u64, pub idx: nd.Array<i64>, pub proj: nd.Array<T> }
+/// A = u diag(s) v^H, nearly.
+pub struct InterpSvd<T> { pub u: nd.Array<T>, pub s: nd.Array<f64>, pub v: nd.Array<T> }
+
+/// The first steps of a QR factorization that takes the longest column that is left each time.
+struct Peeled<T> { a: Vec<T>, taus: Vec<T>, order: Vec<u64>, k: u64 }
+priv fn peel<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64, wanted: Wanted) -> Peeled<T> {
+    let order = Vec.with_capacity<u64>(n)
+    let left = Vec.with_capacity<f64>(n)
+    let most: f64 = 0.0
+    for j in 0..n {
+        let long = length(a, j, n, m)
+        order.push(j)
+        left.push(long * long)
+        most = std.f64.max(most, long * long)
+    }
+    let taus = Vec.new<T>()
+    let work = std.Vec.filled(n, zero<T>())
+    let steps = std.num.min(m, n)
+    if wanted is .Rank(k) { steps = std.num.min(steps, k) }
+    let again: u64 = 0
+    while taus.len() < steps {
+        let k = taus.len()
+        let p = longest(left, k)
+        order.swap(p, k)
+        left[p] = left[k]
+        if p != k {
+            for i in 0..m {
+                let x = Scalar.own(a[i * n + k])
+                a[i * n + k] = Scalar.own(a[i * n + p])
+                a[i * n + p] = x
+            }
+        }
+        if k + 1 == m {
+            taus.push(zero())
+            break
+        }
+        let v = cut(a, n, k, m, k, k + 1)
+        let (first, tau) = mirror(mut v)
+        for i in k + 1..m { a[i * n + k] = Scalar.own(v[i - k]) }
+        a[k * n + k] = first
+        mirror_rows(mut a, n, k, k + 1, n, v, Scalar.conj(tau), mut work)
+        taus.push(tau)
+        let rest: f64 = 0.0
+        for j in k + 1..n {
+            left[j] -= square(a[k * n + j])
+            rest = std.f64.max(rest, left[j])
+        }
+        // so much has gone by subtraction that the lengths have to be measured anew, twice at most
+        if again == 0 && rest < 1e-14 * most || again == 1 && rest < 1e-28 * most {
+            again += 1
+            rest = 0.0
+            for j in k + 1..n {
+                let long = length(a, (k + 1) * n + j, n, m - k - 1)
+                left[j] = long * long
+                rest = std.f64.max(rest, left[j])
+            }
+        }
+        if wanted is .Eps(eps) { if rest <= eps * eps * most { break } }
+    }
+    let k = taus.len()
+    Peeled { a, taus, order, k }
+}
+priv fn longest(x: [f64], from: u64) -> u64 {
+    let p = from
+    for j in from..x.len() { if x[j] > x[p] { p = j } }
+    p
+}
+/// R with its columns in the order of the matrix, k by n.
+fn Peeled.r<T: Scalar + Copy>(f: Peeled<T>, n: u64) -> Vec<T> {
+    let r = std.Vec.filled(f.k * n, zero<T>())
+    for i in 0..f.k { for j in i..n { r[i * n + f.order[j]] = Scalar.own(f.a[i * n + j]) } }
+    r
+}
+priv fn decomposed<T: Scalar + Copy>(move a: Vec<T>, m: u64, n: u64, wanted: Wanted) -> Interp<T> {
+    let f = peel(a, m, n, wanted)
+    let k = f.k
+    let x = cut(f.a, n, 0, k, k, n)
+    let wide = n - k
+    // a column of nothing helps no other one
+    let good = k
+    while good > 0 && is_zero(f.a[(good - 1) * n + good - 1]) { good -= 1 }
+    for i in good * wide..k * wide { x[i] = zero() }
+    if good > 0 && wide > 0 { solve_triangle(at(f.a, 0, n), false, false, good, mut x, 0, wide, wide) }
+    let idx = Vec.with_capacity<i64>(n)
+    for j in f.order { idx.push(j.to_i64()) }
+    Interp { k, idx: nd.of([n], idx), proj: nd.of([k, wide], x) }
+}
+priv fn fits(wanted: Wanted, m: u64, n: u64) -> bool { match wanted { .Eps(eps) => eps < 1.0, .Rank(k) => k > 0 && k <= std.num.min(m, n) } }
+/// Which columns of a matrix give the others, and how. With `rand` and a precision, the columns are chosen by a random
+/// mixture of the rows, if the rank is small beside them. A rank leaves nothing to chance.
+pub fn interp_decomp<T: Scalar + Copy>(a: nd.Array<T>, wanted: Wanted, mut g: nprand.Generator, rand: bool = true) -> Interp<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    assert a.shape.len() == 2 && fits(wanted, m, n)
+    finite(a.data)?
+    if wanted is .Eps(eps) {
+        if rand {
+            let (k, mixed) = mixed_rank(a.data, m, n, eps, mut g)
+            if k > 0 { return decomposed(cut(mixed, n, 0, k, 0, n), k, n, wanted) }
+        }
+    }
+    decomposed(copied(a.data), m, n, wanted)
+}
+/// The same for a matrix of m by n that is known only by its products A^H x.
+pub fn interp_decomp_by<T: Scalar + Copy>(m: u64, n: u64, rmatvec: [T] -> Vec<T> from {}, wanted: Wanted, mut g: nprand.Generator) -> Interp<T> fails { Error } {
+    assert fits(wanted, m, n)
+    let rows = match wanted {
+        .Eps(eps) => found_rank(m, n, rmatvec, eps, mut g),
+        .Rank(k) => {
+            let some = Vec.new<T>()
+            for _ in 0..std.num.min(k + 2, std.num.min(m, n)) { some.append_move(rmatvec(random_list<T>(mut g, m, 0.0, 1.0))) }
+            some
+        }
+    }
+    finite(rows)?
+    // the rows of x^H A, not of its conjugate
+    for i in 0..rows.len() { rows[i] = Scalar.conj(rows[i]) }
+    let many = rows.len() / std.num.max(n, 1)
+    decomposed(rows, many, n, wanted)
+}
+priv fn random_list<T: Scalar + Copy>(mut g: nprand.Generator, n: u64, low: f64, high: f64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(n)
+    for _ in 0..n {
+        let re = g.uniform(low, high)
+        out.push(Scalar.make(re, if complex_scalar<T>() { g.uniform(low, high) } else { 0.0 }))
+    }
+    out
+}
+/// The rank of a mixture of the rows, about 8 more than that of the matrix, and the mixture; 0 when that is not much less than all.
+priv fn mixed_rank<T: Scalar + Copy>(a: [T], m: u64, n: u64, eps: f64, mut g: nprand.Generator) -> (u64, Vec<T>) {
+    // the largest power of 2 below m
+    let few: u64 = 1
+    while 2 * few < m { few *= 2 }
+    if m < 3 { return (0, Vec.new()) }
+    let wide = complex_scalar<T>()
+    let turns = Vec.with_capacity<(f64, f64)>(3 * m)
+    let phases = Vec.new<T>()
+    for _ in 0..3 * m {
+        if wide {
+            let t = g.uniform(0.0, 2.0) * std.f64.PI
+            let p = g.uniform(0.0, 2.0) * std.f64.PI
+            turns.push((std.f64.cos(t), std.f64.sin(t)))
+            phases.push(Scalar.make(std.f64.cos(p), std.f64.sin(p)))
+        } else {
+            let x = g.uniform(-1.0, 1.0)
+            let y = g.uniform(-1.0, 1.0)
+            let by = 1.0 / std.f64.hypot(x, y)
+            turns.push((x * by, y * by))
+        }
+    }
+    let x = copied(a)
+    for step in 0u64..3 {
+        if wide { for i in 0..m { Scalar.scale_run(mut x, phases[step * m + i], i * n, n) } }
+        for i in 0..m - 1 {
+            let (c, s) = turns[step * m + i]
+            Scalar.turn_runs(mut x, i * n, (i + 1) * n, n, c, real(s))
+        }
+        x = picked(x, n, g.permutation(m))
+    }
+    x = picked(x, n, g.sample(m, few))
+    let mixed = picked(spectra_of(x, few, n), n, g.permutation(few))
+    (rank_by_rows(mixed, few, n, eps), mixed)
+}
+priv fn picked<T: Scalar + Copy>(x: [T], n: u64, rows: [u64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(rows.len() * n)
+    for i in rows { for j in 0..n { out.push(Scalar.own(x[i * n + j])) } }
+    out
+}
+/// The Fourier transform of each column. That of a real one is written in as many real numbers: the first and the last of its
+/// half have no imaginary part.
+priv fn spectra_of<T: Scalar + Copy>(x: [T], m: u64, n: u64) -> Vec<T> {
+    let plan = fourier.Plan.new(m)
+    let out = std.Vec.filled(m * n, zero<T>())
+    for j in 0..n {
+        let column = Vec.with_capacity<fourier.Complex>(m)
+        for i in 0..m { column.push(cx(Scalar.re(x[i * n + j]), Scalar.im(x[i * n + j]))) }
+        let f = plan.run(column, false)
+        for i in 0..m {
+            out[i * n + j] = if complex_scalar<T>() { Scalar.make(f[i].re, f[i].im) } else if i == 0 { real(f[0].re) } else if i % 2 == 1 { real(f[(i + 1) / 2].re) } else { real(f[i / 2].im) }
+        }
+    }
+    out
+}
+/// Takes the rows one by one, each without its part along those before it, until seven have next to nothing left.
+priv fn rank_by_rows<T: Scalar + Copy>(rows: [T], m: u64, n: u64, eps: f64) -> u64 {
+    let most: f64 = 0.0
+    for j in 0..n { most = std.f64.max(most, length(rows, j, n, m)) }
+    let left = Mirrored { rows: Vec.new<Vec<T>>(), taus: Vec.new<T>() }
+    let nulls: u64 = 0
+    while nulls < 7 && left.rows.len() + nulls < std.num.min(m, n) { if left.add(cut(rows, n, left.rows.len(), left.rows.len() + 1, 0, n)) <= eps * most { nulls += 1 } }
+    if nulls < 7 { 0 } else { left.rows.len() }
+}
+/// Mirrors that bring one vector after another to the first few axes.
+struct Mirrored<T> { rows: Vec<Vec<T>>, taus: Vec<T> }
+/// The length of what the vectors before leave of x, on one more axis.
+fn Mirrored.add<T: Scalar + Copy>(mut f: Mirrored<T>, move x: Vec<T>) -> f64 {
+    let n = x.len()
+    let k = f.rows.len()
+    for i in 0..k {
+        let by = Scalar.times(Scalar.conj(f.taus[i]), Scalar.dot_run(f.rows[i], 0, x, i, n - i, true))
+        Scalar.add_from(mut x, i, neg(by), f.rows[i], 0, n - i)
+    }
+    let v = cut(x, n, 0, 1, k, n)
+    let (first, tau) = mirror(mut v)
+    f.rows.push(v)
+    f.taus.push(tau)
+    Scalar.size(first)
+}
+/// Products A^H x with random x, one after another until one more adds nothing: as many as the rank and one.
+priv fn found_rank<T: Scalar + Copy>(m: u64, n: u64, rmatvec: [T] -> Vec<T> from {}, eps: f64, mut g: nprand.Generator) -> Vec<T> {
+    let out = Vec.new<T>()
+    let left = Mirrored { rows: Vec.new<Vec<T>>(), taus: Vec.new<T>() }
+    let first: f64 = 0.0
+    while left.rows.len() < std.num.min(m, n) {
+        let y = rmatvec(random_list<T>(mut g, m, 0.0, 1.0))
+        assert y.len() == n
+        if left.rows.len() == 0 { first = length(y, 0, 1, n) }
+        for i in 0..n { out.push(Scalar.own(y[i])) }
+        if left.add(y) < eps * first { break }
+    }
+    out
+}
+/// The rank of a matrix to the precision `eps`, as random mixtures show it: up to about 8 too high, and that of a full matrix
+/// if it is not much below that.
+pub fn estimate_rank<T: Scalar + Copy>(a: nd.Array<T>, eps: f64, mut g: nprand.Generator) -> u64 fails { Error } {
+    let (m, n) = sides(a.shape)
+    assert a.shape.len() == 2
+    finite(a.data)?
+    let (k, _) = mixed_rank(a.data, m, n, eps, mut g)
+    if k == 0 { std.num.min(m, n) } else { k }
+}
+/// The same for a matrix of m by n that is known only by its products A^H x; at most 1 too high, most of the time.
+pub fn estimate_rank_by<T: Scalar + Copy>(m: u64, n: u64, rmatvec: [T] -> Vec<T> from {}, eps: f64, mut g: nprand.Generator) -> u64 {
+    if n == 0 { return 0 }
+    found_rank(m, n, rmatvec, eps, mut g).len() / n
+}
+/// The columns of A that the decomposition is written in.
+pub fn reconstruct_skel_matrix<T: Scalar + Copy>(a: nd.Array<T>, k: u64, idx: nd.Array<i64>) -> nd.Array<T> {
+    let (m, n) = sides(a.shape)
+    let out = Vec.with_capacity<T>(m * k)
+    for i in 0..m { for j in 0..k { out.push(Scalar.own(a.data[i * n + idx.data[j].to_u64()])) } }
+    nd.of([m, k], out)
+}
+/// The matrix P with A = B P, where B holds the chosen columns.
+pub fn reconstruct_interp_matrix<T: Scalar + Copy>(idx: nd.Array<i64>, proj: nd.Array<T>) -> nd.Array<T> {
+    let (k, wide) = sides(proj.shape)
+    let n = idx.data.len()
+    assert k + wide == n
+    let p = std.Vec.filled(k * n, zero<T>())
+    for i in 0..k {
+        p[i * n + idx.data[i].to_u64()] = one()
+        for j in 0..wide { p[i * n + idx.data[k + j].to_u64()] = Scalar.own(proj.data[i * wide + j]) }
+    }
+    nd.of([k, n], p)
+}
+/// A from its chosen columns.
+pub fn reconstruct_matrix_from_id<T: Scalar + Copy>(b: nd.Array<T>, idx: nd.Array<i64>, proj: nd.Array<T>) -> nd.Array<T> {
+    let (m, k) = if b.shape.len() == 1 { (1u64, b.shape[0]) } else { sides(b.shape) }
+    let n = idx.data.len()
+    nd.of([m, n], mul(b.data, reconstruct_interp_matrix(idx, proj).data, m, k, n))
+}
+/// The singular values and vectors of the matrix that a decomposition stands for.
+pub fn id_to_svd<T: Scalar + Copy>(b: nd.Array<T>, idx: nd.Array<i64>, proj: nd.Array<T>) -> InterpSvd<T> fails { Error } {
+    let (m, k) = sides(b.shape)
+    let n = idx.data.len()
+    assert k <= std.num.min(m, n)
+    let q = copied(b.data)
+    let q_taus = factor_qr(mut q, m, k)
+    let p = turned_h(reconstruct_interp_matrix(idx, proj).data, k, n)
+    let p_taus = factor_qr(mut p, n, k)
+    let f = svd_of(mul_by_h(upper_part(q, k), upper_part(p, k), k, k, k), k, k, false)?
+    let u = std.Vec.filled(m * k, zero<T>())
+    let v = std.Vec.filled(n * k, zero<T>())
+    for i in 0..k {
+        for j in 0..k {
+            u[i * k + j] = Scalar.own(f.u[i * k + j])
+            v[i * k + j] = Scalar.conj(f.vh[j * k + i])
+        }
+    }
+    apply_q(q, q_taus, m, k, false, mut u, k)
+    apply_q(p, p_taus, n, k, false, mut v, k)
+    InterpSvd { u: nd.of([m, k], u), s: nd.of([k], f.s), v: nd.of([n, k], v) }
+}
+priv fn upper_part<T: Scalar + Copy>(a: [T], k: u64) -> Vec<T> {
+    let r = std.Vec.filled(k * k, zero<T>())
+    for i in 0..k { for j in i..k { r[i * k + j] = Scalar.own(a[i * k + j]) } }
+    r
+}
+/// The largest singular values and their vectors, by way of `interp_decomp`; without `rand` from the first steps of a QR factorization.
+pub fn interp_svd<T: Scalar + Copy>(a: nd.Array<T>, wanted: Wanted, mut g: nprand.Generator, rand: bool = true) -> InterpSvd<T> fails { Error } {
+    let (m, n) = sides(a.shape)
+    if rand {
+        let d = interp_decomp(a, wanted, mut g)?
+        return id_to_svd(reconstruct_skel_matrix(a, d.k, d.idx), d.idx, d.proj)?
+    }
+    assert a.shape.len() == 2 && fits(wanted, m, n)
+    finite(a.data)?
+    let f = peel(copied(a.data), m, n, wanted)
+    let k = f.k
+    let x = svd_of(f.r(n), k, n, false)?
+    let u = std.Vec.filled(m * k, zero<T>())
+    for i in 0..k * k { u[i] = Scalar.own(x.u[i]) }
+    apply_q(f.a, f.taus, m, n, false, mut u, k)
+    InterpSvd { u: nd.of([m, k], u), s: nd.of([k], x.s), v: nd.of([n, k], turned_h(x.vh, k, n)) }
+}
+/// The same for a matrix of m by n that is known only by its products A x and A^H x.
+pub fn interp_svd_by<T: Scalar + Copy>(m: u64, n: u64, matvec: [T] -> Vec<T> from {}, rmatvec: [T] -> Vec<T> from {}, wanted: Wanted, mut g: nprand.Generator) -> InterpSvd<T> fails { Error } {
+    let d = interp_decomp_by(m, n, rmatvec, wanted, mut g)?
+    let b = std.Vec.filled(m * d.k, zero<T>())
+    let x = std.Vec.filled(n, zero<T>())
+    for j in 0..d.k {
+        let p = d.idx.data[j].to_u64()
+        x[p] = one()
+        let y = matvec(x)
+        x[p] = zero()
+        for i in 0..m { b[i * d.k + j] = Scalar.own(y[i]) }
+    }
+    id_to_svd(nd.of([m, d.k], b), d.idx, d.proj)?
+}
+/// The largest singular value of A by `its` rounds of the power method from a random start, never too high.
+pub fn estimate_spectral_norm<T: Scalar + Copy>(a: nd.Array<T>, mut g: nprand.Generator, its: u64 = 20) -> f64 {
+    let (m, n) = sides(a.shape)
+    assert a.shape.len() == 2
+    estimate_spectral_norm_by(n, { x => mul(a.data, x, m, n, 1) }, { y => mul_h(a.data, y, n, m, 1) }, mut g, its)
+}
+/// The same for A - B.
+pub fn estimate_spectral_norm_diff<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, mut g: nprand.Generator, its: u64 = 20) -> f64 {
+    assert a.shape == b.shape
+    let rest = copied(a.data)
+    Scalar.add_from(mut rest, 0, real(-1.0), b.data, 0, b.data.len())
+    estimate_spectral_norm(nd.of(a.shape, rest), mut g, its)
+}
+/// The same for a matrix of n columns that is known only by its products A x and A^H x.
+pub fn estimate_spectral_norm_by<T: Scalar + Copy>(n: u64, matvec: [T] -> Vec<T> from {}, rmatvec: [T] -> Vec<T> from {}, mut g: nprand.Generator, its: u64 = 20) -> f64 {
+    let v = random_list<T>(mut g, n, -1.0, 1.0)
+    let long = length(v, 0, 1, n)
+    for _ in 0..its {
+        if long > 0.0 { for i in 0..n { v[i] = Scalar.scaled(v[i], 1.0 / long) } }
+        v = rmatvec(matvec(v))
+        assert v.len() == n
+        long = length(v, 0, 1, n)
+    }
+    if its == 0 { 0.0 } else { std.f64.sqrt(long) }
+}

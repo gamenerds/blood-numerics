@@ -1,0 +1,71 @@
+namespace sparse_check
+
+// Calls where the original is wrong. Every one is told by what it does to the numbers of the
+// call at hand, so that another kind of difference still counts as one.
+
+fn theirs(c: replay.Case, got: replay.Val) -> Option<str> fails { replay.Skip } {
+    if !c.has("self") { return .None }
+    let a = c.get("self")?
+    for end in [".argmax", ".argmin"] { if c.name.ends_with(end) && !c.has("axis") && is_place_in_list(a, got, c.want)? { return .Some("explicit: a place among the stored numbers, not in the array") } }
+    for end in [".argmax", ".argmin"] { if c.name.ends_with(end) && !c.has("axis") && is_nan_at(a, got)? { return .Some("what is not a number does not win over a zero that is not stored") } }
+    for end in [".argmax", ".argmin"] { if c.name.ends_with(end) && c.has("axis") && passes_nan(a, c.int("axis", 0)?, got, c.want)? { return .Some("what is not a number does not win over a zero that is not stored") } }
+    if !c.has("other") { return .None }
+    let b = c.get("other")?
+    for end in [".lt", ".le", ".gt", ".ge"] { if c.name.ends_with(end) && differ_at(a, b, got, c.want, { x, y => std.f64.is_nan(x) || std.f64.is_nan(y) })? { return .Some("what is not a number is less than a number and more than it") } }
+    for end in [".maximum", ".minimum"] { if c.name.ends_with(end) && differ_at(a, b, got, c.want, { x, y => std.f64.is_nan(x) || std.f64.is_nan(y) })? { return .Some("what is not a number does not win over a zero that is not stored") } }
+    for end in [".divide", ".itruediv"] { if c.name.ends_with(end) && level(c.want) == 3 && differ_at(a, b, got, c.want, { x, y => y == 0.0 })? { return .Some("a complex number divided by 0 is not infinite") } }
+    if c.name == "dia.multiply" && differ_at(a, b, got, c.want, { x, y => (x == 0.0 && !std.f64.is_finite(y)) || (y == 0.0 && !std.f64.is_finite(x)) })? { return .Some("0 times infinity is 0 on a diagonal that is not stored") }
+    if (c.name == "coo.matmul" || c.name == "coo.dot") && drops_the_row(got, c.want)? { return .Some("one row times a vector loses its only dimension") }
+    .None
+}
+/// Whether `want` counts the stored numbers up to the place that `got` names.
+priv fn is_place_in_list(a: replay.Val, got: replay.Val, want: replay.Val) -> bool fails { replay.Skip } {
+    let k = want.int()?.to_u64()
+    let m = coo_of<fourier.Complex>(a)?
+    m.sum_duplicates()
+    if k >= m.data.len() { return false }
+    let at: u64 = 0
+    for d in 0..m.shape.len() { at = at * m.shape[d] + m.coords[d][k] }
+    got.int()?.to_u64() == at
+}
+priv fn is_nan_at(a: replay.Val, got: replay.Val) -> bool fails { replay.Skip } {
+    let at = got.int()?.to_u64()
+    let x = operand(a)?
+    at < x.data.len() && std.f64.is_nan(x.data[at].re)
+}
+/// Whether two answers of the same shape differ, and only at places where the operands are so.
+priv fn differ_at(a: replay.Val, b: replay.Val, got: replay.Val, want: replay.Val, so: (f64, f64) -> bool from {}) -> bool fails { replay.Skip } {
+    let g = filled(got)?.c()?
+    let w = filled(want)?.c()?
+    let x = operand(a)?
+    let y = operand(b)?
+    if g.shape != w.shape || x.shape != g.shape || !(y.shape == g.shape || y.data.len() == 1) { return false }
+    let count: u64 = 0
+    for i in 0..g.data.len() {
+        if replay.matches(replay.vc(nd.scalar(g.data[i])), replay.vc(nd.scalar(w.data[i]))) { continue }
+        let v = y.data[if y.data.len() == 1 { 0 } else { i }]
+        if !so(x.data[i].re, if v.re == 0.0 { v.im } else { v.re }) { return false }
+        count += 1
+    }
+    count > 0
+}
+priv fn operand(v: replay.Val) -> nd.Array<fourier.Complex> fails { replay.Skip } { if is_sparse(v) { coo_of<fourier.Complex>(v)?.to_dense() } else { v.c()? } }
+/// Whether two lists of places along a dimension differ only where a row or column has something that is not a number at the place that
+/// was found.
+priv fn passes_nan(a: replay.Val, axis: i64, got: replay.Val, want: replay.Val) -> bool fails { replay.Skip } {
+    let x = operand(a)?
+    let g = got.ints()?
+    let w = want.ints()?
+    if g.shape != w.shape || x.shape.len() != 2 { return false }
+    for k in 0..g.data.len() {
+        let at = g.data[k].to_u64()
+        let there = if nd.axis_of(axis, 2) == 0 { x.data[at * x.shape[1] + k] } else { x.data[k * x.shape[1] + at] }
+        if g.data[k] != w.data[k] && !std.f64.is_nan(there.re) { return false }
+    }
+    true
+}
+priv fn drops_the_row(got: replay.Val, want: replay.Val) -> bool fails { replay.Skip } {
+    let g = got.c()?
+    let w = want.c()?
+    g.shape == [1] && w.shape.len() == 0 && replay.matches(replay.vc(g.reshape([])), want)
+}

@@ -1,0 +1,515 @@
+namespace sciio
+
+// ARFF, the text files of Weka. scipy takes the lines of data apart with the csv module of Python, which guesses the separator and the quotes from the first line; the guess here is the same.
+
+pub enum DateUnit { Year, Month, Day, Hour, Minute, Second }
+pub enum Sort {
+    Numeric
+    /// The words that may stand there.
+    Nominal(Vec<str>)
+    /// The format in the way of `strftime`, and the smallest part that it has.
+    Date(str, DateUnit)
+    /// A table in every place.
+    Relational(Vec<Attribute>)
+    /// Known, but not read.
+    Text
+}
+pub fn Sort.name(s: Sort) -> str {
+    match s {
+        .Numeric => "numeric",
+        .Nominal(_) => "nominal",
+        .Date(_, _) => "date",
+        .Relational(_) => "relational",
+        .Text => "string",
+    }
+}
+pub struct Attribute { pub name: str, pub sort: Sort }
+/// The values of one attribute, row by row.
+pub enum Values {
+    /// NaN where the file has `?`.
+    Real(Vec<f64>)
+    /// The word `?` where the file has it.
+    Word(Vec<str>)
+    /// Whole units since the beginning of 1970.
+    Date(Vec<Option<i64>>)
+    /// For each row the columns of its table.
+    Table(Vec<Vec<Values>>)
+}
+pub struct Arff {
+    pub relation: Option<str>
+    pub attributes: Vec<Attribute>
+    pub rows: u64
+    pub data: Vec<Values>
+}
+/// The place of the attribute with this name.
+pub fn Arff.column(a: Arff, name: str) -> Option<u64> {
+    for i in 0..a.attributes.len() { if a.attributes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// How a line of data is written.
+priv struct Dialect { separator: u8, quote: u8, doubled: bool, skip_space: bool }
+@inline
+priv fn is_word(c: u8) -> bool { is_digit(c) || ((c | 32) >= 97 && (c | 32) <= 122) || c == 95 || c >= 128 }
+@inline
+priv fn is_quote(c: u8) -> bool { c == 34 || c == 39 }
+@inline
+priv fn may_separate(c: u8) -> bool { !is_word(c) && !is_quote(c) && c != 10 }
+/// What was seen around quoted text: the counts of both quotes, of comma and tab, and of a space behind the separator.
+priv struct Seen { double: u64, single: u64, first: u8, comma: u64, tab: u64, first_separator: u8, spaces: u64 }
+priv fn Seen.note(mut s: Seen, quote: u8, separator: u8, space: bool) {
+    if s.first == 0 { s.first = quote }
+    if quote == 34 { s.double += 1 } else { s.single += 1 }
+    if separator == 44 || separator == 9 {
+        if s.first_separator == 0 { s.first_separator = separator }
+        if separator == 44 { s.comma += 1 } else { s.tab += 1 }
+    }
+    if space { s.spaces += 1 }
+}
+/// Quoted text of a line: between two separators, else at its beginning, else at its end, else all of it.
+priv fn quoted(b: [u8]) -> Seen {
+    let s = Seen { double: 0, single: 0, first: 0, comma: 0, tab: 0, first_separator: 0, spaces: 0 }
+    let n = b.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        let q = if b[i + 1] == 32 { i + 2 } else { i + 1 }
+        let end: u64 = 0
+        if may_separate(b[i]) && is_quote(b[q]) {
+            let j = q + 1
+            while j + 1 < n && !(b[j] == b[q] && b[j + 1] == b[i]) { j += 1 }
+            if j + 1 < n { end = j + 2 }
+        }
+        if end > 0 {
+            s.note(b[q], b[i], q == i + 2)
+            i = end
+        } else { i += 1 }
+    }
+    if s.first != 0 || n < 2 { return s }
+    if is_quote(b[0]) {
+        for j in 1..n - 1 {
+            if b[j] == b[0] && may_separate(b[j + 1]) {
+                s.note(b[0], b[j + 1], j + 2 < n && b[j + 2] == 32)
+                return s
+            }
+        }
+    }
+    if !is_quote(b[n - 1]) { return s }
+    for i in 0..n - 2 {
+        let q = if b[i + 1] == 32 { i + 2 } else { i + 1 }
+        if may_separate(b[i]) && q < n - 1 && b[q] == b[n - 1] {
+            s.note(b[q], b[i], q == i + 2)
+            return s
+        }
+    }
+    if b[0] == b[n - 1] { s.note(b[0], 0, false) }
+    s
+}
+/// Whether a quote stands inside quoted text between two separators; `separator` 0 stands for any place.
+priv fn has_doubled(b: [u8], quote: u8, separator: u8) -> bool {
+    let n = b.len()
+    // Places from which only signs lie before the next separator or the end.
+    let after = Vec.filled(n + 1, true)
+    let i = n
+    while i > 0 {
+        i -= 1
+        after[i] = separator == 0 || b[i] == separator || (!is_word(b[i]) && after[i + 1])
+    }
+    let before = true
+    let quotes: u64 = 0
+    for i in 0..n {
+        if b[i] == quote {
+            if quotes >= 2 && after[i + 1] { return true }
+            if quotes > 0 || before { quotes += 1 }
+        }
+        if separator != 0 && b[i] == separator { quotes = 0 }
+        before = separator == 0 || b[i] == separator || (!is_word(b[i]) && before)
+    }
+    false
+}
+priv fn count_of(b: [u8], c: u8, space: bool) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { if b[i] == c && (!space || (i + 1 < b.len() && b[i + 1] == 32)) { n += 1 } }
+    n
+}
+priv fn guess(b: [u8]) -> Dialect {
+    let s = quoted(b)
+    let quote: u8 = if s.first == 0 { 34 } else if s.double == s.single { s.first } else if s.double > s.single { 34 } else { 39 }
+    let separator: u8 = if s.first_separator == 0 { 0 } else if s.comma == s.tab { s.first_separator } else if s.comma > s.tab { 44 } else { 9 }
+    let doubled = s.first != 0 && has_doubled(b, quote, separator)
+    if separator != 0 { return Dialect { separator, quote, doubled, skip_space: (if separator == 44 { s.comma } else { s.tab }) == s.spaces } }
+    let one: u8 = if count_of(b, 44, false) > 0 || count_of(b, 9, false) == 0 { 44 } else { 9 }
+    Dialect { separator: one, quote, doubled, skip_space: count_of(b, one, false) == count_of(b, one, true) && count_of(b, one, false) > 0 }
+}
+/// The fields of a line.
+priv fn split_line(whole_line: [u8], mut dialect: Option<Dialect>) -> Vec<Vec<u8>> {
+    let b = trimmed(whole_line)
+    let d = if dialect is .Some(known) { known.clone() } else { guess(b) }
+    if dialect is .None { dialect = .Some(d.clone()) }
+    let out = Vec.new<Vec<u8>>()
+    if b.len() == 0 { return out }
+    let field = Vec.new<u8>()
+    let fresh = true
+    let inside = false
+    // A quote inside quotes was the last one.
+    let closing = false
+    for c in b {
+        if closing && c == d.quote {
+            field.push(c)
+            closing = false
+        } else if inside && !closing {
+            if c != d.quote { field.push(c) } else if d.doubled { closing = true } else { inside = false }
+        } else if c == d.separator {
+            out.push(field.clone())
+            field.clear()
+            fresh = true
+            inside = false
+            closing = false
+        } else if fresh && c == d.quote {
+            fresh = false
+            inside = true
+        } else if !(fresh && c == 32 && d.skip_space) {
+            field.push(c)
+            fresh = false
+            inside = false
+            closing = false
+        }
+    }
+    out.push(field)
+    out
+}
+
+priv fn starts(b: [u8], word: str) -> bool {
+    if b.len() < std.text.len(word) { return false }
+    for i in 0..std.text.len(word) { if std.text.ascii_lower(b[i]) != std.text.byte(word, i) { return false } }
+    true
+}
+priv fn words(fields: [Vec<u8>]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in fields { out.push(std.text.from_utf8_lossy(f)) }
+    out
+}
+priv fn date_sort(b: [u8]) -> Sort fails { Error } {
+    let rest = trimmed(b[4..])
+    if rest.len() == b.len() - 4 || rest.len() == 0 { fail .Bad("a date without a format") }
+    let from: u64 = if is_quote(rest[0]) && rest.len() > 1 { 1 } else { 0 }
+    let to = if rest.len() > from + 1 && is_quote(rest[rest.len() - 1]) { rest.len() - 1 } else { rest.len() }
+    let format = std.text.from_utf8_lossy(trimmed(rest[from..to]))
+    let unit: DateUnit = .Year
+    format = if format.contains("yyyy") { format.replace("yyyy", "%Y") } else { format.replace("yy", "%y") }
+    if format.contains("MM") { unit = .Month }
+    format = format.replace("MM", "%m")
+    if format.contains("dd") { unit = .Day }
+    format = format.replace("dd", "%d")
+    if format.contains("HH") { unit = .Hour }
+    format = format.replace("HH", "%H")
+    if format.contains("mm") { unit = .Minute }
+    format = format.replace("mm", "%M")
+    if format.contains("ss") { unit = .Second }
+    format = format.replace("ss", "%S")
+    if format.contains("z") || format.contains("Z") { fail .Unsupported("dates with a time zone") }
+    .Date(format, unit)
+}
+priv fn sort_of(b: [u8]) -> Sort fails { Error } {
+    if b[0] == 123 {
+        let end = b.len()
+        while end > 0 && b[end - 1] != 125 { end -= 1 }
+        if end < 3 { fail .Bad("a list of words without an end") }
+        let fresh: Option<Dialect> = .None
+        let list = words(split_line(b[1..end - 1], mut fresh))
+        if list.len() == 0 { fail .Bad("an empty list of words") }
+        return .Nominal(list)
+    }
+    if starts(b, "numeric") || starts(b, "int") || starts(b, "real") { return .Numeric }
+    if starts(b, "date") { return date_sort(b)? }
+    if starts(b, "string") { return .Text }
+    if starts(b, "relational") { return .Relational([]) }
+    fail .Bad("an attribute of an unknown sort")
+}
+/// What follows `@attribute`, or nothing for another line.
+priv fn after_attribute(b: [u8]) -> Option<Vec<u8>> {
+    let t = trimmed(b)
+    if !starts(t, "@attribute") { return .None }
+    let rest = trimmed(t[10..])
+    if rest.len() == 0 { .None } else { .Some(rest.to_vec()) }
+}
+/// Takes an attribute from its line, and from the next ones for a table inside. `at` is behind it afterwards.
+priv fn attribute(b: [u8], text: [u8], mut at: u64, depth: u64) -> Attribute fails { Error } {
+    let from: u64 = 0
+    let to: u64 = 0
+    let next: u64 = 0
+    if text[0] == 39 {
+        // The last quote with a space and at least two signs behind it.
+        let i = text.len()
+        while i > 3 && to == 0 {
+            i -= 1
+            if text[i] == 39 && i + 3 < text.len() && is_space(text[i + 1]) {
+                from = 1
+                to = i
+                next = i + 1
+            }
+        }
+    }
+    if to == 0 {
+        while to < text.len() && !is_space(text[to]) { to += 1 }
+        next = to
+        if to + 2 >= text.len() { fail .Bad("an attribute without a sort") }
+    }
+    let name = std.text.from_utf8_lossy(trimmed(text[from..to]))
+    let what = trimmed(text[next..])
+    let sort = sort_of(what)?
+    if at >= b.len() { fail .Short }
+    if sort is .Relational(_) && what.len() == 10 {
+        if depth > 40 { fail .Unsupported("tables that deep in each other") }
+        let list = Vec.new<Attribute>()
+        loop {
+            if at >= b.len() { fail .Short }
+            let l = line(b, mut at)
+            if starts(l, "@end") && std.text.from_utf8_lossy(trimmed(l[4..])) == name { break }
+            if after_attribute(l) is .Some(rest) {
+                let one = attribute(b, rest, mut at, depth + 1)?
+                list.push(one)
+            } else if trimmed(l).len() > 0 && trimmed(l)[0] == 64 { fail .Bad("a line of the head") }
+        }
+        if at >= b.len() { fail .Short }
+        sort = .Relational(list)
+    }
+    Attribute { name, sort }
+}
+
+/// The columns while they grow; only the list for the sort is used. `inner` keeps the columns of the table in the last place.
+priv struct Filling { sort: Sort, real: Vec<f64>, word: Vec<str>, date: Vec<Option<i64>>, tables: Vec<Vec<Values>>, inner: Vec<Filling>, dialect: Option<Dialect> }
+priv fn fillings(list: [Attribute]) -> Vec<Filling> {
+    let out = Vec.new<Filling>()
+    for a in list {
+        let inner = if a.sort is .Relational(more) { fillings(more) } else { Vec.new<Filling>() }
+        out.push(Filling { sort: a.sort.clone(), real: [], word: [], date: [], tables: [], inner, dialect: .None })
+    }
+    out
+}
+priv fn Filling.values(f: Filling) -> Values {
+    match f.sort {
+        .Numeric => .Real(f.real.clone()),
+        .Date(_, _) => .Date(f.date.clone()),
+        .Relational(_) => .Table(f.tables.clone()),
+        _ => .Word(f.word.clone()),
+    }
+}
+priv fn Filling.clear(mut f: Filling) {
+    f.real.clear()
+    f.word.clear()
+    f.date.clear()
+    f.tables.clear()
+}
+priv fn Filling.add(mut f: Filling, cell: [u8]) fails { Error } {
+    match f.sort.clone() {
+        .Numeric => {
+            let x = python_real(cell)?
+            f.real.push(x)
+        }
+        .Nominal(list) => {
+            let w = std.text.from_utf8_lossy(cell)
+            if w != "?" && !list.contains(w) { fail .Bad("a word that is not in the list: $w") }
+            f.word.push(w)
+        }
+        .Date(format, unit) => {
+            let i: u64 = 0
+            let j: u64 = trimmed(cell).len()
+            let t = trimmed(cell)
+            // Single quotes go first, then double ones.
+            for q in [39u8, 34] {
+                while i < j && t[i] == q { i += 1 }
+                while j > i && t[j - 1] == q { j -= 1 }
+            }
+            let d: Option<i64> = if j == i + 1 && t[i] == 63 { .None } else { .Some(date(t[i..j], std.bytes.of_str(format), unit)?) }
+            f.date.push(d)
+        }
+        .Relational(list) => {
+            let text = unescaped(cell)
+            let at: u64 = 0
+            loop {
+                let l = line(text, mut at)
+                if l.len() == 0 { fail .Bad("an empty row in a table") }
+                add_row(mut f.inner, l, mut f.dialect)?
+                if at >= text.len() {
+                    if text[text.len() - 1] == 10 { fail .Bad("an empty row in a table") }
+                    break
+                }
+            }
+            let table = Vec.new<Values>()
+            for i in 0..list.len() {
+                table.push(f.inner[i].values())
+                f.inner[i].clear()
+            }
+            f.tables.push(table)
+        }
+        .Text => fail .Unsupported("attributes of the sort string"),
+    }
+}
+priv fn add_row(mut columns: Vec<Filling>, l: [u8], mut dialect: Option<Dialect>) fails { Error } {
+    let cells = split_line(l, mut dialect)
+    if cells.len() < columns.len() { fail .Bad("a row with too few values") }
+    for i in 0..columns.len() { columns[i].add(cells[i])? }
+}
+/// A real number, NaN for anything with a question mark.
+priv fn python_real(cell: [u8]) -> f64 fails { Error } {
+    let t = trimmed(cell)
+    for c in t { if c == 63 { return std.f64.NAN } }
+    let from: u64 = if t.len() > 0 && (t[0] == 43 || t[0] == 45) { 1 } else { 0 }
+    let word = lower(std.text.from_utf8_lossy(t[from..]))
+    let x = match word {
+        "nan" => std.f64.NAN,
+        "inf" | "infinity" => std.f64.INFINITY,
+        _ => {
+            if t.len() == from || !(is_digit(t[from]) || t[from] == 46) { fail .Bad("not a number") }
+            decimal(t[from..])?
+        }
+    }
+    if from == 1 && t[0] == 45 { -x } else { x }
+}
+/// Text with the signs that `\n`, `\t` and their like stand for.
+priv fn unescaped(b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 92 || i + 1 == b.len() {
+            out.push(b[i])
+            i += 1
+        } else {
+            let c = b[i + 1]
+            i += 2
+            match c {
+                'n' => out.push(10),
+                't' => out.push(9),
+                'r' => out.push(13),
+                'a' => out.push(7),
+                'b' => out.push(8),
+                'f' => out.push(12),
+                'v' => out.push(11),
+                '\\' | '\'' | '"' => out.push(c),
+                _ => {
+                    out.push(92)
+                    out.push(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One field of a date: the most digits, and the least and greatest number. Longer ones are tried first.
+priv fn field(b: [u8], at: u64, least: i64, most: i64, digits: u64) -> Option<(i64, u64)> {
+    let n = digits
+    while n > 0 {
+        if at + n <= b.len() {
+            let x: i64 = 0
+            let good = true
+            for c in b[at..at + n] { if is_digit(c) { x = x * 10 + (c - 48).to_i64() } else { good = false } }
+            if good && x >= least && x <= most { return .Some((x, at + n)) }
+        }
+        n -= 1
+    }
+    .None
+}
+/// A date in a format of `strptime`, in units since 1970.
+priv fn date(b: [u8], format: [u8], unit: DateUnit) -> i64 fails { Error } {
+    let bad: Error = .Bad("a date that does not have its format")
+    let (year, month, day): (i64, i64, i64) = (1900, 1, 1)
+    let (hour, minute, second): (i64, i64, i64) = (0, 0, 0)
+    let used = ""
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < format.len() {
+        if format[i] == 37 {
+            if i + 1 == format.len() { fail bad }
+            let c = format[i + 1]
+            i += 2
+            for k in 0..std.text.len(used) { if std.text.byte(used, k) == c { fail .Bad("a format with a part twice") } }
+            used.push_byte(c)
+            let limits: (i64, i64, u64) = match c {
+                'Y' => (0, 9999, 4),
+                'y' => (0, 99, 2),
+                'm' => (1, 12, 2),
+                'd' => (1, 31, 2),
+                'H' => (0, 23, 2),
+                'M' => (0, 59, 2),
+                'S' => (0, 61, 2),
+                _ => fail bad,
+            }
+            let spaced = (c == 'd' || c == 'H') && at < b.len() && b[at] == 32
+            if spaced { at += 1 }
+            let (x, end) = field(b, at, limits.0, limits.1, if spaced { 1 } else { limits.2 }) ?? fail .Bad("a date that does not have its format")
+            if (c == 'Y' && end - at != 4) || (c == 'y' && end - at != 2) { fail bad }
+            at = end
+            match c {
+                'Y' => { year = x }
+                'y' => { year = if x <= 68 { 2000 + x } else { 1900 + x } }
+                'm' => { month = x }
+                'd' => { day = x }
+                'H' => { hour = x }
+                'M' => { minute = x }
+                _ => { second = x }
+            }
+        } else if is_space(format[i]) {
+            if at >= b.len() || !is_space(b[at]) { fail bad }
+            while i < format.len() && is_space(format[i]) { i += 1 }
+            while at < b.len() && is_space(b[at]) { at += 1 }
+        } else {
+            if at >= b.len() || std.text.ascii_lower(b[at]) != std.text.ascii_lower(format[i]) { fail bad }
+            at += 1
+            i += 1
+        }
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let lengths = [31i64, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if at != b.len() || year == 0 || day > lengths[(month - 1).to_u64()] || second > 59 { fail bad }
+    // Days from 1970 by whole years, then by months.
+    let y = year - 1
+    let days = y * 365 + y / 4 - y / 100 + y / 400 - 719162 + day - 1
+    for m in 0..(month - 1).to_u64() { days += lengths[m] }
+    match unit {
+        .Year => year - 1970,
+        .Month => (year - 1970) * 12 + month - 1,
+        .Day => days,
+        .Hour => days * 24 + hour,
+        .Minute => (days * 24 + hour) * 60 + minute,
+        .Second => ((days * 24 + hour) * 60 + minute) * 60 + second,
+    }
+}
+
+/// Reads a file with its attributes and data. Attributes of the sort `string` are refused.
+pub fn loadarff(file: [u8]) -> Arff fails { Error } {
+    let b = plain_lines(file)
+    if (try { std.text.from_utf8_slice(b)? }) is .Err(_) { fail .Bad("not a text in UTF-8") }
+    let at: u64 = 0
+    let relation: Option<str> = .None
+    let attributes = Vec.new<Attribute>()
+    loop {
+        if at >= b.len() { fail .Short }
+        let l = line(b, mut at)
+        if starts(l, "@data") { break }
+        if after_attribute(l) is .Some(rest) {
+            let a = attribute(b, rest, mut at, 0)?
+            for other in attributes { if other.name == a.name { fail .Bad("two attributes with the name ${a.name}") } }
+            attributes.push(a)
+        } else if starts(l, "@relation") {
+            let i: u64 = 9
+            while i < l.len() && is_space(l[i]) { i += 1 }
+            let j = i
+            while j < l.len() && !is_space(l[j]) { j += 1 }
+            relation = .Some(std.text.from_utf8_lossy(l[i..j]))
+        } else if trimmed(l).len() > 0 && trimmed(l)[0] == 64 { fail .Bad("a line of the head") }
+    }
+    for a in attributes { if a.sort is .Text { fail .Unsupported("attributes of the sort string") } }
+    let columns = fillings(attributes)
+    let dialect: Option<Dialect> = .None
+    let rows: u64 = 0
+    while at < b.len() {
+        let l = line(b, mut at)
+        if trimmed(l).len() == 0 || l[0] == 37 { continue }
+        add_row(mut columns, l, mut dialect)?
+        rows += 1
+    }
+    let data = Vec.new<Values>()
+    for c in columns { data.push(c.values()) }
+    Arff { relation, attributes, rows, data }
+}

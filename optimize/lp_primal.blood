@@ -1,0 +1,231 @@
+namespace optimize
+
+// The primal simplex method with Devex prices (Forrest and Goldfarb, 1992) and Harris' ratio test. It finishes what the dual
+// method leaves, and decides whether a program without a dual feasible basis is unbounded or has no point at all.
+
+/// Moves every bound outwards by a little, so that steps are not of length zero.
+priv fn LpSimplex.perturb_bounds(mut s: LpSimplex) {
+    for j in 0..s.n + s.m {
+        let (l, h) = (s.low0[j], s.high0[j])
+        if l == h && s.at[j] == LP_NONE { continue }
+        if l > -std.f64.INFINITY { s.low[j] = l - (1.0 + s.random()) * 5e-7 * std.f64.max(1.0, std.f64.min(std.f64.abs(l), 1e3)) }
+        if h < std.f64.INFINITY { s.high[j] = h + (1.0 + s.random()) * 5e-7 * std.f64.max(1.0, std.f64.min(std.f64.abs(h), 1e3)) }
+    }
+    s.moved = true
+    s.settle_all()
+}
+
+fn LpSimplex.primal(mut s: LpSimplex, perturb: bool) -> LpEnd {
+    s.true_costs()
+    s.true_bounds()
+    if perturb { s.perturb_bounds() }
+    s.price_weight = std.Vec.filled(s.n + s.m, 1.0f64)
+    let failures: u64 = 0
+    let last: u64 = LP_NONE
+    let still: u64 = 0
+    loop {
+        if !s.fresh || s.lu.updates > 0 { if s.refactor() { failures += 1 } }
+        s.compute_x()
+        let first = s.primal_lacks().0 > 0
+        if first { s.phase_costs() } else { s.compute_d() }
+        let was_fresh = true
+        let pause: Pause = .Go
+        while pause == .Go {
+            if s.over_limit() is .Some(end) { return end }
+            pause = s.primal_step(first)
+            if pause == .Go { was_fresh = false }
+        }
+        if pause == .Failed {
+            failures += 1
+            if failures > 20 { return .Trouble }
+        }
+        if s.iterations == last { still += 1 } else { still = 0 }
+        last = s.iterations
+        if still > 10 { return .Trouble }
+        if !was_fresh || pause == .Rebuild || pause == .Failed { continue }
+        // nothing to gain, or nothing in the way, with fresh factors
+        if s.moved {
+            s.true_bounds()
+            s.compute_x()
+            let left = s.primal_lacks().0
+            if pause == .NoColumn && !first { return if left > 0 { .PrimalLeft } else { .Optimal } }
+            continue
+        }
+        if pause == .NoColumn { return if first { .Infeasible } else { .Optimal } }
+        return if first { .Trouble } else { .Unbounded }
+    }
+}
+@inline
+priv fn LpSimplex.side_of(s: LpSimplex, i: u64) -> f64 { if s.bx[i] < s.bl[i] - s.tol { -1.0 } else if s.bx[i] > s.bh[i] + s.tol { 1.0 } else { 0.0 } }
+/// Reduced costs of the sum of the distances from the bounds.
+priv fn LpSimplex.phase_costs(mut s: LpSimplex) {
+    s.spare.clear()
+    s.spare.known = false
+    s.outside = 0
+    for i in 0..s.m {
+        s.side[i] = s.side_of(i)
+        s.spare.array[i] = s.side[i]
+        if s.side[i] != 0.0 { s.outside += 1 }
+    }
+    s.lu.btran(mut s.spare, 1.0)
+    for j in 0..s.n { s.d[j] = if s.at[j] == LP_NONE { -s.a.col_dot(j, s.spare.array) } else { 0.0 } }
+    for i in 0..s.m { s.d[s.n + i] = if s.at[s.n + i] == LP_NONE { -s.spare.array[i] } else { 0.0 } }
+    s.spare.clear()
+}
+priv fn LpSimplex.primal_step(mut s: LpSimplex, first: bool) -> Pause {
+    let enter = LP_NONE
+    let most: f64 = 0.0
+    for j in 0..s.n + s.m {
+        if s.at[j] != LP_NONE || s.way[j] == LP_STUCK { continue }
+        let x = s.dual_lack(j)
+        if x > s.tol_dual && x * x > most * s.price_weight[j] {
+            most = x * x / s.price_weight[j]
+            enter = j
+        }
+    }
+    if enter == LP_NONE { return .NoColumn }
+    let dir: f64 = if s.d[enter] < 0.0 { 1.0 } else { -1.0 }
+    s.solve_col(enter)
+    let (row, step, to_low) = if first { s.first_ratio(dir, std.f64.abs(s.d[enter])) } else { s.second_ratio(dir) }
+    let range = s.high[enter] - s.low[enter]
+    if range <= step {
+        if range == std.f64.INFINITY { return .NoRow }
+        for i in s.col.index { s.bx[i] -= dir * range * s.col.array[i] }
+        s.flip(enter)
+        s.iterations += 1
+        if first { s.after_first() }
+        return .Go
+    }
+    if row == LP_NONE { return .NoRow }
+    s.row = row
+    s.solve_line(row)
+    s.price(s.row_ep)
+    s.pack_row()
+    let alpha = s.col.array[row]
+    let alpha_row = if enter >= s.n { s.row_ep.array[enter - s.n] } else { s.row_ap.array[enter] }
+    let trouble = std.f64.abs(alpha - alpha_row) / std.f64.max(1e-300, std.f64.min(std.f64.abs(alpha), std.f64.abs(alpha_row)))
+    if trouble > 1e-7 && s.lu.updates > 0 { return .Failed }
+    let leave = s.base[row]
+    let used = step
+    if step < 0.0 {
+        // within the tolerance beyond its bound already: the bound gives way
+        used = 0.0
+        if to_low { s.low[leave] = s.bx[row] } else { s.high[leave] = s.bx[row] }
+        s.moved = true
+    }
+    for i in s.col.index { s.bx[i] -= dir * used * s.col.array[i] }
+    let theta = s.d[enter] / alpha
+    let own = s.price_weight[enter]
+    let top: f64 = 0.0
+    for w in 0..s.pack_index.len() {
+        let j = s.pack_index[w]
+        let a = s.pack_value[w]
+        s.d[j] -= theta * a
+        let share = a / alpha
+        let x = std.f64.max(s.price_weight[j], share * share * own)
+        s.price_weight[j] = x
+        top = std.f64.max(top, x)
+    }
+    s.d[enter] = 0.0
+    s.d[leave] = -theta
+    s.price_weight[leave] = std.f64.max(1.0, own / (alpha * alpha))
+    let weight = s.weight[row]
+    s.swap(enter, row, s.x[enter] + dir * used, to_low)
+    s.weight[row] = std.f64.max(1e-4, weight / (alpha * alpha))
+    if first && s.side[row] != 0.0 {
+        // out of the basis, on its bound, it costs nothing
+        s.d[leave] -= s.side[row]
+        s.side[row] = 0.0
+        s.outside -= 1
+    }
+    if top > 1e7 { for x in mut s.price_weight { x = 1.0 } }
+    if first && s.after_first() { return .Rebuild }
+    if s.stale() { return .Rebuild }
+    .Go
+}
+/// The same after a step, from the rows of `col` whose variables crossed a bound; true when none is outside any more.
+priv fn LpSimplex.after_first(mut s: LpSimplex) -> bool {
+    s.row_ep.clear()
+    for i in s.col.index {
+        let now = s.side_of(i)
+        let was = s.side[i]
+        if now == was { continue }
+        s.row_ep.put(i, now - was)
+        s.side[i] = now
+        if was == 0.0 { s.outside += 1 } else if now == 0.0 { s.outside -= 1 }
+    }
+    if s.row_ep.index.len() > 0 {
+        s.lu.btran(mut s.row_ep, s.seen_ep)
+        s.price(s.row_ep)
+        s.pack_row()
+        for w in 0..s.pack_index.len() { if s.at[s.pack_index[w]] == LP_NONE { s.d[s.pack_index[w]] -= s.pack_value[w] } }
+    }
+    s.outside == 0
+}
+@inline
+priv fn LpSimplex.least_entry(s: LpSimplex) -> f64 { if s.lu.updates < 10 { 1e-9 } else if s.lu.updates < 20 { 1e-8 } else { 1e-7 } }
+/// The row that limits the step while all stay within their bounds, the step, and whether the row's variable goes to its lower bound.
+priv fn LpSimplex.second_ratio(s: LpSimplex, dir: f64) -> (u64, f64, bool) {
+    let least = s.least_entry()
+    let relax = std.f64.INFINITY
+    for i in s.col.index {
+        let a = dir * s.col.array[i]
+        if a > least {
+            if s.bx[i] - s.bl[i] + s.tol < relax * a { relax = (s.bx[i] - s.bl[i] + s.tol) / a }
+        } else if a < -least {
+            if s.bx[i] - s.bh[i] - s.tol > relax * a { relax = (s.bx[i] - s.bh[i] - s.tol) / a }
+        }
+    }
+    if relax == std.f64.INFINITY { return (LP_NONE, relax, false) }
+    let row = LP_NONE
+    let step = relax
+    let most: f64 = 0.0
+    for i in s.col.index {
+        let a = dir * s.col.array[i]
+        if std.f64.abs(a) <= least || std.f64.abs(a) <= most { continue }
+        let t = (s.bx[i] - if a > 0.0 { s.bl[i] } else { s.bh[i] }) / a
+        if t <= relax {
+            row = i
+            step = t
+            most = std.f64.abs(a)
+        }
+    }
+    (row, step, dir * s.col.array[row] > 0.0)
+}
+/// The same while the sum of distances is made smaller: the step may pass bounds as long as the sum still falls.
+priv fn LpSimplex.first_ratio(s: LpSimplex, dir: f64, slope: f64) -> (u64, f64, bool) {
+    let least = s.least_entry()
+    // step, row, entry
+    let points: Vec<(f64, u64, f64)> = []
+    for i in s.col.index {
+        let a = dir * s.col.array[i]
+        if std.f64.abs(a) <= least { continue }
+        let (x, l, h) = (s.bx[i], s.bl[i], s.bh[i])
+        if a > 0.0 {
+            if x > h + s.tol { points.push(((x - h) / a, i, a)) }
+            if x >= l - s.tol && l > -std.f64.INFINITY { points.push(((x - l) / a, i, a)) }
+        } else {
+            if x < l - s.tol { points.push(((x - l) / a, i, a)) }
+            if x <= h + s.tol && h < std.f64.INFINITY { points.push(((x - h) / a, i, a)) }
+        }
+    }
+    if points.len() == 0 { return (LP_NONE, std.f64.INFINITY, false) }
+    points.sort_unstable_by { (p: (f64, u64, f64), q: (f64, u64, f64)) -> Ordering => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
+    let left = slope
+    let last: u64 = 0
+    let most: f64 = 0.0
+    for k in 0..points.len() {
+        last = k
+        most = std.f64.max(most, std.f64.abs(points[k].2))
+        left -= std.f64.abs(points[k].2)
+        if left <= 0.0 { break }
+    }
+    // the latest one with an entry that is large enough
+    let k = last
+    while k > 0 && std.f64.abs(points[k].2) < 0.1 * most { k -= 1 }
+    if std.f64.abs(points[k].2) < 0.1 * most { for q in 0..=last { if std.f64.abs(points[q].2) >= 0.1 * most { k = q } } }
+    let (t, i, a) = points[k]
+    // which of its two bounds the point belongs to
+    let to_low = std.f64.abs(s.bx[i] - t * a - s.bl[i]) <= std.f64.abs(s.bx[i] - t * a - s.bh[i])
+    (i, t, to_low)
+}

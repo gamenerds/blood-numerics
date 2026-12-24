@@ -1,0 +1,371 @@
+namespace spatial_check
+
+fn turn_of(v: replay.Val) -> spatial.Rotation fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    spatial.Rotation { quat: l[1].f()? }
+}
+fn rigid_of(v: replay.Val) -> spatial.RigidTransform fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    spatial.RigidTransform { matrix: l[1].f()? }
+}
+priv fn vr(r: spatial.Rotation) -> replay.Val { .List([.Text("obj:Rotation"), replay.vf(r.quat)]) }
+priv fn vx(t: spatial.RigidTransform) -> replay.Val { .List([.Text("obj:RigidTransform"), replay.vf(t.matrix)]) }
+priv fn whole(t: str) -> Option<i64> {
+    if t == "" { return .None }
+    .Some((std.num.parse_i64(t) ?? 0))
+}
+priv fn cuts(v: replay.Val) -> Vec<nd.Cut> fails { replay.Skip } {
+    let r = Vec.new<nd.Cut>()
+    match v {
+        .List(l) => for x in l { for c in cuts(x)? { r.push(c) } },
+        .Text(t) => if t == "..." { r.push(.Rest) } else if t == "new" { r.push(.New) } else {
+            let p = t.split(":")
+            r.push(.Step { from: whole(p[0]), to: whole(p[1]), step: whole(p[2]) ?? 1 })
+        },
+        _ => r.push(.At(v.int()?)),
+    }
+    r
+}
+priv fn maybe(c: replay.Case, name: str) -> Option<nd.Array<f64>> fails { replay.Skip } { if c.has(name) { .Some(c.f(name)?) } else { .None } }
+priv fn axis(c: replay.Case) -> Option<Vec<i64>> fails { replay.Skip } { if c.has("axis") { .Some(c.get("axis")?.list()?) } else { .None } }
+priv fn shape(c: replay.Case) -> Vec<u64> fails { replay.Skip } {
+    let r = Vec.new<u64>()
+    for n in ["num", "shape"] { if c.has(n) { for x in c.get(n)?.list()? { r.push(x.to_u64()) } } }
+    r
+}
+priv fn order(c: replay.Case) -> spatial.Order fails { replay.Skip } { if c.text("order", "")?.starts_with("e") { .Extrinsic } else { .Intrinsic } }
+priv fn dims(s: [u64]) -> replay.Val {
+    let r = Vec.new<replay.Val>()
+    for x in s { r.push(.Int(x.to_i64())) }
+    .List(r)
+}
+priv fn ids(a: nd.Array<i64>, single: bool) -> replay.Val { replay.vi(if single { nd.list(a.data) } else { a }) }
+priv fn rotation(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.RotationError, linalg.Error } {
+    let degrees = c.flag("degrees", false)?
+    let me = if c.has("self") { turn_of(c.get("self")?)? } else { spatial.Rotation.identity() }
+    match c.name {
+        "Rotation" => vr(spatial.Rotation.from_quat(c.f("data")?, c.flag("scalar_first", false)?, c.flag("normalize", true)?)?),
+        "Rotation.from_quat" => vr(spatial.Rotation.from_quat(c.f("quat")?, c.flag("scalar_first", false)?)?),
+        "Rotation.from_matrix" => vr(spatial.Rotation.from_matrix(c.f("matrix")?, c.flag("assume_valid", false)?)?),
+        "Rotation.from_rotvec" => vr(spatial.Rotation.from_rotvec(c.f("rotvec")?, degrees)),
+        "Rotation.from_mrp" => vr(spatial.Rotation.from_mrp(c.f("mrp")?)),
+        "Rotation.from_euler" => vr(spatial.Rotation.from_euler(c.text("seq", "")?, c.f("angles")?, degrees)),
+        "Rotation.from_davenport" => vr(spatial.Rotation.from_davenport(c.f("axes")?, order(c)?, c.f("angles")?, degrees)),
+        "Rotation.identity" => vr(spatial.Rotation.identity(shape(c)?)),
+        "Rotation.random" => {
+            if !c.has("rng") { fail replay.Skip.Skip }
+            let g = generator(c.text("rng", "")?)?
+            vr(spatial.Rotation.random(mut g, shape(c)?))
+        }
+        "Rotation.concatenate" => {
+            let .List(l) = c.get("rotations")? else { fail replay.Skip.Skip }
+            if l[0] is .Text(_) { return vr(turn_of(c.get("rotations")?)?) }
+            let r = Vec.new<spatial.Rotation>()
+            for x in l { r.push(turn_of(x)?) }
+            vr(spatial.Rotation.concatenate(r))
+        }
+        "Rotation.create_group" => {
+            let t = c.text("group", "")?
+            let n = (std.num.parse_u64(t.replace("C", "").replace("D", "")) ?? 0)
+            let g: spatial.Group = if t == "I" { .I } else if t == "O" { .O } else if t == "T" { .T } else if t.starts_with("C") { .C(n) } else { .D(n) }
+            let a = c.text("axis", "Z")?
+            vr(spatial.Rotation.create_group(g, if a == "x" || a == "X" { .X } else if a == "y" || a == "Y" { .Y } else { .Z }))
+        }
+        "Rotation.as_quat" => replay.vf(me.as_quat(c.flag("canonical", false)?, c.flag("scalar_first", false)?)),
+        "Rotation.as_matrix" => replay.vf(me.as_matrix()),
+        "Rotation.as_rotvec" => replay.vf(me.as_rotvec(degrees)),
+        "Rotation.as_mrp" => replay.vf(me.as_mrp()),
+        "Rotation.as_euler" => replay.vf(me.as_euler(c.text("seq", "")?, degrees)),
+        "Rotation.as_davenport" => replay.vf(me.as_davenport(c.f("axes")?, order(c)?, degrees)),
+        "Rotation.apply" => replay.vf(me.apply(c.f("vectors")?, c.flag("inverse", false)?)),
+        "Rotation.mul" => vr(me.mul(turn_of(c.get("other")?)?)),
+        "Rotation.pow" => vr(me.pow(c.f("n")?.data[0])),
+        "Rotation.inv" => vr(me.inv()),
+        "Rotation.magnitude" => replay.vf(me.magnitude()),
+        "Rotation.approx_equal" => {
+            let other = turn_of(c.get("other")?)?
+            replay.vb(if c.has("atol") { me.approx_equal(other, c.num("atol", 0.0)?, degrees) } else { me.approx_equal(other) })
+        }
+        "Rotation.mean" => vr(me.mean(maybe(c, "weights")?, axis(c)?)?),
+        "Rotation.reduce" => {
+            let one = spatial.Rotation.identity([1])
+            let r = me.reduce(if c.has("left") { turn_of(c.get("left")?)? } else { one.clone() }, if c.has("right") { turn_of(c.get("right")?)? } else { one })
+            if !c.has("return_indices") { return vr(r.rotation) }
+            .List([vr(r.rotation), if c.has("left") { ids(r.left, me.single()) } else { .None }, if c.has("right") { ids(r.right, me.single()) } else { .None }])
+        }
+        "Rotation.align_vectors" => {
+            let w = if c.has("weights") { c.f("weights")?.data.clone() } else { Vec.new<f64>() }
+            let r = spatial.Rotation.align_vectors(c.f("a")?, c.f("b")?, w)?
+            let out = Vec.new<replay.Val>()
+            out.push(vr(r.rotation))
+            out.push(.Num(r.rssd))
+            if c.has("return_sensitivity") { if r.sensitivity is .Some(s) { out.push(replay.vf(s)) } }
+            .List(out)
+        }
+        "Rotation.getitem" => {
+            let v = c.get("indexer")?
+            if v is .Arr(.Bool(m)) { return vr(me.compress(m)) }
+            if v is .Arr(_) { return vr(me.take(v.list()?)) }
+            vr(me.slice(cuts(v)?))
+        }
+        "Rotation.setitem" => {
+            let v = c.get("indexer")?
+            let value = turn_of(c.get("value")?)?
+            if v is .Arr(a) {
+                let at: Vec<i64> = if a is .Bool(m) { nd.argwhere(m).data } else { v.list()? }
+                for i in 0..at.len() { me.put([.At(at[i])], value.slice([.At(i.to_i64())])) }
+            } else { me.put(cuts(v)?, value) }
+            vr(me)
+        }
+        "Rotation.len" => .Int(me.len().to_i64()),
+        "Rotation.shape" => dims(me.shape()),
+        "Rotation.single" => .Flag(me.single()),
+        _ => fail replay.Skip.Skip,
+    }
+}
+priv fn rigid(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.RotationError, linalg.Error } {
+    let me = if c.has("self") { rigid_of(c.get("self")?)? } else { spatial.RigidTransform.identity() }
+    let first = c.flag("scalar_first", false)?
+    match c.name {
+        "normalize_dual_quaternion" => replay.vf(spatial.normalize_dual_quaternion(c.f("dual_quat")?)),
+        "RigidTransform" => vx(spatial.RigidTransform.from_matrix(c.f("data")?, c.flag("normalize", true)?)?),
+        "RigidTransform.from_matrix" => vx(spatial.RigidTransform.from_matrix(c.f("matrix")?)?),
+        "RigidTransform.from_rotation" => vx(spatial.RigidTransform.from_rotation(turn_of(c.get("rotation")?)?)),
+        "RigidTransform.from_translation" => vx(spatial.RigidTransform.from_translation(c.f("translation")?)),
+        "RigidTransform.from_components" => vx(spatial.RigidTransform.from_components(c.f("translation")?, turn_of(c.get("rotation")?)?)),
+        "RigidTransform.from_exp_coords" => vx(spatial.RigidTransform.from_exp_coords(c.f("exp_coords")?)),
+        "RigidTransform.from_dual_quat" => vx(spatial.RigidTransform.from_dual_quat(c.f("dual_quat")?, first)),
+        "RigidTransform.identity" => vx(spatial.RigidTransform.identity(shape(c)?)),
+        "RigidTransform.concatenate" => {
+            let .List(l) = c.get("transforms")? else { fail replay.Skip.Skip }
+            if l[0] is .Text(_) { return vx(rigid_of(c.get("transforms")?)?) }
+            let r = Vec.new<spatial.RigidTransform>()
+            for x in l { r.push(rigid_of(x)?) }
+            vx(spatial.RigidTransform.concatenate(r))
+        }
+        "RigidTransform.as_matrix" => replay.vf(me.as_matrix()),
+        "RigidTransform.as_exp_coords" => replay.vf(me.as_exp_coords()),
+        "RigidTransform.as_dual_quat" => replay.vf(me.as_dual_quat(first)),
+        "RigidTransform.as_components" => {
+            let (p, r) = me.as_components()
+            .List([replay.vf(p), vr(r)])
+        }
+        "RigidTransform.rotation" => vr(me.rotation()),
+        "RigidTransform.translation" => replay.vf(me.translation()),
+        "RigidTransform.apply" => replay.vf(me.apply(c.f("vector")?, c.flag("inverse", false)?)),
+        "RigidTransform.mul" => {
+            let v = c.get("other")?
+            let .List(l) = v else { fail replay.Skip.Skip }
+            let turn = if l[0] is .Text(t) { t == "obj:Rotation" } else { false }
+            vx(me.mul(if turn { spatial.RigidTransform.from_rotation(turn_of(v)?) } else { rigid_of(v)? }))
+        }
+        "RigidTransform.pow" => vx(me.pow(c.f("n")?.data[0])),
+        "RigidTransform.inv" => vx(me.inv()),
+        "RigidTransform.mean" => vx(me.mean(maybe(c, "weights")?, axis(c)?)?),
+        "RigidTransform.getitem" => {
+            let v = c.get("indexer")?
+            if v is .Arr(.Bool(m)) { return vx(me.compress(m)) }
+            if v is .Arr(_) { return vx(me.take(v.list()?)) }
+            vx(me.slice(cuts(v)?))
+        }
+        "RigidTransform.setitem" => {
+            let v = c.get("indexer")?
+            let value = rigid_of(c.get("value")?)?
+            if v is .Arr(a) {
+                let at: Vec<i64> = if a is .Bool(m) { nd.argwhere(m).data } else { v.list()? }
+                for i in 0..at.len() { me.put([.At(at[i])], value.slice([.At(i.to_i64())])) }
+            } else { me.put(cuts(v)?, value) }
+            vx(me)
+        }
+        "RigidTransform.len" => .Int(me.len().to_i64()),
+        "RigidTransform.shape" => dims(me.shape()),
+        "RigidTransform.single" => .Flag(me.single()),
+        _ => fail replay.Skip.Skip,
+    }
+}
+priv fn path(c: replay.Case) -> replay.Val fails { replay.Skip, spatial.RotationError, linalg.Error } {
+    let times = c.f("self.times")?
+    let turns = turn_of(c.get("self.rotations")?)?
+    let at = if c.has("times") { c.f("times")? } else { nd.zeros([0]) }
+    if c.name == "Slerp.at" { return vr(spatial.Slerp.new(times, turns).at(at)) }
+    let s = spatial.RotationSpline.new(times, turns)?
+    if c.name == "RotationSpline" { return .None }
+    let k = c.f("order") catch { _ => nd.zeros([1]) }
+    if k.data[0] == 0.0 { vr(s.at(at)) } else if k.data[0] == 1.0 { replay.vf(s.rate(at)) } else { replay.vf(s.acceleration(at)) }
+}
+fn turns(c: replay.Case) -> replay.Verdict {
+    let failed = if c.want is .Text(s) { s.ends_with("Error") } else { false }
+    let got = try { if c.name.starts_with("Rotation.") || c.name == "Rotation" { rotation(c)? } else if c.name.starts_with("Rigid") || c.name == "normalize_dual_quaternion" { rigid(c)? } else { path(c)? } } catch {
+        replay.Skip.Skip => return .NotOffered,
+        _ => return if failed { .Agrees } else { .Differs("fails", "") },
+    }
+    // a way that ran off to infinity gives nan here and stops SciPy when it makes a rotation of it
+    if failed && c.name == "RotationSpline.at" { return if has_nan(got) catch { _ => false } { .Agrees } else { .Differs("an answer", "an error") } }
+    if c.name == "Rotation.mean" { return if same_turns(got, c.want) catch { _ => false } { .Agrees } else { .Differs("another rotation", "") } }
+    if c.name == "Rotation.reduce" && !replay.matches(got, c.want) { return if same_reduction(c, got) catch { _ => false } { .Agrees } else { .Differs("another angle", "") } }
+    if c.name == "Rotation.align_vectors" {
+        let v = aligned(c, got) catch { _ => .Differs("no answer", "") }
+        if v is .Differs(_, _) { if out_of_line(c, got) catch { _ => false } { return .Theirs("does not bring a nearly opposite vector into line") } }
+        return v
+    }
+    if (c.name == "Rotation.as_euler" || c.name == "Rotation.as_davenport") && !replay.matches(got, c.want) {
+        if same_angles(c, got) catch { _ => false } { return .Agrees }
+    }
+    if c.name == "RigidTransform.pow" && !replay.matches(got, c.want) {
+        if short_power(c) catch { _ => false } { return .Theirs("rounds the power to single precision") }
+    }
+    replay.verdict(c, .Ok(got), if c.name == "RotationSpline.at" {
+        // a steady turn has an acceleration of 0, of which rounding leaves something
+        replay.Loose { abs: 1e-13 }
+    } else { replay.Loose {} })
+}
+/// The eigenvector that a mean is may come with either sign: q and -q are one rotation.
+priv fn same_turns(got: replay.Val, want: replay.Val) -> bool fails { replay.Skip } {
+    let a = turn_of(got)?.quat
+    let b = turn_of(want)?.quat
+    if a.shape != b.shape { return false }
+    for i in 0..a.data.len() / 4 {
+        let s: f64 = 0.0
+        for k in 4 * i..4 * i + 4 { s += a.data[k] * b.data[k] }
+        if s < 0.0 { for k in 4 * i..4 * i + 4 { a.data[k] = -a.data[k] } }
+    }
+    replay.matches(replay.vf(a), replay.vf(b))
+}
+/// `rssd` is the root of what is left of two sums, so its square is compared and by the size of those sums. With weights that are far
+/// apart the light vectors, which settle the turn about the heavy one, keep only the last digits of the sums.
+priv fn aligned(c: replay.Case, got: replay.Val) -> replay.Verdict fails { replay.Skip } {
+    let .List(g) = got else { fail .Skip }
+    let .List(w) = c.want else { fail .Skip }
+    let a = c.f("a")?
+    let b = c.f("b")?
+    let weights = if c.has("weights") { c.f("weights")? } else { nd.ones([a.data.len() / 3]) }
+    let heavy: f64 = 0.0
+    let light = std.f64.INFINITY
+    let sizes: f64 = 0.0
+    for i in 0..weights.data.len() {
+        let x = weights.data[i]
+        if x > 0.0 && x < std.f64.INFINITY {
+            heavy = std.num.max(heavy, x)
+            light = std.num.min(light, x)
+            for k in 3 * i..3 * i + 3 { sizes += x * (a.data[k] * a.data[k] + b.data[k] * b.data[k]) }
+        }
+    }
+    let l = replay.Loose { rel: std.num.max(1e-9, if heavy > 0.0 { 3e-15 * heavy / light } else { 0.0 }) }
+    if !(std.f64.abs(std.f64.pow(g[1].num()?, 2.0) - std.f64.pow(w[1].num()?, 2.0)) <= 1e-14 * sizes) { return .Differs("rssd", "") }
+    if !replay.matches(g[0], w[0], l) && !same_turns(g[0], w[0])? && !(loose_ends(a, b, weights)? && same_cost(turn_of(g[0])?, a, b, weights, w[1].num()?)) { return .Differs(replay.difference(g[0], w[0]), "") }
+    // without a bound where the vectors leave a turn open: a sum over 0 or over rounding
+    if w.len() > 2 && !loose_ends(a, b, weights)? { if !replay.matches(g[2], w[2], l) { return .Differs(replay.difference(g[2], w[2]), "") } }
+    .Agrees
+}
+/// Whether the vectors leave a turn open: the products of all pairs have a rank below 2, or all others lie along the fixed pair.
+priv fn loose_ends(a: nd.Array<f64>, b: nd.Array<f64>, w: nd.Array<f64>) -> bool fails { replay.Skip } {
+    if a.shape.len() == 1 || a.shape[0] == 1 { return true }
+    let m = std.Vec.filled(9, 0.0f64)
+    let fixed: Option<u64> = .None
+    for i in 0..w.data.len() { if w.data[i] == std.f64.INFINITY { fixed = .Some(i) } }
+    if fixed is .Some(f) {
+        return beside(a, f).mul(beside(b, f)).max() < 1e-12
+    }
+    for t in 0..w.data.len() { for i in 0..3 { for j in 0..3 { m[3 * i + j] += w.data[t] * a.data[3 * t + i] * b.data[3 * t + j] } } }
+    let s = linalg.svd(m, 3, 3) catch { _ => fail .Skip }
+    s.values[1] + s.values[2] < 1e-12 * s.values[0]
+}
+/// How far each vector stands out from the line of the vector `f`.
+priv fn beside(x: nd.Array<f64>, f: u64) -> nd.Array<f64> { nd.vector_norm(nd.cross(x, x.slice([.At(f.to_i64())]).broadcast_to(x.shape)), 2.0, -1) }
+/// Whether a rotation leaves the vectors as far from each other as `rssd` says and brings the fixed pair into line.
+priv fn same_cost(r: spatial.Rotation, a: nd.Array<f64>, b: nd.Array<f64>, w: nd.Array<f64>, rssd: f64) -> bool {
+    let c = r.apply(b)
+    let sum: f64 = 0.0
+    let sizes: f64 = 0.0
+    for i in 0..w.data.len() {
+        let gap: f64 = 0.0
+        let (x, y, d): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for k in 3 * i..3 * i + 3 {
+            gap += std.f64.pow(a.data[k] - c.data[k], 2.0)
+            x += a.data[k] * a.data[k]
+            y += c.data[k] * c.data[k]
+            d += a.data[k] * c.data[k]
+        }
+        if w.data[i] == std.f64.INFINITY || w.data.len() == 1 { if d < (1.0 - 1e-12) * std.f64.sqrt(x * y) { return false } }
+        if w.data[i] != std.f64.INFINITY {
+            sum += w.data[i] * gap
+            sizes += w.data[i] * (x + y)
+        }
+    }
+    std.f64.abs(sum - rssd * rssd) <= 1e-12 * sizes
+}
+/// Whether angles differ by full circles alone: an angle of pi and one of -pi are a rounding apart. For a first and a third axis on one
+/// line rounding chooses between two sets of angles; there the rotation that the angles give is compared.
+priv fn same_angles(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip } {
+    let a = got.f()?
+    let b = c.want.f()?
+    if a.shape != b.shape { return false }
+    let degrees = c.flag("degrees", false)?
+    let circle = if degrees { 360.0 } else { 2.0 * std.f64.PI }
+    let rest = a.sub(b).map { x => x - circle * std.f64.round(x / circle) }
+    if rest.data.len() == 0 || rest.abs().max() < 1e-9 * circle { return true }
+    if c.name == "Rotation.as_euler" { return false }
+    let axes = c.f("axes")?
+    let k = axes.data.len()
+    let (x, y, d): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..3 {
+        let p = axes.data[k - 9 + i]
+        let q = axes.data[k - 3 + i]
+        x += p * p
+        y += q * q
+        d += p * q
+    }
+    if std.f64.abs(d) < (1.0 - 1e-12) * std.f64.sqrt(x * y) { return false }
+    let back = spatial.Rotation.from_davenport(axes, order(c)?, a, degrees)
+    back.mul(turn_of(c.get("self")?)?.inv()).magnitude().max() < 1e-7
+}
+/// Groups that share elements give one angle in more than one way: c p c^-1 turns as far as p.
+priv fn same_reduction(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip } {
+    let one = spatial.Rotation.identity([1])
+    let left = if c.has("left") { turn_of(c.get("left")?)? } else { one.clone() }
+    let right = if c.has("right") { turn_of(c.get("right")?)? } else { one }
+    let p = turn_of(c.get("self")?)?
+    let r = p.reduce(left, right)
+    let whole = c.has("return_indices")
+    let want = c.want.clone()
+    let mine = got.clone()
+    if whole {
+        let .List(w) = c.want else { fail .Skip }
+        let .List(g) = got else { fail .Skip }
+        want = w[0].clone()
+        mine = g[0].clone()
+    }
+    let chosen = left.take(r.left.data).mul(p).mul(right.take(r.right.data))
+    let shape = turn_of(mine)?.quat.shape
+    replay.matches(replay.vf(turn_of(mine)?.magnitude()), replay.vf(turn_of(want)?.magnitude())) && replay.matches(replay.vf(turn_of(mine)?.quat.reshape([-1, 4])), replay.vf(chosen.quat)) && shape == p.quat.shape
+}
+/// Whether the recorded answer is that for the exponent in single precision (BUGS.md, 8).
+priv fn short_power(c: replay.Case) -> bool fails { replay.Skip } {
+    let n = c.f("n")?.data[0]
+    let short = n.to_f32().to_f64()
+    short != n && replay.matches(vx(rigid_of(c.get("self")?)?.pow(short)), c.want)
+}
+/// How far the fixed pair, or the only one, is from being in line.
+priv fn gap(r: spatial.Rotation, a: nd.Array<f64>, b: nd.Array<f64>) -> f64 {
+    let c = r.apply(b)
+    nd.vector_norm(a.with(.Div, nd.vector_norm(a, 2.0, -1).item()).sub(c.with(.Div, nd.vector_norm(c, 2.0, -1).item())), 2.0, -1).item()
+}
+/// Whether the recorded rotation misses the fixed vector, which is nearly opposite, and this one does not (BUGS.md, 9).
+priv fn out_of_line(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip } {
+    let .List(g) = got else { fail .Skip }
+    let .List(w) = c.want else { fail .Skip }
+    let a = c.f("a")?
+    let b = c.f("b")?
+    if a.shape.len() == 2 {
+        let at: i64 = 0
+        if c.has("weights") { for x in c.f("weights")?.data { if x == std.f64.INFINITY { break } else { at += 1 } } }
+        a = a.slice([.At(at)])
+        b = b.slice([.At(at)])
+    }
+    let mine = gap(turn_of(g[0])?, a, b)
+    mine < 2e-15 && gap(turn_of(w[0])?, a, b) > 10.0 * mine
+}
+priv fn has_nan(v: replay.Val) -> bool fails { replay.Skip } {
+    for x in turn_of(v)?.quat.data { if std.f64.is_nan(x) { return true } }
+    false
+}

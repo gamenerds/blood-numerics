@@ -1,0 +1,132 @@
+namespace spatial_check
+
+// Where points are tied there are many right answers. These say what is wrong with one, or nothing.
+
+/// Neighbours have to name each other and share all corners but one.
+fn neighbour_flaw(simplices: nd.Array<i64>, neighbors: nd.Array<i64>) -> Option<str> {
+    let w = simplices.shape[1]
+    for s in 0..simplices.shape[0] {
+        let own = simplices.data[s * w..(s + 1) * w]
+        for k in 0..w {
+            let g = neighbors.data[s * w + k]
+            if g == -1 { continue }
+            let other = simplices.data[g.to_u64() * w..(g.to_u64() + 1) * w]
+            let back = false
+            for x in neighbors.data[g.to_u64() * w..(g.to_u64() + 1) * w] { if x == s.to_i64() { back = true } }
+            if !back { return .Some("$g is a neighbour of $s but not the other way round") }
+            for i in 0..w { if i != k && !holds(other, own[i]) { return .Some("$s and $g are no neighbours") } }
+            if holds(other, own[k]) { return .Some("$s and $g have the same corners") }
+        }
+    }
+    .None
+}
+priv fn holds(set: [i64], x: i64) -> bool {
+    for y in set { if y == x { return true } }
+    false
+}
+/// Each point has to be a corner, listed as coplanar, or as good as equal to a corner.
+priv fn missing_point(points: nd.Array<f64>, simplices: nd.Array<i64>, coplanar: nd.Array<i64>, size: f64) -> Option<str> {
+    let d = points.shape[1]
+    let there = std.Vec.filled(points.shape[0], false)
+    for v in simplices.data { there[v.to_u64()] = true }
+    for i in 0..coplanar.shape[0] { there[coplanar.data[3 * i].to_u64()] = true }
+    for p in 0..there.len() {
+        if there[p] { continue }
+        let near = false
+        for v in simplices.data {
+            let far: f64 = 0.0
+            for k in 0..d { far = std.f64.max(far, std.f64.abs(points.data[p * d + k] - points.data[v.to_u64() * d + k])) }
+            if far < 1e-12 * size { near = true }
+        }
+        if !near { return .Some("point $p is missing") }
+    }
+    .None
+}
+priv fn extent(points: nd.Array<f64>) -> f64 {
+    let size: f64 = 0.0
+    let most = points.max_axis(0)
+    let least = points.min_axis(0)
+    for k in 0..most.data.len() { size = std.f64.max(size, most.data[k] - least.data[k]) }
+    size
+}
+/// The simplices have to fill the convex hull of the points, with no point inside a circumscribed sphere.
+fn triangulation_flaw(t: spatial.Delaunay) -> Option<str> {
+    let d = t.ndim
+    let size = extent(t.points)
+    if neighbour_flaw(t.simplices, t.neighbors) is .Some(s) { return .Some(s) }
+    if missing_point(t.points, t.simplices, t.coplanar, size) is .Some(s) { return .Some(s) }
+    let volume: f64 = 0.0
+    let x = t.points.data.view_of()
+    for s in 0..t.nsimplex {
+        let c = t.simplices.data[s * (d + 1)..(s + 1) * (d + 1)]
+        let first = c[0].to_u64() * d
+        let a = Vec.new<f64>()
+        let b = Vec.new<f64>()
+        for i in 1..d + 1 {
+            let q = c[i].to_u64() * d
+            let r: f64 = 0.0
+            for k in 0..d {
+                let e = x[q + k] - x[first + k]
+                a.push(2.0 * e)
+                r += e * e
+            }
+            b.push(r)
+        }
+        let v = std.f64.abs(linalg.det(a, d))
+        for i in 1..d + 1 { v /= 2.0 * i.to_f64() }
+        volume += v
+        if v < 1e-12 * std.f64.pow(size, d.to_f64()) { continue }
+        let center = linalg.solve(a, b, d, 1) catch { _ => continue }
+        let radius: f64 = 0.0
+        for k in 0..d { radius += center[k] * center[k] }
+        radius = std.f64.sqrt(radius)
+        for p in 0..t.npoints {
+            let far: f64 = 0.0
+            for k in 0..d {
+                let e = x[p * d + k] - x[first + k] - center[k]
+                far += e * e
+            }
+            if radius - std.f64.sqrt(far) > 1e-9 * std.f64.max(radius, size) { return .Some("point $p lies in the sphere of simplex $s") }
+        }
+    }
+    let whole = spatial.ConvexHull.new(t.points) catch { _ => return .Some("the points have no hull") }
+    if std.f64.abs(volume - whole.volume) > 1e-9 * whole.volume { return .Some("the simplices fill $volume of ${whole.volume}") }
+    .None
+}
+/// No point may lie above a simplex, and size and surface have to be those of the hull built from all points at once.
+fn hull_flaw(h: spatial.ConvexHull) -> Option<str> {
+    let d = h.ndim
+    let size = extent(h.points)
+    if neighbour_flaw(h.simplices, h.neighbors) is .Some(s) { return .Some(s) }
+    for p in 0..h.npoints {
+        for s in 0..h.nsimplex {
+            let e = h.equations.data[s * (d + 1)..(s + 1) * (d + 1)]
+            let far = e[d]
+            for k in 0..d { far += e[k] * h.points.data[p * d + k] }
+            if far > 1e-9 * size { return .Some("point $p lies above simplex $s") }
+        }
+    }
+    let whole = spatial.ConvexHull.new(h.points) catch { _ => return .Some("the points have no hull") }
+    if std.f64.abs(h.volume - whole.volume) > 1e-9 * whole.volume { return .Some("the volume is ${h.volume} for ${whole.volume}") }
+    if std.f64.abs(h.area - whole.area) > 1e-9 * whole.area { return .Some("the area is ${h.area} for ${whole.area}") }
+    .None
+}
+/// Each corner has to fulfil all inequalities and lie on the half spaces that it names, and the dual hull has to be that of all dual points.
+fn region_flaw(t: spatial.HalfspaceIntersection) -> Option<str> {
+    let d = t.ndim
+    let whole = spatial.ConvexHull.new(t.dual_points) catch { _ => return .Some("the dual points have no hull") }
+    if std.f64.abs(t.dual_volume - whole.volume) > 1e-9 * whole.volume || std.f64.abs(t.dual_area - whole.area) > 1e-9 * whole.area { return .Some("the dual hull is another") }
+    for i in 0..t.dual_facets.len() {
+        let x = t.intersections.data[i * d..(i + 1) * d]
+        let size: f64 = 1.0
+        for v in x { size = std.f64.max(size, std.f64.abs(v)) }
+        for j in 0..t.nineq {
+            let row = t.halfspaces.data[j * (d + 1)..(j + 1) * (d + 1)]
+            let s = row[d]
+            for k in 0..d { s += row[k] * x[k] }
+            if s > 1e-9 * size { return .Some("corner $i is outside half space $j") }
+            if t.dual_facets[i].contains(j.to_i64()) && s < -1e-9 * size { return .Some("corner $i is not on half space $j") }
+        }
+    }
+    .None
+}

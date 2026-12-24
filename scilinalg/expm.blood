@@ -1,0 +1,176 @@
+namespace scilinalg
+
+// The exponential of a matrix by Pade's fractions of degree 3 to 13, with halving and squaring.
+// Al-Mohy and Higham, "A new scaling and squaring algorithm for the matrix exponential", 2009.
+
+priv const PADE3: [f64; 4] = [120.0, 60.0, 12.0, 1.0]
+priv const PADE5: [f64; 6] = [30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0]
+priv const PADE7: [f64; 8] = [17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0]
+priv const PADE9: [f64; 10] = [17643225600.0, 8821612800.0, 2075673600.0, 302702400.0, 30270240.0, 2162160.0, 110880.0, 3960.0, 90.0, 1.0]
+priv const PADE13: [f64; 14] = [64764752532480000.0, 32382376266240000.0, 7771770303897600.0, 1187353796428800.0, 129060195264000.0, 10559470521600.0, 670442572800.0, 33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0]
+
+/// c[0] + c[1] m[0] + c[2] m[1] + ...
+priv fn weighed<T: Scalar + Copy>(c: [f64], m: [Vec<T>], n: u64) -> Vec<T> {
+    let out = std.Vec.filled(n * n, zero<T>())
+    for i in 0..n { out[i * n + i] = real(c[0]) }
+    for k in 0..m.len() { if c[k + 1] != 0.0 { Scalar.add_from(mut out, 0, real(c[k + 1]), m[k], 0, n * n) } }
+    out
+}
+/// The coefficients at even places, or at odd ones.
+priv fn each_second(c: [f64], from: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(8)
+    let i = from
+    while i < c.len() {
+        out.push(c[i])
+        i += 2
+    }
+    out
+}
+/// The norm of a power of |a|, by products of a list with it.
+priv fn spin(size: [f64], n: u64, mut v: Vec<f64>, times: u64) -> f64 {
+    for _ in 0..times {
+        let next = std.Vec.filled(n, 0.0f64)
+        for i in 0..n { linalg.add_run_from(mut next, 0, v[i], size, i * n, n) }
+        v = next
+    }
+    let most: f64 = 0.0
+    for x in v { if x > most || std.f64.is_nan(x) { most = x } }
+    most
+}
+/// How many more halvings the rounding in the powers of |a| asks for at degree m.
+priv fn more_halvings(power: f64, norm: f64, coefficient: f64, m: u64) -> u64 {
+    let x = std.f64.ceil(std.f64.log2(power / norm / coefficient) / (2 * m).to_f64())
+    if x > 0.0 { std.f64.min(x, 2000.0).to_u64() } else { 0 }
+}
+priv fn expm_of<T: Scalar + Copy>(a: [T], n: u64) -> Vec<T> {
+    let (low, high) = widths(a, n, n)
+    let out = std.Vec.filled(n * n, zero<T>())
+    if low == 0 && high == 0 {
+        for i in 0..n { out[i * n + i] = exp_of(a[i * n + i]) }
+        return out
+    }
+    if !all_finite(a) {
+        for i in 0..n * n { out[i] = real(std.f64.NAN) }
+        return out
+    }
+    let size = Vec.with_capacity<f64>(n * n)
+    for x in a { size.push(Scalar.size(x)) }
+    let v = std.Vec.filled(n, 1.0f64)
+    let norm = spin(size, n, mut v, 1)
+    let powers = Vec.new<Vec<T>>()
+    powers.push(mul(a, a, n, n, n))
+    powers.push(mul(powers[0], powers[0], n, n, n))
+    powers.push(mul(powers[1], powers[0], n, n, n))
+    let d4 = std.f64.pow(norm1(powers[1], n, n), 0.25)
+    let d6 = std.f64.pow(norm1(powers[2], n, n), 1.0 / 6.0)
+    let eta = std.f64.max(d4, d6)
+    let halvings: u64 = 0
+    let power = spin(size, n, mut v, 6)
+    if eta < 0.01495585217958292 && more_halvings(power, norm, 1.1191048088221578e-11, 3) == 0 { return fraction(a, powers[0..1], PADE3, n) }
+    power = spin(size, n, mut v, 4)
+    if eta < 0.2539398330063230 && more_halvings(power, norm, 1.1167770708198077e-06, 5) == 0 { return fraction(a, powers[0..2], PADE5, n) }
+    // the norm of A^8 is guessed for large matrices, where the product costs more
+    let large = n >= 200
+    let d8: f64 = 0.0
+    if large { d8 = std.f64.pow(power_norm(powers[1], n, 2), 0.125) } else {
+        powers.push(mul(powers[1], powers[1], n, n, n))
+        d8 = std.f64.pow(norm1(powers[3], n, n), 0.125)
+    }
+    eta = std.f64.max(d6, d8)
+    power = spin(size, n, mut v, 4)
+    if eta < 0.9504178996162932 && more_halvings(power, norm, 0.49826124310493469, 7) == 0 { return fraction(a, powers[0..3], PADE7, n) }
+    power = spin(size, n, mut v, 4)
+    if eta < 2.097847961257068 && more_halvings(power, norm, 6.5662862500000000e+05, 9) == 0 {
+        if large { powers.push(mul(powers[1], powers[1], n, n, n)) }
+        return fraction(a, powers, PADE9, n)
+    }
+    let d10 = std.f64.pow(if large { power_norm_two(powers[2], powers[1], n) } else { norm1(mul(powers[2], powers[1], n, n, n), n, n) }, 0.1)
+    let least = std.f64.min(eta, std.f64.max(d8, d10))
+    let s = std.f64.ceil(std.f64.log2(least / 4.25))
+    if s > 0.0 { halvings = s.to_u64() }
+    if halvings > 0 {
+        let half = std.f64.exp2(-s)
+        for i in 0..n * n { size[i] *= half }
+        for i in 0..n { v[i] *= std.f64.exp2(-19.0 * s) }
+        norm *= half
+    }
+    power = spin(size, n, mut v, 8)
+    halvings += more_halvings(power, norm, 1.2573361865339437e+19, 13)
+    let h = halvings.to_f64()
+    let small = copied(a)
+    Scalar.scale_run(mut small, real(std.f64.exp2(-h)), 0, n * n)
+    for k in 0u64..3 { Scalar.scale_run(mut powers[k], real(std.f64.exp2(-2.0 * (k + 1).to_f64() * h)), 0, n * n) }
+    let x = fraction(small, powers[0..3], PADE13, n)
+    for step in 0..halvings {
+        x = mul(x, x, n, n, n)
+        if low == 0 || high == 0 { exact_diagonals(a, n, std.f64.exp2((step + 1).to_f64() - h), low == 0, mut x) }
+    }
+    x
+}
+priv fn power_norm<T: Scalar + Copy>(a: [T], n: u64, times: u64) -> f64 {
+    norm1_estimate<T>(n) { v, turned => for _ in 0..times { v = if turned { mul_h(a, v, n, n, 1) } else { mul(a, v, n, n, 1) } } }
+}
+priv fn power_norm_two<T: Scalar + Copy>(a: [T], b: [T], n: u64) -> f64 {
+    norm1_estimate<T>(n) { v, turned => v = if turned { mul_h(b, mul_h(a, v, n, n, 1), n, n, 1) } else { mul(a, mul(b, v, n, n, 1), n, n, 1) } }
+}
+@inline
+priv fn exp_of<T: Scalar + Copy>(x: T) -> T {
+    let size = std.f64.exp(Scalar.re(x))
+    let turn = Scalar.im(x)
+    if turn == 0.0 { real(size) } else { Scalar.make(size * std.f64.cos(turn), size * std.f64.sin(turn)) }
+}
+/// (V - U)^-1 (V + U), written 1 + 2 (V - U)^-1 U. `powers` are A^2, A^4, ...
+priv fn fraction<T: Scalar + Copy>(a: [T], powers: [Vec<T>], c: [f64], n: u64) -> Vec<T> {
+    let even = each_second(c, 0)
+    let odd = each_second(c, 1)
+    let v = Vec.new<T>()
+    let inner = Vec.new<T>()
+    if c.len() == 14 {
+        // A^6 times the upper halves
+        v = weighed(even[0..4], powers, n)
+        inner = weighed(odd[0..4], powers, n)
+        let high_v = weighed([0.0, even[4], even[5], even[6]], powers, n)
+        let high_u = weighed([0.0, odd[4], odd[5], odd[6]], powers, n)
+        Scalar.add_product(mut v, 0, n, one(), at(powers[2], 0, n), at(high_v, 0, n), n, n, n)
+        Scalar.add_product(mut inner, 0, n, one(), at(powers[2], 0, n), at(high_u, 0, n), n, n, n)
+    } else {
+        v = weighed(even, powers, n)
+        inner = weighed(odd, powers, n)
+    }
+    let u = mul(a, inner, n, n, n)
+    Scalar.add_from(mut v, 0, real(-1.0), u, 0, n * n)
+    let (swaps, _) = factor_lu(mut v, n, n)
+    lu_back(v, swaps, n, false, false, mut u, n)
+    Scalar.scale_run(mut u, real(2.0), 0, n * n)
+    for i in 0..n { u[i * n + i] = Scalar.plus(u[i * n + i], one()) }
+    u
+}
+/// Of a triangle the diagonal and the one beside it are known without squaring: x holds exp(a * scale).
+priv fn exact_diagonals<T: Scalar + Copy>(a: [T], n: u64, scale: f64, upper: bool, mut x: [T]) {
+    for i in 0..n {
+        let d = Scalar.scaled(a[i * n + i], scale)
+        x[i * n + i] = exp_of(d)
+        if i + 1 == n { break }
+        let gap = Scalar.scaled(Scalar.minus(a[(i + 1) * n + i + 1], a[i * n + i]), scale)
+        let at = if upper { i * n + i + 1 } else { (i + 1) * n + i }
+        x[at] = Scalar.times(Scalar.times(exp_of(d), exp_slope(gap)), Scalar.scaled(a[at], scale))
+    }
+}
+/// (exp(x) - 1) / x
+priv fn exp_slope<T: Scalar + Copy>(x: T) -> T {
+    if is_zero(x) { return one() }
+    let re = Scalar.re(x)
+    let im = Scalar.im(x)
+    // exp(x) - 1 without loss for small x
+    let half = std.f64.sin(im / 2.0)
+    let less: T = Scalar.make(std.f64.expm1(re) * std.f64.cos(im) - 2.0 * half * half, std.f64.exp(re) * std.f64.sin(im))
+    Scalar.over(less, x)
+}
+/// The exponential 1 + A + A^2 / 2 + ... of each matrix of a stack.
+pub fn expm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.with_capacity<T>(a.data.len())
+    for i in 0..s.many { out.append_move(expm_of(s.part(a, 2, i), n)) }
+    nd.of(a.shape, out)
+}

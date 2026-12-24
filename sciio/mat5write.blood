@@ -1,0 +1,217 @@
+namespace sciio
+
+// Writing MAT files of version 5.
+
+/// The code of a type of numbers in an element.
+priv fn element_code(k: Kind) -> u64 {
+    match k {
+        .I8 => 1,
+        .U8 => 2,
+        .I16 => 3,
+        .U16 => 4,
+        .I32 => 5,
+        .U32 => 6,
+        .F32 | .C64 => 7,
+        .I64 => 12,
+        .U64 => 13,
+        _ => 9,
+    }
+}
+/// The class of a matrix of them.
+priv fn class_code(k: Kind) -> u64 {
+    match k {
+        .F32 | .C64 => 7,
+        .I8 => 8,
+        .U8 => 9,
+        .I16 => 10,
+        .U16 => 11,
+        .I32 => 12,
+        .U32 => 13,
+        .I64 => 14,
+        .U64 => 15,
+        _ => 6,
+    }
+}
+priv fn put_element(mut out: Vec<u8>, code: u64, b: [u8]) fails { Error } {
+    if b.len() >> 32 > 0 { fail .Unsupported("a matrix that is too large for version 5") }
+    if b.len() <= 4 {
+        put_bits(mut out, code | (b.len() << 16), 4, false)
+        out.push_bytes(b)
+        for _ in b.len()..4 { out.push(0) }
+    } else {
+        put_bits(mut out, code, 4, false)
+        put_bits(mut out, b.len(), 4, false)
+        out.push_bytes(b)
+        for _ in 0..(8 - b.len() % 8) % 8 { out.push(0) }
+    }
+}
+priv fn parts(x: Numbers, imaginary: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(x.len() * x.kind.size())
+    if x.a is .Complex(z) {
+        let size = x.kind.size() / 2
+        for y in z.data { put_real(mut out, if imaginary { y.im } else { y.re }, size, false) }
+    } else { put(mut out, x, false) }
+    out
+}
+/// The numbers as they stand; of complex ones first all real and then all imaginary parts.
+fn put_parts(mut out: Vec<u8>, x: Numbers) {
+    out.push_bytes(parts(x, false))
+    if x.kind.is_complex() { out.push_bytes(parts(x, true)) }
+}
+/// The numbers in one element, or two for complex ones.
+priv fn put_numbers(mut out: Vec<u8>, x: Numbers) fails { Error } {
+    put_element(mut out, element_code(x.kind), parts(x, false))?
+    if x.kind.is_complex() { put_element(mut out, element_code(x.kind), parts(x, true))? }
+}
+priv fn put_wholes(mut out: Vec<u8>, list: [u64]) fails { Error } {
+    let b = Vec.with_capacity<u8>(4 * list.len())
+    for x in list {
+        if x > 2147483647 { fail .Unsupported("a matrix that is too large for version 5") }
+        put_bits(mut b, x, 4, false)
+    }
+    put_element(mut out, 5, b)?
+}
+/// The marks in the head for complex numbers and for truth values.
+priv fn marks(x: Numbers) -> u64 { if x.kind.is_complex() { 0x800 } else if x.a is .Bool(_) { 0x200 } else { 0 } }
+/// The head of a matrix; `class` has the marks as well.
+priv fn put_head5(mut out: Vec<u8>, name: [u8], shape: Option<Vec<u64>>, class: u64, entries: u64) fails { Error } {
+    for y in [6u64, 8, class, entries] { put_bits(mut out, y, 4, false) }
+    if shape is .Some(s) { put_wholes(mut out, s)? }
+    put_element(mut out, 1, name)?
+}
+/// The entries by columns with those of one place added up, and where each column begins.
+priv fn sorted_columns(c: Coo) -> (Coo, Vec<u64>) {
+    let order = Vec.with_capacity<u64>(c.row.len())
+    for k in 0..c.row.len() { order.push(k) }
+    std.sort.sort_by_key(mut order) { k => (c.col[k], c.row[k]) }
+    let row = Vec.new<i64>()
+    let col = Vec.new<i64>()
+    let starts = Vec.filled(c.shape.1 + 1, 0u64)
+    // The first of the entries for each place.
+    let firsts = Vec.new<u64>()
+    for i in 0..order.len() {
+        let k = order[i]
+        if row.len() > 0 && row[row.len() - 1] == c.row[k] && col[col.len() - 1] == c.col[k] { continue }
+        row.push(c.row[k])
+        col.push(c.col[k])
+        starts[c.col[k].to_u64() + 1] += 1
+        firsts.push(i)
+    }
+    for j in 0..c.shape.1 { starts[j + 1] += starts[j] }
+    let n = row.len()
+    let a: nd.Any = match c.data.a {
+        .F64(v) => .F64(nd.of([n], summed(v.data, order, firsts) { x, y => x + y })),
+        .I64(v) => .I64(nd.of([n], summed(v.data, order, firsts) { x, y => x + y })),
+        .Bool(v) => .Bool(nd.of([n], summed(v.data, order, firsts) { x, y => x || y })),
+        .Complex(v) => .Complex(nd.of([n], summed(v.data, order, firsts) { x, y => fourier.complex(x.re + y.re, x.im + y.im) })),
+    }
+    (Coo { shape: c.shape, row, col, data: Numbers { kind: c.data.kind.clone(), a } }, starts)
+}
+priv fn summed<T: Copy + Clone>(x: [T], order: [u64], firsts: [u64], add: |T, T| -> T from {}) -> Vec<T> {
+    let out = Vec.with_capacity<T>(firsts.len())
+    for i in 0..firsts.len() {
+        let y = x[order[firsts[i]]].clone()
+        for k in firsts[i] + 1..if i + 1 < firsts.len() { firsts[i + 1] } else { order.len() } { y = add(y, x[order[k]]) }
+        out.push(y)
+    }
+    out
+}
+
+priv fn put_fields(mut out: Vec<u8>, s: MatStruct, shape: [u64], o: SaveMat, depth: u64) fails { Error } {
+    let longest: u64 = 0
+    for name in s.names {
+        for i in 0..std.text.len(name) { if std.text.byte(name, i) > 127 { fail .Bad("a field whose name is not in ASCII: $name") } }
+        if std.text.len(name) > longest { longest = std.text.len(name) }
+    }
+    let most: u64 = if o.long_field_names { 63 } else { 31 }
+    if longest > most { fail .Bad("a field with a name of more than $most letters") }
+    put_wholes(mut out, [longest + 1])?
+    let b = Vec.new<u8>()
+    for name in s.names {
+        b.push_str(name)
+        for _ in std.text.len(name)..longest + 1 { b.push(0) }
+    }
+    put_element(mut out, 1, b)?
+    if s.names.len() > 0 { for k in row_places(shape) { for m in s.rows[k] { put_matrix(mut out, m, [], o, depth + 1)? } } }
+}
+priv fn put_matrix(mut out: Vec<u8>, m: Mat, name: [u8], o: SaveMat, depth: u64) fails { Error } {
+    if depth > 200 { fail .Unsupported("cells that deep in each other") }
+    let at = out.len()
+    put_bits(mut out, 14, 8, false)
+    match m {
+        .Numbers(given) => {
+            assert given.fits() || given.kind is .F16
+            let x = if given.kind is .F16 { given.recast(.F64) } else { given.reshaped(given.shape()) }
+            put_head5(mut out, name, .Some(matdims(x.shape(), o)), class_code(x.kind) | marks(x), 0)?
+            put_numbers(mut out, x.t())?
+        }
+        .Chars(c) => {
+            if c.is_empty() {
+                put_head5(mut out, name, .Some(Vec.filled(if c.shape.len() > 2 { c.shape.len() } else { 2 }, 0u64)), 4, 0)?
+                put_element(mut out, 16, [])?
+            } else {
+                let (letters, width) = c.letters()
+                let shape = if c.shape.len() == 0 { [1u64].to_vec() } else { c.shape.clone() }
+                shape.push(width)
+                put_head5(mut out, name, .Some(shape.clone()), 4, 0)?
+                let t = ""
+                for k in row_places(shape) { t.push_char(std.text.Char(letters[k])) }
+                put_element(mut out, 16, std.bytes.of_str(t))?
+            }
+        }
+        .Sparse(c) => {
+            let (s, starts) = sorted_columns(c)
+            let n = s.row.len()
+            put_head5(mut out, name, .Some([c.shape.0, c.shape.1]), 5 | marks(s.data), if n == 0 { 1 } else { n })?
+            let rows = Vec.with_capacity<u64>(n)
+            for i in s.row { rows.push(i.to_u64()) }
+            put_wholes(mut out, rows)?
+            put_wholes(mut out, starts)?
+            put_numbers(mut out, s.data)?
+        }
+        .Cell(c) => {
+            assert nd.count(c.shape) == c.items.len()
+            put_head5(mut out, name, .Some(matdims(c.shape, o)), 1, 0)?
+            for k in row_places(c.shape) { put_matrix(mut out, c.items[k], [], o, depth + 1)? }
+        }
+        .Struct(s) => {
+            put_head5(mut out, name, .Some(matdims(s.shape, o)), 2, 0)?
+            put_fields(mut out, s, s.shape, o, depth)?
+        }
+        .Object(x) => {
+            put_head5(mut out, name, .Some(matdims(x.fields.shape, o)), 3, 0)?
+            put_element(mut out, 1, latin_bytes(x.class)?)?
+            put_fields(mut out, x.fields, x.fields.shape, o, depth)?
+        }
+        .Opaque(x) => {
+            put_head5(mut out, name, .None, 17, 0)?
+            put_element(mut out, 1, latin_bytes(x.type_system)?)?
+            put_element(mut out, 1, latin_bytes(x.class)?)?
+            put_matrix(mut out, x.metadata.view(), [], o, depth + 1)?
+        }
+        .Function(_) => fail .Unsupported("writing functions of Matlab"),
+    }
+    let size = out.len() - at - 8
+    if size >> 32 > 0 { fail .Unsupported("a matrix that is too large for version 5") }
+    out.put_u32_le(at + 4, size.to_u32())
+}
+fn save5(list: [MatVariable], o: SaveMat) -> Vec<u8> fails { Error } {
+    let out = latin_bytes(o.header)?
+    if out.len() > 116 { fail .Bad("a header of more than 116 bytes") }
+    out.resize_u8(124, 0)
+    out.push_bytes([0, 1, 'I', 'M'])
+    for v in list {
+        if v.name == "" { fail .Bad("a variable without a name") }
+        let name = if v.name == "__function_workspace__" { "" } else { v.name.clone() }
+        if name.starts_with("_") { continue }
+        if o.do_compression {
+            let one = Vec.new<u8>()
+            put_matrix(mut one, v.value, latin_bytes(name)?, o, 0)?
+            let small = std.compress.deflate.deflate_zlib(one)
+            put_bits(mut out, 15, 4, false)
+            put_bits(mut out, small.len(), 4, false)
+            out.push_bytes(small)
+        } else { put_matrix(mut out, v.value, latin_bytes(name)?, o, 0)? }
+    }
+    out
+}

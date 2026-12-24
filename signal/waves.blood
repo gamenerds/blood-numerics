@@ -1,0 +1,148 @@
+namespace signal
+
+/// A wave of period 2 pi that climbs from -1 to 1 during `width` of it and falls back in the rest. nan for a width outside 0 to 1.
+pub fn sawtooth(t: f64, width: f64 = 1.0) -> f64 {
+    if !(width >= 0.0 && width <= 1.0) { return std.f64.NAN }
+    let at = nd.modulo(t, 2.0 * std.f64.PI)
+    if at < width * 2.0 * std.f64.PI { at / (std.f64.PI * width) - 1.0 } else { (std.f64.PI * (width + 1.0) - at) / (std.f64.PI * (1.0 - width)) }
+}
+/// A wave of period 2 pi that is 1 during `duty` of it, then -1.
+pub fn square(t: f64, duty: f64 = 0.5) -> f64 {
+    if !(duty >= 0.0 && duty <= 1.0) { return std.f64.NAN }
+    if nd.modulo(t, 2.0 * std.f64.PI) < duty * 2.0 * std.f64.PI { 1.0 } else { -1.0 }
+}
+/// `fc` is the frequency, `bw` the width of the band as a share of it, measured `bwr` decibels down.
+pub struct Gausspulse { pub fc: f64 = 1000.0, pub bw: f64 = 0.5, pub bwr: f64 = -6.0 }
+/// A wave under a bell: in phase, a quarter later, and the bell.
+pub struct Pulse { pub real: f64, pub quad: f64, pub envelope: f64 }
+priv fn bell(o: Gausspulse) -> f64 {
+    assert o.fc >= 0.0 && o.bw > 0.0 && o.bwr < 0.0
+    let x = std.f64.PI * o.fc * o.bw
+    -(x * x) / (4.0 * std.f64.ln(std.f64.pow(10.0, o.bwr / 20.0)))
+}
+pub fn gausspulse(t: f64, o: Gausspulse = Gausspulse {}) -> Pulse {
+    let e = std.f64.exp(-bell(o) * t * t)
+    let at = 2.0 * std.f64.PI * o.fc * t
+    Pulse { real: e * std.f64.cos(at), quad: e * std.f64.sin(at), envelope: e }
+}
+/// The time at which the bell has fallen by `tpr` decibels.
+pub fn gausspulse_cutoff(tpr: f64 = -60.0, o: Gausspulse = Gausspulse {}) -> f64 requires tpr < 0.0 { std.f64.sqrt(-std.f64.ln(std.f64.pow(10.0, tpr / 20.0)) / bell(o)) }
+
+@derive(Copy, Eq) pub enum Sweep { Linear, Quadratic, Logarithmic, Hyperbolic }
+/// `phi` is the phase at time 0 in degrees. `vertex_zero`: a quadratic sweep has its turning point at time 0, else at t1.
+pub struct Chirp { pub method: Sweep = .Linear, pub phi: f64 = 0.0, pub vertex_zero: bool = true }
+/// A cosine whose frequency goes from f0 at time 0 to f1 at time t1.
+pub fn chirp(t: nd.Array<f64>, f0: f64, t1: f64, f1: f64, o: Chirp = Chirp {}) -> nd.Array<f64> {
+    t.map { x => std.f64.cos(chirp_phase(x, f0, t1, f1, o)) }
+}
+/// exp(i phase) in place of the cosine.
+pub fn chirp_complex(t: nd.Array<f64>, f0: f64, t1: f64, f1: f64, o: Chirp = Chirp {}) -> nd.Array<fourier.Complex> {
+    t.map { x => turn(chirp_phase(x, f0, t1, f1, o)) }
+}
+priv fn chirp_phase(t: f64, f0: f64, t1: f64, f1: f64, o: Chirp) -> f64 {
+    let turns = match o.method {
+        .Linear => f0 * t + 0.5 * (f1 - f0) / t1 * t * t,
+        .Quadratic => {
+            let beta = (f1 - f0) / (t1 * t1)
+            if o.vertex_zero { f0 * t + beta * t * t * t / 3.0 } else { f1 * t + beta * (std.f64.pow(t1 - t, 3.0) - t1 * t1 * t1) / 3.0 }
+        }
+        .Logarithmic => {
+            assert f0 * f1 > 0.0
+            if f0 == f1 { f0 * t } else { t1 / std.f64.ln(f1 / f0) * f0 * (std.f64.pow(f1 / f0, t / t1) - 1.0) }
+        }
+        .Hyperbolic => {
+            assert f0 != 0.0 && f1 != 0.0
+            let pole = -f1 * t1 / (f0 - f1)
+            if f0 == f1 { f0 * t } else { -pole * f0 * std.f64.ln(std.f64.abs(1.0 - t / pole)) }
+        }
+    }
+    2.0 * std.f64.PI * turns + o.phi * std.f64.PI / 180.0
+}
+/// A cosine whose frequency at time t is the polynomial `poly`, highest power first.
+pub fn sweep_poly(t: nd.Array<f64>, poly: [f64], phi: f64 = 0.0) -> nd.Array<f64> {
+    let whole = nd.polyint(poly, 1).data.clone()
+    nd.polyval(whole, t).map { x => std.f64.cos(2.0 * std.f64.PI * x + phi * std.f64.PI / 180.0) }
+}
+
+/// Where the 1 of `unit_impulse` stands.
+pub enum Spot {
+    First
+    Mid
+    /// The same place in every dimension; below 0 it counts from the end.
+    Each(i64)
+    At(Vec<i64>)
+}
+/// Zeros and one 1.
+pub fn unit_impulse(shape: [u64], at: Spot = .First) -> nd.Array<f64> {
+    let out = nd.zeros(shape)
+    let place = Vec.with_capacity<i64>(shape.len())
+    for d in 0..shape.len() {
+        place.push(match at {
+            .First => 0,
+            .Mid => (shape[d] / 2).to_i64(),
+            .Each(i) => i,
+            .At(x) => x[d],
+        })
+    }
+    if shape.len() == 0 { out.data[0] = 1.0 } else { out.set(place, 1.0) }
+    out
+}
+
+priv fn usual_taps(nbits: u64) -> Vec<u64> {
+    match nbits {
+        2 => [1],
+        3 => [2],
+        4 | 5 => [3],
+        6 | 9 => [5],
+        7 => [6],
+        8 => [7, 6, 1],
+        10 => [7],
+        11 => [9],
+        12 => [11, 10, 4],
+        13 => [12, 11, 8],
+        14 => [13, 12, 2],
+        15 | 17 => [14],
+        16 => [15, 13, 4],
+        18 => [11],
+        19 => [18, 17, 14],
+        20 => [17],
+        21 => [19],
+        22 => [21],
+        23 => [18],
+        24 => [23, 22, 17],
+        25 => [22],
+        26 => [25, 24, 20],
+        27 => [26, 25, 22],
+        28 => [25],
+        29 => [27],
+        30 => [29, 28, 7],
+        31 => [28],
+        32 => [31, 30, 10],
+        _ => [],
+    }
+}
+/// `state` is what the register starts with (all ones), `length` how many numbers come out (2^nbits - 1), `taps` which places feed back.
+pub struct MaxLenSeq { pub state: Option<Vec<bool>> = .None, pub length: Option<u64> = .None, pub taps: Option<Vec<u64>> = .None }
+/// The longest sequence of 0 and 1 that a shift register of `nbits` places makes before it comes round, and the state after it. Without `taps` nbits is 2 to 32.
+pub fn max_len_seq(nbits: u64, o: MaxLenSeq = MaxLenSeq {}) -> (nd.Array<i64>, Vec<bool>) {
+    let taps = Vec.new<u64>()
+    for t in o.taps ?? usual_taps(nbits) {
+        assert t <= nbits
+        if !taps.contains(t) { taps.push(t) }
+    }
+    let state = o.state ?? std.Vec.filled(nbits, true)
+    assert taps.len() > 0 && state.len() == nbits && state.contains(true)
+    let length = o.length ?? (1 << nbits) - 1
+    let out = Vec.with_capacity<i64>(length)
+    let at: u64 = 0
+    for _ in 0..length {
+        let bit = state[at]
+        out.push(if bit { 1 } else { 0 })
+        for t in taps { bit = bit != state[(t + at) % nbits] }
+        state[at] = bit
+        at = (at + 1) % nbits
+    }
+    let end = Vec.with_capacity<bool>(nbits)
+    for i in 0..nbits { end.push(state[(at + i) % nbits]) }
+    (nd.list(out), end)
+}

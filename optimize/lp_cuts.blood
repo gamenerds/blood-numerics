@@ -1,0 +1,366 @@
+namespace optimize
+
+// Cuts by mixed-integer rounding, complemented and scaled (Marchand and Wolsey, "Aggregation and mixed integer rounding to solve
+// MIPs", 2001), from single rows, from sums of rows that cancel a continuous variable, and from rows of the simplex tableau, where
+// they are as strong as Gomory's.
+
+/// Sum of value * x over index <= side.
+struct LpCut { index: Vec<u64>, value: Vec<f64>, side: f64, depth: f64 }
+
+/// Room for one inequality over all columns and slacks.
+struct CutRoom {
+    /// Coefficients of the inequality in hand, and the places that are not zero.
+    a: LpVec
+    /// LpRows as columns, for replacing slacks.
+    rows: LpMatrix
+    /// Whether each column or slack is whole at every point that counts.
+    whole: Vec<bool>
+    /// For a continuous variable x <= u z with z whole: z and u.
+    cover: Vec<(u64, f64)>
+    x: Vec<f64>
+    /// Bounds that hold for every point that counts.
+    low: Vec<f64>
+    high: Vec<f64>
+}
+/// How a variable is measured in a rounded inequality: from its lower bound, down from its upper bound, or from u z.
+@derive(Copy, Eq)
+priv enum From { Low, High, Cover }
+@derive(Copy)
+priv struct Term { j: u64, a: f64, t: f64, range: f64, from: From }
+
+fn Mip.cut_room(t: Mip) -> CutRoom {
+    let s = t.s
+    let (m, n) = (s.m, s.n)
+    let (low, high) = (s.low0.clone(), s.high0.clone())
+    for j in 0..n {
+        low[j] = t.low[j]
+        high[j] = t.high[j]
+    }
+    let rows = s.a.turned()
+    let whole = t.whole.clone()
+    let cover = std.Vec.filled(n, (LP_NONE, 0.0f64))
+    for i in 0..m {
+        let (from, to) = (rows.start[i], rows.start[i + 1])
+        let plain = lp_whole_or_open(low[n + i]) && lp_whole_or_open(high[n + i])
+        for q in from..to { if !t.whole[rows.index[q]] || rows.value[q] != std.f64.round(rows.value[q]) { plain = false } }
+        whole.push(plain)
+        if to - from != 2 { continue }
+        for turn in 0u64..2 {
+            let (j, k) = (rows.index[from + turn], rows.index[from + 1 - turn])
+            let (a, b) = (rows.value[from + turn], rows.value[from + 1 - turn])
+            if t.whole[j] || !t.whole[k] || low[j] != 0.0 || low[k] != 0.0 || high[k] != 1.0 { continue }
+            // a x + b z <= 0 or >= 0
+            let by = -b / a
+            let bound = if a > 0.0 { -low[n + i] } else { -high[n + i] }
+            if bound == 0.0 && by > 0.0 { cover[j] = (k, by) }
+        }
+    }
+    CutRoom { a: LpVec.new(n + m), rows, whole, cover, x: Vec.from_fn(n + m, { j => s.x_of(j) }), low, high }
+}
+priv fn lp_whole_or_open(x: f64) -> bool { std.f64.is_infinite(x) || x == std.f64.round(x) }
+
+priv fn CutRoom.add_row(mut r: CutRoom, n: u64, i: u64, by: f64) {
+    for q in r.rows.start[i]..r.rows.start[i + 1] { r.a.add(r.rows.index[q], by * r.rows.value[q]) }
+    r.a.add(n + i, by)
+}
+
+/// The best rounding of the equation in the room, read as <= with this sign.
+priv fn Mip.round_cut(t: Mip, mut r: CutRoom, sign: f64) -> Option<LpCut> {
+    let s = t.s
+    let n = s.n
+    let side: f64 = 0.0
+    let terms: Vec<Term> = []
+    // continuous variables first, since they may add to whole ones
+    for w in 0..r.a.index.len() {
+        let j = r.a.index[w]
+        let a = r.a.array[j] * sign
+        if r.whole[j] || std.f64.abs(a) < 1e-12 { continue }
+        let (l, h, x) = (r.low[j], r.high[j], r.x[j])
+        if j < n && r.cover[j].0 != LP_NONE {
+            let (z, u) = r.cover[j]
+            let far = u * r.x[z] - x
+            if far < x - l && far < h - x + 1e-9 {
+                r.a.add(z, a * u * sign)
+                terms.push(Term { j, a: -a, t: std.f64.max(far, 0.0), range: std.f64.INFINITY, from: .Cover })
+                continue
+            }
+        }
+        if l == -std.f64.INFINITY && h == std.f64.INFINITY { return .None }
+        if x - l <= h - x {
+            side -= a * l
+            terms.push(Term { j, a, t: std.f64.max(x - l, 0.0), range: h - l, from: .Low })
+        } else {
+            side -= a * h
+            terms.push(Term { j, a: -a, t: std.f64.max(h - x, 0.0), range: h - l, from: .High })
+        }
+    }
+    let loose: f64 = 0.0
+    for c in terms { if c.a < 0.0 { loose -= c.a * c.t } }
+    let count = terms.len()
+    for w in 0..r.a.index.len() {
+        let j = r.a.index[w]
+        let a = r.a.array[j] * sign
+        if !r.whole[j] || std.f64.abs(a) < 1e-12 { continue }
+        let (l, h, x) = (r.low[j], r.high[j], r.x[j])
+        if l == -std.f64.INFINITY && h == std.f64.INFINITY { return .None }
+        if x - l <= h - x {
+            side -= a * l
+            terms.push(Term { j, a, t: std.f64.max(x - l, 0.0), range: h - l, from: .Low })
+        } else {
+            side -= a * h
+            terms.push(Term { j, a: -a, t: std.f64.max(h - x, 0.0), range: h - l, from: .High })
+        }
+    }
+    let ints = terms[count..terms.len()].to_vec()
+    if ints.len() == 0 { return .None }
+    // scales: the sizes of coefficients of variables strictly between their bounds
+    let sizes: Vec<f64> = [1.0]
+    for c in ints {
+        let by = std.f64.abs(c.a)
+        if sizes.len() < 12 && by > 1e-6 && c.t > 1e-6 && c.t < c.range - 1e-6 && !lp_has_size(sizes, by) { sizes.push(by) }
+    }
+    let best: f64 = 1e-4
+    let scale: f64 = 0.0
+    for by in sizes {
+        let d = lp_depth_of(ints, side, loose, by)
+        if d > best {
+            best = d
+            scale = by
+        }
+    }
+    if scale == 0.0 { return .None }
+    let top = scale
+    for part in [2.0f64, 4.0, 8.0] {
+        let d = lp_depth_of(ints, side, loose, top / part)
+        if d > best {
+            best = d
+            scale = top / part
+        }
+    }
+    // measuring from the other bound may cut deeper
+    for w in 0..std.num.min(ints.len(), 100) {
+        let c = ints[w]
+        if c.range == std.f64.INFINITY || c.t <= 1e-6 || c.t >= c.range - 1e-6 { continue }
+        let other = side - c.a * c.range
+        ints[w] = Term { j: c.j, a: -c.a, t: c.range - c.t, range: c.range, from: if c.from == .Low { .High } else { .Low } }
+        let d = lp_depth_of(ints, other, loose, scale)
+        if d > best {
+            best = d
+            side = other
+        } else { ints[w] = c }
+    }
+    let down = std.f64.floor(side / scale)
+    let part = side / scale - down
+    // back to the variables: t = x - low, high - x or u z - x
+    r.a.clear()
+    let limit = down
+    for c in ints {
+        let g = lp_rounded(c.a / scale, part)
+        if g == 0.0 { continue }
+        if c.from == .Low {
+            r.a.add(c.j, g)
+            limit += g * r.low[c.j]
+        } else {
+            r.a.add(c.j, -g)
+            limit -= g * r.high[c.j]
+        }
+    }
+    for c in terms[0..count] {
+        if c.a >= 0.0 { continue }
+        let g = c.a / (scale * (1.0 - part))
+        if c.from == .Low {
+            r.a.add(c.j, g)
+            limit += g * r.low[c.j]
+        } else if c.from == .High {
+            r.a.add(c.j, -g)
+            limit -= g * r.high[c.j]
+        } else {
+            let (z, u) = r.cover[c.j]
+            r.a.add(z, g * u)
+            r.a.add(c.j, -g)
+        }
+    }
+    // slacks are s_i = -a_i x
+    for w in 0..r.a.index.len() {
+        let j = r.a.index[w]
+        if j < n { continue }
+        let g = r.a.array[j]
+        r.a.array[j] = LP_ZERO
+        for q in r.rows.start[j - n]..r.rows.start[j - n + 1] { r.a.add(r.rows.index[q], -g * r.rows.value[q]) }
+    }
+    t.tidy_cut(r, limit)
+}
+priv fn lp_has_size(sizes: [f64], x: f64) -> bool {
+    for y in sizes { if y == x { return true } }
+    false
+}
+priv fn lp_has_row(rows: [u64], i: u64) -> bool {
+    for k in rows { if k == i { return true } }
+    false
+}
+@inline
+priv fn lp_rounded(a: f64, part: f64) -> f64 {
+    let down = std.f64.floor(a)
+    let f = a - down
+    if f > part { down + (f - part) / (1.0 - part) } else { down }
+}
+/// By how much the rounded inequality is broken, over its length.
+priv fn lp_depth_of(ints: [Term], side: f64, loose: f64, scale: f64) -> f64 {
+    let limit = side / scale
+    let down = std.f64.floor(limit)
+    let part = limit - down
+    if part < 0.005 || part > 0.995 || std.f64.abs(limit) > 1e6 { return -1.0 }
+    let sum = -loose / (scale * (1.0 - part))
+    let length: f64 = 0.0
+    for c in ints {
+        let g = lp_rounded(c.a / scale, part)
+        sum += g * c.t
+        if c.t > 0.0 { length += g * g }
+    }
+    (sum - down) / std.f64.sqrt(std.f64.max(length, 1e-6))
+}
+/// Drops tiny coefficients at the cost of a weaker side and refuses what the numbers cannot carry.
+priv fn Mip.tidy_cut(t: Mip, r: CutRoom, side: f64) -> Option<LpCut> {
+    let n = t.s.n
+    let most: f64 = 0.0
+    for j in r.a.index { if j < n { most = std.f64.max(most, std.f64.abs(r.a.array[j])) } }
+    if most == 0.0 { return .None }
+    let cut = LpCut { index: [], value: [], side, depth: 0.0 }
+    let length: f64 = 0.0
+    let sum: f64 = 0.0
+    for j in r.a.index {
+        if j >= n { continue }
+        let g = r.a.array[j]
+        if std.f64.abs(g) < 1e-13 * most { continue }
+        if std.f64.abs(g) < 1e-5 * most {
+            let b = if g > 0.0 { r.low[j] } else { r.high[j] }
+            if std.f64.is_infinite(b) { return .None }
+            cut.side -= g * b
+            continue
+        }
+        cut.index.push(j)
+        cut.value.push(g)
+        length += g * g
+        sum += g * r.x[j]
+    }
+    if cut.index.len() > 100 + n * 3 / 10 { return .None }
+    length = std.f64.sqrt(length)
+    cut.depth = (sum - cut.side) / length
+    if cut.depth < 1e-4 { return .None }
+    let by = 1.0 / most
+    for g in mut cut.value { g *= by }
+    cut.side = cut.side * by + 1e-9 * std.f64.max(1.0, std.f64.abs(cut.side * by))
+    .Some(cut)
+}
+
+/// Cuts that the point in hand breaks, the deepest first and none too close to a deeper one.
+fn Mip.separate(mut t: Mip) -> Vec<LpCut> {
+    let (m, n) = (t.s.m, t.s.n)
+    let r = t.cut_room()
+    let found: Vec<LpCut> = []
+    // rows of the tableau
+    let open: Vec<(f64, u64)> = []
+    for i in 0..m {
+        let j = t.s.base[i]
+        if !r.whole[j] { continue }
+        let f = lp_fraction(t.s.bx[i])
+        if f > 1e-3 { open.push((f, i)) }
+    }
+    open.sort_unstable_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } })
+    open.truncate(200)
+    for (_, i) in open {
+        t.s.solve_line(i)
+        t.s.price(t.s.row_ep)
+        t.s.pack_row()
+        for sign in [1.0f64, -1.0] {
+            r.a.clear()
+            r.a.add(t.s.base[i], 1.0)
+            for w in 0..t.s.pack_index.len() { if std.f64.abs(t.s.pack_value[w]) > 1e-11 { r.a.add(t.s.pack_index[w], t.s.pack_value[w]) } }
+            if t.round_cut(mut r, sign) is .Some(c) { found.push(c) }
+        }
+    }
+    for i in 0..m {
+        if t.rules.lp.deadline != LP_NONE && i % 64 == 0 && std.perf.now_ns() > t.rules.lp.deadline { break }
+        // rows with room to spare lead nowhere
+        let (l, h, x) = (r.low[n + i], r.high[n + i], r.x[n + i])
+        if std.f64.min(x - l, h - x) > 0.1 * std.f64.max(1.0, std.f64.abs(x)) { continue }
+        for sign in [1.0f64, -1.0] {
+            let used: Vec<u64> = [i]
+            r.a.clear()
+            r.add_row(n, i, 1.0)
+            for step in 0u64..6 {
+                let kept: Vec<(u64, f64)> = []
+                for j in r.a.index { kept.push((j, r.a.array[j])) }
+                if t.round_cut(mut r, sign) is .Some(c) {
+                    found.push(c)
+                    break
+                }
+                r.a.clear()
+                for (j, a) in kept { if std.f64.abs(a) > 1e-12 { r.a.add(j, a) } }
+                if step == 5 { break }
+                // the continuous variable that is farthest from its bounds goes, by a row not used yet
+                let far: f64 = 1e-6
+                let out = LP_NONE
+                for (j, a) in kept {
+                    if j >= n || r.whole[j] || std.f64.abs(a) < 1e-9 { continue }
+                    let h = if r.cover[j].0 != LP_NONE { std.f64.min(r.high[j], r.cover[j].1 * r.x[r.cover[j].0]) } else { r.high[j] }
+                    let d = std.f64.min(r.x[j] - r.low[j], h - r.x[j])
+                    if d > far {
+                        far = d
+                        out = j
+                    }
+                }
+                if out == LP_NONE { break }
+                let next = LP_NONE
+                let by: f64 = 0.0
+                let least = std.f64.INFINITY
+                for q in t.s.a.start[out]..t.s.a.start[out + 1] {
+                    let k = t.s.a.index[q]
+                    if lp_has_row(used, k) || std.f64.abs(t.s.a.value[q]) < 1e-6 { continue }
+                    let gap = std.f64.min(r.x[n + k] - r.low[n + k], r.high[n + k] - r.x[n + k])
+                    let width = (r.rows.start[k + 1] - r.rows.start[k]).to_f64()
+                    if gap * 1000.0 + width < least {
+                        least = gap * 1000.0 + width
+                        next = k
+                        by = -r.a.array[out] / t.s.a.value[q]
+                    }
+                }
+                if next == LP_NONE { break }
+                used.push(next)
+                r.add_row(n, next, by)
+                r.a.array[out] = LP_ZERO
+            }
+        }
+    }
+    lp_chosen(found, n, 50 + m / 4)
+}
+priv fn lp_chosen(found: [LpCut], n: u64, most: u64) -> Vec<LpCut> {
+    let order = Vec.from_fn(found.len(), { i => i })
+    order.sort_unstable_by({ a, b => if found[a].depth > found[b].depth { .Less } else if found[a].depth < found[b].depth { .Greater } else { a.cmp(b) } })
+    let out: Vec<LpCut> = []
+    let full = std.Vec.filled(n, 0.0f64)
+    for k in order {
+        if out.len() >= most { break }
+        let c = found[k]
+        let length: f64 = 0.0
+        for q in 0..c.index.len() {
+            full[c.index[q]] = c.value[q]
+            length += c.value[q] * c.value[q]
+        }
+        let apart = true
+        for d in out {
+            let (dot, other) = (0.0f64, 0.0f64)
+            for q in 0..d.index.len() {
+                dot += full[d.index[q]] * d.value[q]
+                other += d.value[q] * d.value[q]
+            }
+            if dot > 0.9 * std.f64.sqrt(length * other) {
+                apart = false
+                break
+            }
+        }
+        for j in c.index { full[j] = 0.0 }
+        if apart { out.push(c.clone()) }
+    }
+    out
+}

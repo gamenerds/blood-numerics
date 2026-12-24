@@ -1,0 +1,135 @@
+namespace optimize_lp_check
+
+/// The local search a call asks for; none when it leaves that to the search.
+fn local(c: replay.Case) -> Option<optimize.Minimize> fails { replay.Skip } {
+    let given = false
+    for a in c.args { given = given || a.name == "method" || a.name == "jac" || a.name.starts_with("minimizer_") || a.name.starts_with("opt.") }
+    if !given { return .None }
+    let o = optimize.Minimize {}
+    if c.has("minimizer_tol") { o.tol = .Some(c.num("minimizer_tol", 0.0)?) }
+    if c.has("jac") { o.jac = .Given }
+    if c.has("minimizer_bounds") {
+        for (l, h) in box(c, "minimizer_bounds")? {
+            o.lb.push(l)
+            o.ub.push(h)
+        }
+    }
+    let maxiter: Option<u64> = if c.has("opt.maxiter") { .Some(whole_number(c, "opt.maxiter", 0)?) } else { .None }
+    for a in c.args { if a.name.starts_with("opt.") && a.name != "opt.maxiter" { fail .Skip } }
+    o.method = match c.text("method", "")? {
+        "" => if maxiter.is_some() { fail .Skip } else { .None },
+        "Nelder-Mead" | "nelder-mead" => .Some(.NelderMead(optimize.NelderMead { maxiter })),
+        "Powell" | "powell" => .Some(.Powell(optimize.Powell { maxiter })),
+        "CG" => .Some(.Cg(optimize.Cg { maxiter })),
+        "BFGS" => .Some(.Bfgs(optimize.Bfgs { maxiter })),
+        "Newton-CG" => .Some(.NewtonCg(optimize.NewtonCg { maxiter })),
+        "SLSQP" | "slsqp" => .Some(.Slsqp(optimize.Slsqp { maxiter: maxiter ?? 100 })),
+        "TNC" => .Some(.Tnc(if maxiter is .Some(m) { optimize.Tnc { maxfun: .Some(m) } } else { optimize.Tnc {} })),
+        "L-BFGS-B" => .Some(.LbfgsB(optimize.LbfgsB { maxiter: maxiter ?? 15000 })),
+        "COBYLA" => .Some(.Cobyla(optimize.Cobyla { maxiter: maxiter ?? 1000 })),
+        "COBYQA" => .Some(.Cobyqa(optimize.Cobyqa { maxiter })),
+        "trust-constr" => .Some(.TrustConstr(optimize.TrustConstr { maxiter: maxiter ?? 1000 })),
+        _ => fail .Skip,
+    }
+    .Some(o)
+}
+/// SciPy's truncated Newton does not say how many gradients it asked for.
+priv fn slopes_counted(c: replay.Case, n: u64) -> replay.Val fails { replay.Skip } { vn(if c.text("method", "")? == "TNC" { 0 } else { n }) }
+fn judge_annealing(c: replay.Case) -> replay.Verdict { judge_parts(c, try { annealing(c)? }, ["x", "fun", "nit", "nfev", "njev", "success", "status", "message"]) }
+priv fn annealing(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let o = optimize.DualAnnealing {
+        maxiter: whole_number(c, "maxiter", 1000)?, minimizer: local(c)?, initial_temp: c.num("initial_temp", 5230.0)?, restart_temp_ratio: c.num("restart_temp_ratio", 2e-5)?,
+        visit: c.num("visit", 2.62)?, accept: c.num("accept", -5.0)?, maxfun: whole_number(c, "maxfun", 10000000)?, no_local_search: c.flag("no_local_search", false)?,
+    }
+    if c.has("x0") { o.x0 = .Some(numbers(c, "x0")?) }
+    let rng = generator(c.get("rng")?)?
+    let end = whole_number(c, "stop_after", 0)?
+    let seen: u64 = 0
+    let r = if c.has("jac") || end > 0 {
+        let g = if c.has("jac") { tape(c, "jac")? } else { Tape.nothing() }
+        optimize.dual_annealing_ask({ (ask: optimize.Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+            if ask == .Value { return f.one(x) }
+            out = g.all(x)
+            0.0
+        }, { x, fun, found =>
+            seen += 1
+            seen == end
+        }, box(c)?, mut rng, o)
+    } else { optimize.dual_annealing({ x => f.one(x) }, box(c)?, mut rng, o) }
+    .List([replay.vl(r.x), .Num(r.fun), vn(r.nit), vn(r.nfev), slopes_counted(c, r.njev)?, .Flag(r.success), .Int(r.status), .Text(r.message)])
+}
+fn judge_hopping(c: replay.Case) -> replay.Verdict { judge_parts(c, try { hopping(c)? }, ["x", "fun", "nit", "nfev", "njev", "failures", "success", "message"]) }
+priv fn hopping(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let o = optimize.Basinhopping {
+        niter: whole_number(c, "niter", 100)?, temperature: c.num("T", 1.0)?, stepsize: c.num("stepsize", 0.5)?, minimizer: local(c)? ?? optimize.Minimize {},
+        interval: whole_number(c, "interval", 50)?, target_accept_rate: c.num("target_accept_rate", 0.5)?, stepwise_factor: c.num("stepwise_factor", 0.9)?,
+    }
+    if c.has("niter_success") { o.niter_success = .Some(whole_number(c, "niter_success", 0)?) }
+    let rng = generator(c.get("rng")?)?
+    let end = whole_number(c, "stop_after", 0)?
+    let seen: u64 = 0
+    let (step, accept) = (c.text("take_step", "")?, c.text("accept_test", "")?)
+    let r = if c.has("jac") || end > 0 || step != "" || accept != "" {
+        let g = if c.has("jac") { tape(c, "jac")? } else { Tape.nothing() }
+        optimize.basinhopping_ask({ (ask: optimize.Ask, x: [f64], mut out: Vec<f64>) -> f64 =>
+            if ask == .Value { return f.one(x) }
+            out = g.all(x)
+            0.0
+        }, { (x: [f64], size: f64, mut g: nprand.Generator) -> Vec<f64> => own_step(step, x, size, mut g) }, { new, x_new, old, x_old => own_test(accept, new, x_new) }, { x, fun, taken =>
+            seen += 1
+            end > 0 && seen == end + 1
+        }, numbers(c, "x0")?, mut rng, o)
+    } else { optimize.basinhopping({ x => f.one(x) }, numbers(c, "x0")?, mut rng, o) }
+    // SciPy's sentence lacks a space
+    .List([replay.vl(r.x), .Num(r.fun), vn(r.nit), vn(r.nfev), slopes_counted(c, r.njev)?, vn(r.minimization_failures), .Flag(r.success), .Text(std.text.replace(r.message, "by returning", "byreturning"))])
+}
+/// `gauss` jumps by normal numbers and has no use for the step size.
+priv fn own_step(name: str, x: [f64], size: f64, mut g: nprand.Generator) -> Vec<f64> {
+    if name == "gauss" { return Vec.from_fn(x.len(), { i => x[i] + g.normal(0.0, 0.7) }) }
+    optimize.displaced(x, size, mut g)
+}
+/// `positive` wants the first variable above 0, `force` takes values below 1 at any rate.
+priv fn own_test(name: str, fun: f64, x: [f64]) -> optimize.Hop {
+    if name == "positive" { return if x[0] > 0.0 { .Accept } else { .Reject } }
+    if name == "force" { return if fun < 1.0 { .Force } else { .Reject } }
+    .Accept
+}
+fn judge_direct(c: replay.Case) -> replay.Verdict {
+    if c.want is .List(parts) {
+        // SciPy ran out of the room it sets aside for boxes; here there is no such end
+        if parts[5] is .Int(status) && (status == -4 || status == -6) { return .Theirs("no room for more boxes") }
+    }
+    judge_parts(c, try { divided(c)? }, ["x", "fun", "nit", "nfev", "success", "status", "message"])
+}
+priv fn divided(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let o = optimize.Direct {
+        eps: c.num("eps", 1e-4)?, maxiter: whole_number(c, "maxiter", 1000)?, locally_biased: c.flag("locally_biased", true)?, f_min: c.num("f_min", -std.f64.INFINITY)?,
+        f_min_rtol: c.num("f_min_rtol", 1e-4)?, vol_tol: c.num("vol_tol", 1e-16)?, len_tol: c.num("len_tol", 1e-6)?,
+    }
+    if c.has("maxfun") { o.maxfun = .Some(whole_number(c, "maxfun", 0)?) }
+    let r = optimize.direct({ x => f.one(x) }, box(c)?, o)
+    // Python writes 1e-06 where Blood writes 1e-6
+    let message = r.message
+    for d in 1..10 { if message.ends_with("e-$d") || message.contains("e-$d ") { message = std.text.replace(message, "e-$d", "e-0$d") } }
+    .List([replay.vl(r.x), .Num(r.fun), vn(r.nit), vn(r.nfev), .Flag(r.success), .Int(r.status), .Text(message)])
+}
+fn judge_brute(c: replay.Case) -> replay.Verdict { judge_parts(c, try { on_a_grid(c)? }, ["x0", "fval", "grid", "jout"]) }
+priv fn on_a_grid(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = tape(c, "func")?
+    let w = numbers(c, "ranges")?
+    let ranges = Vec.from_fn(w.len() / 4, { i => if w[4 * i + 3] == 1.0 { optimize.BruteRange.Count { start: w[4 * i], stop: w[4 * i + 1], count: w[4 * i + 2].to_u64() } } else { optimize.BruteRange.Step { start: w[4 * i], stop: w[4 * i + 1], step: w[4 * i + 2] } } })
+    let o = optimize.Brute {
+        finish: match c.text("finish", "")? {
+            "none" => .None,
+            "minimize" => .Some(.Bfgs(optimize.Bfgs {})),
+            _ => .Some(.NelderMead(optimize.NelderMead {})),
+        },
+    }
+    let r = optimize.brute({ x => f.one(x) }, ranges, o)
+    // SciPy leaves out the first dimension of the grid of one variable
+    let grid = if ranges.len() == 1 { nd.of(r.jout.shape, r.grid.data.clone()) } else { r.grid.clone() }
+    .List([replay.vl(r.x0), .Num(r.fval), replay.vf(grid), replay.vf(r.jout)])
+}

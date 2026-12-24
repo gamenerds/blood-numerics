@@ -1,0 +1,87 @@
+namespace scilinalg
+
+/// Mirrors gathered into 1 - V T V^H, from row `top` on.
+struct Panel<T> { top: u64, rows: u64, k: u64, v: Vec<T>, t: Vec<T> }
+
+/// Overwrites the n by n matrix with H = Q^H A Q, which is 0 below the first diagonal under the main one. Gives the parts of Q,
+/// a panel of columns at a time. LAPACK's gehrd.
+priv fn to_hessenberg<T: Scalar + Copy>(mut a: [T], n: u64) -> Vec<Panel<T>> {
+    let out = Vec.new<Panel<T>>()
+    if n < 3 { return out }
+    // the last column of complex numbers has nothing to lose but its phase
+    let steps = if Scalar.is_complex(a[0]) { n - 1 } else { n - 2 }
+    let k0: u64 = 0
+    while k0 < steps {
+        let nb = std.num.min(steps - k0, if n - k0 > 96 { 32 } else { 16 })
+        let top = k0 + 1
+        let rows = n - top
+        // V and Y = A V T hold the rows from `top` on; column c of A is brought up to date when its turn comes
+        let v = std.Vec.filled(rows * nb, zero<T>())
+        let y = std.Vec.filled(rows * nb, zero<T>())
+        let t = std.Vec.filled(nb * nb, zero<T>())
+        for i in 0..nb {
+            let c = k0 + i
+            let b = cut(a, n, top, n, c, c + 1)
+            if i > 0 {
+                let across = Vec.with_capacity<T>(i)
+                for q in 0..i { across.push(Scalar.conj(v[(i - 1) * nb + q])) }
+                for r in 0..rows { b[r] = Scalar.minus(b[r], Scalar.dot_run(y, r * nb, across, 0, i, false)) }
+                let w = std.Vec.filled(i, zero<T>())
+                for r in 0..rows { for q in 0..i { w[q] = Scalar.plus(w[q], Scalar.times(Scalar.conj(v[r * nb + q]), b[r])) } }
+                let x = std.Vec.filled(i, zero<T>())
+                for q in 0..i { for r in 0..q + 1 { x[q] = Scalar.plus(x[q], Scalar.times(Scalar.conj(t[r * nb + q]), w[r])) } }
+                for r in 0..rows { b[r] = Scalar.minus(b[r], Scalar.dot_run(v, r * nb, x, 0, i, false)) }
+            }
+            let part = copied(b[i..rows])
+            let (kept, tau) = mirror(mut part)
+            for r in 0..i { a[(top + r) * n + c] = Scalar.own(b[r]) }
+            for r in i..rows { a[(top + r) * n + c] = zero() }
+            a[(top + i) * n + c] = kept
+            for r in i..rows { v[r * nb + i] = Scalar.own(part[r - i]) }
+            let g = std.Vec.filled(i, zero<T>())
+            for r in i..rows { for q in 0..i { g[q] = Scalar.plus(g[q], Scalar.times(Scalar.conj(v[r * nb + q]), part[r - i])) } }
+            for r in 0..rows {
+                let s = Scalar.dot_run(a, (top + r) * n + c + 1, part, 0, rows - i, false)
+                y[r * nb + i] = Scalar.times(tau, Scalar.minus(s, Scalar.dot_run(y, r * nb, g, 0, i, false)))
+            }
+            for r in 0..i { t[r * nb + i] = neg(Scalar.times(tau, Scalar.dot_run(t, r * nb + r, g, r, i - r, false))) }
+            t[i * nb + i] = tau
+        }
+        // the rows above, whose part of Y is had at once
+        let above = std.Vec.filled(top * nb, zero<T>())
+        Scalar.add_product(mut above, 0, nb, one(), at(a, top, n), at(v, 0, nb), top, rows, nb)
+        let high = mul(above, t, top, nb, nb)
+        Scalar.add_product(mut a, top, n, real(-1.0), at(high, 0, nb), at_h(v, 0, nb), top, nb, rows)
+        let left = rows - (nb - 1)
+        Scalar.add_product(mut a, top * n + k0 + nb, n, real(-1.0), at(y, 0, nb), at_h(v, (nb - 1) * nb, nb), rows, nb, left)
+        block_apply(v, t, rows, nb, true, mut a, n, top, k0 + nb, left)
+        out.push(Panel { top, rows, k: nb, v, t })
+        k0 += nb
+    }
+    out
+}
+/// Q of the panels, or Q^H when `back`, times the n by `cols` matrix c.
+priv fn apply_panels<T: Scalar + Copy>(p: [Panel<T>], back: bool, mut c: [T], cols: u64) {
+    for step in 0..p.len() {
+        let x = p[if back { step } else { p.len() - 1 - step }]
+        block_apply(x.v, x.t, x.rows, x.k, back, mut c, cols, x.top, 0, cols)
+    }
+}
+pub struct Hessenberg<T> { pub h: nd.Array<T>, pub q: nd.Array<T> }
+/// A = Q H Q^H, where H is 0 below the first diagonal under the main one.
+pub fn hessenberg<T: Scalar + Copy>(a: nd.Array<T>) -> Hessenberg<T> fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let h = Vec.new<T>()
+    let q = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        finite(x)?
+        let panels = to_hessenberg(mut x, n)
+        let y = eye<T>(n)
+        apply_panels(panels, false, mut y, n)
+        h.append_move(move x)
+        q.append_move(move y)
+    }
+    Hessenberg { h: nd.of(a.shape, h), q: nd.of(a.shape, q) }
+}

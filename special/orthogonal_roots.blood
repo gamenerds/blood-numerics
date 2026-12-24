@@ -1,0 +1,320 @@
+namespace special
+
+// Points and weights of Gauss quadrature. The points are the eigenvalues of the tridiagonal matrix of the recurrence (Golub and Welsch,
+// Math. Comp. 23, 221, 1969), made better by one step of Newton; for Hermite polynomials of a degree above 150 an asymptotic expansion
+// gives them (Townsend, Trogdon and Olver, IMA J. Numer. Anal. 36, 337, 2016).
+
+/// Points `x`, weights `w` and the sum of the weights, `mu`.
+pub struct Roots { pub x: Vec<f64>, pub w: Vec<f64>, pub mu: f64 }
+
+/// Eigenvalues of a symmetric tridiagonal matrix in rising order, by the implicit QL method: `d` is the diagonal, `e` what is above it.
+priv fn b_tridiagonal(mut d: [f64], mut e: [f64]) {
+    let n = d.len()
+    for l in 0..n {
+        for _ in 0..60 {
+            let m = l
+            while m + 1 < n {
+                let s = std.f64.abs(d[m]) + std.f64.abs(d[m + 1])
+                if std.f64.abs(e[m]) <= std.f64.EPSILON * s { break }
+                m += 1
+            }
+            if m == l { break }
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r = std.f64.hypot(g, 1.0)
+            g = d[m] - d[l] + e[l] / (g + std.f64.copysign(r, g))
+            let (s, c, p) = (1.0f64, 1.0f64, 0.0f64)
+            let i = m
+            let split = false
+            while i > l {
+                i -= 1
+                let f = s * e[i]
+                let b = c * e[i]
+                r = std.f64.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    split = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+            }
+            if split { continue }
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+        }
+    }
+    std.slice.sort(mut d)
+}
+/// Points and weights from the recurrence x p_k = b_(k+1) p_(k+1) + a_k p_k + b_k p_(k-1), the polynomial f(degree, x) and its slope.
+priv fn b_gauss(n: u64, mu: f64, symmetric: bool, a: f64 -> f64 from { a }, b: f64 -> f64 from { b }, f: |f64, f64| -> f64 from { f }, slope: f64 -> f64 from { slope }) -> Roots {
+    let x = Vec.with_capacity<f64>(n)
+    let e = Vec.with_capacity<f64>(n)
+    for k in 0..n { x.push(a(k.to_f64())) }
+    for k in 1..n { e.push(b(k.to_f64())) }
+    e.push(0.0)
+    b_tridiagonal(mut x, mut e)
+    let degree = n.to_f64()
+    let below = Vec.with_capacity<f64>(n)
+    let dy = Vec.with_capacity<f64>(n)
+    let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+    let (dlow, dhigh) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for i in 0..n {
+        let s = slope(x[i])
+        x[i] -= f(degree, x[i]) / s
+        let g = f(degree - 1.0, x[i])
+        dy.push(s)
+        below.push(g)
+        low = std.f64.min(low, std.f64.ln(std.f64.abs(g)))
+        high = std.f64.max(high, std.f64.ln(std.f64.abs(g)))
+        dlow = std.f64.min(dlow, std.f64.ln(std.f64.abs(s)))
+        dhigh = std.f64.max(dhigh, std.f64.ln(std.f64.abs(s)))
+    }
+    // the weights are 1 / (f(n-1) f'(n)) but for a factor; both are scaled first, as they may be huge
+    let by = std.f64.exp((low + high) / 2.0)
+    let dby = std.f64.exp((dlow + dhigh) / 2.0)
+    let w = Vec.with_capacity<f64>(n)
+    for i in 0..n { w.push(1.0 / (below[i] / by * (dy[i] / dby))) }
+    if symmetric {
+        let (u, v) = (w.clone(), x.clone())
+        for i in 0..n {
+            w[i] = (u[i] + u[n - 1 - i]) / 2.0
+            x[i] = (v[i] - v[n - 1 - i]) / 2.0
+        }
+    }
+    b_sum_to(mut w, mu)
+    Roots { x, w, mu }
+}
+priv fn b_sum_to(mut w: [f64], mu: f64) {
+    let s: f64 = 0.0
+    for v in w { s += v }
+    for i in 0..w.len() { w[i] *= mu / s }
+}
+
+/// Gauss-Jacobi quadrature: the weight is (1 - x)^alpha (1 + x)^beta on [-1, 1].
+pub fn roots_jacobi(n: u64, alpha: f64, beta: f64) -> Roots {
+    assert n > 0 && alpha > -1.0 && beta > -1.0
+    if alpha == 0.0 && beta == 0.0 { return roots_legendre(n) }
+    if alpha == beta { return roots_gegenbauer(n, alpha + 0.5) }
+    let s = alpha + beta
+    let mu = if s <= 1000.0 {
+        std.f64.pow(2.0, s + 1.0) * b_beta(alpha + 1.0, beta + 1.0)
+    } else {
+        std.f64.exp((s + 1.0) * std.f64.ln(2.0) + b_lbeta(alpha + 1.0, beta + 1.0))
+    }
+    let first = (beta - alpha) / (2.0 + s)
+    b_gauss(n, mu, false, { k => if k == 0.0 { first } else if s == 0.0 { 0.0 } else { (beta * beta - alpha * alpha) / ((2.0 * k + s) * (2.0 * k + s + 2.0)) } }, { k =>
+        2.0 / (2.0 * k + s) * std.f64.sqrt((k + alpha) * (k + beta) / (2.0 * k + s + 1.0)) * (if k == 1.0 { 1.0 } else { std.f64.sqrt(k * (k + s) / (2.0 * k + s - 1.0)) })
+    }, { m, x => eval_jacobi(m, alpha, beta, x) }, { x => 0.5 * (n.to_f64() + s + 1.0) * eval_jacobi(n.to_f64() - 1.0, alpha + 1.0, beta + 1.0, x) })
+}
+/// The same shifted: the weight is (1 - x)^(p - q) x^(q - 1) on [0, 1].
+pub fn roots_sh_jacobi(n: u64, p: f64, q: f64) -> Roots {
+    assert p - q > -1.0 && q > 0.0
+    let r = roots_jacobi(n, p - q, q - 1.0)
+    let by = std.f64.pow(2.0, p)
+    b_shifted(r, 1.0 / by)
+}
+/// From [-1, 1] to [0, 1], with the weights times `by`.
+priv fn b_shifted(r: Roots, by: f64) -> Roots {
+    Roots { x: r.x.map { x => (x + 1.0) / 2.0 }, w: r.w.map { w => w * by }, mu: r.mu * by }
+}
+/// Gauss-Laguerre quadrature: the weight is x^alpha exp(-x) from 0 on.
+pub fn roots_genlaguerre(n: u64, alpha: f64) -> Roots {
+    assert n > 0 && alpha >= -1.0
+    let mu = b_gamma(alpha + 1.0)
+    if n == 1 { return Roots { x: [alpha + 1.0], w: [mu], mu } }
+    let m = n.to_f64()
+    b_gauss(n, mu, false, { k => 2.0 * k + alpha + 1.0 }, { k => -std.f64.sqrt(k * (k + alpha)) }, { d, x => eval_genlaguerre(d, alpha, x) }, { x =>
+        (m * eval_genlaguerre(m, alpha, x) - (m + alpha) * eval_genlaguerre(m - 1.0, alpha, x)) / x
+    })
+}
+/// The weight is exp(-x) from 0 on.
+pub fn roots_laguerre(n: u64) -> Roots { roots_genlaguerre(n, 0.0) }
+/// Gauss-Gegenbauer quadrature: the weight is (1 - x^2)^(alpha - 1/2) on [-1, 1].
+pub fn roots_gegenbauer(n: u64, alpha: f64) -> Roots {
+    assert n > 0 && alpha >= -0.5
+    if alpha == 0.0 { return roots_chebyt(n) }
+    let mu = if alpha <= 170.0 {
+        std.f64.sqrt(std.f64.PI) * b_gamma(alpha + 0.5) / b_gamma(alpha + 1.0)
+    } else {
+        // the ratio by its series in 1 / alpha, as the gammas are too large
+        let c: [f64; 7] = [0.000207186, -0.00152206, -0.000640869, 0.00488281, 0.0078125, -0.125, 1.0]
+        b_polevl(1.0 / alpha, c) * std.f64.sqrt(std.f64.PI / alpha)
+    }
+    let m = n.to_f64()
+    b_gauss(n, mu, true, { _ => 0.0 }, { k => std.f64.sqrt(k * (k + 2.0 * alpha - 1.0) / (4.0 * (k + alpha) * (k + alpha - 1.0))) }, { d, x => eval_gegenbauer(d, alpha, x) }, { x =>
+        (-m * x * eval_gegenbauer(m, alpha, x) + (m + 2.0 * alpha - 1.0) * eval_gegenbauer(m - 1.0, alpha, x)) / (1.0 - x * x)
+    })
+}
+/// Gauss-Legendre quadrature on [-1, 1].
+pub fn roots_legendre(n: u64) -> Roots {
+    assert n > 0
+    let m = n.to_f64()
+    b_gauss(n, 2.0, true, { _ => 0.0 }, { k => k * std.f64.sqrt(1.0 / (4.0 * k * k - 1.0)) }, { d, x => eval_legendre(d, x) }, { x =>
+        (-m * x * eval_legendre(m, x) + m * eval_legendre(m - 1.0, x)) / (1.0 - x * x)
+    })
+}
+/// The same on [0, 1].
+pub fn roots_sh_legendre(n: u64) -> Roots { b_shifted(roots_legendre(n), 0.5) }
+/// Gauss-Chebyshev quadrature: the weight is 1 / sqrt(1 - x^2) on [-1, 1].
+pub fn roots_chebyt(n: u64) -> Roots {
+    assert n > 0
+    let m = n.to_f64()
+    let x = Vec.with_capacity<f64>(n)
+    for i in 0..n { x.push(b_sinpi((2.0 * i.to_f64() + 1.0 - m) / (2.0 * m))) }
+    Roots { x, w: Vec.filled(n, std.f64.PI / m), mu: std.f64.PI }
+}
+/// The weight is sqrt(1 - x^2) on [-1, 1].
+pub fn roots_chebyu(n: u64) -> Roots {
+    assert n > 0
+    let r = Roots { x: Vec.with_capacity<f64>(n), w: Vec.with_capacity<f64>(n), mu: std.f64.PI / 2.0 }
+    let m = n.to_f64() + 1.0
+    for i in 0..n {
+        let t = (n - i).to_f64() * std.f64.PI / m
+        r.x.push(std.f64.cos(t))
+        r.w.push(std.f64.PI * std.f64.sin(t) * std.f64.sin(t) / m)
+    }
+    r
+}
+priv fn b_doubled(r: Roots) -> Roots { Roots { x: r.x.map { x => 2.0 * x }, w: r.w.map { w => 2.0 * w }, mu: 2.0 * r.mu } }
+/// The weight is 1 / sqrt(1 - (x / 2)^2) on [-2, 2].
+pub fn roots_chebyc(n: u64) -> Roots { b_doubled(roots_chebyt(n)) }
+/// The weight is sqrt(1 - (x / 2)^2) on [-2, 2].
+pub fn roots_chebys(n: u64) -> Roots { b_doubled(roots_chebyu(n)) }
+/// The weight is 1 / sqrt(x - x^2) on [0, 1].
+pub fn roots_sh_chebyt(n: u64) -> Roots { b_shifted(roots_chebyt(n), 1.0) }
+/// The weight is sqrt(x - x^2) on [0, 1].
+pub fn roots_sh_chebyu(n: u64) -> Roots { b_shifted(roots_chebyu(n), 0.25) }
+
+/// Gauss-Hermite quadrature: the weight is exp(-x^2).
+pub fn roots_hermite(n: u64) -> Roots {
+    assert n > 0
+    let m = n.to_i64()
+    if n > 150 { return b_hermite_roots(n) }
+    b_gauss(n, std.f64.sqrt(std.f64.PI), true, { _ => 0.0 }, { k => std.f64.sqrt(k / 2.0) }, { d, x => eval_hermite(d.to_i64(), x) }, { x => 2.0 * m.to_f64() * eval_hermite(m - 1, x) })
+}
+/// The weight is exp(-x^2 / 2).
+pub fn roots_hermitenorm(n: u64) -> Roots {
+    assert n > 0
+    let m = n.to_i64()
+    if n > 150 {
+        let r = b_hermite_roots(n)
+        let by = std.f64.sqrt(2.0)
+        return Roots { x: r.x.map { x => x * by }, w: r.w.map { w => w * by }, mu: std.f64.sqrt(2.0 * std.f64.PI) }
+    }
+    b_gauss(n, std.f64.sqrt(2.0 * std.f64.PI), true, { _ => 0.0 }, { k => std.f64.sqrt(k) }, { d, x => eval_hermitenorm(d.to_i64(), x) }, { x => m.to_f64() * eval_hermitenorm(m - 1, x) })
+}
+/// Points of a large degree: guesses of Tricomi for the middle and of Gatteschi for the outer ones, then Newton on the expansion of the
+/// parabolic cylinder function.
+priv fn b_hermite_roots(n: u64) -> Roots {
+    let m = n.to_f64()
+    let half = n / 2
+    let odd = n % 2 == 1
+    let a = if odd { 0.5 } else { -0.5 }
+    let nu = 4.0 * half.to_f64() + 2.0 * a + 2.0
+    // where the two guesses are equally good, fitted
+    let turn = std.num.min((std.f64.round_ties_even(0.49082003 * m - 4.37859653)).to_u64() + 1, half)
+    let x = Vec.new<f64>()
+    if odd { x.push(0.0) }
+    for k in 1..=turn {
+        let c = (4.0 * half.to_f64() - 4.0 * k.to_f64() + 3.0) * std.f64.PI / nu
+        let t = 0.5 * std.f64.PI
+        for _ in 0..5 { t -= (t - std.f64.sin(t) - c) / (1.0 - std.f64.cos(t)) }
+        let s = std.f64.cos(0.5 * t) * std.f64.cos(0.5 * t)
+        x.push(std.f64.sqrt(nu * s - 1.0 / (3.0 * nu) * (5.0 / (4.0 * (1.0 - s) * (1.0 - s)) - 1.0 / (1.0 - s) - 0.25)))
+    }
+    if turn < half {
+        let zeros = ai_zeros(half - turn).a
+        for i in 0..zeros.len() {
+            let z = zeros[zeros.len() - 1 - i]
+            let third = std.f64.pow(nu, 1.0 / 3.0)
+            let two = std.f64.pow(2.0, 1.0 / 3.0)
+            let z2 = z * z
+            let near = two * two * z * third + 0.4 * two * z2 / third + (9.0 / 140.0 - 12.0 / 175.0 * z2 * z) / nu
+            let far = (16.0 / 1575.0 + 92.0 / 7875.0 * z2 * z) * z * two * two / (nu * third * third) - (15152.0 / 3031875.0 * z2 * z + 1088.0 / 121275.0) * z2 * two / (nu * nu * third)
+            x.push(std.f64.sqrt(nu + near + far))
+        }
+    }
+    let mu = std.f64.sqrt(2.0 * m + 1.0)
+    let theta = x.map { v => std.f64.acos(v / mu) }
+    let slope = Vec.filled(theta.len(), 0.0f64)
+    for _ in 0..5 {
+        let most: f64 = 0.0
+        for i in 0..theta.len() {
+            let (u, ud) = b_cylinder_expansion(m, theta[i])
+            let step = u / (std.f64.sqrt(2.0) * mu * std.f64.sin(theta[i]) * ud)
+            theta[i] += step
+            slope[i] = ud
+            most = std.f64.max(most, std.f64.abs(step))
+        }
+        if most < 1e-14 { break }
+    }
+    let r = Roots { x: Vec.filled(n, 0.0f64), w: Vec.filled(n, 0.0f64), mu: std.f64.sqrt(std.f64.PI) }
+    let from = n - theta.len()
+    for i in 0..theta.len() {
+        let v = if odd && i == 0 { 0.0 } else { mu * std.f64.cos(theta[i]) }
+        let w = std.f64.exp(-v * v) / (2.0 * slope[i] * slope[i])
+        r.x[from + i] = v
+        r.w[from + i] = w
+        r.x[n - 1 - from - i] = -v
+        r.w[n - 1 - from - i] = w
+    }
+    if odd { r.x[half] = 0.0 }
+    b_sum_to(mut r.w, r.mu)
+    r
+}
+/// The parabolic cylinder function U(-n - 1/2, sqrt(2) mu cos(theta)) and its derivative, but for a factor: DLMF 12.10.35 and 12.10.36.
+priv fn b_cylinder_expansion(n: f64, theta: f64) -> (f64, f64) {
+    let st = std.f64.sin(theta)
+    let ct = std.f64.cos(theta)
+    let mu = 2.0 * n + 1.0
+    let eta = 0.5 * theta - 0.5 * st * ct
+    let zeta = -std.f64.pow(3.0 * eta / 2.0, 2.0 / 3.0)
+    let phi = std.f64.pow(-zeta / (st * st), 0.25)
+    let a: [f64; 6] = [1.0, 0.10416666666666666667, 0.08355034722222222222, 0.12822657455632716049, 0.29184902646414046425, 0.88162726744375765242]
+    let b: [f64; 6] = [1.0, -0.14583333333333333333, -0.09874131944444444444, -0.14331205391589506173, -0.31722720267841354810, -0.94242914795712024914]
+    let c2 = ct * ct
+    let u: [f64; 6] = [
+        1.0,
+        ct * (c2 - 6.0) / 24.0,
+        ((-9.0 * c2 + 249.0) * c2 + 145.0) / 1152.0,
+        ct * ((((-4042.0 * c2 + 18189.0) * c2 - 28287.0) * c2 - 151995.0) * c2 - 259290.0) / 414720.0,
+        (((((72756.0 * c2 - 321339.0) * c2 - 154982.0) * c2 + 50938215.0) * c2 + 122602962.0) * c2 + 12773113.0) / 39813120.0,
+        ct * (((((((82393456.0 * c2 - 617950920.0) * c2 + 1994971575.0) * c2 - 3630137104.0) * c2 + 4433574213.0) * c2 - 37370295816.0) * c2 - 119582875013.0) * c2 - 34009066266.0) / 6688604160.0,
+    ]
+    let v: [f64; 6] = [
+        1.0,
+        ct * (c2 + 6.0) / 24.0,
+        ((15.0 * c2 - 327.0) * c2 - 143.0) / 1152.0,
+        ct * ((((-4042.0 * c2 + 18189.0) * c2 - 36387.0) * c2 + 238425.0) * c2 + 259290.0) / 414720.0,
+        (((((-121260.0 * c2 + 551733.0) * c2 - 151958.0) * c2 - 57484425.0) * c2 - 132752238.0) * c2 - 12118727.0) / 39813120.0,
+        ct * (((((((82393456.0 * c2 - 617950920.0) * c2 + 2025529095.0) * c2 - 3750839308.0) * c2 + 3832454253.0) * c2 + 35213253348.0) * c2 + 130919230435.0) * c2 + 34009066266.0) / 6688604160.0,
+    ]
+    let step = std.f64.pow(phi, 6.0)
+    let ai = airy(std.f64.pow(mu, 4.0 / 6.0) * zeta)
+    let z3 = zeta * zeta * zeta
+    let m2 = mu * mu
+    let m4 = m2 * m2
+    let m43 = std.f64.pow(mu, 8.0 / 6.0)
+    let m23 = std.f64.pow(mu, 4.0 / 6.0)
+    let value = ai.ai * (b[0] + b_mixed(b, u, 2, step) / z3 / m2 + b_mixed(b, u, 4, step) / (z3 * z3) / m4) - ai.aip * (b_mixed(a, u, 1, step) / (zeta * zeta) + b_mixed(a, u, 3, step) / (z3 * zeta * zeta) / m2 + b_mixed(a, u, 5, step) / (z3 * z3 * zeta * zeta) / m4) / m43
+    let slope = -ai.ai * (b_mixed(b, v, 1, step) / zeta + b_mixed(b, v, 3, step) / (z3 * zeta) / m2 + b_mixed(b, v, 5, step) / (z3 * z3 * zeta) / m4) / m23 + ai.aip * (a[0] + b_mixed(a, v, 2, step) / z3 / m2 + b_mixed(a, v, 4, step) / (z3 * z3) / m4)
+    (2.0 * std.f64.sqrt(std.f64.PI) * std.f64.pow(mu, 1.0 / 6.0) * phi * value, std.f64.sqrt(2.0 * std.f64.PI) * std.f64.pow(mu, 2.0 / 6.0) / phi * slope)
+}
+/// a[k] u[0] + a[k-1] u[1] step + ... + a[0] u[k] step^k
+priv fn b_mixed(a: [f64], u: [f64], k: u64, step: f64) -> f64 {
+    let s: f64 = 0.0
+    let p: f64 = 1.0
+    for j in 0..=k {
+        s += p * a[k - j] * u[j]
+        p *= step
+    }
+    s
+}

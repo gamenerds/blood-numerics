@@ -1,0 +1,175 @@
+namespace sparse_check
+
+fn on_csr<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Csr<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "add" => match other_of<T>(c)? {
+            .Num(_) => on_coo(c, op, a.to_coo())?,
+            .Full(b) => Kind.given(a.add_dense(b)),
+            .Sparse(v) => sr(a.add(csr_of<T>(v)?)),
+        },
+        "sub" => match other_of<T>(c)? {
+            .Num(_) => sr(a),
+            .Full(b) => Kind.given(a.add_dense(minus(b))),
+            .Sparse(v) => sr(a.sub(csr_of<T>(v)?)),
+        },
+        "multiply" => match other_of<T>(c)? {
+            .Num(x) => sr(a.scale(x)),
+            .Full(b) => if b.shape.len() > 2 { on_coo(c, op, a.to_coo())? } else { sr(a.multiply_dense(b)) },
+            .Sparse(v) => sr(a.multiply(csr_of<T>(v)?)),
+        },
+        "imul" => match other_of<T>(c)? {
+            .Num(x) => sr(a.scale(x)),
+            _ => fail .Skip,
+        },
+        "itruediv" => match other_of<T>(c)? {
+            .Num(x) => sr(a.shrink(x)),
+            _ => fail .Skip,
+        },
+        "divide" => match other_of<T>(c)? {
+            .Num(x) => sr(a.shrink(x)),
+            .Full(b) => sr(a.divide_dense(b)),
+            .Sparse(v) => {
+                let b = csr_of<T>(v)?
+                if b.rows != a.rows || b.cols != a.cols { return on_coo(c, op, a.to_coo())? }
+                Kind.given(a.divide(b))
+            }
+        },
+        "maximum" | "minimum" => match other_of<T>(c)? {
+            .Num(x) => sr(if op == "maximum" { a.maximum_num(x) } else { a.minimum_num(x) }),
+            .Full(_) => on_coo(c, op, a.to_coo())?,
+            .Sparse(v) => {
+                let b = csr_of<T>(v)?
+                if b.rows != a.rows || b.cols != a.cols { return on_coo(c, op, a.to_coo())? }
+                sr(if op == "maximum" { a.maximum(b) } else { a.minimum(b) })
+            }
+        },
+        "eq" | "ne" | "lt" | "gt" | "le" | "ge" => match other_of<T>(c)? {
+            .Num(x) => sr(a.is_num(how(op), x)),
+            .Full(_) => on_coo(c, op, a.to_coo())?,
+            .Sparse(v) => {
+                let b = csr_of<T>(v)?
+                if b.rows != a.rows || b.cols != a.cols { return on_coo(c, op, a.to_coo())? }
+                sr(a.is(how(op), b))
+            }
+        },
+        "matmul" | "dot" => match other_of<T>(c)? {
+            .Num(x) => if op == "dot" { sr(a.scale(x)) } else { fail .Skip },
+            .Full(b) => if b.shape.len() == 1 { row(a.dot(b.data)) } else if b.shape.len() == 2 { Kind.given(a.matmul_dense(b)) } else { on_coo(c, op, a.to_coo())? },
+            .Sparse(v) => if level_of_shape(v)? == 2 { sr(a.matmul(csr_of<T>(v)?)) } else { on_coo(c, op, a.to_coo())? },
+        },
+        "rmatmul" => match other_of<T>(c)? {
+            .Num(_) => fail .Skip,
+            .Full(b) => if b.shape.len() > 2 { on_coo(c, op, a.to_coo())? } else { Kind.given(a.rmatmul_dense(b)) },
+            .Sparse(_) => on_coo(c, op, a.to_coo())?,
+        },
+        "neg" => sr(a.neg()),
+        "abs" => sr(a.abs()),
+        "conjugate" => sr(a.conj()),
+        "power" => sr(a.power(exponent(c)?)),
+        "sum" | "mean" | "count_nonzero" | "max" | "min" | "nanmax" | "nanmin" | "argmax" | "argmin" => {
+            let o = extreme(c)?
+            if axes(c)? is .Some(x) {
+                if x.len() != 1 { return on_coo(c, op, a.to_coo())? }
+                let axis = x[0]
+                return match op {
+                    "sum" => row(a.sum_axis(axis)),
+                    "mean" => row(a.mean_axis(axis)),
+                    "count_nonzero" => row(a.count_nonzero_axis(axis)),
+                    "max" => sp(a.max_axis(axis, o)),
+                    "min" => sp(a.min_axis(axis, o)),
+                    "nanmax" => sp(a.nanmax_axis(axis, o)),
+                    "nanmin" => sp(a.nanmin_axis(axis, o)),
+                    "argmax" => row(a.argmax_axis(axis, o)),
+                    _ => row(a.argmin_axis(axis, o)),
+                }
+            }
+            match op {
+                "sum" => one(a.sum()),
+                "mean" => one(a.mean()),
+                "count_nonzero" => .Int(a.count_nonzero().to_i64()),
+                "max" => one(a.max(o)),
+                "min" => one(a.min(o)),
+                "nanmax" => one(a.nanmax(o)),
+                "nanmin" => one(a.nanmin(o)),
+                "argmax" => .Int(a.argmax(o).to_i64()),
+                _ => .Int(a.argmin(o).to_i64()),
+            }
+        }
+        "nnz" => .Int(a.nnz().to_i64()),
+        "has_sorted_indices" => .Flag(a.has_sorted_indices()),
+        "has_canonical_format" => .Flag(a.has_canonical_format()),
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { return on_coo(c, op, a.to_coo())? }
+            sr(a.t())
+        }
+        "diagonal" => row(a.diagonal(c.int("k", 0)?)),
+        "trace" => one(a.trace(c.int("offset", 0)?)),
+        "setdiag" => {
+            let b = a.clone()
+            let x: nd.Array<T> = Kind.taken(c.get("values")?.any()?)
+            if x.shape.len() == 0 { b.fill_diagonal(x.item(), c.int("k", 0)?) } else { b.setdiag(x.data, c.int("k", 0)?) }
+            sr(b)
+        }
+        "resize" => {
+            let to = as_u64(sizes_in(c.get("*")?)?)
+            if to.len() != 2 { return on_coo(c, op, a.to_coo())? }
+            let b = a.clone()
+            b.resize(to[0], to[1])
+            sr(b)
+        }
+        "eliminate_zeros" => {
+            let b = a.clone()
+            b.eliminate_zeros()
+            sr(b)
+        }
+        "sum_duplicates" => {
+            let b = a.clone()
+            b.sum_duplicates()
+            sr(b)
+        }
+        "sort_indices" => {
+            let b = a.clone()
+            b.sort_indices()
+            sr(b)
+        }
+        "getitem" => {
+            let keys = keys_of(c.get("key")?)?
+            let general = on_coo(c, op, a.to_coo())?
+            let quick = if keys.len() == 1 {
+                match keys[0] {
+                    .Cut(.At(i)) => sp(a.row(i)),
+                    .Of(l) => if l.shape.len() == 1 { sr(a.take(l.data, 0)) } else { general.clone() },
+                    _ => general.clone(),
+                }
+            } else if keys.len() == 2 {
+                match (keys[0].clone(), keys[1].clone()) {
+                    (.Cut(.At(i)), .Cut(.At(j))) => one(a.at(i, j)),
+                    (.Cut(.Step { from: f, to: t, step: s }), .Cut(.At(j))) => if f is .None && t is .None && s == 1 { sp(a.col(j)) } else { general.clone() },
+                    (.Cut(.Step { from: f, to: t, step: s }), .Cut(.Step { from: g, to: u, step: r })) => sr(a.slice(.Step { from: f, to: t, step: s }, .Step { from: g, to: u, step: r })),
+                    (.Cut(.Step { from: f, to: t, step: s }), .Of(l)) => if l.shape.len() == 1 && f is .None && t is .None && s == 1 { sr(a.take(l.data, 1)) } else { general.clone() },
+                    (.Of(k), .Of(l)) => if k.shape.len() == 1 && l.shape == k.shape { sp(sparse.coo_from_dense(nd.list(a.values_at(k.data, l.data)))) } else { general.clone() },
+                    _ => general.clone(),
+                }
+            } else { general.clone() }
+            // the fast ways have to answer as the general one does
+            if replay.matches(filled(quick)?, filled(general)?) { quick } else { .Text("two answers") }
+        }
+        "setitem" => {
+            let b = a.clone()
+            let x = c.get("x")?
+            let keys = keys_of(c.get("key")?)?
+            if is_sparse(x) { b.put_sparse(keys, coo_of<T>(x)?) } else {
+                let y: nd.Array<T> = fitted(x, rank_of(keys, 2))?
+                if all_places(keys, 2) is .Some(at) { if y.data.len() == 1 {
+                    b.set(at[0], at[1], y.data[0])
+                    return sr(b)
+                } }
+                b.put(keys, y)
+            }
+            sr(b)
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => on_coo(c, op, a.to_coo())?,
+    }
+}
+fn level_of_shape(v: replay.Val) -> u64 fails { replay.Skip } { if v is .List(l) { l[1].list()?.len() } else { 0 } }

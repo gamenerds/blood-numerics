@@ -1,0 +1,100 @@
+namespace scilinalg_check
+
+/// c and r of a Toeplitz matrix: a pair, or c alone with r its conjugate.
+fn borders<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> (nd.Array<T>, nd.Array<T>) fails { replay.Skip } {
+    let v = c.get("c_or_cr")?
+    // two lists of whole numbers were written as one array
+    if v is .Arr(a) && a is .I64(x) && x.shape.len() == 2 && read<T>(c.want)?.shape.len() < 2 { return (read<T>(part(v, 0)?)?, read<T>(part(v, 1)?)?) }
+    if v is .List(l) && l.len() == 2 { if !(l[0] is .Int(_)) { return (read<T>(l[0])?, read<T>(l[1])?) } }
+    let x = read<T>(v)?
+    let back = Vec.with_capacity<T>(x.data.len())
+    for t in x.data { back.push(scilinalg.Scalar.conj(t)) }
+    let r = nd.of(x.shape, back)
+    (x, r)
+}
+fn option<T: Kind>(c: replay.Case, name: str) -> Option<nd.Array<T>> fails { replay.Skip } {
+    if !c.has(name) || c.get(name)? is .None { return .None }
+    .Some(take<T>(c, name)?)
+}
+fn equations<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "solve_toeplitz" => {
+            let (x, y) = borders<T>(c)?
+            Kind.show(scilinalg.solve_toeplitz(x, y, take<T>(c, "b")?)?)
+        }
+        "matmul_toeplitz" => {
+            c.only(["c_or_cr", "x", "check_finite", "workers"])?
+            let (x, y) = borders<T>(c)?
+            Kind.show(scilinalg.matmul_toeplitz(x, y, take<T>(c, "x")?))
+        }
+        "solve_banded" => {
+            let sizes = c.get("l_and_u")?
+            Kind.show(scilinalg.solve_banded(part(sizes, 0)?.int()?.to_u64(), part(sizes, 1)?.int()?.to_u64(), take<T>(c, "ab")?, take<T>(c, "b")?)?)
+        }
+        "solve_circulant" => {
+            c.only(["c", "b", "singular", "tol", "caxis", "baxis", "outaxis"])?
+            let tol: Option<f64> = if c.has("tol") { Option.Some(c.num("tol", 0.0)?) } else { .None }
+            let o = scilinalg.Circulant { caxis: c.int("caxis", -1)?, baxis: c.int("baxis", 0)?, outaxis: c.int("outaxis", 0)?, least_squares: is_text(c, "singular", "lstsq", "lstsq")?, tol }
+            Kind.show(scilinalg.solve_circulant(take<T>(c, "c")?, take<T>(c, "b")?, o)?)
+        }
+        "matrix_balance" => {
+            c.only(["A", "permute", "scale", "separate", "overwrite_a"])?
+            let f = scilinalg.matrix_balance(square(take<T>(c, "A")?), scilinalg.Balance { permute: c.flag("permute", true)?, scale: c.flag("scale", true)? })?
+            .List([Kind.show(f.b), if c.flag("separate", false)? { separate(f.scaling, f.perm, part(c.want, 1)?) } else { replay.vf(f.t()) }])
+        }
+        "solve_sylvester" => Kind.show(scilinalg.solve_sylvester(take<T>(c, "a")?, take<T>(c, "b")?, take<T>(c, "q")?)?),
+        "solve_continuous_lyapunov" => Kind.show(scilinalg.solve_continuous_lyapunov(square(take<T>(c, "a")?), square(take<T>(c, "q")?))?),
+        "solve_discrete_lyapunov" => {
+            let how: scilinalg.Discrete = match c.text("method", "")? { "" => scilinalg.Discrete.Auto, "direct" => .Direct, "bilinear" => .Bilinear, _ => fail .Skip }
+            Kind.show(scilinalg.solve_discrete_lyapunov(take<T>(c, "a")?, take<T>(c, "q")?, how)?)
+        }
+        "solve_continuous_are" | "solve_discrete_are" => {
+            c.only(["a", "b", "q", "r", "e", "s", "balanced"])?
+            let o = scilinalg.Riccati { e: option<T>(c, "e")?, s: option<T>(c, "s")?, balanced: c.flag("balanced", true)? }
+            let (a, b, q, r) = (square(take<T>(c, "a")?), square(take<T>(c, "b")?), square(take<T>(c, "q")?), square(take<T>(c, "r")?))
+            Kind.show(if c.name == "solve_discrete_are" { scilinalg.solve_discrete_are(a, b, q, r, o)? } else { scilinalg.solve_continuous_are(a, b, q, r, o)? })
+        }
+        _ => fail .Skip,
+    }
+}
+/// Whether A X + X B = Q holds for ours and not for scipy's, where A or B is real and another matrix is not.
+fn solves_another<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, got: replay.Val) -> bool fails { replay.Skip } {
+    let sylvester = c.name == "solve_sylvester"
+    if complex_val(c.get("a")?) && (!sylvester || complex_val(c.get("b")?)) { return false }
+    let front = read<T>(c.want)?.shape.clone()
+    let a = take<T>(c, "a")?
+    let q = take<T>(c, "q")?
+    let b = if sylvester { take<T>(c, "b")? } else { a.slice([]) }
+    let all = front[0..front.len() - 2].to_vec()
+    let as_ = each(spread(a, with(all, a.shape)))
+    let bs = each(spread(b, with(all, b.shape)))
+    let qs = each(spread(q, with(all, q.shape)))
+    let ours = each(read<T>(got)?)
+    let theirs = each(read<T>(c.want)?)
+    let wrong = false
+    for i in 0..qs.len() {
+        let right = if sylvester { bs[i].slice([]) } else { turn(as_[i]) }
+        if !(off(sum(mul(as_[i], ours[i]), mul(ours[i], right)), qs[i]) <= 1e-10) { return false }
+        if off(sum(mul(as_[i], theirs[i]), mul(theirs[i], right)), qs[i]) > 1e-6 { wrong = true }
+    }
+    wrong
+}
+fn with(front: [u64], own: [u64]) -> Vec<u64> {
+    let out = front.to_vec()
+    for x in own[own.len() - 2..own.len()] { out.push(x) }
+    out
+}
+/// The two lists of `separate`, which scipy puts into one array for a stack of matrices.
+fn separate(d: nd.Array<f64>, p: nd.Array<i64>, want: replay.Val) -> replay.Val {
+    if want is .List(_) { return .List([replay.vf(d), replay.vi(p)]) }
+    let n = d.shape[d.shape.len() - 1]
+    let out = Vec.new<f64>()
+    for i in 0..d.data.len() / n {
+        for x in d.data[i * n..(i + 1) * n] { out.push(x) }
+        for x in p.data[i * n..(i + 1) * n] { out.push(x.to_f64()) }
+    }
+    let shape = d.shape[0..d.shape.len() - 1].to_vec()
+    shape.push(2)
+    shape.push(n)
+    replay.vf(nd.of(shape, out))
+}

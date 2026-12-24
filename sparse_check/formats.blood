@@ -1,0 +1,396 @@
+namespace sparse_check
+
+/// Csc has the methods of Csr; those that only it answers in its own way are called here.
+fn on_csc<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Csc<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "matmul" | "dot" => match other_of<T>(c)? {
+            .Num(_) => fail .Skip,
+            .Full(b) => if b.shape.len() == 1 { row(a.dot(b.data)) } else if b.shape.len() == 2 { Kind.given(a.matmul_dense(b)) } else { fail .Skip },
+            .Sparse(v) => if level_of_shape(v)? == 2 { sc(a.matmul(csr_of<T>(v)?.to_csc())) } else { fail .Skip },
+        },
+        "add" => match other_of<T>(c)? {
+            .Num(_) => fail .Skip,
+            .Full(b) => Kind.given(a.add_dense(b)),
+            .Sparse(v) => sc(a.add(csr_of<T>(v)?.to_csc())),
+        },
+        "sub" => match other_of<T>(c)? {
+            .Num(_) => sc(a),
+            .Full(b) => Kind.given(a.add_dense(minus(b))),
+            .Sparse(v) => sc(a.sub(csr_of<T>(v)?.to_csc())),
+        },
+        "multiply" => match other_of<T>(c)? {
+            .Num(x) => sc(a.scale(x)),
+            .Full(b) => if b.shape.len() > 2 { fail .Skip } else { sc(a.multiply_dense(b)) },
+            .Sparse(v) => sc(a.multiply(csr_of<T>(v)?.to_csc())),
+        },
+        "divide" => match other_of<T>(c)? {
+            .Num(x) => sc(a.shrink(x)),
+            .Full(b) => sc(a.divide_dense(b)),
+            .Sparse(v) => {
+                let b = csr_of<T>(v)?.to_csc()
+                if b.rows() != a.rows() || b.cols() != a.cols() { fail .Skip }
+                Kind.given(a.divide(b))
+            }
+        },
+        "maximum" | "minimum" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" => {
+            let o = other_of<T>(c)?
+            if o is .Num(x) {
+                return match op {
+                    "maximum" => sc(a.maximum_num(x)),
+                    "minimum" => sc(a.minimum_num(x)),
+                    _ => sc(a.is_num(how(op), x)),
+                }
+            }
+            let b = if o is .Sparse(v) { csr_of<T>(v)?.to_csc() } else { fail .Skip }
+            if b.rows() != a.rows() || b.cols() != a.cols() { fail .Skip }
+            match op {
+                "maximum" => sc(a.maximum(b)),
+                "minimum" => sc(a.minimum(b)),
+                _ => sc(a.is(how(op), b)),
+            }
+        }
+        "imul" => match other_of<T>(c)? {
+            .Num(x) => sc(a.scale(x)),
+            _ => fail .Skip,
+        },
+        "itruediv" => match other_of<T>(c)? {
+            .Num(x) => sc(a.shrink(x)),
+            _ => fail .Skip,
+        },
+        "neg" => sc(a.neg()),
+        "abs" => sc(a.abs()),
+        "conjugate" => sc(a.conj()),
+        "power" => sc(a.power(exponent(c)?)),
+        "sum" | "mean" | "count_nonzero" | "max" | "min" | "nanmax" | "nanmin" | "argmax" | "argmin" => {
+            let o = extreme(c)?
+            if axes(c)? is .Some(x) {
+                if x.len() != 1 { fail .Skip }
+                let axis = x[0]
+                return match op {
+                    "sum" => row(a.sum_axis(axis)),
+                    "mean" => row(a.mean_axis(axis)),
+                    "count_nonzero" => row(a.count_nonzero_axis(axis)),
+                    "max" => sp(a.max_axis(axis, o)),
+                    "min" => sp(a.min_axis(axis, o)),
+                    "nanmax" => sp(a.nanmax_axis(axis, o)),
+                    "nanmin" => sp(a.nanmin_axis(axis, o)),
+                    "argmax" => row(a.argmax_axis(axis, o)),
+                    _ => row(a.argmin_axis(axis, o)),
+                }
+            }
+            match op {
+                "sum" => one(a.sum()),
+                "mean" => one(a.mean()),
+                "count_nonzero" => .Int(a.count_nonzero().to_i64()),
+                "max" => one(a.max(o)),
+                "min" => one(a.min(o)),
+                "nanmax" => one(a.nanmax(o)),
+                "nanmin" => one(a.nanmin(o)),
+                "argmax" => .Int(a.argmax(o).to_i64()),
+                _ => .Int(a.argmin(o).to_i64()),
+            }
+        }
+        "nnz" => .Int(a.nnz().to_i64()),
+        "has_sorted_indices" => .Flag(a.has_sorted_indices()),
+        "has_canonical_format" => .Flag(a.has_canonical_format()),
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { fail .Skip }
+            sr(a.transpose())
+        }
+        "diagonal" => row(a.diagonal(c.int("k", 0)?)),
+        "trace" => one(a.trace(c.int("offset", 0)?)),
+        "setdiag" => {
+            let b = a.clone()
+            let x: nd.Array<T> = Kind.taken(c.get("values")?.any()?)
+            if x.shape.len() == 0 { b.fill_diagonal(x.item(), c.int("k", 0)?) } else { b.setdiag(x.data, c.int("k", 0)?) }
+            sc(b)
+        }
+        "resize" => {
+            let to = as_u64(sizes_in(c.get("*")?)?)
+            if to.len() != 2 { fail .Skip }
+            let b = a.clone()
+            b.resize(to[0], to[1])
+            sc(b)
+        }
+        "eliminate_zeros" | "sum_duplicates" | "sort_indices" => {
+            let b = a.clone()
+            match op {
+                "eliminate_zeros" => b.eliminate_zeros(),
+                "sum_duplicates" => b.sum_duplicates(),
+                _ => b.sort_indices(),
+            }
+            sc(b)
+        }
+        "getitem" => {
+            let keys = keys_of(c.get("key")?)?
+            if keys.len() == 1 {
+                return match keys[0] {
+                    .Cut(.At(i)) => sp(a.row(i)),
+                    .Of(l) => if l.shape.len() == 1 { sc(a.take(l.data, 0)) } else { sp(a.pick(keys)) },
+                    _ => sp(a.pick(keys)),
+                }
+            }
+            if keys.len() != 2 { return sp(a.pick(keys)) }
+            match (keys[0].clone(), keys[1].clone()) {
+                (.Cut(.At(i)), .Cut(.At(j))) => one(a.at(i, j)),
+                (.Cut(.Step { from: f, to: t, step: s }), .Cut(.At(j))) => if f is .None && t is .None && s == 1 { sp(a.col(j)) } else { sp(a.pick(keys)) },
+                (.Cut(.Step { from: f, to: t, step: s }), .Cut(.Step { from: g, to: u, step: r })) => sc(a.slice(.Step { from: f, to: t, step: s }, .Step { from: g, to: u, step: r })),
+                (.Cut(.Step { from: f, to: t, step: s }), .Of(l)) => if l.shape.len() == 1 && f is .None && t is .None && s == 1 { sc(a.take(l.data, 1)) } else { sp(a.pick(keys)) },
+                _ => sp(a.pick(keys)),
+            }
+        }
+        "setitem" => {
+            let b = a.clone()
+            let x = c.get("x")?
+            let keys = keys_of(c.get("key")?)?
+            if is_sparse(x) { b.put_sparse(keys, coo_of<T>(x)?) } else {
+                let y: nd.Array<T> = fitted(x, rank_of(keys, 2))?
+                if all_places(keys, 2) is .Some(at) { if y.data.len() == 1 {
+                    b.set(at[0], at[1], y.data[0])
+                    return sc(b)
+                } }
+                b.put(keys, y)
+            }
+            sc(b)
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => fail .Skip,
+    }
+}
+fn sc<T: sparse.Entry + Copy + Kind>(a: sparse.Csc<T>) -> replay.Val { sp(a.to_coo()) }
+
+fn on_dia<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Dia<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "multiply" => {
+            if other_of<T>(c)? is .Full(b) {
+                let last = if b.shape.len() == 0 { 1 } else { b.shape[b.shape.len() - 1] }
+                let first = if b.shape.len() < 2 { 1 } else { b.shape[0] }
+                if b.shape.len() < 3 && (first == 1 || first == a.rows) && (last == 1 || last == a.cols) { return sp(a.multiply_dense(b).to_coo()) }
+            }
+            on_csr(c, op, a.to_csr())?
+        }
+        "add" | "sub" | "matmul" | "dot" => {
+            let o = other_of<T>(c)?
+            if o is .Full(b) {
+                if op == "matmul" || op == "dot" {
+                    if b.shape.len() == 1 { return row(a.dot(b.data)) }
+                    if b.shape.len() == 2 { return Kind.given(a.matmul_dense(b)) }
+                }
+            }
+            if o is .Sparse(v) {
+                if format_of(v) == "dia" {
+                    let m = mat<T>(v)?
+                    if m is .Dia(b) {
+                        return sp(match op {
+                            "add" => a.add(b),
+                            "sub" => a.sub(b),
+                            _ => a.matmul(b),
+                        }.to_coo())
+                    }
+                }
+            }
+            on_csr(c, op, a.to_csr())?
+        }
+        "imul" => match other_of<T>(c)? {
+            .Num(x) => sp(a.scale(x).to_coo()),
+            _ => fail .Skip,
+        },
+        "itruediv" => match other_of<T>(c)? {
+            .Num(x) => sp(a.shrink(x).to_coo()),
+            _ => fail .Skip,
+        },
+        "neg" => sp(a.neg().to_coo()),
+        "abs" => sp(a.abs().to_coo()),
+        "conjugate" => sp(a.conj().to_coo()),
+        "power" => sp(a.power(exponent(c)?).to_coo()),
+        "nnz" => .Int(a.nnz().to_i64()),
+        "count_nonzero" => .Int(a.count_nonzero().to_i64()),
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { return on_coo(c, op, a.to_coo())? }
+            sp(a.t().to_coo())
+        }
+        "diagonal" => row(a.diagonal(c.int("k", 0)?)),
+        "trace" => one(a.trace(c.int("offset", 0)?)),
+        "setdiag" => {
+            let b = a.clone()
+            let x: nd.Array<T> = Kind.taken(c.get("values")?.any()?)
+            if x.shape.len() == 0 { b.fill_diagonal(x.item(), c.int("k", 0)?) } else { b.setdiag(x.data, c.int("k", 0)?) }
+            sp(b.to_coo())
+        }
+        "resize" => {
+            let to = as_u64(sizes_in(c.get("*")?)?)
+            let b = a.clone()
+            b.resize(to[0], to[1])
+            sp(b.to_coo())
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => on_csr(c, op, a.to_csr())?,
+    }
+}
+fn on_bsr<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Bsr<T>) -> replay.Val fails { replay.Skip } {
+    let (r, k) = a.block
+    match op {
+        "add" | "sub" | "multiply" | "matmul" | "dot" => {
+            let o = other_of<T>(c)?
+            if o is .Full(b) {
+                if op == "matmul" || op == "dot" {
+                    if b.shape.len() == 1 { return row(a.dot(b.data)) }
+                    if b.shape.len() == 2 { return Kind.given(a.matmul_dense(b)) }
+                }
+            }
+            if o is .Sparse(v) {
+                if level_of_shape(v)? != 2 { return on_csr(c, op, a.to_csr())? }
+                let b = csr_of<T>(v)?
+                if (op == "matmul" || op == "dot") && b.cols % r == 0 { return sp(a.matmul(b.to_bsr((k, r))).to_coo()) }
+                if b.rows == a.rows && b.cols == a.cols {
+                    return sp(match op {
+                        "add" => a.add(b.to_bsr(a.block)),
+                        "sub" => a.sub(b.to_bsr(a.block)),
+                        _ => a.multiply(b.to_bsr(a.block)),
+                    }.to_coo())
+                }
+            }
+            on_csr(c, op, a.to_csr())?
+        }
+        "imul" => match other_of<T>(c)? {
+            .Num(x) => sp(a.scale(x).to_coo()),
+            _ => fail .Skip,
+        },
+        "itruediv" => match other_of<T>(c)? {
+            .Num(x) => sp(a.shrink(x).to_coo()),
+            _ => fail .Skip,
+        },
+        "neg" => sp(a.neg().to_coo()),
+        "abs" => sp(a.abs().to_coo()),
+        "conjugate" => sp(a.conj().to_coo()),
+        "power" => sp(a.power(exponent(c)?).to_coo()),
+        "nnz" => .Int(a.nnz().to_i64()),
+        "sum" => if axes(c)? is .Some(x) { if x.len() == 1 { row(a.sum_axis(x[0])) } else { on_csr(c, op, a.to_csr())? } } else { one(a.sum()) },
+        "count_nonzero" => if c.has("axis") { on_csr(c, op, a.to_csr())? } else { .Int(a.count_nonzero().to_i64()) },
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { return on_coo(c, op, a.to_coo())? }
+            sp(a.t().to_coo())
+        }
+        "diagonal" => row(a.diagonal(c.int("k", 0)?)),
+        "resize" => {
+            let to = as_u64(sizes_in(c.get("*")?)?)
+            if to[0] % r != 0 || to[1] % k != 0 { return on_csr(c, op, a.to_csr())? }
+            let b = a.clone()
+            b.resize(to[0], to[1])
+            sp(b.to_coo())
+        }
+        "eliminate_zeros" | "sum_duplicates" => {
+            let b = a.clone()
+            if op == "eliminate_zeros" { b.eliminate_zeros() } else { b.sum_duplicates() }
+            sp(b.to_coo())
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => on_csr(c, op, a.to_csr())?,
+    }
+}
+fn on_lil<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Lil<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "nnz" => .Int(a.nnz().to_i64()),
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { return on_coo(c, op, a.to_coo())? }
+            sp(a.t().to_coo())
+        }
+        "getitem" => {
+            let keys = keys_of(c.get("key")?)?
+            if all_places(keys, 2) is .Some(at) { one(a.at(at[0], at[1])) } else { sp(a.pick(keys)) }
+        }
+        "setitem" => {
+            let b = a.clone()
+            let x = c.get("x")?
+            let keys = keys_of(c.get("key")?)?
+            if is_sparse(x) { b.put_sparse(keys, coo_of<T>(x)?) } else {
+                let y: nd.Array<T> = fitted(x, rank_of(keys, 2))?
+                if all_places(keys, 2) is .Some(at) { if y.data.len() == 1 {
+                    b.set(at[0], at[1], y.data[0])
+                    return sp(b.to_coo())
+                } }
+                b.put(keys, y)
+            }
+            sp(b.to_coo())
+        }
+        "resize" => {
+            let to = as_u64(sizes_in(c.get("*")?)?)
+            let b = a.clone()
+            b.resize(to[0], to[1])
+            sp(b.to_coo())
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => on_csr(c, op, a.to_csr())?,
+    }
+}
+fn on_dok<T: sparse.Entry + Copy + Kind>(c: replay.Case, op: str, a: sparse.Dok<T>) -> replay.Val fails { replay.Skip } {
+    match op {
+        "nnz" => .Int(a.nnz().to_i64()),
+        "T" | "mT" | "transpose" => {
+            if c.has("axes") { return on_coo(c, op, a.to_coo())? }
+            sp(a.t().to_coo())
+        }
+        "get" => {
+            let other: nd.Array<T> = if c.has("default") { Kind.taken(c.get("default")?.any()?) } else { nd.scalar(sparse.Entry.zero()) }
+            one(a.get(c.get("key")?.list()?, other.item()))
+        }
+        "contains" => .Flag(a.contains(c.get("key")?.list()?)),
+        "pop" => {
+            let b = a.clone()
+            let out: replay.Val = if b.pop(c.get("key")?.list()?) is .Some(x) { one(x) } else { .None }
+            .List([out, sp(b.to_coo())])
+        }
+        "update" => {
+            let b = a.clone()
+            let at = c.get("keys")?.ints()?
+            let x: nd.Array<T> = Kind.taken(c.get("values")?.any()?)
+            let coords = Vec.new<Vec<u64>>()
+            for d in 0..at.shape[1] { coords.push(as_u64(at.t().data[d * at.shape[0]..(d + 1) * at.shape[0]])) }
+            b.update(sparse.coo(a.shape, coords, x.data).to_dok())
+            sp(b.to_coo())
+        }
+        "getitem" => {
+            let keys = keys_of(c.get("key")?)?
+            if all_places(keys, a.shape.len()) is .Some(at) { one(a.at(at)) } else { sp(a.pick(keys)) }
+        }
+        "setitem" => {
+            let b = a.clone()
+            let x = c.get("x")?
+            let keys = keys_of(c.get("key")?)?
+            if is_sparse(x) { b.put_sparse(keys, coo_of<T>(x)?) } else {
+                let y: nd.Array<T> = fitted(x, rank_of(keys, a.shape.len()))?
+                if all_places(keys, a.shape.len()) is .Some(at) { if y.data.len() == 1 {
+                    b.set(at, y.data[0])
+                    return sp(b.to_coo())
+                } }
+                b.put(keys, y)
+            }
+            sp(b.to_coo())
+        }
+        "resize" => {
+            let b = a.clone()
+            b.resize(as_u64(sizes_in(c.get("*")?)?))
+            sp(b.to_coo())
+        }
+        "toarray" | "todense" => Kind.given(a.to_dense()),
+        _ => on_coo(c, op, a.to_coo())?,
+    }
+}
+
+/// The same numbers after they went through another format.
+fn through<T: sparse.Entry + Copy>(a: sparse.Coo<T>, format: str, block: Option<(u64, u64)>) -> sparse.Coo<T> fails { replay.Skip } {
+    if a.shape.len() != 2 { return if format == "dok" { a.to_dok().to_coo() } else { a.clone() } }
+    match format {
+        "coo" => a.clone(),
+        "csr" => a.to_csr().to_coo(),
+        "csc" => a.to_csr().to_csc().to_coo(),
+        "dia" => a.to_csr().to_dia().to_coo(),
+        "lil" => a.to_csr().to_lil().to_coo(),
+        "dok" => a.to_dok().to_coo(),
+        "bsr" => {
+            let b = a.to_csr()
+            b.to_bsr(block ?? b.estimate_blocksize(0.7)).to_coo()
+        }
+        _ => fail .Skip,
+    }
+}

@@ -1,0 +1,518 @@
+namespace spatial
+
+// The new facets between a point and the horizon it sees, and how they find their neighbours.
+
+/// Joins the point to every ridge of the horizon. Gives the new vertex, or 0 if two vertices have to be merged first or the point is
+/// left out after all; then a facet to try the point on again may follow.
+fn Hull.build_cone(mut h: Hull, p: u64, f: u64) -> (u64, u64) fails { QhullError } {
+    h.first_newfacet = h.facet_id
+    h.new_tentative = h.o.pinched
+    let apex = h.make_new_facets(p)?
+    let most = h.match_new_facets()?
+    if h.o.pinched {
+        if most > 4.0 * h.one_merge {
+            let (found, coplanar) = h.pinched_merges(apex, most)?
+            if found {
+                for g in h.from_facet(h.newfacet_list) { h.free_facet(g) }
+                h.free_vertex(apex)
+                h.reset_lists(true)
+                if coplanar {
+                    h.facets[f].notfurthest = true
+                    h.partition_coplanar(p, f, .None, h.find_best_new)?
+                    return (0, 0)
+                }
+                return (0, h.all_vertex_merges(f)?)
+            }
+        }
+        h.attach_new_facets()?
+    }
+    h.make_new_planes()?
+    h.update_cone_neighbors()
+    (apex, 0)
+}
+priv fn Hull.make_new_facets(mut h: Hull, p: u64) -> u64 fails { QhullError } {
+    h.newfacet_list = h.facet_tail
+    h.newvertex_list = h.vertex_tail
+    let apex = h.new_vertex(p)
+    h.append_vertex(apex)
+    h.visit_id += 1
+    let simple: u64 = 0
+    let merged: u64 = 0
+    let f = h.visible_list
+    while h.facets[f].visible {
+        for i in 0..h.facets[f].neighbors.len() { h.facets[h.facets[f].neighbors[i]].seen = false }
+        if h.facets[f].ridged {
+            h.facets[f].visit = h.visit_id
+            merged = h.cone_of_ridges(f, apex)?
+        }
+        if h.facets[f].simplicial { simple = h.cone_of_simplex(f, apex)? }
+        if !h.new_tentative {
+            if merged != 0 { simple = merged }
+            if simple != 0 { h.facets[f].link = simple }
+            h.facets[f].ridges.clear()
+            h.facets[f].neighbors.clear()
+        }
+        f = h.facets[f].next
+    }
+    if !h.new_tentative { h.new_facets = true }
+    apex
+}
+/// Adds the facet `f`, whose corners are set, to the lists.
+priv fn Hull.enter(mut h: Hull, f: u64, toporient: bool, horizon: u64) {
+    h.renew_vertices(f)
+    h.facets[f].toporient = toporient
+    h.facets[f].neighbors.push(horizon)
+    h.append_facet(f)
+}
+/// New facets over the ridges of a visible facet that is no simplex.
+fn Hull.cone_of_ridges(mut h: Hull, f: u64, apex: u64) -> u64 fails { QhullError } {
+    let new: u64 = 0
+    for i in 0..h.facets[f].ridges.len() {
+        let r = h.facets[f].ridges[i]
+        let g = h.other(r, f)
+        if h.facets[g].visible {
+            // the second of two visible facets drops the ridge
+            if !h.new_tentative && h.facets[g].visit == h.visit_id { h.free_ridge(r) }
+            h.facets[g].seen = true
+            continue
+        }
+        let top = h.ridges[r].top == f
+        new = h.new_facet()
+        h.facets[new].vertices.push(apex)
+        for k in 0..h.ridges[r].vertices.len() { h.facets[new].vertices.push(h.ridges[r].vertices[k]) }
+        h.enter(new, top, g)
+        if h.facets[g].coplanarhorizon {
+            h.facets[new].mergehorizon = true
+            if !h.facets[g].seen {
+                h.facets[new].link = new
+                h.facets[g].link = new
+            } else {
+                let same = h.facets[g].link
+                h.facets[new].link = h.facets[same].link
+                h.facets[same].link = new
+            }
+        }
+        if h.new_tentative { if !h.facets[g].simplicial { h.give_ridge(new, r) } } else {
+            if h.facets[g].seen {
+                if h.facets[g].simplicial { fail .Broken }
+                h.facets[g].neighbors.push(new)
+            } else { replace_one(mut h.facets[g].neighbors, f, new)? }
+            if h.facets[g].simplicial {
+                drop_one(mut h.facets[g].ridges, r)
+                h.free_ridge(r)
+            } else {
+                h.give_ridge(new, r)
+                if top {
+                    h.ridges[r].top = new
+                    h.ridges[r].simplicialtop = true
+                } else {
+                    h.ridges[r].bottom = new
+                    h.ridges[r].simplicialbot = true
+                }
+            }
+        }
+        h.facets[g].seen = true
+    }
+    new
+}
+priv fn Hull.cone_of_simplex(mut h: Hull, f: u64, apex: u64) -> u64 fails { QhullError } {
+    let new: u64 = 0
+    for i in 0..h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        if h.facets[g].seen || h.facets[g].visible { continue }
+        let skip = place_in(h.facets[g].neighbors, f)
+        if skip == NOWHERE { fail .Broken }
+        new = h.new_facet()
+        h.facets[new].vertices.push(apex)
+        for k in 0..h.facets[g].vertices.len() { if k != skip { h.facets[new].vertices.push(h.facets[g].vertices[k]) } }
+        h.enter(new, h.facets[g].toporient == (skip % 2 == 1), g)
+        if h.facets[g].coplanarhorizon && (h.premerge || h.exact) {
+            h.facets[new].link = new
+            h.facets[new].mergehorizon = true
+        }
+        if !h.new_tentative { h.facets[g].neighbors[skip] = new }
+    }
+    new
+}
+priv fn Hull.make_new_planes(mut h: Hull) fails { QhullError } {
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        if !h.facets[f].mergehorizon { h.set_plane(f)? }
+        f = h.facets[f].next
+    }
+    if h.o.joggled { h.min_vertex = std.f64.min(h.min_vertex, -h.new_vertex_max) }
+}
+
+@inline
+fn mixed(v: u64) -> u64 { v.wrapping_mul(0x9E3779B97F4A7C15) }
+/// Where the search in the table starts for the corners of a facet but its first and the one at `skip`.
+priv fn Hull.slot(h: Hull, f: u64, skip: u64) -> u64 {
+    let s: u64 = 0
+    let v = h.facets[f].vertices.view_of()
+    for k in 1..v.len() { if k != skip { s = s.wrapping_add(mixed(v[k])) } }
+    (s ^ (s >> 32)) & (h.table.len() - 1)
+}
+/// Starts an empty table with room for `n` entries.
+fn Hull.new_table(mut h: Hull, n: u64) {
+    let size: u64 = 8
+    while size < 2 * n { size *= 2 }
+    h.table.clear()
+    for _ in 0..size { h.table.push(0) }
+}
+/// Enters a facet from its slot on, once.
+priv fn Hull.enter_table(mut h: Hull, f: u64, slot: u64) {
+    let at = slot
+    while h.table[at] != 0 && h.table[at] != f { at = (at + 1) & (h.table.len() - 1) }
+    h.table[at] = f
+}
+/// If the corners of a and b but the first and one other are equal, the place of that other one in b.
+priv fn match_corners(a: [u64], i: u64, b: [u64]) -> Option<u64> {
+    let j: u64 = 1
+    let skip: u64 = 0
+    for k in 1..a.len() {
+        if k == i { continue }
+        while a[k] != b[j] {
+            if skip != 0 { return .None }
+            skip = j
+            j += 1
+        }
+        j += 1
+    }
+    .Some(if skip == 0 { j } else { skip })
+}
+/// Joins the new facets that share a ridge. Where more than two do, the best pair is joined and the others are marked to be merged; gives
+/// the width of the widest of these merges.
+fn Hull.match_new_facets(mut h: Hull) -> f64 fails { QhullError } {
+    let count: u64 = 0
+    let f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        count += 1
+        if h.facets[f].neighbors.len() == 0 { fail .Broken }
+        h.facets[f].neighbors.truncate(1)
+        for _ in 1..h.dim { h.facets[f].neighbors.push(0) }
+        f = h.facets[f].next
+    }
+    h.new_table(count * (h.dim - 1))
+    let open: i64 = 0
+    f = h.newfacet_list
+    while h.facets[f].next != 0 {
+        if !h.facets[f].simplicial { fail .Broken }
+        for skip in 1..h.dim { open += h.match_ridge(f, skip)? }
+        f = h.facets[f].next
+    }
+    let most: f64 = 0.0
+    if open == 0 { return most }
+    h.imprecise(.Precision)?
+    for g in h.from_facet(h.newfacet_list) {
+        if !h.facets[g].dupridge { continue }
+        for i in 0..h.facets[g].neighbors.len() {
+            if h.facets[g].neighbors[i] != DUPLICATE { continue }
+            let (x, closed) = h.match_duplicates(g, i)?
+            open -= closed
+            most = std.f64.max(most, x)
+        }
+    }
+    if open != 0 { fail .Broken }
+    most
+}
+/// Looks for the other facet at a ridge; gives by how much the number of facets that wait for one changes.
+priv fn Hull.match_ridge(mut h: Hull, new: u64, skip: u64) -> i64 fails { QhullError } {
+    let slot = h.slot(new, skip)
+    let at = slot
+    let found = false
+    while h.table[at] != 0 {
+        let f = h.table[at]
+        at = (at + 1) & (h.table.len() - 1)
+        if f == new {
+            found = true
+            continue
+        }
+        let .Some(j) = match_corners(h.facets[new].vertices, skip, h.facets[f].vertices) else { continue }
+        if h.facets[new].vertices[skip] == h.facets[f].vertices[j] { h.imprecise(.Topology)? }
+        let same = skip % 2 == j % 2
+        let fits = same == (h.facets[new].toporient != h.facets[f].toporient)
+        let match_ = h.facets[f].neighbors[j]
+        if fits && match_ == 0 {
+            h.facets[f].neighbors[j] = new
+            h.facets[new].neighbors[skip] = f
+            return -1
+        }
+        if !h.premerge && !h.exact {
+            h.imprecise(.Topology)?
+            fail .Topology
+        }
+        h.facets[new].neighbors[skip] = DUPLICATE
+        h.facets[new].dupridge = true
+        h.enter_table(new, slot)
+        if match_ == DUPLICATE { return 1 }
+        h.facets[f].neighbors[j] = DUPLICATE
+        h.facets[f].dupridge = true
+        if match_ == 0 { return 1 }
+        let k = place_in(h.facets[match_].neighbors, f)
+        if k == NOWHERE { fail .Topology }
+        h.facets[match_].neighbors[k] = DUPLICATE
+        h.facets[match_].dupridge = true
+        h.enter_table(match_, slot)
+        return 3
+    }
+    if !found { h.table[at] = new }
+    1
+}
+/// Two facets that may be joined at a ridge which others claim as well, and the places of their corners opposite to it.
+@derive(Copy)
+struct Pair { a: u64 = 0, i: u64 = 0, b: u64 = 0, j: u64 = 0, dist: f64 = 0.0 }
+/// Joins the best pair of the facets at a duplicated ridge and marks the others for merging. Gives the width of the merge that is left and
+/// how many facets are done.
+priv fn Hull.match_duplicates(mut h: Hull, first: u64, first_skip: u64) -> (f64, i64) fails { QhullError } {
+    let limit = 50.0 * (h.one_merge + h.dist_round)
+    let slot = h.slot(first, first_skip)
+    let closed: i64 = 0
+    let good = Pair {}
+    let far = Pair { dist: -std.f64.MAX }
+    let second: f64 = 0.0
+    let twin = false
+    // one facet of the good pair still has to be told apart in the second turn
+    let marked = false
+    for turn in 0..2 {
+        h.visit_id += 1
+        let visit = h.visit_id
+        let new = first
+        let skip = first_skip
+        while new != 0 {
+            let next: u64 = 0
+            let next_skip: u64 = 0
+            h.facets[new].visit = visit
+            let at = slot
+            while h.table[at] != 0 {
+                let f = h.table[at]
+                at = (at + 1) & (h.table.len() - 1)
+                if !h.facets[f].dupridge || h.facets[f].visit == visit { continue }
+                let .Some(j) = match_corners(h.facets[new].vertices, skip, h.facets[f].vertices) else { continue }
+                if h.facets[new].vertices[skip] == h.facets[f].vertices[j] { twin = true }
+                let same = skip % 2 == j % 2
+                let fits = same == (h.facets[new].toporient != h.facets[f].toporient)
+                if h.facets[f].neighbors[j] != DUPLICATE {
+                    if turn == 0 { fail .Topology }
+                    continue
+                }
+                if !fits {
+                    next = f
+                    next_skip = j
+                    continue
+                }
+                if h.facets[new].neighbors[skip] != DUPLICATE { continue }
+                if turn == 1 {
+                    h.facets[f].neighbors[j] = new
+                    h.facets[new].neighbors[skip] = f
+                    if !h.facets[new].tricoplanar {
+                        if good.a != 0 && !marked {
+                            h.facets[good.b].neighbors[good.j] = MERGE
+                            marked = true
+                        } else { h.facets[new].neighbors[skip] = MERGE }
+                    }
+                    closed += 2
+                    continue
+                }
+                if !h.facets[f].has_plane { h.set_plane(f)? }
+                if !h.facets[new].has_plane { h.set_plane(new)? }
+                let (x, _, _) = h.spread(f, new)
+                let (y, _, _) = h.spread(new, f)
+                if twin {
+                    good = Pair {}
+                    far = Pair { a: f, i: j, b: new, j: skip, dist: std.f64.min(x, y) }
+                    second = FAR
+                    break
+                }
+                let one = h.facets[f].flipped
+                let two = h.facets[new].flipped
+                let old = good.a != 0 && h.facets[good.a].flipped
+                if one && !two && x < limit {
+                    if !old || x < good.dist { good = Pair { a: f, i: j, b: new, j: skip, dist: x } }
+                } else if two && !one && y < limit {
+                    if !old || y < good.dist { good = Pair { a: new, i: skip, b: f, j, dist: y } }
+                } else if x < limit && (!two || one) {
+                    if good.a == 0 || (!old && x < good.dist) { good = Pair { a: f, i: j, b: new, j: skip, dist: x } }
+                } else if y < limit && (!one || two) {
+                    if good.a == 0 || (!old && y < good.dist) { good = Pair { a: new, i: skip, b: f, j, dist: y } }
+                } else if good.a == 0 {
+                    let z = if !two || one { std.f64.min(x, y) } else { x }
+                    if z > far.dist {
+                        second = far.dist
+                        far = Pair { a: f, i: j, b: new, j: skip, dist: z }
+                    } else if z > second { second = z }
+                }
+            }
+            if turn == 1 && h.facets[new].neighbors[skip] == DUPLICATE { fail .Broken }
+            new = next
+            skip = next_skip
+        }
+        if turn == 0 {
+            let best = if good.a != 0 { good } else { far }
+            if best.a == 0 { fail .Broken }
+            h.facets[best.a].neighbors[best.i] = best.b
+            h.facets[best.b].neighbors[best.j] = best.a
+            closed += 2
+        }
+    }
+    (if good.a != 0 { good.dist } else { second }, closed)
+}
+/// Puts the new facets in the place of the visible ones, after it was clear that no vertices have to be merged first.
+priv fn Hull.attach_new_facets(mut h: Hull) fails { QhullError } {
+    h.visit_id += 1
+    let visible = h.visible_facets()
+    for f in visible {
+        h.facets[f].visit = h.visit_id
+        for r in h.facets[f].ridges.clone() {
+            let g = h.other(r, f)
+            if h.facets[g].visit == h.visit_id || (!h.facets[g].visible && h.facets[g].simplicial) {
+                if !h.facets[g].visible { drop_one(mut h.facets[g].ridges, r) }
+                h.free_ridge(r)
+            }
+        }
+    }
+    for f in h.from_facet(h.newfacet_list) {
+        let g = h.facets[f].neighbors[0]
+        if h.facets[g].simplicial {
+            let old = NOWHERE
+            for i in 0..h.facets[g].neighbors.len() {
+                if !h.facets[h.facets[g].neighbors[i]].visible { continue }
+                if old == NOWHERE { old = i } else if same_without(h.facets[f].vertices, 0, h.facets[g].vertices, i) {
+                    old = i
+                    break
+                }
+            }
+            if old == NOWHERE { fail .Broken }
+            h.facets[h.facets[g].neighbors[old]].link = f
+            h.facets[g].neighbors[old] = f
+            continue
+        }
+        let i: u64 = 0
+        while i < h.facets[g].neighbors.len() {
+            let k = h.facets[g].neighbors[i]
+            if h.facets[k].visible {
+                h.facets[k].link = f
+                drop_at(mut h.facets[g].neighbors, i)
+            } else { i += 1 }
+        }
+        h.facets[g].neighbors.push(f)
+        let r = h.facets[f].ridges[0]
+        if h.ridges[r].top == g {
+            h.ridges[r].bottom = f
+            h.ridges[r].simplicialbot = true
+        } else {
+            h.ridges[r].top = f
+            h.ridges[r].simplicialtop = true
+        }
+    }
+    for f in visible {
+        h.facets[f].ridges.clear()
+        h.facets[f].neighbors.clear()
+    }
+    h.new_tentative = false
+    h.new_facets = true
+}
+
+/// Notes the vertices that only visible facets have left.
+priv fn Hull.lose_vertices(mut h: Hull) {
+    let f = h.visible_list
+    while h.facets[f].visible {
+        for i in 0..h.facets[f].vertices.len() {
+            let v = h.facets[f].vertices[i]
+            if h.vertices[v].newfacet || h.vertices[v].deleted { continue }
+            let alive = false
+            for g in h.vertices[v].neighbors {
+                if !h.facets[g].visible {
+                    alive = true
+                    break
+                }
+            }
+            if alive { drop_one(mut h.vertices[v].neighbors, f) } else {
+                h.vertices[v].deleted = true
+                h.del_vertices.push(v)
+            }
+        }
+        f = h.facets[f].next
+    }
+}
+/// Tells the vertices of a cone their new facets.
+priv fn Hull.update_cone_neighbors(mut h: Hull) {
+    if h.vertex_neighbors {
+        let v = h.newvertex_list
+        while h.vertices[v].next != 0 {
+            let i: u64 = 0
+            while i < h.vertices[v].neighbors.len() { if h.facets[h.vertices[v].neighbors[i]].visible { drop_at(mut h.vertices[v].neighbors, i) } else { i += 1 } }
+            v = h.vertices[v].next
+        }
+        let f = h.newfacet_list
+        while h.facets[f].next != 0 {
+            for i in 0..h.facets[f].vertices.len() { h.vertices[h.facets[f].vertices[i]].neighbors.push(f) }
+            f = h.facets[f].next
+        }
+    }
+    h.lose_vertices()
+}
+/// The same after merges, when new facets may be known already.
+fn Hull.update_vertex_neighbors(mut h: Hull) {
+    if h.vertex_neighbors {
+        let v = h.newvertex_list
+        while h.vertices[v].next != 0 {
+            let n: u64 = 0
+            for i in 0..h.vertices[v].neighbors.len() {
+                let g = h.vertices[v].neighbors[i]
+                if h.facets[g].visible { continue }
+                h.vertices[v].neighbors[n] = g
+                n += 1
+            }
+            h.vertices[v].neighbors.truncate(n)
+            v = h.vertices[v].next
+        }
+        let f = h.newfacet_list
+        while h.facets[f].next != 0 {
+            let fresh = h.first_newfacet != 0 && h.facets[f].id >= h.first_newfacet
+            for i in 0..h.facets[f].vertices.len() {
+                let v = h.facets[f].vertices[i]
+                if fresh { h.vertices[v].neighbors.push(f) } else { put_new(mut h.vertices[v].neighbors, f) }
+            }
+            f = h.facets[f].next
+        }
+    }
+    h.lose_vertices()
+}
+/// Finds the facets of each vertex, if they are not known.
+fn Hull.find_vertex_neighbors(mut h: Hull) {
+    if h.vertex_neighbors { return }
+    h.vertex_visit += 1
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        if !h.facets[f].visible {
+            for i in 0..h.facets[f].vertices.len() {
+                let v = h.facets[f].vertices[i]
+                if h.vertices[v].visit != h.vertex_visit {
+                    h.vertices[v].visit = h.vertex_visit
+                    h.vertices[v].neighbors.clear()
+                }
+                h.vertices[v].neighbors.push(f)
+            }
+        }
+        f = h.facets[f].next
+    }
+    h.vertex_neighbors = true
+}
+fn Hull.delete_visible(mut h: Hull) fails { QhullError } {
+    let f = h.visible_list
+    let count: u64 = 0
+    while h.facets[f].visible {
+        let next = h.facets[f].next
+        h.free_facet(f)
+        count += 1
+        f = next
+    }
+    if count != h.num_visible { fail .Broken }
+    h.num_visible = 0
+    for i in 0..h.del_vertices.len() {
+        let v = h.del_vertices[i]
+        if h.vertices[v].deleted && !h.vertices[v].partitioned { fail .Broken }
+        h.free_vertex(v)
+    }
+    h.del_vertices.clear()
+}

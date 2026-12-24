@@ -1,0 +1,162 @@
+namespace sparse
+
+pub enum FlowMethod { Dinic, EdmondsKarp }
+pub struct MaximumFlowResult {
+    pub flow_value: i64
+    /// What goes along every edge. The edge back has the same less than 0, and is stored also when the graph has none.
+    pub flow: Csr<i64>
+}
+/// As much as can go from one node to another when an edge takes no more than its number.
+pub fn maximum_flow(csgraph: Csr<i64>, source: u64, sink: u64, method: FlowMethod) -> MaximumFlowResult {
+    let n = nodes(csgraph)
+    assert source < n && sink < n && source != sink
+    let room = with_back_edges(csgraph)
+    let back = back_edges(room)
+    let flow = room.clone()
+    flow.data = match method {
+        .Dinic => dinic(move room, back, source, sink),
+        .EdmondsKarp => edmonds_karp(room, back, source, sink),
+    }
+    let value: i64 = 0
+    for k in flow.indptr[source]..flow.indptr[source + 1] { value += flow.data[k] }
+    MaximumFlowResult { flow_value: value, flow }
+}
+/// Adds an edge of 0 where a graph has only the one in the other direction.
+priv fn with_back_edges(g: Csr<i64>) -> Csr<i64> {
+    let t = g.t()
+    let out: Csr<i64> = empty_csr(g.rows, g.cols)
+    for i in 0..g.rows {
+        let a = g.indptr[i]
+        let b = t.indptr[i]
+        while a < g.indptr[i + 1] || b < t.indptr[i + 1] {
+            let ja = if a < g.indptr[i + 1] { g.indices[a] } else { g.cols }
+            let jb = if b < t.indptr[i + 1] { t.indices[b] } else { g.cols }
+            out.indices.push(std.num.min(ja, jb))
+            out.data.push(if ja <= jb { g.data[a] } else { 0 })
+            if ja <= jb { a += 1 }
+            if jb <= ja { b += 1 }
+        }
+        out.indptr[i + 1] = out.data.len()
+    }
+    out
+}
+/// Where the edge back is stored, for every edge.
+priv fn back_edges(g: Csr<i64>) -> Vec<u64> {
+    let places = Vec.with_capacity<u64>(g.nnz())
+    for k in 0..g.nnz() { places.push(k) }
+    Csr { rows: g.rows, cols: g.cols, indptr: g.indptr.clone(), indices: g.indices.clone(), data: places }.t().data
+}
+/// J. Edmonds and R. M. Karp, "Theoretical improvements in algorithmic efficiency for network flow problems", Journal of the ACM 19,
+/// 1972.
+priv fn edmonds_karp(g: Csr<i64>, back: [u64], source: u64, sink: u64) -> Vec<i64> {
+    let none = g.nnz()
+    let flow = std.Vec.filled(none, 0i64)
+    let queue = Vec.with_capacity<u64>(g.rows)
+    let by = std.Vec.filled(g.rows, none)
+    while true {
+        for i in 0..g.rows { by[i] = none }
+        queue.clear()
+        queue.push(source)
+        let head: u64 = 0
+        while head < queue.len() && by[sink] == none {
+            let v = queue[head]
+            head += 1
+            for e in g.indptr[v]..g.indptr[v + 1] {
+                let to = g.indices[e]
+                if by[to] == none && to != source && g.data[e] > flow[e] {
+                    by[to] = e
+                    if to == sink { break }
+                    queue.push(to)
+                }
+            }
+        }
+        if by[sink] == none { return flow }
+        let most = std.i64.MAX
+        let at = sink
+        while at != source {
+            most = std.num.min(most, g.data[by[at]] - flow[by[at]])
+            at = g.indices[back[by[at]]]
+        }
+        at = sink
+        while at != source {
+            let e = by[at]
+            flow[e] += most
+            flow[back[e]] -= most
+            at = g.indices[back[e]]
+        }
+    }
+    flow
+}
+/// E. A. Dinic, "Algorithm for solution of a problem of maximum flow in a network with power estimation", Soviet Mathematics Doklady 11,
+/// 1970.
+priv fn dinic(move g: Csr<i64>, back: [u64], source: u64, sink: u64) -> Vec<i64> {
+    let none = g.rows
+    let flow = std.Vec.filled(g.nnz(), 0i64)
+    let level = std.Vec.filled(g.rows, none)
+    let queue = Vec.with_capacity<u64>(g.rows)
+    while true {
+        for i in 0..g.rows { level[i] = none }
+        level[source] = 0
+        queue.clear()
+        queue.push(source)
+        let head: u64 = 0
+        while head < queue.len() && queue[head] != sink {
+            let v = queue[head]
+            head += 1
+            for e in g.indptr[v]..g.indptr[v + 1] {
+                let to = g.indices[e]
+                if g.data[e] > 0 && level[to] == none {
+                    level[to] = level[v] + 1
+                    queue.push(to)
+                }
+            }
+        }
+        if head == queue.len() { return flow }
+        let next = g.indptr.clone()
+        while push_along(mut g, back, level, mut next, mut flow, source, sink) {}
+    }
+    flow
+}
+/// Sends what one path can take. `next` is the edge that each node tries, `level` how many edges a node is from the source.
+priv fn push_along(mut g: Csr<i64>, back: [u64], level: [u64], mut next: Vec<u64>, mut flow: Vec<i64>, source: u64, sink: u64) -> bool {
+    let path = Vec.new<u64>()
+    path.push(source)
+    while true {
+        let v = path[path.len() - 1]
+        if next[v] == g.indptr[v + 1] {
+            path.truncate(path.len() - 1)
+            if path.len() == 0 { return false }
+            next[path[path.len() - 1]] += 1
+            continue
+        }
+        let e = next[v]
+        let to = g.indices[e]
+        if g.data[e] <= 0 || level[to] != level[v] + 1 {
+            next[v] = e + 1
+            continue
+        }
+        if to != sink {
+            path.push(to)
+            continue
+        }
+        let most = std.i64.MAX
+        for u in path { most = std.num.min(most, g.data[next[u]]) }
+        for u in path {
+            let k = next[u]
+            g.data[k] -= most
+            g.data[back[k]] += most
+            flow[k] += most
+            flow[back[k]] -= most
+        }
+        return true
+    }
+    false
+}
+test "two ways from 0 to 3" {
+    let g = from_dense(nd.array([4, 4], [0i64, 3, 2, 0, 0, 0, 5, 2, 0, 0, 0, 3, 0, 0, 0, 0]))
+    for method in [FlowMethod.Dinic, FlowMethod.EdmondsKarp] {
+        let r = maximum_flow(g, 0, 3, method)
+        assert r.flow_value == 5
+        assert r.flow.at(0, 1) == 3 && r.flow.at(1, 0) == -3
+    }
+}

@@ -1,0 +1,172 @@
+namespace optimize
+
+/// SciPy's names. All of them are the dual simplex method here; they differ in that only `Highs` takes whole variables.
+@derive(Copy, Eq)
+pub enum LpMethod { Highs, HighsDs, HighsIpm }
+/// Whether a variable is any number, a whole one, any number within its bounds or 0, or a whole one within its bounds or 0.
+@derive(Copy, Eq)
+pub enum Integrality { Continuous, Integer, SemiContinuous, SemiInteger }
+
+pub struct Linprog {
+    /// a_ub x <= b_ub
+    pub a_ub: Option<LpMatrix> = .None
+    pub b_ub: Vec<f64> = []
+    /// a_eq x == b_eq
+    pub a_eq: Option<LpMatrix> = .None
+    pub b_eq: Vec<f64> = []
+    /// The lower and the upper bound of each variable, or one pair for all of them; none is 0 and infinity.
+    pub bounds: Vec<(f64, f64)> = []
+    pub method: LpMethod = .Highs
+    /// One for each variable, or one for all; as in SciPy only `Highs` heeds it.
+    pub integrality: Vec<Integrality> = []
+    pub maxiter: Option<u64> = .None
+    /// Seconds.
+    pub time_limit: Option<f64> = .None
+    pub presolve: bool = true
+    pub primal_feasibility_tolerance: f64 = 1e-7
+    pub dual_feasibility_tolerance: f64 = 1e-7
+    /// Share by which the value of a program with whole variables may miss the proven bound.
+    pub mip_rel_gap: f64 = 1e-4
+    pub mip_max_nodes: Option<u64> = .None
+}
+/// The distance from a limit, and what the value gains when the limit grows by one.
+pub struct LpLimit { pub residual: nd.Array<f64>, pub marginals: nd.Array<f64> }
+/// Arrays are empty and `fun` is nan when there is no solution.
+pub struct LinprogResult {
+    pub x: nd.Array<f64>
+    pub fun: f64
+    /// b_ub - a_ub x
+    pub slack: nd.Array<f64>
+    /// b_eq - a_eq x
+    pub con: nd.Array<f64>
+    /// 0 solved, 1 a limit was reached, 2 no point satisfies the constraints, 3 no least value, 4 trouble with the numbers.
+    pub status: i64
+    pub success: bool
+    pub message: str
+    pub nit: u64
+    pub ineqlin: LpLimit
+    pub eqlin: LpLimit
+    pub lower: LpLimit
+    pub upper: LpLimit
+    pub mip_node_count: u64
+    pub mip_dual_bound: f64
+    pub mip_gap: f64
+}
+
+fn lp_message(status: i64, end: LpEnd) -> str {
+    match status {
+        0 => "Optimization terminated successfully.",
+        1 => if end == .Time { "Time limit reached." } else { "Iteration limit reached." },
+        2 => "The problem is infeasible.",
+        3 => "The problem is unbounded.",
+        _ => "The solver could not settle the program within the tolerances.",
+    }
+}
+fn lp_status(end: LpEnd) -> i64 {
+    match end {
+        .Optimal => 0,
+        .Iterations | .Time => 1,
+        .Infeasible => 2,
+        .Unbounded => 3,
+        _ => 4,
+    }
+}
+fn lp_deadline(limit: Option<f64>) -> u64 {
+    let .Some(seconds) = limit else { return LP_NONE }
+    if seconds > 1e9 { return LP_NONE }
+    std.perf.now_ns() + (std.f64.max(seconds, 0.0) * 1e9).to_u64()
+}
+fn lp_pair_bounds(bounds: [(f64, f64)], n: u64) -> (Vec<f64>, Vec<f64>) {
+    assert bounds.len() <= 1 || bounds.len() == n
+    let low = std.Vec.filled(n, 0.0f64)
+    let high = std.Vec.filled(n, std.f64.INFINITY)
+    if bounds.len() > 0 {
+        for j in 0..n {
+            let (l, h) = bounds[if bounds.len() == 1 { 0 } else { j }]
+            // nan stands for no bound
+            low[j] = if std.f64.is_nan(l) { -std.f64.INFINITY } else { l }
+            high[j] = if std.f64.is_nan(h) { std.f64.INFINITY } else { h }
+        }
+    }
+    (low, high)
+}
+
+/// The least c * x with a_ub x <= b_ub, a_eq x == b_eq and x within its bounds.
+pub fn linprog(c: [f64], move o: Linprog = Linprog {}) -> LinprogResult {
+    let n = c.len()
+    assert n > 0
+    for x in c { assert std.f64.is_finite(x) }
+    for x in o.b_ub { assert std.f64.is_finite(x) }
+    for x in o.b_eq { assert std.f64.is_finite(x) }
+    let ub = if o.a_ub is .Some(a) { a.clone() } else { LpMatrix.empty(0, n) }
+    let eq = if o.a_eq is .Some(a) { a.clone() } else { LpMatrix.empty(0, n) }
+    assert ub.cols == n && eq.cols == n && ub.rows == o.b_ub.len() && eq.rows == o.b_eq.len()
+    let (low, high) = lp_pair_bounds(o.bounds, n)
+    let row_low = std.Vec.filled(ub.rows, -std.f64.INFINITY)
+    let row_high = o.b_ub.clone()
+    for b in o.b_eq {
+        row_low.push(b)
+        row_high.push(b)
+    }
+    let p = LpModel { a: ub.over(eq), cost: c.to_vec(), low, high, row_low, row_high }
+    let rules = LpRules {
+        tol: o.primal_feasibility_tolerance, tol_dual: o.dual_feasibility_tolerance, iterations: o.maxiter ?? LP_NONE,
+        deadline: lp_deadline(o.time_limit), presolve: o.presolve,
+    }
+    if o.method == .Highs && lp_has_whole(o.integrality) { return p.report_mip(mip_kinds(p, o.integrality, MipRules { lp: rules, gap: o.mip_rel_gap, nodes: o.mip_max_nodes ?? LP_NONE }), ub.rows) }
+    p.report(lp_solve(p, rules), ub.rows)
+}
+fn lp_has_whole(kinds: [Integrality]) -> bool {
+    for k in kinds { if k != .Continuous { return true } }
+    false
+}
+/// The same for a program with whole variables, which has no marginals. A limit may leave a point that is not proven the best.
+priv fn LpModel.report_mip(p: LpModel, got: MipAnswer, split: u64) -> LinprogResult {
+    let plain = LpAnswer { end: if got.x.len() > 0 { .Optimal } else { got.end }, x: got.x.clone(), iterations: got.iterations }
+    if got.x.len() > 0 {
+        plain.y = std.Vec.filled(p.a.rows, 0.0f64)
+        plain.d = std.Vec.filled(p.a.cols, 0.0f64)
+    }
+    let out = p.report(plain, split)
+    out.status = lp_status(got.end)
+    out.success = got.end == .Optimal
+    out.message = lp_message(out.status, got.end)
+    out.mip_node_count = got.nodes
+    out.mip_dual_bound = got.bound
+    out.mip_gap = mip_gap(out.fun, got.bound)
+    out
+}
+fn mip_gap(value: f64, bound: f64) -> f64 {
+    let far = std.f64.abs(value - bound)
+    if far == 0.0 { 0.0 } else if value == 0.0 || std.f64.is_nan(value) { std.f64.INFINITY } else { far / std.f64.abs(value) }
+}
+/// The answer in the terms of `linprog`: the first `split` rows are the inequalities.
+priv fn LpModel.report(p: LpModel, got: LpAnswer, split: u64) -> LinprogResult {
+    let status = lp_status(got.end)
+    let none = LpLimit { residual: nd.zeros([0]), marginals: nd.zeros([0]) }
+    let out = LinprogResult {
+        x: nd.zeros([0]), fun: std.f64.NAN, slack: nd.zeros([0]), con: nd.zeros([0]), status, success: status == 0, message: lp_message(status, got.end),
+        nit: got.iterations, ineqlin: none.clone(), eqlin: none.clone(), lower: none.clone(), upper: none, mip_node_count: 0, mip_dual_bound: 0.0, mip_gap: 0.0,
+    }
+    if status != 0 { return out }
+    let (n, m) = (p.a.cols, p.a.rows)
+    let sums = p.a.times(got.x)
+    let left = Vec.from_fn(m, { i => p.row_high[i] - sums[i] })
+    let fun: f64 = 0.0
+    for j in 0..n { fun += p.cost[j] * got.x[j] }
+    out.fun = fun
+    out.slack = nd.list(left[0..split])
+    out.con = nd.list(left[split..m])
+    out.ineqlin = LpLimit { residual: out.slack.clone(), marginals: nd.list(got.y[0..split]) }
+    out.eqlin = LpLimit { residual: out.con.clone(), marginals: nd.list(got.y[split..m]) }
+    out.lower = LpLimit {
+        residual: nd.list(Vec.from_fn(n, { j => got.x[j] - p.low[j] })),
+        marginals: nd.list(Vec.from_fn(n, { j => if p.low[j] > -std.f64.INFINITY { std.f64.max(got.d[j], 0.0) } else { 0.0 } })),
+    }
+    out.upper = LpLimit {
+        residual: nd.list(Vec.from_fn(n, { j => p.high[j] - got.x[j] })),
+        marginals: nd.list(Vec.from_fn(n, { j => if p.high[j] < std.f64.INFINITY { std.f64.min(got.d[j], 0.0) } else { 0.0 } })),
+    }
+    out.x = nd.list(got.x)
+    out
+}

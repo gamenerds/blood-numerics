@@ -1,0 +1,210 @@
+namespace scifft_check
+
+/// The answer of the package to a recorded call; fails with Skip where it has none.
+fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.name.starts_with("pack.") { packed(c, c.name[5..std.text.len(c.name)].clone())? } else { plain(c)? }
+}
+fn norm_of(c: replay.Case) -> nd.Scale fails { replay.Skip } {
+    match c.text("norm", "backward")? {
+        "backward" => .Backward,
+        "ortho" => .Ortho,
+        "forward" => .Forward,
+        _ => fail .Skip,
+    }
+}
+fn trig_of(c: replay.Case) -> fourier.Trig fails { replay.Skip } {
+    let norm: fourier.Norm = match norm_of(c)? {
+        .Backward => .Backward,
+        .Ortho => .Ortho,
+        .Forward => .Forward,
+    }
+    fourier.Trig { kind: c.int("type", 2)?.to_u64(), norm, ortho: if c.has("orthogonalize") { .Some(c.flag("orthogonalize", false)?) } else { .None } }
+}
+struct Over { axes: Vec<i64>, sizes: Option<Vec<u64>> }
+/// `s` and `axes` as scipy fills them in.
+fn over(c: replay.Case, rank: u64, shape: [u64], two: bool) -> Over fails { replay.Skip } {
+    let name = if c.has("shape") { "shape" } else { "s" }
+    let s = if c.has(name) { c.get(name)?.list()? } else { [] }
+    let axes = Vec.new<i64>()
+    if c.has("axes") { for d in c.get("axes")?.list()? { axes.push(nd.axis_of(d, rank).to_i64()) } } else if two { axes = [rank.to_i64() - 2, rank.to_i64() - 1] } else {
+        for d in (if c.has(name) { rank - s.len() } else { 0 })..rank { axes.push(d.to_i64()) }
+    }
+    if !c.has(name) { return Over { axes, sizes: .None } }
+    let sizes = Vec.new<u64>()
+    for i in 0..s.len() { sizes.push(if s[i] < 0 { shape[axes[i].to_u64()] } else { s[i].to_u64() }) }
+    Over { axes, sizes: .Some(sizes) }
+}
+fn is_complex(c: replay.Case, name: str) -> bool fails { replay.Skip } { c.get(name)?.any()? is .Complex(_) }
+/// Works on the real and the imaginary part one after the other.
+fn parts(c: replay.Case, f: nd.Array<f64> -> nd.Array<f64> from { f }) -> replay.Val fails { replay.Skip } {
+    if is_complex(c, "x")? {
+        let z = c.get("x")?.c()?
+        return replay.vc(nd.complex(f(z.re()), f(z.im())))
+    }
+    replay.vf(f(c.f("x")?))
+}
+fn length(c: replay.Case) -> Option<u64> fails { replay.Skip } { if c.has("n") { .Some(c.int("n", 0)?.to_u64()) } else { .None } }
+
+fn trig(c: replay.Case, name: str, o: fourier.Trig) -> replay.Val fails { replay.Skip } {
+    let sine = name.contains("dst")
+    let back = name.starts_with("i")
+    if name.ends_with("n") {
+        let shape = c.get("x")?.any()?.shape()
+        let w = over(c, shape.len(), shape, false)?
+        return parts(c) { x =>
+            let a = if w.sizes is .Some(s) { x.fitted(s, w.axes) } else { x.slice([]) }
+            if sine { if back { nd.idstn(a, w.axes, o) } else { nd.dstn(a, w.axes, o) } } else if back { nd.idctn(a, w.axes, o) } else { nd.dctn(a, w.axes, o) }
+        }?
+    }
+    let way = nd.Dct { kind: o.kind, n: length(c)?, axis: c.int("axis", -1)?, norm: o.norm, ortho: o.ortho }
+    parts(c) { x => if sine { if back { nd.idst(x, way) } else { nd.dst(x, way) } } else if back { nd.idct(x, way) } else { nd.dct(x, way) } }?
+}
+fn list_of(x: Vec<f64>) -> replay.Val { replay.vl(x) }
+
+fn plain(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.name
+    match name {
+        "dct" | "idct" | "dst" | "idst" | "dctn" | "idctn" | "dstn" | "idstn" => return trig(c, name, trig_of(c)?)?,
+        "next_fast_len" => return .Int(fourier.next_fast_len(c.int("target", 0)?.to_u64(), c.flag("real", false)?).to_i64()),
+        "prev_fast_len" => return .Int(fourier.prev_fast_len(c.int("target", 0)?.to_u64(), c.flag("real", false)?).to_i64()),
+        "fftfreq" => return replay.vf(nd.fftfreq(c.int("n", 0)?.to_u64(), c.num("d", 1.0)?)),
+        "rfftfreq" => return replay.vf(nd.rfftfreq(c.int("n", 0)?.to_u64(), c.num("d", 1.0)?)),
+        "fhtoffset" => return .Num(fourier.fhtoffset(c.num("dln", 0.0)?, c.num("mu", 0.0)?, c.num("initial", 0.0)?, c.num("bias", 0.0)?)),
+        "fht" | "ifht" => {
+            let o = fourier.Hankel { offset: c.num("offset", 0.0)?, bias: c.num("bias", 0.0)? }
+            let dln = c.num("dln", 0.0)?
+            let mu = c.num("mu", 0.0)?
+            return replay.vf(if name == "fht" { nd.fht(c.f("a")?, dln, mu, o) } else { nd.ifht(c.f("A")?, dln, mu, o) })
+        }
+        _ => {}
+    }
+    let any = c.get("x")?.any()?
+    let shape = any.shape()
+    let norm = norm_of(c)?
+    if name == "fftshift" || name == "ifftshift" {
+        let axes = over(c, shape.len(), shape, false)?.axes
+        if any is .Complex(z) { return replay.vc(if name == "fftshift" { nd.fftshift(z, axes) } else { nd.ifftshift(z, axes) }) }
+        return replay.vf(if name == "fftshift" { nd.fftshift(any.to_f64(), axes) } else { nd.ifftshift(any.to_f64(), axes) })
+    }
+    if !name.ends_with("n") && !name.ends_with("2") {
+        let o = nd.Fft { n: length(c)?, axis: c.int("axis", -1)?, norm }
+        return match name {
+            "fft" => replay.vc(nd.fft(c.get("x")?.c()?, o)),
+            "ifft" => replay.vc(nd.ifft(c.get("x")?.c()?, o)),
+            "rfft" => replay.vc(nd.rfft(c.f("x")?, o)),
+            "ihfft" => replay.vc(nd.ihfft(c.f("x")?, o)),
+            "irfft" => replay.vf(nd.irfft(c.get("x")?.c()?, o)),
+            "hfft" => replay.vf(nd.hfft(c.get("x")?.c()?, o)),
+            _ => fail .Skip,
+        }
+    }
+    let two = name.ends_with("2")
+    let w = over(c, shape.len(), shape, two)?
+    if name == "rfftn" || name == "ihfftn" || name == "rfft2" || name == "ihfft2" {
+        let x = c.f("x")?
+        if w.sizes is .Some(s) { x = x.fitted(s, w.axes) }
+        return replay.vc(match name {
+            "rfftn" => nd.rfftn(x, w.axes, norm),
+            "ihfftn" => nd.ihfftn(x, w.axes, norm),
+            "rfft2" => if c.has("axes") { nd.rfftn(x, w.axes, norm) } else { nd.rfft2(x, norm) },
+            _ => if c.has("axes") { nd.ihfftn(x, w.axes, norm) } else { nd.ihfft2(x, norm) },
+        })
+    }
+    let z = c.get("x")?.c()?
+    if name.contains("irfft") || name.contains("hfft") {
+        let last = w.axes.len() - 1
+        let long = 2 * (shape[w.axes[last].to_u64()] - 1)
+        if w.sizes is .Some(s) {
+            long = s[last]
+            let half = s.clone()
+            half[last] = long / 2 + 1
+            z = z.fitted(half, w.axes)
+        }
+        return replay.vf(match name {
+            "irfftn" => nd.irfftn(z, long, w.axes, norm),
+            "hfftn" => nd.hfftn(z, long, w.axes, norm),
+            "irfft2" => if c.has("axes") { nd.irfftn(z, long, w.axes, norm) } else { nd.irfft2(z, long, norm) },
+            _ => if c.has("axes") { nd.hfftn(z, long, w.axes, norm) } else { nd.hfft2(z, long, norm) },
+        })
+    }
+    if w.sizes is .Some(s) { z = z.fitted(s, w.axes) }
+    replay.vc(match name {
+        "fftn" => nd.fftn(z, w.axes, norm),
+        "ifftn" => nd.ifftn(z, w.axes, norm),
+        "fft2" => if c.has("axes") { nd.fftn(z, w.axes, norm) } else { nd.fft2(z, norm) },
+        "ifft2" => if c.has("axes") { nd.ifftn(z, w.axes, norm) } else { nd.ifft2(z, norm) },
+        _ => fail .Skip,
+    })
+}
+/// The calls of scipy.fftpack.
+fn packed(c: replay.Case, name: str) -> replay.Val fails { replay.Skip } {
+    let period = c.num("period", std.f64.TAU)?
+    let a = c.num("a", 0.0)?
+    let b = c.num("b", 0.0)?
+    let h = c.num("h", 0.0)?
+    match name {
+        "dct" | "dst" | "dctn" | "dstn" => trig(c, name, trig_of(c)?)?,
+        // these are not divided there
+        "idct" | "idst" | "idctn" | "idstn" => {
+            let o = trig_of(c)?
+            if o.norm == fourier.Norm.Backward { o.norm = .Forward }
+            trig(c, name, o)?
+        }
+        "rfftfreq" => replay.vf(nd.rfftfreq_packed(c.int("n", 0)?.to_u64(), c.num("d", 1.0)?)),
+        "next_fast_len" => .Int(fourier.next_fast_len(c.int("target", 0)?.to_u64(), true).to_i64()),
+        "rfft" | "irfft" => {
+            let x = c.f("x")?
+            let axis = c.int("axis", -1)?
+            if c.has("n") { x = x.fitted([c.int("n", 0)?.to_u64()], [axis]) }
+            replay.vf(if name == "rfft" { nd.rfft_packed(x, axis) } else { nd.irfft_packed(x, axis) })
+        }
+        "diff" => {
+            let order = c.int("order", 1)?
+            parts(c) { x => nd.list(fourier.diff(x.data, order, period)) }?
+        }
+        "tilbert" => parts(c) { x => nd.list(fourier.tilbert(x.data, h, period)) }?,
+        "itilbert" => parts(c) { x => nd.list(fourier.itilbert(x.data, h, period)) }?,
+        "hilbert" => parts(c) { x => nd.list(fourier.hilbert(x.data)) }?,
+        "ihilbert" => parts(c) { x => nd.list(fourier.ihilbert(x.data)) }?,
+        "cs_diff" => parts(c) { x => nd.list(fourier.cs_diff(x.data, a, b, period)) }?,
+        "sc_diff" => parts(c) { x => nd.list(fourier.sc_diff(x.data, a, b, period)) }?,
+        "ss_diff" => parts(c) { x => nd.list(fourier.ss_diff(x.data, a, b, period)) }?,
+        "cc_diff" => parts(c) { x => nd.list(fourier.cc_diff(x.data, a, b, period)) }?,
+        "shift" => parts(c) { x => nd.list(fourier.shift(x.data, a, period)) }?,
+        "convolve" => list_of(fourier.convolve(c.f("inout")?.data, c.f("omega")?.data, c.flag("swap_real_imag", false)?)),
+        "convolve_z" => list_of(fourier.convolve_z(c.f("inout")?.data, c.f("omega_real")?.data, c.f("omega_imag")?.data)),
+        "init_convolution_kernel" => {
+            let d = c.int("d", 0)?
+            let n = c.int("n", 0)?.to_u64()
+            let zero = c.flag("zero_nyquist", d.rem_floor(2) == 1)?
+            match c.text("kernel_func", "")? {
+                "fn:cube" => list_of(fourier.init_convolution_kernel(n, d, zero, { k => (k * k * k + 1).to_f64() })),
+                "fn:slow" => list_of(fourier.init_convolution_kernel(n, d, zero, { k => std.f64.exp(-0.1 * k.to_f64()) })),
+                _ => fail .Skip,
+            }
+        }
+        _ => {
+            let args = Vec.new<replay.Arg>()
+            for x in c.args { args.push(x.clone()) }
+            plain(replay.Case { name: name.clone(), args, want: c.want.clone(), from: c.from.clone(), to: c.to.clone() })?
+        }
+    }
+}
+/// A derivative multiplies the rounding of the highest frequency by (c n / 2)^order and an integral that of the lowest by c^order,
+/// whatever is left of the answer.
+fn noise(c: replay.Case) -> f64 {
+    if c.name != "pack.diff" { return 0.0 }
+    let order = c.int("order", 1) ?? return 0.0
+    let x = c.get("x") ?? return 0.0
+    let z = x.c() ?? return 0.0
+    let size: f64 = 0.0
+    for v in z.data { size = std.f64.max(size, nd.c_abs(v)) }
+    let low = std.f64.TAU / (c.num("period", std.f64.TAU) ?? std.f64.TAU)
+    1e-14 * size * std.f64.pow(if order > 0 { low * z.data.len().to_f64() / 2.0 } else { low }, order.to_f64())
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    // scipy works on float32 in float32
+    let single = c.from == "f4" || c.to == "f4"
+    replay.verdict(c, try { answer(c)? }, if single { replay.Loose { rel: 1e-5, scale: 1e-5 } } else { replay.Loose { abs: noise(c) } })
+}
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

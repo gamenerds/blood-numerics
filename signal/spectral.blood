@@ -1,0 +1,454 @@
+namespace signal
+
+// Power by frequency, from pieces of a signal that lie over each other.
+
+/// `Density` is power for each unit of frequency, `Spectrum` the power of a wave.
+@derive(Copy, Eq) pub enum PowerPer { Density, Spectrum }
+@derive(Copy, Eq) pub enum Average { Mean, Median }
+/// Pieces of `nperseg` numbers (256, or the length of a window that is given, and not more than there are) that share `noverlap` with the next one
+/// (half of them), filled up with zeros to `nfft`. Complex signals always give all frequencies.
+pub struct Welch {
+    pub fs: f64 = 1.0
+    pub window: Window = .Hann
+    pub nperseg: Option<u64> = .None
+    pub noverlap: Option<u64> = .None
+    pub nfft: Option<u64> = .None
+    pub detrend: Option<Trend> = .Some(.Constant)
+    pub return_onesided: bool = true
+    pub scaling: PowerPer = .Density
+    pub axis: i64 = -1
+    pub average: Average = .Mean
+}
+pub struct Spectrum { pub f: nd.Array<f64>, pub pxx: nd.Array<f64> }
+pub struct CrossSpectrum { pub f: nd.Array<f64>, pub pxy: nd.Array<fourier.Complex> }
+pub struct Coherence { pub f: nd.Array<f64>, pub cxy: nd.Array<f64> }
+
+/// The weights for pieces of a signal of n numbers.
+priv fn weights_for(window: Window, nperseg: Option<u64>, n: u64) -> Vec<f64> {
+    if window is .Given(w) {
+        assert w.len() > 0 && w.len() == (nperseg ?? w.len()) && w.len() <= n
+        return w.clone()
+    }
+    get_window(window, std.num.min(nperseg ?? 256, n)).data.clone()
+}
+priv fn measure_of(win: [f64], fs: f64, scaling: PowerPer) -> f64 {
+    let sum: f64 = 0.0
+    let squares: f64 = 0.0
+    for w in win {
+        sum += w
+        squares += w * w
+    }
+    if scaling == PowerPer.Density { 1.0 / (fs * squares) } else { 1.0 / (sum * sum) }
+}
+/// What all of `welch`, `csd` and `coherence` share: the pieces of a signal of n numbers.
+priv struct Plan { win: Vec<f64>, hop: u64, count: u64, nfft: u64, half: bool, by: f64 }
+priv fn plan_of(n: u64, whole: bool, o: Welch) -> Plan {
+    let win = weights_for(o.window, o.nperseg, n)
+    let m = win.len()
+    let over = o.noverlap ?? m / 2
+    let nfft = o.nfft ?? m
+    assert over < m && nfft >= m
+    Plan { hop: m - over, count: (n - over) / (m - over), nfft, half: o.return_onesided && !whole, by: measure_of(win, o.fs, o.scaling), win }
+}
+priv fn plan_width(p: Plan) -> u64 { if p.half { p.nfft / 2 + 1 } else { p.nfft } }
+priv fn plan_freqs(p: Plan, fs: f64) -> nd.Array<f64> { if p.half { nd.rfftfreq(p.nfft, 1.0 / fs) } else { nd.fftfreq(p.nfft, 1.0 / fs) } }
+/// The transforms of all pieces, the frequencies of one after those of the other.
+priv fn plan_run<T: Sample + Copy>(p: Plan, rows: [T], n: u64, trend: Option<Trend>) -> Vec<fourier.Complex> {
+    let parts = pieces(rows, n, p.win.len(), p.hop, 0, p.count, .Zeros)
+    level_all(mut parts, p.win.len(), trend)
+    transforms(parts, p.win, Transform { mfft: p.nfft, turned: 0, mode: if p.half { FftMode.Onesided } else { FftMode.Twosided }, twice: 1.0 })
+}
+/// What a power at frequency i is multiplied with: in half a spectrum most stand for two.
+priv fn plan_share(p: Plan, i: u64) -> f64 { if p.half && i > 0 && !(p.nfft % 2 == 0 && i == p.nfft / 2) { 2.0 * p.by } else { p.by } }
+/// How much too small the median of n powers of noise is (B. Allen and others 2012).
+priv fn median_bias(n: u64) -> f64 {
+    let s: f64 = 1.0
+    for i in 1..(n - 1) / 2 + 1 { s += 1.0 / (2 * i + 1).to_f64() - 1.0 / (2 * i).to_f64() }
+    s
+}
+/// The mean or the median over the pieces at each frequency, of numbers that come as those of `plan_run` do.
+priv fn over_pieces(p: Plan, lanes: u64, average: Average, all_of: [f64]) -> Vec<f64> {
+    let f = plan_width(p)
+    let out = std.Vec.filled(lanes * f, 0.0f64)
+    if average == Average.Mean || p.count == 1 {
+        for r in 0..lanes { for k in 0..p.count { for i in 0..f { out[r * f + i] += all_of[(r * p.count + k) * f + i] } } }
+        for r in 0..lanes { for i in 0..f { out[r * f + i] *= plan_share(p, i) / p.count.to_f64() } }
+        return out
+    }
+    let bias = median_bias(p.count)
+    let all = std.Vec.filled(p.count, 0.0f64)
+    for r in 0..lanes { for i in 0..f {
+        for k in 0..p.count { all[k] = all_of[(r * p.count + k) * f + i] }
+        out[r * f + i] = nd.median_of(all) * plan_share(p, i) / bias
+    } }
+    out
+}
+priv fn powers(p: Plan, s: [fourier.Complex], lanes: u64, average: Average) -> Vec<f64> {
+    over_pieces(p, lanes, average, power_of(s))
+}
+/// x and y with zeros behind the shorter one and, where they have more dimensions than the one they work along, stretched to one shape.
+priv fn alike<T: Sample + Copy>(x: nd.Array<T>, y: nd.Array<T>, axis: i64) -> (nd.Array<T>, nd.Array<T>) {
+    let a = x.moveaxis(axis, -1)
+    let b = y.moveaxis(axis, -1)
+    let n = std.num.max(a.shape[a.shape.len() - 1], b.shape[b.shape.len() - 1])
+    let wide = lengthened(a, n)
+    let other = lengthened(b, n)
+    let shape = nd.broadcast_shapes(wide.shape, other.shape)
+    (wide.broadcast_to(shape), other.broadcast_to(shape))
+}
+priv fn lengthened<T: Sample + Copy>(x: nd.Array<T>, n: u64) -> nd.Array<T> {
+    let shape = x.shape.clone()
+    let last = shape.len() - 1
+    if shape[last] == n { return x.clone() }
+    shape[last] = n - shape[last]
+    nd.concat([x.clone(), nd.full(shape, Sample.nil<T>())], -1)
+}
+/// Power by frequency by the mean over pieces (P. Welch 1967). A signal without numbers has a spectrum without any.
+pub fn welch<T: Sample + Copy>(x: nd.Array<T>, o: Welch = Welch {}) -> Spectrum {
+    if x.data.len() == 0 { return Spectrum { f: nd.zeros(x.shape), pxx: nd.zeros(x.shape) } }
+    let l = lanes_of(x, o.axis)
+    let p = plan_of(l.cols, Sample.is_complex<T>(), o)
+    let s = plan_run(p, l.rows, l.cols, o.detrend)
+    Spectrum { f: plan_freqs(p, o.fs), pxx: put_back(l, powers(p, s, lane_count(l), o.average), plan_width(p), o.axis) }
+}
+/// The powers that x and y share: the transform of y times the conjugate of that of x.
+pub fn csd<T: Sample + Copy>(x: nd.Array<T>, y: nd.Array<T>, o: Welch = Welch {}) -> CrossSpectrum {
+    if x.data.len() == 0 || y.data.len() == 0 {
+        let none = nothing_shared(x, y, o.axis)
+        return CrossSpectrum { pxy: none.to_complex(), f: none }
+    }
+    let (a, b) = alike(x, y, o.axis)
+    let l = lanes_of(a, -1)
+    let p = plan_of(l.cols, Sample.is_complex<T>(), o)
+    let pxy = shared_powers(p, plan_run(p, a.data, l.cols, o.detrend), plan_run(p, b.data, l.cols, o.detrend), lane_count(l), o.average)
+    CrossSpectrum { f: plan_freqs(p, o.fs), pxy: put_back(l, pxy, plan_width(p), o.axis) }
+}
+priv fn shared_powers(p: Plan, sx: [fourier.Complex], sy: [fourier.Complex], lanes: u64, average: Average) -> Vec<fourier.Complex> {
+    let res = Vec.with_capacity<f64>(sx.len())
+    let ims = Vec.with_capacity<f64>(sx.len())
+    for i in 0..sx.len() {
+        res.push(sx[i].re * sy[i].re + sx[i].im * sy[i].im)
+        ims.push(sx[i].re * sy[i].im - sx[i].im * sy[i].re)
+    }
+    let re = over_pieces(p, lanes, average, res)
+    let im = over_pieces(p, lanes, average, ims)
+    let out = Vec.with_capacity<fourier.Complex>(re.len())
+    for i in 0..re.len() { out.push(c(re[i], im[i])) }
+    out
+}
+priv fn nothing_shared<T: Copy>(x: nd.Array<T>, y: nd.Array<T>, axis: i64) -> nd.Array<f64> {
+    let a = x.shape.clone()
+    let b = y.shape.clone()
+    let n = std.num.min(a.remove_copy(nd.axis_of(axis, a.len())) ?? 0, b.remove_copy(nd.axis_of(axis, b.len())) ?? 0)
+    let shape = nd.broadcast_shapes(a, b)
+    shape.push(n)
+    nd.zeros(shape).moveaxis(-1, axis)
+}
+/// The share of the power that x and y have in common, from 0 to 1: |Pxy|^2 / (Pxx Pyy). With one piece it is 1 everywhere.
+pub fn coherence<T: Sample + Copy>(x: nd.Array<T>, y: nd.Array<T>, o: Welch = Welch {}) -> Coherence requires o.average == Average.Mean {
+    if x.data.len() == 0 || y.data.len() == 0 {
+        let none = nothing_shared(x, y, o.axis)
+        return Coherence { cxy: none.clone(), f: none }
+    }
+    let (a, b) = alike(x, y, o.axis)
+    let l = lanes_of(a, -1)
+    let p = plan_of(l.cols, Sample.is_complex<T>(), o)
+    let sx = plan_run(p, a.data, l.cols, o.detrend)
+    let sy = plan_run(p, b.data, l.cols, o.detrend)
+    let lanes = lane_count(l)
+    let pxx = powers(p, sx, lanes, .Mean)
+    let pyy = powers(p, sy, lanes, .Mean)
+    let pxy = shared_powers(p, sx, sy, lanes, .Mean)
+    let out = Vec.with_capacity<f64>(pxx.len())
+    for i in 0..pxx.len() { out.push((pxy[i].re * pxy[i].re + pxy[i].im * pxy[i].im) / pxx[i] / pyy[i]) }
+    Coherence { f: plan_freqs(p, o.fs), cxy: put_back(l, out, plan_width(p), o.axis) }
+}
+/// The whole signal is one piece. With `nfft` above its length zeros follow it, below it is cut.
+pub struct Periodogram {
+    pub fs: f64 = 1.0
+    pub window: Window = .Boxcar
+    pub nfft: Option<u64> = .None
+    pub detrend: Option<Trend> = .Some(.Constant)
+    pub return_onesided: bool = true
+    pub scaling: PowerPer = .Density
+    pub axis: i64 = -1
+}
+pub fn periodogram<T: Sample + Copy>(x: nd.Array<T>, o: Periodogram = Periodogram {}) -> Spectrum {
+    if x.data.len() == 0 { return Spectrum { f: nd.zeros(x.shape), pxx: nd.zeros(x.shape) } }
+    let n = x.shape[nd.axis_of(o.axis, x.shape.len())]
+    let nfft = o.nfft ?? n
+    let m = std.num.min(n, nfft)
+    welch(if m < n { span(x, 0, m, o.axis) } else { x }, fs: o.fs, window: o.window.clone(), nperseg: .Some(m), noverlap: .Some(0), nfft: .Some(nfft), detrend: o.detrend, return_onesided: o.return_onesided, scaling: o.scaling, axis: o.axis)
+}
+
+/// Spectra by time: the frequencies `f` stand where the signal stood, and the times `t`, the middles of the pieces, come last.
+pub struct Spectra<T> { pub f: nd.Array<f64>, pub t: nd.Array<f64>, pub s: nd.Array<T> }
+/// Pieces of `nperseg` numbers (256, and not more than there are) that share `noverlap` with the next one (one in eight).
+pub struct Spectrogram {
+    pub fs: f64 = 1.0
+    pub window: Window = .Tukey(0.25)
+    pub nperseg: Option<u64> = .None
+    pub noverlap: Option<u64> = .None
+    pub nfft: Option<u64> = .None
+    pub detrend: Option<Trend> = .Some(.Constant)
+    pub return_onesided: bool = true
+    pub scaling: PowerPer = .Density
+    pub axis: i64 = -1
+}
+/// What a spectrogram shows: powers, the sizes of the transform, its angles, or its angles without jumps along the frequencies.
+@derive(Copy, Eq) pub enum Shown { Psd, Magnitude, Angle, Phase }
+pub fn spectrogram<T: Sample + Copy>(x: nd.Array<T>, mode: Shown = .Psd, o: Spectrogram = Spectrogram {}) -> Spectra<f64> {
+    let z = spectrogram_complex(x, o)
+    if x.data.len() == 0 { return Spectra { f: z.f.clone(), t: z.t.clone(), s: nd.zeros(x.shape) } }
+    let s = match mode {
+        .Psd => {
+            let n = o.nfft ?? weights_for(o.window, o.nperseg, x.shape[nd.axis_of(o.axis, x.shape.len())]).len()
+            let last = z.s.moveaxis(if o.axis < 0 { o.axis - 1 } else { o.axis }, -1)
+            let powers = last.map { v => v.re * v.re + v.im * v.im }
+            if o.return_onesided && !Sample.is_complex<T>() {
+                let f = n / 2 + 1
+                for r in 0..powers.data.len() / f { for i in 1..f - if n % 2 == 0 { 1 } else { 0 } { powers.data[r * f + i] *= 2.0 } }
+            }
+            powers.moveaxis(-1, if o.axis < 0 { o.axis - 1 } else { o.axis })
+        }
+        .Magnitude => z.s.map { v => nd.c_abs(v) },
+        .Angle => z.s.map { v => std.f64.atan2(v.im, v.re) },
+        .Phase => nd.unwrap(z.s.map { v => std.f64.atan2(v.im, v.re) }, std.f64.TAU, if o.axis < 0 { o.axis - 1 } else { o.axis }),
+    }
+    Spectra { f: z.f.clone(), t: z.t.clone(), s }
+}
+/// The transforms themselves.
+pub fn spectrogram_complex<T: Sample + Copy>(x: nd.Array<T>, o: Spectrogram = Spectrogram {}) -> Spectra<fourier.Complex> {
+    if x.data.len() == 0 { return no_spectra(x) }
+    let win = weights_for(o.window, o.nperseg, x.shape[nd.axis_of(o.axis, x.shape.len())])
+    spectra_of(x, win, Stft { fs: o.fs, noverlap: .Some(o.noverlap ?? win.len() / 8), nfft: o.nfft, detrend: o.detrend, return_onesided: o.return_onesided, boundary: .None, padded: false, axis: o.axis, scaling: o.scaling })
+}
+/// `boundary` says what half a window before and after the signal holds, .None that there is nothing; with `padded` zeros make the last piece whole.
+pub struct Stft {
+    pub fs: f64 = 1.0
+    pub window: Window = .Hann
+    pub nperseg: Option<u64> = .None
+    pub noverlap: Option<u64> = .None
+    pub nfft: Option<u64> = .None
+    pub detrend: Option<Trend> = .None
+    pub return_onesided: bool = true
+    pub boundary: Option<Beyond> = .Some(.Zeros)
+    pub padded: bool = true
+    pub axis: i64 = -1
+    pub scaling: PowerPer = .Spectrum
+}
+/// The transform of a signal piece by piece, which `istft` brings back. `ShortTimeFFT` has more ways.
+pub fn stft<T: Sample + Copy>(x: nd.Array<T>, o: Stft = Stft {}) -> Spectra<fourier.Complex> { if x.data.len() == 0 { no_spectra(x) } else { spectra_of(x, weights_for(o.window, o.nperseg, x.shape[nd.axis_of(o.axis, x.shape.len())]), o) } }
+priv fn no_spectra<T: Copy>(x: nd.Array<T>) -> Spectra<fourier.Complex> { Spectra { f: nd.zeros(x.shape), t: nd.zeros(x.shape), s: nd.zeros(x.shape).to_complex() } }
+priv fn spectra_of<T: Sample + Copy>(x: nd.Array<T>, win: [f64], o: Stft) -> Spectra<fourier.Complex> {
+    let l = lanes_of(x, o.axis)
+    let m = win.len()
+    let over = o.noverlap ?? m / 2
+    let nfft = o.nfft ?? m
+    assert over < m && nfft >= m
+    let hop = m - over
+    let side = if o.boundary is .None { 0 } else { m / 2 }
+    let how = o.boundary ?? Beyond.Zeros
+    assert how == Beyond.Zeros || how == Beyond.Edge || side < l.cols
+    let long = l.cols + 2 * side
+    let more = if o.padded { remainder(m.to_i64() - long.to_i64(), hop.to_i64()).to_u64() } else { 0 }
+    let rows = Vec.with_capacity<T>(lane_count(l) * (long + more))
+    for r in 0..lane_count(l) {
+        let row = l.rows[r * l.cols..(r + 1) * l.cols]
+        for i in 0..long { rows.push(at_place(row, i.to_i64() - side.to_i64(), how)) }
+        for i in 0..more { rows.push(Sample.nil()) }
+    }
+    let count = (long + more - over) / hop
+    let half = o.return_onesided && !Sample.is_complex<T>()
+    let p = Plan { win: win.to_vec(), hop, count, nfft, half, by: 1.0 }
+    let s = plan_run(p, rows, long + more, o.detrend)
+    let by = std.f64.sqrt(measure_of(win, o.fs, o.scaling))
+    for i in 0..s.len() { s[i] = s[i].scale(by) }
+    let middle = if o.boundary is .None { m.to_f64() / 2.0 } else { 0.0 }
+    Spectra { f: plan_freqs(p, o.fs), t: nd.range(0, count.to_i64(), 1).map { i => (i.to_f64() * hop.to_f64() + middle) / o.fs }, s: stood(l, s, plan_width(p), count, o.axis) }
+}
+/// The same words as for `stft`; without `nperseg` it is what the number of frequencies tells. `boundary` says that half a window lies before and after the signal.
+pub struct Inverse {
+    pub fs: f64 = 1.0
+    pub window: Window = .Hann
+    pub nperseg: Option<u64> = .None
+    pub noverlap: Option<u64> = .None
+    pub nfft: Option<u64> = .None
+    pub boundary: bool = true
+    pub time_axis: i64 = -1
+    pub freq_axis: i64 = -2
+    pub scaling: PowerPer = .Spectrum
+}
+/// A signal and its times. Without `whole` some numbers of it lie under no window and are not those that went in.
+pub struct Restored<T> { pub t: nd.Array<f64>, pub x: nd.Array<T>, pub whole: bool }
+/// A real signal from half of its spectra, with the least squares between them and those of the answer (D. Griffin and J. Lim 1984).
+pub fn istft(zxx: nd.Array<fourier.Complex>, o: Inverse = Inverse {}) -> Restored<f64> {
+    let z = back_to_pieces(zxx, o.freq_axis, o.time_axis)
+    let f = z.shape[z.shape.len() - 1]
+    let usual = 2 * (f - 1)
+    let m = o.nperseg ?? usual
+    let nfft = o.nfft ?? if m == usual + 1 { m } else { usual }
+    let parts = nd.irfft(nd.of([z.data.len() / f, f], z.data.clone()), n: .Some(nfft))
+    overlapped(parts.data, m, nfft, z.shape, zxx.shape.len(), o)
+}
+/// A signal from spectra with all frequencies.
+pub fn istft_complex(zxx: nd.Array<fourier.Complex>, o: Inverse = Inverse {}) -> Restored<fourier.Complex> {
+    let z = back_to_pieces(zxx, o.freq_axis, o.time_axis)
+    let f = z.shape[z.shape.len() - 1]
+    let nfft = o.nfft ?? f
+    let parts = nd.ifft(nd.of([z.data.len() / f, f], z.data.clone()), n: .Some(nfft))
+    overlapped(parts.data, o.nperseg ?? f, nfft, z.shape, zxx.shape.len(), o)
+}
+priv fn overlapped<T: Sample + Copy>(parts: [T], m: u64, nfft: u64, shape: [u64], rank: u64, o: Inverse) -> Restored<T> {
+    let over = o.noverlap ?? m / 2
+    assert m > 0 && nfft >= m && over < m
+    let hop = m - over
+    let win = weights_for(o.window, .Some(m), m)
+    let by = 1.0 / std.f64.sqrt(measure_of(win, o.fs, o.scaling))
+    let count = shape[shape.len() - 2]
+    let long = m + (count - 1) * hop
+    let sums = std.Vec.filled(long, 0.0f64)
+    for p in 0..count { for i in 0..m { sums[p * hop + i] += win[i] * win[i] } }
+    let side = if o.boundary { m / 2 } else { 0 }
+    let n = long - 2 * side
+    let rows = parts.len() / (count * nfft)
+    let x = std.Vec.filled(rows * long, Sample.nil<T>())
+    for r in 0..rows { for p in 0..count {
+        let part = parts[(r * count + p) * nfft..(r * count + p) * nfft + m]
+        let to = r * long + p * hop
+        for i in 0..m { x[to + i] = Sample.plus(x[to + i], Sample.grown(part[i], by * win[i])) }
+    } }
+    let whole = true
+    let out = Vec.with_capacity<T>(rows * n)
+    for i in side..side + n { if !(sums[i] > 1e-10) { whole = false } }
+    for r in 0..rows { for i in side..side + n { out.push(Sample.grown(x[r * long + i], 1.0 / if sums[i] > 1e-10 { sums[i] } else { 1.0 })) } }
+    let outer = shape[0..shape.len() - 2].to_vec()
+    outer.push(n)
+    let t = nd.axis_of(o.time_axis, rank)
+    let f = nd.axis_of(o.freq_axis, rank)
+    Restored { t: nd.range(0, n.to_i64(), 1).map { i => i.to_f64() / o.fs }, x: nd.of(outer, out).moveaxis(-1, (if f < t { t - 1 } else { t }).to_i64()), whole }
+}
+/// The sums of the windows that lie over each place of one hop, of `value(weight)`.
+@inline
+priv fn stacked(window: Window, nperseg: u64, noverlap: u64, value: |f64| -> f64 from {}) -> Vec<f64> {
+    let win = if window is .Given(w) { w.clone() } else { get_window(window, nperseg).data.clone() }
+    assert win.len() == nperseg
+    let hop = nperseg - noverlap
+    let out = std.Vec.filled(hop, 0.0f64)
+    for i in 0..nperseg { out[i % hop] += value(win[i]) }
+    out
+}
+/// Whether windows that share `noverlap` numbers add up to the same everywhere.
+pub fn check_COLA(window: Window, nperseg: u64, noverlap: u64, tol: f64 = 1e-10) -> bool requires nperseg > 0 && noverlap < nperseg {
+    let sums = stacked(window, nperseg, noverlap) { w => w }
+    let middle = nd.median_of(sums)
+    let most: f64 = 0.0
+    for v in sums { most = std.f64.max(most, std.f64.abs(v - middle)) }
+    most < tol
+}
+/// Whether the squares of the windows add up to something above 0 everywhere, as `istft` needs.
+pub fn check_NOLA(window: Window, nperseg: u64, noverlap: u64, tol: f64 = 1e-10) -> bool requires nperseg > 0 && noverlap < nperseg {
+    let sums = stacked(window, nperseg, noverlap) { w => w * w }
+    for v in sums { if !(v > tol) { return false } }
+    true
+}
+
+/// `Power` is that of the signal, `Normalize` its share of the whole, from 0 to 1.
+@derive(Copy, Eq) pub enum Normalize { Power, Normalize }
+/// `weights` count the numbers, all alike if not given; with `floating_mean` each wave has a mean of its own beside it.
+pub struct LombScargle { pub normalize: Normalize = .Power, pub weights: Option<Vec<f64>> = .None, pub floating_mean: bool = false }
+/// The wave a cos + b sin around the time tau / w that fits best, and the power in it.
+priv struct Fit { a: f64, b: f64, tau: f64, power: f64 }
+/// Power by frequency of numbers y at times x that do not go in even steps, for the frequencies `freqs` in radians, by least squares
+/// (J. Scargle 1982, M. Zechmeister and M. Kürster 2009). The y should have no mean, or `floating_mean` be set.
+pub fn lombscargle(x: [f64], y: [f64], freqs: [f64], o: LombScargle = LombScargle {}) -> nd.Array<f64> {
+    let w = shares(x, y, o)
+    let y = from_first(y, o.floating_mean)
+    let by = if o.normalize == Normalize.Power { x.len().to_f64() / 4.0 } else {
+        let square: f64 = 0.0
+        let mean: f64 = 0.0
+        for i in 0..y.len() {
+            square += w[i] * y[i] * y[i]
+            mean += w[i] * y[i]
+        }
+        0.5 / if o.floating_mean { square - mean * mean } else { square }
+    }
+    nd.list(freqs).map { v => fitted_wave(x, y, w, v, o.floating_mean).power * by }
+}
+/// The heights and phases of the waves: the real parts belong to the cosine.
+pub fn lombscargle_amplitude(x: [f64], y: [f64], freqs: [f64], o: LombScargle = LombScargle {}) -> nd.Array<fourier.Complex> {
+    let w = shares(x, y, o)
+    let y = from_first(y, o.floating_mean)
+    nd.list(freqs).map { v =>
+        let f = fitted_wave(x, y, w, v, o.floating_mean)
+        c(f.a, f.b).mul(turn(f.tau))
+    }
+}
+/// A mean that floats may start anywhere: from the first number on, a signal that stays the same is 0 and not the rounding of its mean.
+priv fn from_first(y: [f64], floating: bool) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(y.len())
+    for v in y { out.push(if floating { v - y[0] } else { v }) }
+    out
+}
+priv fn shares(x: [f64], y: [f64], o: LombScargle) -> Vec<f64> {
+    assert x.len() > 0 && x.len() == y.len()
+    let w = if o.weights is .Some(v) { v.clone() } else { std.Vec.filled(x.len(), 1.0f64) }
+    assert w.len() == x.len()
+    let sum: f64 = 0.0
+    for v in w {
+        assert v >= 0.0
+        sum += v
+    }
+    assert sum > 0.0
+    for i in 0..w.len() { w[i] *= 1.0 / sum }
+    w
+}
+priv fn fitted_wave(x: [f64], y: [f64], w: [f64], v: f64, floating: bool) -> Fit {
+    let n = x.len()
+    let cos = Vec.with_capacity<f64>(n)
+    let sin = Vec.with_capacity<f64>(n)
+    let (cc, cs, co, si): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let a = std.f64.cos(v * x[i])
+        let b = std.f64.sin(v * x[i])
+        cc += w[i] * a * a
+        cs += w[i] * a * b
+        co += w[i] * a
+        si += w[i] * b
+        cos.push(a)
+        sin.push(b)
+    }
+    let ss = 1.0 - cc
+    if floating {
+        cc -= co * co
+        ss -= si * si
+        cs -= co * si
+    }
+    let tau = 0.5 * std.f64.atan2(2.0 * cs, cc - ss)
+    // cosines and sines of w x - tau
+    let ct = std.f64.cos(tau)
+    let st = std.f64.sin(tau)
+    let (mean, yc, ys, c2, c1, s1): (f64, f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let a = cos[i] * ct + sin[i] * st
+        let b = sin[i] * ct - cos[i] * st
+        let wy = w[i] * y[i]
+        mean += wy
+        yc += wy * a
+        ys += wy * b
+        c2 += w[i] * a * a
+        c1 += w[i] * a
+        s1 += w[i] * b
+    }
+    let s2 = 1.0 - c2
+    if floating {
+        yc -= mean * c1
+        ys -= mean * s1
+        c2 -= c1 * c1
+        s2 -= s1 * s1
+    }
+    let least = std.f64.EPSILON / 2.0
+    let a = yc / if c2 < least { least } else { c2 }
+    let b = ys / if s2 < least { least } else { s2 }
+    Fit { a, b, tau, power: 2.0 * (a * yc + b * ys) }
+}

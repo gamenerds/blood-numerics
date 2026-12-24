@@ -1,0 +1,282 @@
+namespace optimize
+
+/// Where the search of Faq starts: a doubly stochastic matrix with a row and a column for each pair that is not matched beforehand.
+pub enum FaqStart {
+    /// All entries the same.
+    Barycenter
+    /// Halfway between that and a random matrix.
+    Randomized
+    Given(nd.Array<f64>)
+}
+/// The fast approximate algorithm of J. T. Vogelstein and others, "Fast approximate quadratic programming for graph matching", PLOS One
+/// 10, 2015: steps of Frank and Wolfe between permutations, then the permutation next to where they end.
+pub struct Faq {
+    /// Pairs that are fixed: a node of `a`, a node of `b`.
+    pub partial_match: Vec<(u64, u64)> = []
+    pub p0: FaqStart = .Barycenter
+    /// Lets chance decide between equally good pairs.
+    pub shuffle_input: bool = false
+    pub maxiter: u64 = 30
+    /// The search ends when a step is shorter, per root of the number of free pairs.
+    pub tol: f64 = 0.03
+}
+/// Exchanges two pairs as long as that helps.
+pub struct TwoOpt {
+    pub partial_match: Vec<(u64, u64)> = []
+    /// Pairs to start with; they may change.
+    pub partial_guess: Vec<(u64, u64)> = []
+}
+pub enum QapMethod { Faq(Faq), TwoOpt(TwoOpt) }
+
+pub struct QapResult {
+    /// The node of `b` for each node of `a`.
+    pub col_ind: Vec<u64>
+    pub fun: f64
+    pub nit: u64
+}
+
+/// Pairs the nodes of two graphs so that the sum of a[i, j] * b[p[i], p[j]] is small, or with `maximize` large. Finds a good pairing,
+/// which need not be the best one.
+pub fn quadratic_assignment(a: nd.Array<f64>, b: nd.Array<f64>, mut rng: nprand.Generator, maximize: bool = false, method: QapMethod = .Faq(Faq {})) -> QapResult {
+    assert a.shape.len() == 2 && a.shape[0] == a.shape[1] && a.shape == b.shape
+    let n = a.shape[0]
+    let fixed = match method { .Faq(o) => o.partial_match.clone(), .TwoOpt(o) => o.partial_match.clone() }
+    check_pairs(fixed, n)
+    if fixed.len() == n {
+        let p = std.Vec.filled(n, 0u64)
+        for (i, j) in fixed { p[i] = j }
+        let fun = assign_score(a.data, b.data, p)
+        return QapResult { col_ind: p, fun, nit: 0 }
+    }
+    match method {
+        .Faq(o) => faq(a.data, b.data, n, mut rng, maximize, o),
+        .TwoOpt(o) => two_opt(a.data, b.data, n, mut rng, maximize, o),
+    }
+}
+priv fn check_pairs(pairs: [(u64, u64)], n: u64) {
+    let left = std.Vec.filled(n, false)
+    let right = std.Vec.filled(n, false)
+    for (i, j) in pairs {
+        assert i < n && j < n && !left[i] && !right[j]
+        left[i] = true
+        right[j] = true
+    }
+}
+priv fn assign_score(a: [f64], b: [f64], p: [u64]) -> f64 {
+    let n = p.len()
+    let parts = Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        let row = b[p[i] * n..(p[i] + 1) * n]
+        for j in 0..n { parts.push(a[i * n + j] * row[p[j]]) }
+    }
+    nd.of([n * n], parts).sum()
+}
+/// The matched nodes first, then the others in order.
+priv fn matched_first(matched: [u64], n: u64) -> Vec<u64> {
+    let seen = std.Vec.filled(n, false)
+    let out = matched.to_vec()
+    for i in matched { seen[i] = true }
+    for i in 0..n { if !seen[i] { out.push(i) } }
+    out
+}
+/// The part of a square matrix with these rows and columns.
+priv fn part(a: [f64], n: u64, rows: [u64], cols: [u64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(rows.len() * cols.len())
+    for i in rows { for j in cols { out.push(a[i * n + j]) } }
+    out
+}
+priv fn faq(a: [f64], b: [f64], n: u64, mut rng: nprand.Generator, maximize: bool, o: Faq) -> QapResult {
+    assert o.maxiter > 0 && o.tol > 0.0
+    let s = o.partial_match.len()
+    let m = n - s
+    let p = faq_start(o.p0, m, mut rng)
+    let order_a = matched_first(o.partial_match.map { q => q.0 }, n)
+    let order_b = matched_first(o.partial_match.map { q => q.1 }, n)
+    if o.shuffle_input { rng.shuffle(mut order_b[s..n]) }
+    let (known_a, free_a) = (order_a[0..s].to_vec(), order_a[s..n].to_vec())
+    let (known_b, free_b) = (order_b[0..s].to_vec(), order_b[s..n].to_vec())
+    let a21 = part(a, n, free_a, known_a)
+    let b21 = part(b, n, free_b, known_b)
+    let a12 = part(a, n, known_a, free_a)
+    let b12 = part(b, n, known_b, free_b)
+    let a22 = part(a, n, free_a, free_a)
+    let b22 = part(b, n, free_b, free_b)
+    let a22t = linalg.transposed(a22, m, m)
+    let b22t = linalg.transposed(b22, m, m)
+    let fixed = std.Vec.filled(m * m, 0.0f64)
+    if s > 0 {
+        let one = linalg.matmul(a21, linalg.transposed(b21, m, s), m, s, m)
+        let two = linalg.matmul(linalg.transposed(a12, s, m), b12, m, s, m)
+        for k in 0..m * m { fixed[k] = one[k] + two[k] }
+    }
+    let nit: u64 = 0
+    while nit < o.maxiter {
+        nit += 1
+        let one = linalg.matmul(linalg.matmul(a22, p, m, m, m), b22t, m, m, m)
+        let two = linalg.matmul(linalg.matmul(a22t, p, m, m, m), b22, m, m, m)
+        let slope = Vec.from_fn(m * m, { k => fixed[k] + one[k] + two[k] })
+        let cols = assigned(slope, m, maximize)
+        // the value on the way from the permutation to p is a quadratic function of the share of p
+        let r = p.clone()
+        for i in 0..m { r[i * m + cols[i]] -= 1.0 }
+        let ar = linalg.matmul(a22t, r, m, m, m)
+        let br = linalg.matmul(b22, linalg.transposed(r, m, m), m, m, m)
+        let (bend, linear): (f64, f64) = (0.0, 0.0)
+        for i in 0..m {
+            for j in 0..m {
+                bend += ar[j * m + i] * br[i * m + j]
+                linear += ar[i * m + j] * b22[j * m + cols[i]] + a22[i * m + j] * br[cols[i] * m + j]
+            }
+        }
+        for k in 0..m * m { linear += r[k] * fixed[k] }
+        let sign: f64 = if maximize { -1.0 } else { 1.0 }
+        let best = -linear / (2.0 * bend)
+        let share = if bend * sign > 0.0 && best >= 0.0 && best <= 1.0 { best } else if (bend + linear) * sign < 0.0 { 1.0 } else { 0.0 }
+        let moved: f64 = 0.0
+        for k in 0..m * m {
+            let step = (1.0 - share) * r[k]
+            moved += step * step
+        }
+        for i in 0..m {
+            for j in 0..m { p[i * m + j] = share * p[i * m + j] + (1.0 - share) * (if j == cols[i] { 1.0 } else { 0.0 }) }
+        }
+        if std.f64.sqrt(moved) / std.f64.sqrt(m.to_f64()) < o.tol { break }
+    }
+    let last = assigned(p, m, true)
+    let col_ind = std.Vec.filled(n, 0u64)
+    for i in 0..s { col_ind[known_a[i]] = known_b[i] }
+    for i in 0..m { col_ind[free_a[i]] = free_b[last[i]] }
+    let fun = assign_score(a, b, col_ind)
+    QapResult { col_ind, fun, nit }
+}
+priv fn assigned(cost: [f64], m: u64, maximize: bool) -> Vec<u64> {
+    let pairs = linear_sum_assignment(nd.array([m, m], cost), maximize) ?? ([], [])
+    // otherwise a graph holds a number that is infinite or not a number
+    assert pairs.1.len() == m
+    pairs.1.clone()
+}
+priv fn faq_start(p0: FaqStart, m: u64, mut rng: nprand.Generator) -> Vec<f64> {
+    let even = 1.0 / m.to_f64()
+    match p0 {
+        .Barycenter => std.Vec.filled(m * m, even),
+        .Randomized => {
+            let k = Vec.with_capacity<f64>(m * m)
+            for _ in 0..m * m { k.push(rng.uniform(0.0, 1.0)) }
+            doubly_stochastic(mut k, m)
+            k.map { x => (even + x) / 2.0 }
+        }
+        .Given(g) => {
+            assert g.shape == [m, m]
+            for i in 0..m {
+                let (row, col): (f64, f64) = (0.0, 0.0)
+                for j in 0..m {
+                    assert g.data[i * m + j] >= 0.0
+                    row += g.data[i * m + j]
+                    col += g.data[j * m + i]
+                }
+                assert std.f64.abs(row - 1.0) <= 1.001e-5 && std.f64.abs(col - 1.0) <= 1.001e-5
+            }
+            g.data.clone()
+        }
+    }
+}
+/// Scales rows and columns until all add up to 1 within 1e-3, as R. Sinkhorn and P. Knopp do.
+priv fn doubly_stochastic(mut p: Vec<f64>, m: u64) {
+    let r = std.Vec.filled(m, 1.0f64)
+    let first = p.clone()
+    let c = zeros(m)
+    for step in 0u64..1001 {
+        let (down, across) = (zeros(m), zeros(m))
+        for i in 0..m {
+            for j in 0..m {
+                down[j] += p[i * m + j]
+                across[i] += p[i * m + j]
+            }
+        }
+        let far: f64 = 0.0
+        for i in 0..m { far = std.f64.max(far, std.f64.max(std.f64.abs(down[i] - 1.0), std.f64.abs(across[i] - 1.0))) }
+        if far < 1e-3 || step == 1000 { return }
+        // the first scaling comes before the first look at the sums, and its rows start at 1
+        for _ in 0u64..(if step == 0 { 2 } else { 1 }) {
+            let sums = linalg.matmul(r, first, 1, m, m)
+            for j in 0..m { c[j] = 1.0 / sums[j] }
+            let sums = linalg.matvec(first, c, m, m)
+            for i in 0..m { r[i] = 1.0 / sums[i] }
+        }
+        for i in 0..m { for j in 0..m { p[i * m + j] = r[i] * first[i * m + j] * c[j] } }
+    }
+}
+priv fn two_opt(a: [f64], b: [f64], n: u64, mut rng: nprand.Generator, maximize: bool, o: TwoOpt) -> QapResult {
+    check_pairs(o.partial_guess, n)
+    let p = std.Vec.filled(n, ASSIGN_NONE)
+    let taken = std.Vec.filled(n, false)
+    let free = std.Vec.filled(n, true)
+    for (i, j) in o.partial_guess {
+        p[i] = j
+        taken[j] = true
+    }
+    for (i, j) in o.partial_match {
+        p[i] = j
+        taken[j] = true
+        free[i] = false
+    }
+    let left: Vec<u64> = []
+    for j in 0..n { if !taken[j] { left.push(j) } }
+    rng.shuffle(mut left)
+    let used: u64 = 0
+    for i in 0..n {
+        if p[i] != ASSIGN_NONE { continue }
+        p[i] = left[used]
+        used += 1
+    }
+    // a guess that wants a node of b which is matched elsewhere leaves one over
+    assert used == left.len()
+    let nodes: Vec<u64> = []
+    for i in 0..n { if free[i] { nodes.push(i) } }
+    let at = linalg.transposed(a, n, n)
+    let bt = linalg.transposed(b, n, n)
+    let sign: f64 = if maximize { -1.0 } else { 1.0 }
+    let blur = 1e-14 * n.to_f64() * norm2(a) * norm2(b)
+    let best = assign_score(a, b, p)
+    let nit: u64 = 0
+    let again = true
+    while again {
+        again = false
+        for s in 0..nodes.len() {
+            for t in s..nodes.len() {
+                nit += 1
+                let (i, j) = (nodes[s], nodes[t])
+                if i == j { continue }
+                let gain = swap_gain(a, b, p, i, j) + swap_gain(at, bt, p, i, j) + corner_gain(a, b, n, p, i, j)
+                if gain * sign > blur { continue }
+                p.swap(i, j)
+                // within rounding only the whole sum tells
+                let now = assign_score(a, b, p)
+                if (now - best) * sign < 0.0 {
+                    best = now
+                    again = true
+                    break
+                }
+                p.swap(i, j)
+            }
+            if again { break }
+        }
+    }
+    QapResult { col_ind: p, fun: best, nit }
+}
+/// What an exchange of p[i] and p[j] adds in rows i and j, without the columns i and j.
+priv fn swap_gain(a: [f64], b: [f64], p: [u64], i: u64, j: u64) -> f64 {
+    let n = p.len()
+    let (ai, aj) = (a[i * n..(i + 1) * n], a[j * n..(j + 1) * n])
+    let (bi, bj) = (b[p[i] * n..(p[i] + 1) * n], b[p[j] * n..(p[j] + 1) * n])
+    let sum: f64 = 0.0
+    for k in 0..n {
+        if k == i || k == j { continue }
+        sum += (ai[k] - aj[k]) * (bj[p[k]] - bi[p[k]])
+    }
+    sum
+}
+priv fn corner_gain(a: [f64], b: [f64], n: u64, p: [u64], i: u64, j: u64) -> f64 {
+    let (q, r) = (p[i], p[j])
+    (a[i * n + i] - a[j * n + j]) * (b[r * n + r] - b[q * n + q]) + (a[i * n + j] - a[j * n + i]) * (b[r * n + q] - b[q * n + r])
+}

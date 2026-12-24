@@ -2,9 +2,66 @@ namespace sparse_check
 
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
-    match c.name {
-        _ => fail .Skip,
+    let parts = c.name.split(".")
+    for f in ["csr", "csc", "coo", "bsr", "dia", "lil", "dok"] { if parts[0] == f { return on_array(c, f, if parts[1] == "conj" { "conjugate" } else { parts[1] })? } }
+    match try { on_graph(c)? } {
+        .Ok(v) => v,
+        .Err(_) => building(c)?,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    // the format of an answer is the package's own choice
+    let plain = replay.Case { name: c.name.clone(), args: Vec.new<replay.Arg>(), want: unformatted(c.want), from: c.from.clone(), to: c.to.clone(), mixed: c.mixed }
+    let got = try { answer(c)? }
+    if c.name.ends_with(".nonzero") {
+        // the original lists the places in the order in which they are stored
+        plain.want = in_order(plain.want) ?? .None
+        return replay.verdict(plain, try { in_order(answer(c)?)? })
+    }
+    if got is .Ok(v) {
+        if !replay.matches(v, plain.want) { if (theirs(c, v) ?? .None) is .Some(why) { return .Theirs(why) } }
+        if (is_sparse(v) || is_sparse(plain.want)) && !replay.matches(v, plain.want) && free_zeros(c.name) {
+            plain.want = filled(plain.want) ?? .None
+            return replay.verdict(plain, try { filled(v)? })
+        }
+    }
+    // the original takes a node's own edge off its sum again; what is left is as good as the rounding of the sum with it
+    if c.name == "laplacian" { return replay.verdict(plain, got, replay.Loose { rel: 1e-8 }) }
+    replay.verdict(plain, got)
+}
+/// Whether an answer is compared as a full array when it is not the same as a sparse one.
+///
+/// Assignment: the original stores the zeros that are assigned in some formats and drops them in others; here none is stored. Blocks and
+/// diagonals: zeros in them are stored or not as the original goes through one format or another. Sums and products: a sum that comes out as 0 or
+/// as 1e-17, by the order of adding up, is dropped or stored. A part that is read is full or sparse in the original by its keys. Changes of
+/// format: the size of the blocks, and with it the zeros in them, may be chosen.
+priv fn free_zeros(name: str) -> bool {
+    for start in ["bsr.", "dia.", "lil.multiply", "dok.add", "coo.add", "coo.sub", "dok.setdiag", "lil.setdiag", "kron", "block_diag"] { if name.starts_with(start) { return true } }
+    for end in [".setitem", ".getitem", ".matmul", ".dot", ".tobsr", ".asformat"] { if name.ends_with(end) { return true } }
+    false
+}
+/// Lists of places, one for each dimension, as an array with the places in order.
+fn in_order(v: replay.Val) -> replay.Val fails { replay.Skip } {
+    let coords = Vec.new<Vec<u64>>()
+    let shape = Vec.new<u64>()
+    if v is .List(l) {
+        for x in l {
+            let of = as_u64(x.list()?)
+            let most: u64 = 0
+            for i in of { most = std.num.max(most, i + 1) }
+            shape.push(most)
+            coords.push(of)
+        }
+    }
+    let n = coords[0].len()
+    sp(sparse.coo(shape, coords, std.Vec.filled(n, true)))
+}
+fn unformatted(v: replay.Val) -> replay.Val {
+    if v is .List(l) {
+        let out = Vec.new<replay.Val>()
+        for x in l { out.push(if x is .Text(t) { if t.starts_with("sparse:") { .Text("sparse") } else { x.clone() } } else { unformatted(x) }) }
+        return .List(out)
+    }
+    v.clone()
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }

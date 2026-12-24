@@ -1,0 +1,258 @@
+namespace scilinalg
+
+// The QR form of a matrix that gains or loses a row or a column, or a product of two lists, without the matrix itself.
+
+pub struct QrPair<T> { pub q: nd.Array<T>, pub r: nd.Array<T> }
+@derive(Copy, Eq)
+pub enum Line { Row, Col }
+
+/// A = W^H R. W has k rows of m numbers and is Q^H; R has k rows of n. With k < m it is the thin form.
+struct Factors<T> { w: Vec<T>, r: Vec<T>, m: u64, k: u64, n: u64 }
+/// Rows i and j of both factors turn so that `s` gets a 0 at j. R is 0 to the left of column `from`.
+fn Factors.turn<T: Scalar + Copy>(mut f: Factors<T>, mut s: [T], i: u64, j: u64, from: u64) {
+    if is_zero(s[j]) { return }
+    let (c, d, kept) = turn_of(s[i], s[j])
+    s[i] = kept
+    s[j] = zero()
+    Scalar.turn_runs(mut f.w, i * f.m, j * f.m, f.m, c, d)
+    if from < f.n { Scalar.turn_runs(mut f.r, i * f.n + from, j * f.n + from, f.n - from, c, d) }
+}
+/// Takes the number in row i and column c of R away with a turn against row c.
+fn Factors.clear<T: Scalar + Copy>(mut f: Factors<T>, c: u64, i: u64) {
+    let (p, q) = (c * f.n + c, i * f.n + c)
+    if is_zero(f.r[q]) { return }
+    let (a, b, kept) = turn_of(f.r[p], f.r[q])
+    Scalar.turn_runs(mut f.r, p, q, f.n - c, a, b)
+    f.r[p] = kept
+    f.r[q] = zero()
+    Scalar.turn_runs(mut f.w, c * f.m, i * f.m, f.m, a, b)
+}
+/// Takes away the numbers just below the diagonal of R from column `from` on.
+fn Factors.straighten<T: Scalar + Copy>(mut f: Factors<T>, from: u64) { for c in from..std.num.max(from, std.num.min(f.n, std.num.max(f.k, 1) - 1)) { f.clear(c, c + 1) } }
+/// W u, and what is left of u outside the span of Q as a list of length 1 with its size; the size is 0 when nothing is left.
+fn Factors.split<T: Scalar + Copy>(f: Factors<T>, u: [T]) -> (Vec<T>, Vec<T>, f64) {
+    let s = mul_rows(f.w, u, f.k, f.m)
+    let rest = copied(u)
+    let whole = length(u, 0, 1, f.m)
+    for i in 0..f.k { Scalar.add_from(mut rest, 0, neg(s[i]), conj_of(f.w[i * f.m..(i + 1) * f.m]), 0, f.m) }
+    let size = length(rest, 0, 1, f.m)
+    // once more where most of u is gone, as only then its rounding errors count. Daniel, Gragg, Kaufman and Stewart.
+    if size <= 0.7071067811865476 * whole {
+        let more = mul_rows(f.w, rest, f.k, f.m)
+        for i in 0..f.k {
+            Scalar.add_from(mut rest, 0, neg(more[i]), conj_of(f.w[i * f.m..(i + 1) * f.m]), 0, f.m)
+            s[i] = Scalar.plus(s[i], more[i])
+        }
+        let last = length(rest, 0, 1, f.m)
+        if last <= 0.7071067811865476 * size { return (s, rest, 0.0) }
+        size = last
+    }
+    for i in 0..f.m { rest[i] = Scalar.scaled(rest[i], 1.0 / size) }
+    (s, rest, size)
+}
+priv fn mul_rows<T: Scalar + Copy>(w: [T], u: [T], k: u64, m: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(k)
+    for i in 0..k { out.push(Scalar.dot_run(w, i * m, u, 0, m, false)) }
+    out
+}
+/// Q gets one more column at right angles to the others.
+fn Factors.widen<T: Scalar + Copy>(mut f: Factors<T>, column: [T]) {
+    for x in column { f.w.push(Scalar.conj(x)) }
+    for _ in 0..f.n { f.r.push(zero()) }
+    f.k += 1
+}
+fn Factors.drop_last<T: Scalar + Copy>(mut f: Factors<T>) {
+    f.k -= 1
+    f.w.truncate(f.k * f.m)
+    f.r.truncate(f.k * f.n)
+}
+/// A direction outside the span of Q, which is thin: the axis that has least in common with it.
+fn Factors.outside<T: Scalar + Copy>(f: Factors<T>) -> Vec<T> {
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for j in 0..f.m {
+        let size = length(f.w, j, f.m, f.k)
+        if size < least {
+            least = size
+            best = j
+        }
+    }
+    let axis = std.Vec.filled(f.m, zero<T>())
+    axis[best] = one()
+    f.split(axis).1
+}
+fn Factors.delete_row<T: Scalar + Copy>(mut f: Factors<T>, at_: u64) {
+    let thin = f.k < f.m
+    let s = Vec.new<T>()
+    if thin {
+        let axis = std.Vec.filled(f.m, zero<T>())
+        axis[at_] = one()
+        let (inner, rest, size) = f.split(axis)
+        s = inner
+        s.push(real(size))
+        let column = if size > 0.0 { rest } else { f.outside() }
+        f.widen(column)
+        // everything goes to the last column of Q, which is then the axis itself
+        for back in 0..f.k - 1 { f.turn(mut s, f.k - 1, f.k - 2 - back, std.num.min(f.k - 2 - back, f.n)) }
+        f.drop_last()
+    } else {
+        for i in 0..f.k { s.push(Scalar.own(f.w[i * f.m + at_])) }
+        for back in 1..f.k { f.turn(mut s, f.k - 1 - back, f.k - back, std.num.min(f.k - 1 - back, f.n)) }
+        f.k -= 1
+        f.w = copied(f.w[f.m..f.w.len()])
+        f.r = copied(f.r[f.n..f.r.len()])
+    }
+    // the row of A is now 0 in Q
+    let (m, k) = (f.m, f.k)
+    let w = Vec.with_capacity<T>(k * (m - 1))
+    for i in 0..k { for j in 0..m { if j != at_ { w.push(Scalar.own(f.w[i * m + j])) } } }
+    f.w = w
+    f.m = m - 1
+}
+fn Factors.delete_col<T: Scalar + Copy>(mut f: Factors<T>, at_: u64, thin: bool) {
+    let (n, k) = (f.n, f.k)
+    let r = Vec.with_capacity<T>(k * (n - 1))
+    for i in 0..k { for j in 0..n { if j != at_ { r.push(Scalar.own(f.r[i * n + j])) } } }
+    f.r = r
+    f.n = n - 1
+    f.straighten(at_)
+    if thin { f.drop_last() }
+}
+fn Factors.insert_row<T: Scalar + Copy>(mut f: Factors<T>, u: [T], at_: u64) {
+    let (m, k) = (f.m, f.k)
+    let thin = k < m
+    let w = Vec.with_capacity<T>((k + 1) * (m + 1))
+    for i in 0..k + 1 { for j in 0..m + 1 { w.push(if i == k { if j == at_ { one() } else { zero() } } else if j == at_ { zero() } else { Scalar.own(f.w[i * m + (if j < at_ { j } else { j - 1 })]) }) } }
+    f.w = w
+    f.m = m + 1
+    f.k = k + 1
+    for x in u { f.r.push(Scalar.own(x)) }
+    for c in 0..std.num.min(k, f.n) { f.clear(c, k) }
+    if thin { f.drop_last() }
+}
+fn Factors.insert_col<T: Scalar + Copy>(mut f: Factors<T>, u: [T], at_: u64, rcond: f64) fails { Error } {
+    let s = Vec.new<T>()
+    if f.k < f.m {
+        let (inner, rest, size) = f.split(u)
+        let whole = length(u, 0, 1, f.m)
+        if !(size > 0.0) || size / (whole + length(inner, 0, 1, f.k)) < rcond { fail .Singular }
+        s = inner
+        s.push(real(size))
+        f.widen(rest)
+    } else { s = mul_rows(f.w, u, f.k, f.m) }
+    let (n, k) = (f.n, f.k)
+    let r = Vec.with_capacity<T>(k * (n + 1))
+    for i in 0..k { for j in 0..n + 1 { r.push(if j == at_ { zero() } else { Scalar.own(f.r[i * n + (if j < at_ { j } else { j - 1 })]) }) } }
+    f.r = r
+    f.n = n + 1
+    for back in 1..k - std.num.min(k - 1, at_) {
+        let i = k - back
+        f.turn(mut s, i - 1, i, std.num.min(i, f.n))
+    }
+    for i in 0..k { f.r[i * f.n + at_] = Scalar.own(s[i]) }
+}
+/// A + u v^H
+fn Factors.add<T: Scalar + Copy>(mut f: Factors<T>, u: [T], v: [T]) {
+    let thin = f.k < f.m
+    let s = Vec.new<T>()
+    if thin {
+        let (inner, rest, size) = f.split(u)
+        s = inner
+        s.push(real(size))
+        f.widen(if size > 0.0 { rest } else { f.outside() })
+    } else { s = mul_rows(f.w, u, f.k, f.m) }
+    for back in 1..f.k {
+        let i = f.k - back
+        f.turn(mut s, i - 1, i, std.num.min(i - 1, f.n))
+    }
+    if f.k > 0 { Scalar.add_from(mut f.r, 0, s[0], conj_of(v), 0, f.n) }
+    f.straighten(0)
+    if thin { f.drop_last() }
+}
+
+/// The factors of one matrix of the stack.
+priv fn factors<T: Scalar + Copy>(st: Stack, q: nd.Array<T>, r: nd.Array<T>, i: u64) -> Factors<T> fails { Error } {
+    let (m, k) = sides(q.shape)
+    let (rows, n) = sides(r.shape)
+    assert rows == k && (k == m || k == n && k < m)
+    let (x, y) = (st.part(q, 2, i), st.part(r, 2, i))
+    finite(x)?
+    finite(y)?
+    Factors { w: turned_h(x, m, k), r: y, m, k, n }
+}
+priv fn index_of(k: i64, n: u64) -> u64 {
+    let at_ = if k < 0 { k + n.to_i64() } else { k }
+    assert at_ >= 0 && at_ <= n.to_i64()
+    at_.to_u64()
+}
+priv fn joined<T: Scalar + Copy>(st: Stack, all: [Factors<T>]) -> QrPair<T> {
+    let (q, r) = (Vec.new<T>(), Vec.new<T>())
+    let (m, k, n) = if all.len() > 0 { (all[0].m, all[0].k, all[0].n) } else { (0u64, 0u64, 0u64) }
+    for f in all {
+        q.append_move(turned_h(f.w, k, m))
+        r.append_move(copied(f.r))
+    }
+    QrPair { q: nd.of(st.shape([m, k]), q), r: nd.of(st.shape([k, n]), r) }
+}
+/// The QR form of A = Q R without `p` rows or columns from `k` on; k below 0 counts from the end. Q may be square or thin.
+pub fn qr_delete<T: Scalar + Copy>(q: nd.Array<T>, r: nd.Array<T>, k: i64, p: u64 = 1, which: Line = .Row) -> QrPair<T> fails { Error } {
+    let st = stack_of(q.shape, 2).with(r.shape, 2)
+    let (m, wide) = sides(q.shape)
+    let n = sides(r.shape).1
+    let long = if which is .Row { m } else { n }
+    let at_ = index_of(k, long)
+    assert p > 0 && at_ + p <= long
+    let all = Vec.new<Factors<T>>()
+    for i in 0..st.many {
+        let f = factors(st, q, r, i)?
+        for _ in 0..p { if which is .Row { f.delete_row(at_) } else { f.delete_col(at_, wide < m) } }
+        all.push(f)
+    }
+    joined(st, all)
+}
+/// The QR form of A = Q R with rows or columns u put in before `k`. u is a list, or a matrix with several rows (columns).
+/// A column for a thin Q fails as `Singular` when it lies in the span of Q but for a share of `rcond`.
+pub fn qr_insert<T: Scalar + Copy>(q: nd.Array<T>, r: nd.Array<T>, u: nd.Array<T>, k: i64, which: Line = .Row, rcond: f64 = 2.220446049250313e-16) -> QrPair<T> fails { Error } {
+    let own = side_rank(u.shape)
+    let st = stack_of(q.shape, 2).with(r.shape, 2).with(u.shape, own)
+    let m = sides(q.shape).0
+    let n = sides(r.shape).1
+    let row = which is .Row
+    let (long, other_) = if row { (m, n) } else { (n, m) }
+    let at_ = index_of(k, long)
+    let last = u.shape.len() - 1
+    let p = if own == 1 { 1 } else if row { u.shape[last - 1] } else { u.shape[last] }
+    assert u.shape[if own == 1 || row { last } else { last - 1 }] == other_
+    let all = Vec.new<Factors<T>>()
+    for i in 0..st.many {
+        let f = factors(st, q, r, i)?
+        let x = st.part(u, own, i)
+        finite(x)?
+        let lines = if row || own == 1 { x } else { turned(x, m, p) }
+        for j in 0..p {
+            let line = lines[j * other_..(j + 1) * other_]
+            if row { f.insert_row(line, at_ + j) } else { f.insert_col(line, at_ + j, rcond)? }
+        }
+        all.push(f)
+    }
+    joined(st, all)
+}
+/// The QR form of A + u v^H for A = Q R. u and v are lists, or matrices with the same number of columns.
+pub fn qr_update<T: Scalar + Copy>(q: nd.Array<T>, r: nd.Array<T>, u: nd.Array<T>, v: nd.Array<T>) -> QrPair<T> fails { Error } {
+    let own = side_rank(u.shape)
+    let st = stack_of(q.shape, 2).with(r.shape, 2).with(u.shape, own).with(v.shape, own)
+    let m = sides(q.shape).0
+    let n = sides(r.shape).1
+    let p = if own == 1 { 1 } else { u.shape[u.shape.len() - 1] }
+    assert u.shape[u.shape.len() - own] == m && v.shape[v.shape.len() - own] == n && (own == 1 || v.shape[v.shape.len() - 1] == p)
+    let all = Vec.new<Factors<T>>()
+    for i in 0..st.many {
+        let f = factors(st, q, r, i)?
+        let (x, y) = (turned(st.part(u, own, i), m, p), turned(st.part(v, own, i), n, p))
+        finite(x)?
+        finite(y)?
+        for j in 0..p { f.add(x[j * m..(j + 1) * m], y[j * n..(j + 1) * n]) }
+        all.push(f)
+    }
+    joined(st, all)
+}

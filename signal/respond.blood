@@ -1,0 +1,171 @@
+namespace signal
+
+/// Where a response is worked out: at so many places spread over the band, or at these.
+pub enum Points {
+    Count(u64)
+    At(Vec<f64>)
+}
+/// What a filter does to each frequency w: h is by how much it grows and turns it.
+pub struct Response { pub w: nd.Array<f64>, pub h: nd.Array<fourier.Complex> }
+
+/// Whether the two lists passed to `findfreqs` are polynomials or the zeros and poles themselves.
+@derive(Copy, Eq) pub enum Given { Ba, Zp }
+/// `n` frequencies that show what is worth seeing of an analog filter.
+pub fn findfreqs(num: [fourier.Complex], den: [fourier.Complex], n: u64, kind: Given = .Ba) -> nd.Array<f64> fails { linalg.Error } {
+    let p = if kind == Given.Ba { roots_of(den)? } else { den.to_vec() }
+    let z = if kind == Given.Ba { roots_of(num)? } else { num.to_vec() }
+    if p.len() == 0 { p = [c(-1000.0, 0.0)] }
+    let low = std.f64.INFINITY
+    let high: f64 = 0.0
+    for i in 0..p.len() + z.len() {
+        let x = if i < p.len() { p[i] } else { z[i - p.len()] }
+        if x.im < 0.0 || (i >= p.len() && nd.c_abs(x) >= 1e5) { continue }
+        // one at the origin counts as one at 1
+        let at_zero = if nd.c_abs(x) < 1e-10 { 1.0 } else { 0.0 }
+        high = std.f64.max(high, 3.0 * std.f64.abs(x.re + at_zero) + 1.5 * x.im)
+        low = std.f64.min(low, std.f64.abs(x.re + at_zero) + 2.0 * x.im)
+    }
+    let from = std.f64.round_ties_even(std.f64.log10(0.1 * low) - 0.5)
+    let to = std.f64.round_ties_even(std.f64.log10(high) + 0.5)
+    nd.logspace(from, to, n, 10.0)
+}
+priv fn value_from_roots(r: [fourier.Complex], x: fourier.Complex) -> fourier.Complex {
+    let y = c(1.0, 0.0)
+    for z in r { y = y.mul(x.sub(z)) }
+    y
+}
+priv fn wide_of<T: Sample + Copy>(x: [T]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(x.len())
+    for v in x { out.push(Sample.wide(v)) }
+    out
+}
+/// The response of an analog filter at s = i w.
+pub fn freqs<T: Sample + Copy>(b: [T], a: [T], at: Points = .Count(200)) -> Response fails { linalg.Error } {
+    let num = wide_of(b)
+    let den = wide_of(a)
+    let w = match at {
+        .Count(n) => findfreqs(num, den, n)?,
+        .At(x) => nd.list(x),
+    }
+    let h = Vec.with_capacity<fourier.Complex>(w.data.len())
+    for x in w.data { h.push(nd.c_div(value_at(num, c(0.0, x)), value_at(den, c(0.0, x)))) }
+    Response { w, h: nd.list(h) }
+}
+pub fn freqs_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, at: Points = .Count(200)) -> Response fails { linalg.Error } {
+    let w = match at {
+        .Count(n) => findfreqs(z, p, n, .Zp)?,
+        .At(x) => nd.list(x),
+    }
+    let h = Vec.with_capacity<fourier.Complex>(w.data.len())
+    for x in w.data { h.push(nd.c_div(value_from_roots(z, c(0.0, x)).scale(k), value_from_roots(p, c(0.0, x)))) }
+    Response { w, h: nd.list(h) }
+}
+
+/// `worN` is where: a count spreads over half the circle, or the `whole`; places are in units of `fs`, the sampling rate (2 pi: radians a sample).
+/// `include_nyquist` ends at fs / 2 instead of one step before it.
+pub struct Freqz { pub worN: Points = .Count(512), pub whole: bool = false, pub fs: f64 = 6.283185307179586, pub include_nyquist: bool = false }
+/// The frequencies in radians a sample.
+priv fn turns(o: Freqz) -> Vec<f64> {
+    match o.worN {
+        .Count(n) => {
+            let end = o.include_nyquist && !o.whole
+            nd.linspace(0.0, if o.whole { 2.0 * std.f64.PI } else { std.f64.PI }, n, endpoint: end).data.clone()
+        }
+        .At(x) => {
+            let out = Vec.with_capacity<f64>(x.len())
+            for v in x { out.push(2.0 * std.f64.PI * v / o.fs) }
+            out
+        }
+    }
+}
+priv fn in_units(w: [f64], fs: f64) -> nd.Array<f64> { nd.list(w).with(.Mul, fs / (2.0 * std.f64.PI)) }
+/// The response of the filter b over a at z = exp(i w).
+pub fn freqz<T: Sample + Copy>(b: [T], a: [T], o: Freqz = Freqz {}) -> Response {
+    let w = turns(o)
+    if a.len() == 1 { if o.worN is .Count(n) { if n > 0 { return Response { w: in_units(w, o.fs), h: fir_response(b, a[0], n, o) } } } }
+    let num = reversed(b)
+    let den = reversed(a)
+    let h = Vec.with_capacity<fourier.Complex>(w.len())
+    for x in w {
+        let z = turn(-x)
+        h.push(nd.c_div(poly_wide(num, z), poly_wide(den, z)))
+    }
+    Response { w: in_units(w, o.fs), h: nd.list(h) }
+}
+priv fn poly_wide<T: Sample + Copy>(p: [T], x: fourier.Complex) -> fourier.Complex {
+    let y = c(0.0, 0.0)
+    for v in p { y = y.mul(x).add(Sample.wide(v)) }
+    y
+}
+/// Of a filter without feedback one transform gives the whole response.
+priv fn fir_response<T: Sample + Copy>(b: [T], a0: T, n: u64, o: Freqz) -> nd.Array<fourier.Complex> {
+    let size = if o.whole { n } else if o.include_nyquist { std.num.max(2 * (n - 1), 1) } else { 2 * n }
+    // what is longer than the circle goes round it
+    let x = std.Vec.filled(size, c(0.0, 0.0))
+    for i in 0..b.len() { x[i % size] = x[i % size].add(Sample.wide(b[i])) }
+    let y = nd.fft(nd.list(x))
+    let out = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n { out.push(nd.c_div(y.data[i], Sample.wide(a0))) }
+    nd.list(out)
+}
+/// Many filters at once: the coefficients run along the first dimension of b and a, and the other dimensions stretch to each other and to those of w.
+pub fn freqz_each<T: Sample + Copy>(b: nd.Array<T>, a: nd.Array<T>, w: nd.Array<f64>, fs: f64 = 6.283185307179586) -> nd.Array<fourier.Complex> requires b.shape.len() > 0 && a.shape.len() > 0 {
+    let z = w.map { x => turn(-2.0 * std.f64.PI * x / fs) }
+    each_value(b, z).zip(each_value(a, z)) { x, y => nd.c_div(x, y) }
+}
+priv fn each_value<T: Sample + Copy>(p: nd.Array<T>, z: nd.Array<fourier.Complex>) -> nd.Array<fourier.Complex> {
+    let y = z.map { _ => c(0.0, 0.0) }
+    for back in 0..p.shape[0] {
+        let row = p.slice([.At((p.shape[0] - 1 - back).to_i64())])
+        y = y.zip(z) { u, v => u.mul(v) }.zip(nd.of(row.shape, wide_of(row.data))) { u, v => u.add(v) }
+    }
+    y
+}
+pub fn freqz_zpk(z: [fourier.Complex], p: [fourier.Complex], k: f64, o: Freqz = Freqz {}) -> Response {
+    let w = turns(o)
+    let h = Vec.with_capacity<fourier.Complex>(w.len())
+    for x in w { h.push(nd.c_div(value_from_roots(z, turn(x)).scale(k), value_from_roots(p, turn(x)))) }
+    Response { w: in_units(w, o.fs), h: nd.list(h) }
+}
+/// The response of second-order sections, which loses nothing where the two polynomials of a long filter would.
+pub fn freqz_sos<T: Sample + Copy>(sos: nd.Array<T>, o: Freqz = Freqz {}) -> Response requires sos.shape.len() == 2 && sos.shape[0] > 0 && sos.shape[1] == 6 {
+    let w = turns(o)
+    let h = std.Vec.filled(w.len(), c(1.0, 0.0))
+    for s in 0..sos.shape[0] {
+        let b = reversed(sos.data[6 * s..6 * s + 3])
+        let a = reversed(sos.data[6 * s + 3..6 * s + 6])
+        assert Sample.size(Sample.minus(a[2], Sample.real(1.0))) == 0.0
+        for i in 0..w.len() {
+            let z = turn(-w[i])
+            h[i] = h[i].mul(nd.c_div(poly_wide(b, z), poly_wide(a, z)))
+        }
+    }
+    Response { w: in_units(w, o.fs), h: nd.list(h) }
+}
+/// The same as `freqz_sos`.
+pub fn sosfreqz<T: Sample + Copy>(sos: nd.Array<T>, o: Freqz = Freqz {}) -> Response { freqz_sos(sos, o) }
+
+/// How many samples each frequency is late. Where that is infinite or not known it is 0, and `singular` counts those places.
+pub struct Delay { pub w: nd.Array<f64>, pub gd: nd.Array<f64>, pub singular: u64 }
+/// J. O. Smith, "Introduction to Digital Filters with Audio Applications": from the polynomial b(z) times the mirrored a(z).
+pub fn group_delay<T: Sample + Copy>(b: [T], a: [T], o: Freqz = Freqz {}) -> Delay {
+    let w = turns(o)
+    let mirrored = Vec.with_capacity<T>(a.len())
+    for v in reversed(a) { mirrored.push(Sample.mirror(v)) }
+    let whole = poly_times(b, mirrored)
+    let ramp = Vec.with_capacity<T>(whole.len())
+    for i in 0..whole.len() { ramp.push(Sample.grown(whole[i], i.to_f64())) }
+    whole.reverse()
+    ramp.reverse()
+    let gd = Vec.with_capacity<f64>(w.len())
+    let singular: u64 = 0
+    for x in w {
+        let z = turn(-x)
+        let d = nd.c_div(poly_wide(ramp, z), poly_wide(whole, z)).re - a.len().to_f64() + 1.0
+        if std.f64.is_finite(d) { gd.push(d) } else {
+            gd.push(0.0)
+            singular += 1
+        }
+    }
+    Delay { w: in_units(w, o.fs), gd: nd.list(gd), singular }
+}

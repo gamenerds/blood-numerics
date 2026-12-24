@@ -1,0 +1,290 @@
+namespace scilinalg
+
+// The steps that take a Hessenberg matrix to a triangle. For real numbers a pair of conjugate eigenvalues stays as a block of
+// two rows with equal numbers on the diagonal. Rows of W are turned with the rows of H, so W ends as Z^H.
+
+/// [a, b; c, d] turned by G = [c, s; -conj(s), c] into its standard form: c = 0, or for real numbers with complex eigenvalues
+/// a = d and b c < 0.
+struct Two<T> { a: T, b: T, c: T, d: T, cos: f64, sin: T }
+
+/// c, s and r with c x + s y = r and c y - conj(s) x = 0. LAPACK's lartg.
+priv fn turn_of<T: Scalar + Copy>(x: T, y: T) -> (f64, T, T) {
+    let g = Scalar.size(y)
+    if g == 0.0 { return (1.0, zero(), Scalar.own(x)) }
+    let f = Scalar.size(x)
+    if f == 0.0 { return if Scalar.is_complex(x) { (0.0, Scalar.scaled(Scalar.conj(y), 1.0 / g), real(g)) } else { (0.0, one(), Scalar.own(y)) } }
+    let r = std.f64.hypot(f, g)
+    let way = Scalar.scaled(x, 1.0 / f)
+    (f / r, Scalar.scaled(Scalar.times(way, Scalar.conj(y)), 1.0 / r), Scalar.scaled(way, r))
+}
+/// LAPACK's lanv2, and for complex numbers one turn that brings an eigenvalue to the top.
+priv fn standard<T: Scalar + Copy>(a: T, b: T, c: T, d: T) -> Two<T> {
+    if is_zero(c) { return Two { a: Scalar.own(a), b: Scalar.own(b), c: zero(), d: Scalar.own(d), cos: 1.0, sin: zero() } }
+    if Scalar.is_complex(a) {
+        let (far, _) = pair_of(a, b, c, d)
+        let top: T = Scalar.make(far.re, far.im)
+        let (cos, sin, _) = turn_of(Scalar.minus(top, d), c)
+        // G A G^H
+        let p = Scalar.plus(Scalar.scaled(a, cos), Scalar.times(sin, c))
+        let q = Scalar.plus(Scalar.scaled(b, cos), Scalar.times(sin, d))
+        let u = Scalar.minus(Scalar.scaled(c, cos), Scalar.times(Scalar.conj(sin), a))
+        let v = Scalar.minus(Scalar.scaled(d, cos), Scalar.times(Scalar.conj(sin), b))
+        return Two { a: Scalar.plus(Scalar.scaled(p, cos), Scalar.times(q, Scalar.conj(sin))), b: Scalar.minus(Scalar.scaled(q, cos), Scalar.times(p, sin)), c: zero(), d: Scalar.minus(Scalar.scaled(v, cos), Scalar.times(u, sin)), cos, sin }
+    }
+    let a = Scalar.re(a)
+    let b = Scalar.re(b)
+    let c = Scalar.re(c)
+    let d = Scalar.re(d)
+    let cos = 1.0
+    let sin = 0.0
+    if b == 0.0 {
+        // the rows change places
+        return Two { a: real(d), b: real(-c), c: zero(), d: real(a), cos: 0.0, sin: one() }
+    }
+    if a - d == 0.0 && (b < 0.0) != (c < 0.0) { return Two { a: real(a), b: real(b), c: real(c), d: real(d), cos, sin: zero() } }
+    let gap = a - d
+    let p = 0.5 * gap
+    let most = std.f64.max(std.f64.abs(b), std.f64.abs(c))
+    let least = std.f64.min(std.f64.abs(b), std.f64.abs(c)) * std.f64.copysign(1.0, b) * std.f64.copysign(1.0, c)
+    let scale = std.f64.max(std.f64.abs(p), most)
+    let z = p / scale * p + most / scale * least
+    if z >= 4.0 * EPS {
+        // real eigenvalues
+        let z = p + std.f64.copysign(std.f64.sqrt(scale) * std.f64.sqrt(z), p)
+        let tau = std.f64.hypot(c, z)
+        return Two { a: real(d + z), b: real(b - c), c: zero(), d: real(d - most / z * least), cos: z / tau, sin: real(c / tau) }
+    }
+    // complex, or nearly equal real ones: make the diagonal equal
+    let sigma = b + c
+    let tau = std.f64.hypot(sigma, gap)
+    cos = std.f64.sqrt(0.5 * (1.0 + std.f64.abs(sigma) / tau))
+    sin = -(p / (tau * cos)) * std.f64.copysign(1.0, sigma)
+    let aa = a * cos + b * sin
+    let bb = b * cos - a * sin
+    let cc = c * cos + d * sin
+    let dd = d * cos - c * sin
+    a = aa * cos + cc * sin
+    b = bb * cos + dd * sin
+    c = cc * cos - aa * sin
+    d = dd * cos - bb * sin
+    let mid = 0.5 * (a + d)
+    a = mid
+    d = mid
+    if c != 0.0 {
+        if b == 0.0 {
+            b = -c
+            c = 0.0
+            let old = cos
+            cos = -sin
+            sin = old
+        } else if (b < 0.0) == (c < 0.0) {
+            // real after all
+            let sab = std.f64.sqrt(std.f64.abs(b))
+            let sac = std.f64.sqrt(std.f64.abs(c))
+            let p = std.f64.copysign(sab * sac, c)
+            let by = 1.0 / std.f64.sqrt(std.f64.abs(b + c))
+            a = mid + p
+            d = mid - p
+            b = b - c
+            c = 0.0
+            let c1 = sab * by
+            let s1 = sac * by
+            let old = cos
+            cos = old * c1 - sin * s1
+            sin = old * s1 + sin * c1
+        }
+    }
+    Two { a: real(a), b: real(b), c: real(c), d: real(d), cos, sin: real(sin) }
+}
+@inline
+priv fn wide_of<T: Scalar>(a: T) -> fourier.Complex { fourier.Complex { re: Scalar.re(a), im: Scalar.im(a) } }
+/// The eigenvalues of [a, b; c, d], the one farther from d first.
+priv fn pair_of<T: Scalar + Copy>(a: T, b: T, c: T, d: T) -> (fourier.Complex, fourier.Complex) {
+    let s = size1(a) + size1(b) + size1(c) + size1(d)
+    if s == 0.0 { return (fourier.Complex { re: 0.0, im: 0.0 }, fourier.Complex { re: 0.0, im: 0.0 }) }
+    let low = wide_of(d)
+    let p = wide_of(a).sub(low).scale(0.5 / s)
+    let bc = wide_of(b).scale(1.0 / s).mul(wide_of(c).scale(1.0 / s))
+    let root = root_of(p.mul(p).add(bc))
+    if p.re * root.re + p.im * root.im < 0.0 { root = root.scale(-1.0) }
+    let z = p.add(root)
+    if z.re == 0.0 && z.im == 0.0 { return (low, low) }
+    // the product of the two distances from d is -b c; a real pair and a conjugate one both come out clean
+    let other = if Scalar.is_complex(a) || root.im == 0.0 { nd.c_div(bc, z).scale(-1.0) } else { p.sub(root) }
+    (low.add(z.scale(s)), low.add(other.scale(s)))
+}
+priv fn root_of(z: fourier.Complex) -> fourier.Complex {
+    let r = std.f64.hypot(z.re, z.im)
+    if r == 0.0 { return fourier.Complex { re: 0.0, im: 0.0 } }
+    let half = std.f64.sqrt(0.5 * (r + std.f64.abs(z.re)))
+    let other = 0.5 * std.f64.abs(z.im) / half
+    if z.re >= 0.0 { fourier.Complex { re: half, im: std.f64.copysign(other, z.im) } } else { fourier.Complex { re: other, im: std.f64.copysign(half, z.im) } }
+}
+/// Whether h[k, k - 1] is as good as 0. The test of Ahues and Tisseur.
+priv fn negligible<T: Scalar + Copy>(h: [T], n: u64, k: u64, lo: u64, hi: u64) -> bool {
+    let sub = size1(h[k * n + k - 1])
+    let tiny = TINY * (n.to_f64() / EPS)
+    if sub <= tiny { return true }
+    let up = size1(h[(k - 1) * n + k - 1])
+    let here = size1(h[k * n + k])
+    let sum = up + here
+    if sum == 0.0 {
+        if k >= lo + 2 { sum += size1(h[(k - 1) * n + k - 2]) }
+        if k + 1 < hi { sum += size1(h[(k + 1) * n + k]) }
+    }
+    if sub > EPS * sum { return false }
+    let over = size1(h[(k - 1) * n + k])
+    let ab = std.f64.max(sub, over)
+    let ba = std.f64.min(sub, over)
+    let gap = size1(Scalar.minus(h[(k - 1) * n + k - 1], h[k * n + k]))
+    let aa = std.f64.max(here, gap)
+    let bb = std.f64.min(here, gap)
+    let s = aa + ab
+    ba * (ab / s) <= std.f64.max(tiny, EPS * (bb * (aa / s)))
+}
+/// The start of (H - p)(H - q) from row m on, up to a factor.
+priv fn first_column<T: Scalar + Copy>(h: [T], n: u64, m: u64, last: u64, p: fourier.Complex, q: fourier.Complex) -> [T; 3] {
+    let h11 = wide_of(h[m * n + m])
+    let h21 = wide_of(h[(m + 1) * n + m])
+    let away = h11.sub(q)
+    let s = std.f64.abs(away.re) + std.f64.abs(away.im) + std.f64.abs(h21.re) + std.f64.abs(h21.im)
+    if s == 0.0 { return [zero(), zero(), zero()] }
+    let low = h21.scale(1.0 / s)
+    let x = low.mul(wide_of(h[m * n + m + 1])).add(h11.sub(p).mul(away.scale(1.0 / s)))
+    let y = low.mul(h11.add(wide_of(h[(m + 1) * n + m + 1])).sub(p).sub(q))
+    let z = if m + 2 < last { low.mul(wide_of(h[(m + 2) * n + m + 1])) } else { fourier.Complex { re: 0.0, im: 0.0 } }
+    [Scalar.make(x.re, x.im), Scalar.make(y.re, y.im), Scalar.make(z.re, z.im)]
+}
+/// The mirror (1, v1, v2) and tau that take x to (first, 0, 0).
+priv fn mirror3<T: Scalar + Copy>(x: [T; 3]) -> (T, T, T, T) {
+    let v = [Scalar.own(x[0]), Scalar.own(x[1]), Scalar.own(x[2])]
+    let (first, tau) = mirror(mut v)
+    (first, Scalar.own(v[1]), Scalar.own(v[2]), tau)
+}
+/// The columns x, y and, when `three`, z of the rows between two: a -= tau (a v) v^H, v = (1, v1, v2).
+priv fn mirror3_cols<T: Scalar + Copy>(mut a: [T], n: u64, from: u64, till: u64, x: u64, y: u64, z: u64, v1: T, v2: T, tau: T, three: bool) {
+    let t0 = Scalar.own(tau)
+    let t1 = Scalar.times(tau, Scalar.conj(v1))
+    let t2 = Scalar.times(tau, Scalar.conj(v2))
+    for r in from..till {
+        let p = r * n + x
+        let q = r * n + y
+        let sum = Scalar.plus(a[p], Scalar.times(a[q], v1))
+        if three {
+            sum = Scalar.plus(sum, Scalar.times(a[r * n + z], v2))
+            a[r * n + z] = Scalar.minus(a[r * n + z], Scalar.times(sum, t2))
+        }
+        a[p] = Scalar.minus(a[p], Scalar.times(sum, t0))
+        a[q] = Scalar.minus(a[q], Scalar.times(sum, t1))
+    }
+}
+/// The columns j and j + 1 of the rows between two become a G^H.
+priv fn turn_cols<T: Scalar + Copy>(mut a: [T], n: u64, from: u64, till: u64, j: u64, c: f64, s: T) {
+    let back = Scalar.conj(s)
+    for r in from..till {
+        let x = Scalar.own(a[r * n + j])
+        let y = Scalar.own(a[r * n + j + 1])
+        a[r * n + j] = Scalar.plus(Scalar.scaled(x, c), Scalar.times(y, back))
+        a[r * n + j + 1] = Scalar.minus(Scalar.scaled(y, c), Scalar.times(x, s))
+    }
+}
+/// Puts the block at i, i + 1 in standard form and turns rows, columns (when `whole`) and W with it.
+priv fn standard_at<T: Scalar + Copy>(mut h: [T], n: u64, i: u64, mut w: [T], wide: u64, whole: bool) {
+    let two = standard(h[i * n + i], h[i * n + i + 1], h[(i + 1) * n + i], h[(i + 1) * n + i + 1])
+    h[i * n + i] = Scalar.own(two.a)
+    h[i * n + i + 1] = Scalar.own(two.b)
+    h[(i + 1) * n + i] = Scalar.own(two.c)
+    h[(i + 1) * n + i + 1] = Scalar.own(two.d)
+    if two.cos == 1.0 && is_zero(two.sin) { return }
+    if whole {
+        Scalar.turn_runs(mut h, i * n + i + 2, (i + 1) * n + i + 2, n - i - 2, two.cos, two.sin)
+        turn_cols(mut h, n, 0, i, i, two.cos, two.sin)
+    }
+    if wide > 0 { Scalar.turn_runs(mut w, i * wide, (i + 1) * wide, wide, two.cos, two.sin) }
+}
+/// Francis' double steps on the rows lo..hi of a Hessenberg matrix. Without `whole` only the diagonal blocks come out right.
+/// LAPACK's lahqr, with pairs of steps for complex numbers too.
+priv fn francis<T: Scalar + Copy>(mut h: [T], n: u64, lo: u64, hi: u64, mut w: [T], wide: u64, whole: bool) fails { Error } {
+    if hi <= lo { return }
+    let end = hi
+    let left = 30 * std.num.max(10, hi - lo)
+    let round: u64 = 0
+    while end > lo {
+        let l = end - 1
+        while l > lo && !negligible(h, n, l, lo, hi) { l -= 1 }
+        if l > lo { h[l * n + l - 1] = zero() }
+        if l + 1 >= end {
+            end = l
+            round = 0
+            continue
+        }
+        if l + 2 == end {
+            standard_at(mut h, n, l, mut w, wide, whole)
+            end = l
+            round = 0
+            continue
+        }
+        if left == 0 { fail .NotConverged }
+        left -= 1
+        round += 1
+        let i = end - 1
+        let (first, last) = if whole { (0u64, n) } else { (l, end) }
+        let (p, q) = if round % 20 == 10 {
+            let s = 0.75 * (size1(h[(l + 1) * n + l]) + (if l + 2 < end { size1(h[(l + 2) * n + l + 1]) } else { 0.0 }))
+            odd_shifts(h[l * n + l], s)
+        } else if round % 20 == 0 {
+            let s = 0.75 * (size1(h[i * n + i - 1]) + size1(h[(i - 1) * n + i - 2]))
+            odd_shifts(h[i * n + i], s)
+        } else { pair_of(h[(i - 1) * n + i - 1], h[(i - 1) * n + i], h[i * n + i - 1], h[i * n + i]) }
+        // two real shifts are worse than the better one twice
+        if Scalar.is_complex(h[0]) || p.im == 0.0 { p = q }
+        // the step may start lower where two neighbours below the diagonal are small
+        let m = i - 2
+        let x = first_column(h, n, m, end, p, q)
+        while m > l {
+            let h00 = size1(h[(m - 1) * n + m - 1])
+            let h10 = size1(h[m * n + m - 1])
+            let sum = size1(x[0]) + size1(x[1]) + size1(x[2])
+            if h10 * (size1(x[1]) + size1(x[2])) <= EPS * size1(x[0]) * (h00 + size1(h[m * n + m]) + size1(h[(m + 1) * n + m + 1])) || sum == 0.0 { break }
+            m -= 1
+            x = first_column(h, n, m, end, p, q)
+        }
+        for k in m..i {
+            let three = k + 2 < end
+            if k > m { x = [Scalar.own(h[k * n + k - 1]), Scalar.own(h[(k + 1) * n + k - 1]), if three { Scalar.own(h[(k + 2) * n + k - 1]) } else { zero() }] }
+            let (kept, v1, v2, tau) = mirror3(x)
+            let turn = Scalar.conj(tau)
+            if k > m {
+                h[k * n + k - 1] = kept
+                h[(k + 1) * n + k - 1] = zero()
+                if three { h[(k + 2) * n + k - 1] = zero() }
+            } else if m > l { h[k * n + k - 1] = Scalar.times(h[k * n + k - 1], Scalar.minus(one<T>(), turn)) }
+            Scalar.mirror_runs(mut h, k * n + k, (k + 1) * n + k, (k + 2) * n + k, last - k, v1, v2, turn, three)
+            mirror3_cols(mut h, n, first, std.num.min(k + 4, end), k, k + 1, k + 2, v1, v2, tau, three)
+            if wide > 0 { Scalar.mirror_runs(mut w, k * wide, (k + 1) * wide, (k + 2) * wide, wide, v1, v2, turn, three) }
+        }
+    }
+}
+/// The shifts of a step that comes in turn when the usual ones lead nowhere.
+priv fn odd_shifts<T: Scalar + Copy>(h: T, s: f64) -> (fourier.Complex, fourier.Complex) {
+    let mid = wide_of(h).add(fourier.Complex { re: 0.75 * s, im: 0.0 })
+    let away = std.f64.sqrt(0.4375) * s
+    (mid.add(fourier.Complex { re: 0.0, im: away }), mid.add(fourier.Complex { re: 0.0, im: -away }))
+}
+/// The eigenvalues on the diagonal of a triangle with blocks.
+priv fn values_of<T: Scalar + Copy>(t: [T], n: u64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(n)
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && !is_zero(t[(i + 1) * n + i]) {
+            let (p, q) = pair_of(t[i * n + i], t[i * n + i + 1], t[(i + 1) * n + i], t[(i + 1) * n + i + 1])
+            out.push(if p.im > 0.0 { p } else { q })
+            out.push(if p.im > 0.0 { q } else { p })
+            i += 2
+        } else {
+            out.push(wide_of(t[i * n + i]))
+            i += 1
+        }
+    }
+    out
+}

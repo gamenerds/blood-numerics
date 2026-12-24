@@ -1,0 +1,226 @@
+namespace sparse
+
+// Arrays with a given shape of numbers, and arrays put together from others.
+
+/// Ones on diagonal k of an m by n matrix.
+pub fn eye_array<T: Entry + Copy>(m: u64, n: u64, k: i64) -> Dia<T> {
+    let out: Dia<T> = empty_dia(m, n)
+    let last = std.num.min(m.to_i64() + k, n.to_i64())
+    out.offsets.push(k)
+    out.data = nd.full([1, std.num.max(last, 0).to_u64()], Entry.one())
+    out
+}
+/// The identity by rows.
+pub fn eye_csr<T: Entry + Copy>(n: u64) -> Csr<T> {
+    let indptr = upto(n + 1)
+    Csr { rows: n, cols: n, indptr, indices: upto(n), data: std.Vec.filled(n, Entry.one()) }
+}
+/// A square matrix just large enough for these diagonals.
+pub fn diags_array<T: Entry + Copy>(diagonals: [Vec<T>], offsets: [i64]) -> Dia<T> {
+    assert diagonals.len() > 0 && diagonals.len() == offsets.len()
+    let n = diagonals[0].len() + std.num.max(offsets[0], -offsets[0]).to_u64()
+    diags_in(diagonals, offsets, n, n)
+}
+/// An m by n matrix with these diagonals, each as long as its place or longer; one number fills a diagonal.
+pub fn diags_in<T: Entry + Copy>(diagonals: [Vec<T>], offsets: [i64], m: u64, n: u64) -> Dia<T> {
+    assert diagonals.len() == offsets.len()
+    let wide: u64 = 0
+    for k in offsets {
+        assert k > -m.to_i64() && k < n.to_i64() || (k == 0 && m * n == 0) || k == -m.to_i64() || k == n.to_i64()
+        wide = std.num.max(wide, std.num.max(std.num.min(m.to_i64() + k, n.to_i64()), 0).to_u64())
+    }
+    let data: Vec<T> = zeros(offsets.len() * wide)
+    for d in 0..offsets.len() {
+        let first = std.num.max(offsets[d], 0).to_u64()
+        let last = std.num.max(std.num.min(m.to_i64() + offsets[d], n.to_i64()), first.to_i64()).to_u64()
+        let x = diagonals[d]
+        assert x.len() == 1 || x.len() >= last - first
+        for j in first..last { data[d * wide + j] = x[if x.len() == 1 { 0 } else { j - first }].clone() }
+    }
+    dia(m, n, offsets.to_vec(), nd.of([offsets.len(), wide], data))
+}
+/// The Kronecker product: every number of a times all of b. The array with fewer dimensions gets some of size 1 in front.
+pub fn kron<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> {
+    let (x, y) = (a.clone(), b.clone())
+    while x.shape.len() < y.shape.len() { x = x.expand_dims(0) }
+    while y.shape.len() < x.shape.len() { y = y.expand_dims(0) }
+    let n = x.data.len() * y.data.len()
+    let out: Coo<T> = empty_coo([])
+    for d in 0..x.shape.len() {
+        out.shape.push(x.shape[d] * y.shape[d])
+        let of = Vec.with_capacity<u64>(n)
+        for i in x.coords[d] { for j in y.coords[d] { of.push(i * y.shape[d] + j) } }
+        out.coords.push(of)
+    }
+    for p in x.data { for q in y.data { out.data.push(Entry.times(p, q)) } }
+    out
+}
+/// kron(I, a) + kron(b, I) for square matrices.
+pub fn kronsum<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> {
+    assert a.shape.len() == 2 && b.shape.len() == 2 && a.shape[0] == a.shape[1] && b.shape[0] == b.shape[1]
+    let x: Csr<T> = eye_csr(b.shape[0])
+    let y: Csr<T> = eye_csr(a.shape[0])
+    kron(x.to_coo(), a).add(kron(b, y.to_coo()))
+}
+
+/// A matrix from a grid of blocks, row after row. `.None` is a block of zeros; every row and column of the grid needs a block that tells
+/// its size, or is empty. An array of one dimension is a row.
+pub fn block_array<T: Entry + Copy>(move blocks: Vec<Vec<Option<Coo<T>>>>) -> Coo<T> {
+    assert blocks.len() > 0
+    let high = std.Vec.filled(blocks.len(), 0u64)
+    let wide = std.Vec.filled(blocks[0].len(), 0u64)
+    for i in 0..blocks.len() {
+        assert blocks[i].len() == wide.len()
+        for j in 0..wide.len() {
+            if blocks[i][j] is .Some(b) {
+                let (m, n) = as_matrix(b.shape)
+                assert (high[i] == 0 || high[i] == m) && (wide[j] == 0 || wide[j] == n)
+                high[i] = m
+                wide[j] = n
+            }
+        }
+    }
+    let down = heaped(high)
+    let right = heaped(wide)
+    let r = Vec.new<u64>()
+    let c = Vec.new<u64>()
+    let x = Vec.new<T>()
+    for i in 0..blocks.len() {
+        for j in 0..wide.len() {
+            if blocks[i][j] is .Some(b) {
+                for k in 0..b.data.len() {
+                    r.push(down[i] + b.row_of(k))
+                    c.push(right[j] + b.coords[b.shape.len() - 1][k])
+                    x.push(b.data[k].clone())
+                }
+            }
+        }
+    }
+    Coo { shape: [down[high.len()], right[wide.len()]], coords: [r, c], data: x }
+}
+priv fn as_matrix(shape: [u64]) -> (u64, u64) {
+    assert shape.len() == 1 || shape.len() == 2
+    if shape.len() == 1 { (1, shape[0]) } else { (shape[0], shape[1]) }
+}
+/// The row of number k; an array of one dimension is a row.
+fn Coo.row_of<T>(a: Coo<T>, k: u64) -> u64 { if a.shape.len() == 1 { 0 } else { a.coords[0][k] } }
+/// Matrices along the diagonal.
+pub fn block_diag<T: Entry + Copy>(mats: [Coo<T>]) -> Coo<T> {
+    let r = Vec.new<u64>()
+    let c = Vec.new<u64>()
+    let x = Vec.new<T>()
+    let down: u64 = 0
+    let right: u64 = 0
+    for b in mats {
+        for k in 0..b.data.len() {
+            r.push(down + b.row_of(k))
+            c.push(right + b.coords[b.shape.len() - 1][k])
+            x.push(b.data[k].clone())
+        }
+        let (m, n) = as_matrix(b.shape)
+        down += m
+        right += n
+    }
+    Coo { shape: [down, right], coords: [r, c], data: x }
+}
+/// Matrices side by side.
+pub fn hstack<T: Entry + Copy>(blocks: [Coo<T>]) -> Coo<T> {
+    let line = Vec.new<Option<Coo<T>>>()
+    for b in blocks { line.push(.Some(b.clone())) }
+    block_array([line])
+}
+/// Matrices one below the other.
+pub fn vstack<T: Entry + Copy>(blocks: [Coo<T>]) -> Coo<T> {
+    let lines = Vec.new<Vec<Option<Coo<T>>>>()
+    for b in blocks { lines.push([.Some(b.clone())]) }
+    block_array(move lines)
+}
+/// `vstack` of matrices by rows, which only puts their lists one after the other.
+pub fn vstack_csr<T: Copy>(blocks: [Csr<T>]) -> Csr<T> {
+    assert blocks.len() > 0
+    let out: Csr<T> = empty_csr(0, blocks[0].cols)
+    for b in blocks {
+        assert b.cols == out.cols
+        let from = out.data.len()
+        for i in 1..=b.rows { out.indptr.push(from + b.indptr[i]) }
+        for j in b.indices { out.indices.push(j) }
+        for x in b.data { out.data.push(x.clone()) }
+        out.rows += b.rows
+    }
+    out
+}
+/// `hstack` of matrices by rows.
+pub fn hstack_csr<T: Copy>(blocks: [Csr<T>]) -> Csr<T> {
+    assert blocks.len() > 0
+    let out: Csr<T> = empty_csr(0, 0)
+    for b in blocks {
+        assert b.rows == blocks[0].rows
+        out.cols += b.cols
+    }
+    for i in 0..blocks[0].rows {
+        let right: u64 = 0
+        for b in blocks {
+            for k in b.indptr[i]..b.indptr[i + 1] {
+                out.indices.push(right + b.indices[k])
+                out.data.push(b.data[k].clone())
+            }
+            right += b.cols
+        }
+        out.indptr.push(out.data.len())
+    }
+    out.rows = blocks[0].rows
+    out
+}
+
+/// The numbers on diagonal k and below it.
+pub fn tril<T: Copy>(a: Coo<T>, k: i64) -> Coo<T> { a.beyond(k, false) }
+/// The numbers on diagonal k and above it.
+pub fn triu<T: Copy>(a: Coo<T>, k: i64) -> Coo<T> { a.beyond(k, true) }
+fn Coo.beyond<T: Copy>(a: Coo<T>, k: i64, above: bool) -> Coo<T> {
+    assert a.shape.len() == 2
+    let marks = Vec.with_capacity<bool>(a.data.len())
+    for p in 0..a.data.len() {
+        let off = a.coords[1][p].to_i64() - a.coords[0][p].to_i64()
+        marks.push(if above { off >= k } else { off <= k })
+    }
+    a.kept(marks)
+}
+/// What `find` gives: number data[k] is in row[k], col[k].
+pub struct Found<T> { pub row: Vec<u64>, pub col: Vec<u64>, pub data: Vec<T> }
+/// The numbers of a matrix that are not 0 and where they are, row after row, those in the same place added up.
+pub fn find<T: Entry + Copy>(a: Coo<T>) -> Found<T> {
+    let b = a.to_csr()
+    b.eliminate_zeros()
+    Found { row: b.row_of_each(), col: b.indices, data: b.data }
+}
+
+/// Random places, all different, as many as this share of all places. With the same generator they are those of SciPy's `random_array`,
+/// which draws its numbers afterwards: `coo(shape, places, numbers)`.
+pub fn random_places(shape: [u64], density: f64, mut rng: nprand.Generator) -> Vec<Vec<u64>> {
+    assert density >= 0.0 && density <= 1.0
+    let total = nd.count(shape)
+    let share = std.f64.round_ties_even(density * total.to_f64()).to_u64()
+    // counted column after column
+    let steps = Vec.with_capacity<u64>(shape.len())
+    let step: u64 = 1
+    for s in shape {
+        steps.push(step)
+        step *= s
+    }
+    let picked = rng.sample(total, share)
+    let out = Vec.with_capacity<Vec<u64>>(shape.len())
+    for d in 0..shape.len() {
+        let of = Vec.with_capacity<u64>(share)
+        for i in picked { of.push(i / steps[d] % shape[d]) }
+        out.push(of)
+    }
+    out
+}
+/// Random numbers from 0 to 1 in random places; `density` is the share of places that have one.
+pub fn random_array(shape: [u64], density: f64, mut rng: nprand.Generator) -> Coo<f64> {
+    let coords = random_places(shape, density, mut rng)
+    let n = if coords.len() == 0 { 0 } else { coords[0].len() }
+    let data = Vec.with_capacity<f64>(n)
+    for _ in 0..n { data.push(rng.random()) }
+    Coo { shape: shape.to_vec(), coords, data }
+}
