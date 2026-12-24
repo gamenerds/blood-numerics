@@ -1,0 +1,135 @@
+namespace integrate
+
+@derive(Copy)
+pub struct Nsum {
+    pub step: f64 = 1.0
+    /// `f` gives the logarithm of the terms, and so are the results and the tolerances.
+    pub log: bool = false
+    /// how many terms are added one by one at most, before an integral takes the place of the rest
+    pub maxterms: u64 = 1048576
+    /// 0, or minus infinity with `log`
+    pub atol: Option<f64> = .None
+    /// 2.2e-16^0.5, or the logarithm of that
+    pub rtol: Option<f64> = .None
+}
+@derive(Copy, Eq)
+pub enum NsumStatus {
+    Converged
+    /// a limit that is not a number, or a step that is not positive
+    BadLimits
+    /// the integral of the rest did not converge
+    NotConverged
+    /// the sum or the integral is not finite
+    NotFinite
+    /// after `maxterms` terms they are still too large, or not falling
+    NotSmall
+}
+@derive(Copy)
+pub struct NsumResult { pub sum: f64, pub error: f64, pub status: NsumStatus, pub nfev: u64 }
+
+/// The sum of f(a), f(a + step), ... up to `b`, which may be infinite. Many terms are bounded by an integral, so f has to be positive
+/// and to fall from some place on: the Euler-Maclaurin formula to its first term.
+pub fn nsum(f: f64 -> f64 from { f }, a: f64, b: f64, o: Nsum = Nsum {}) -> NsumResult {
+    let empty = if o.log { -std.f64.INFINITY } else { 0.0 }
+    if b < a { return NsumResult { sum: empty, error: empty, status: .Converged, nfev: 0 } }
+    if !(b >= a && std.f64.is_finite(o.step) && o.step > 0.0) { return NsumResult { sum: std.f64.NAN, error: std.f64.NAN, status: .BadLimits, nfev: 0 } }
+    let steps = std.f64.floor((b - a) / o.step)
+    let last = if std.f64.is_finite(steps) { a + steps * o.step } else { b }
+    if steps + 1.0 <= o.maxterms.to_f64() {
+        let r = direct({ x => f(x) }, a, last, true, o)
+        if !std.f64.is_finite(r.sum) { r.status = .NotFinite }
+        return r
+    }
+    if std.f64.is_finite(a) { return bounded({ x => f(x) }, a, last, o) }
+    if std.f64.is_finite(last) { return bounded({ x => f(-x) }, -last, -a, o) }
+    // both ways from 0, which must count once
+    let r = bounded({ x =>
+        let half = x == 0.0
+        if o.log { log_sum([f(x), f(-x)]) + (if half { std.f64.ln(0.5) } else { 0.0 }) } else { (f(x) + f(-x)) * (if half { 0.5 } else { 1.0 }) }
+    }, 0.0, last, o)
+    r.nfev *= 2
+    r
+}
+/// Adds the terms from `a` on, up to and with `b` or without it.
+priv fn direct(f: f64 -> f64 from { f }, a: f64, b: f64, closed: bool, o: Nsum) -> NsumResult {
+    let end = if closed { b + o.step / 2.0 } else { b }
+    let count = std.f64.floor((b - a) / o.step + 0.5) + (if closed { 1.0 } else { 0.0 })
+    let terms = Vec.new<f64>()
+    let i: f64 = 0.0
+    let r = NsumResult { sum: 0.0, error: 0.0, status: .Converged, nfev: 0 }
+    // what each addition loses is added at the end
+    let lost: f64 = 0.0
+    while i < count {
+        let x = a + i * o.step
+        if x >= end { break }
+        let y = f(x)
+        r.nfev += 1
+        i += 1.0
+        if o.log {
+            terms.push(y)
+            continue
+        }
+        let s = r.sum + y
+        lost += if std.f64.abs(r.sum) >= std.f64.abs(y) { (r.sum - s) + y } else { (y - s) + r.sum }
+        r.sum = s
+    }
+    if o.log {
+        r.sum = log_sum(terms)
+        r.error = r.sum + std.f64.ln(EPS)
+        return r
+    }
+    if std.f64.is_finite(r.sum) { r.sum += lost }
+    r.error = EPS * std.f64.abs(r.sum)
+    r
+}
+/// The first terms one by one and an integral for the rest, which lies between the integral plus the last term and the integral plus the first.
+priv fn bounded(f: f64 -> f64 from { f }, a: f64, b: f64, o: Nsum) -> NsumResult {
+    let atol = o.atol ?? (if o.log { -std.f64.INFINITY } else { 0.0 })
+    let rtol = o.rtol ?? (if o.log { 0.5 * std.f64.ln(EPS) } else { std.f64.sqrt(EPS) })
+    let options = TanhSinh { log: o.log, atol: .Some(atol), rtol: .Some(rtol) }
+    let whole = tanhsinh({ x => f(x) }, a, b, options)
+    let skip = whole.status == .NotFinite
+    let goal = if skip { std.f64.NAN } else if o.log { log_sum([atol, rtol + whole.integral]) } else { atol + rtol * whole.integral }
+    // after how many terms they are small enough, by powers of two
+    let counts = Vec.new<f64>()
+    let n: u64 = 1
+    while 2 * n <= o.maxterms {
+        counts.push(n.to_f64())
+        n *= 2
+    }
+    counts.push(o.maxterms.to_f64())
+    let terms = Vec.new<f64>()
+    let large: u64 = 0
+    for c in counts {
+        let x = a + c * o.step
+        let y = f(x)
+        let next = f(x + o.step)
+        if y > goal || next > y { large += 1 }
+        terms.push(y)
+    }
+    let at = std.num.min(large, counts.len() - 1)
+    let k = a + counts[at] * o.step
+    let left = direct({ x => f(x) }, a, k, false, o)
+    let infinite = left.sum == std.f64.INFINITY
+    let right = tanhsinh({ x => f(x) }, if skip || infinite { std.f64.NAN } else { k }, b, options)
+    let first = terms[at]
+    let last = if std.f64.is_finite(b) { f(b) } else if o.log { -std.f64.INFINITY } else { 0.0 }
+    let r = NsumResult { sum: 0.0, error: 0.0, status: .Converged, nfev: whole.nfev + right.nfev + left.nfev + 2 * counts.len() + (if std.f64.is_finite(b) { 1 } else { 0 }) }
+    r.status = if skip || infinite { .NotFinite } else {
+        match right.status {
+            .NotFinite => .NotFinite,
+            .NotConverged => .NotConverged,
+            .Converged => if large == counts.len() { .NotSmall } else { .Converged },
+        }
+    }
+    if o.log {
+        let step = std.f64.ln(o.step)
+        let two = std.f64.ln(2.0)
+        r.sum = log_sum([left.sum, right.integral - step, first - two, last - two])
+        r.error = log_sum_complex([fourier.complex(left.error, 0.0), fourier.complex(right.error - step, 0.0), fourier.complex(first - two, 0.0), fourier.complex(last - two, std.f64.PI)]).re
+    } else {
+        r.sum = left.sum + right.integral / o.step + first / 2.0 + last / 2.0
+        r.error = left.error + right.error / o.step + first / 2.0 - last / 2.0
+    }
+    r
+}

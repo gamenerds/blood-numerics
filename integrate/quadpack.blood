@@ -1,0 +1,526 @@
+namespace integrate
+
+/// What the integrand is multiplied by. `Cos` and `Sin` take the frequency, the `Alg` ones the powers of `x - a` and `b - x`,
+/// and `Cauchy` the place of the pole: the principal value with `1 / (x - c)`.
+@derive(Copy, Eq)
+pub enum Weight {
+    Cos(f64)
+    Sin(f64)
+    Alg { alpha: f64, beta: f64 }
+    /// times ln(x - a)
+    AlgLogA { alpha: f64, beta: f64 }
+    /// times ln(b - x)
+    AlgLogB { alpha: f64, beta: f64 }
+    /// times both
+    AlgLog { alpha: f64, beta: f64 }
+    Cauchy(f64)
+}
+/// Chebyshev moments that one call with `Cos` or `Sin` leaves for the next with the same frequency and the same length of interval.
+pub struct Moments { pub count: u64, pub maxp1: u64, pub values: Vec<f64> }
+pub struct Quad {
+    pub epsabs: f64 = 1.49e-8
+    pub epsrel: f64 = 1.49e-8
+    /// most pieces
+    pub limit: u64 = 50
+    /// places inside the interval where the integrand is difficult
+    pub points: Vec<f64> = []
+    pub weight: Option<Weight> = .None
+    /// most Chebyshev moments
+    pub maxp1: u64 = 50
+    /// most cycles of a Fourier integral over an infinite interval
+    pub limlst: u64 = 50
+    pub moments: Option<Moments> = .None
+}
+@derive(Copy, Eq)
+pub enum QuadStatus {
+    Fine
+    /// `limit` pieces were not enough, or `limlst` cycles
+    TooManyPieces
+    Roundoff
+    BadIntegrand
+    NoConvergence
+    Divergent
+    /// one or more cycles of a Fourier integral went wrong
+    BadCycle
+}
+/// One stretch of a Fourier integral over an infinite interval.
+@derive(Copy)
+pub struct Cycle { pub value: f64, pub error: f64, pub status: QuadStatus }
+pub struct QuadResult {
+    pub value: f64
+    pub error: f64
+    pub status: QuadStatus
+    /// how often the integrand was asked
+    pub neval: u64
+    /// The pieces: from `alist[i]` to `blist[i]` the integral is `rlist[i]`, give or take `elist[i]`. For an infinite interval they lie in
+    /// (0, 1], which stands for it by `x = a + (1 - t) / t`.
+    pub alist: Vec<f64>
+    pub blist: Vec<f64>
+    pub rlist: Vec<f64>
+    pub elist: Vec<f64>
+    /// Pieces by falling error; of a long list only the first half.
+    pub order: Vec<u64>
+    pub cycles: Vec<Cycle>
+    pub moments: Option<Moments>
+}
+priv fn status_of(ier: u64) -> QuadStatus {
+    match ier {
+        0 => .Fine,
+        1 => .TooManyPieces,
+        2 => .Roundoff,
+        3 => .BadIntegrand,
+        4 => .NoConvergence,
+        5 => .Divergent,
+        _ => .BadCycle,
+    }
+}
+pub fn QuadStatus.message(s: QuadStatus) -> str {
+    match s {
+        .Fine => "",
+        .TooManyPieces => "The maximum number of subdivisions has been achieved.",
+        .Roundoff => "The occurrence of roundoff error is detected, which prevents the requested tolerance from being achieved.",
+        .BadIntegrand => "Extremely bad integrand behavior occurs at some points of the integration interval.",
+        .NoConvergence => "The algorithm does not converge. Roundoff error is detected in the extrapolation table.",
+        .Divergent => "The integral is probably divergent, or slowly convergent.",
+        .BadCycle => "Bad integrand behavior occurs within one or more of the cycles.",
+    }
+}
+
+/// The pieces of an interval and their errors, the worst first.
+struct Pieces {
+    a: Vec<f64>
+    b: Vec<f64>
+    r: Vec<f64>
+    e: Vec<f64>
+    /// `order[..]` are places in the lists by falling error.
+    order: Vec<u64>
+    limit: u64
+    /// The piece to halve next, its error and its rank.
+    worst: u64 = 0
+    most: f64 = 0.0
+    rank: u64 = 0
+}
+fn Pieces.new(limit: u64) -> Pieces { Pieces { a: [], b: [], r: [], e: [], order: std.Vec.filled(limit + 1, 0u64), limit } }
+fn Pieces.push(mut p: Pieces, a: f64, b: f64, r: f64, e: f64) {
+    p.a.push(a)
+    p.b.push(b)
+    p.r.push(r)
+    p.e.push(e)
+}
+fn Pieces.len(p: Pieces) -> u64 { p.a.len() }
+fn Pieces.sum(p: Pieces) -> f64 {
+    let s: f64 = 0.0
+    for r in p.r { s += r }
+    s
+}
+/// How long the worst piece is.
+fn Pieces.width(p: Pieces) -> f64 { std.f64.abs(p.b[p.worst] - p.a[p.worst]) }
+/// Puts the halves in the place of the worst piece, the one with the larger error first.
+fn Pieces.halve(mut p: Pieces, middle: f64, r1: f64, e1: f64, r2: f64, e2: f64) {
+    let w = p.worst
+    let a = p.a[w]
+    let b = p.b[w]
+    if e2 > e1 {
+        p.a[w] = middle
+        p.r[w] = r2
+        p.e[w] = e2
+        p.push(a, middle, r1, e1)
+    } else {
+        p.b[w] = middle
+        p.r[w] = r1
+        p.e[w] = e1
+        p.push(middle, b, r2, e2)
+    }
+    p.sort()
+}
+/// Mends the order after a piece was halved: dqpsrt.
+priv fn Pieces.sort(mut p: Pieces) {
+    let last = p.len()
+    if last <= 2 {
+        p.order[0] = 0
+        p.order[1] = 1
+        p.aim(p.rank)
+        return
+    }
+    let errmax = p.e[p.worst]
+    while p.rank > 0 && errmax > p.e[p.order[p.rank - 1]] {
+        p.order[p.rank] = p.order[p.rank - 1]
+        p.rank -= 1
+    }
+    // only as many are kept in order as can still be halved
+    let end = if last > p.limit / 2 + 2 { p.limit + 2 - last } else { last - 1 }
+    let errmin = p.e[last - 1]
+    let i = p.rank + 1
+    // written so that nan errors take the same way as in QUADPACK
+    while i < end && !(errmax >= p.e[p.order[i]]) {
+        p.order[i - 1] = p.order[i]
+        i += 1
+    }
+    if i >= end {
+        p.order[end - 1] = p.worst
+        p.order[end] = last - 1
+    } else {
+        p.order[i - 1] = p.worst
+        let k = end - 1
+        while k >= i && !(errmin < p.e[p.order[k]]) {
+            p.order[k + 1] = p.order[k]
+            k -= 1
+        }
+        p.order[k + 1] = last - 1
+    }
+    p.aim(p.rank)
+}
+fn Pieces.aim(mut p: Pieces, rank: u64) {
+    p.rank = rank
+    p.worst = p.order[rank]
+    p.most = p.e[p.worst]
+}
+/// How many of `order` can be trusted.
+fn Pieces.sorted(p: Pieces) -> u64 { if p.len() > 2 + p.limit / 2 { p.limit + 1 - p.len() } else { p.len() } }
+fn Pieces.result(move p: Pieces, value: f64, error: f64, ier: u64, neval: u64) -> QuadResult {
+    let keep = std.num.max(p.sorted(), 1)
+    let Pieces { a, b, r, e, order, .. } = move p
+    order.truncate(std.num.min(keep, a.len()))
+    QuadResult { value, error, status: status_of(ier), neval, alist: a, blist: b, rlist: r, elist: e, order, cycles: [], moments: .None }
+}
+
+/// The epsilon algorithm of Wynn, which guesses the limit of a sequence: dqelg.
+struct Epsilon {
+    table: [f64; 52] = [0.0; 52]
+    /// place of the newest number in the table
+    n: u64 = 0
+    last: [f64; 3] = [0.0; 3]
+    calls: u64 = 0
+}
+fn Epsilon.limit(mut s: Epsilon) -> (f64, f64) {
+    let from = s.n
+    s.calls += 1
+    let result = s.table[from]
+    if from < 2 { return (result, HUGE) }
+    let error = HUGE
+    s.table[from + 2] = s.table[from]
+    s.table[from] = HUGE
+    let steps = from / 2
+    let k = from
+    for i in 0..steps {
+        let e0 = s.table[k - 2]
+        let e1 = s.table[k - 1]
+        let e2 = s.table[k + 2]
+        let size1 = std.f64.abs(e1)
+        let d2 = e2 - e1
+        let err2 = std.f64.abs(d2)
+        let d3 = e1 - e0
+        let err3 = std.f64.abs(d3)
+        let tol2 = std.f64.max(std.f64.abs(e2), size1) * EPS
+        let tol3 = std.f64.max(size1, std.f64.abs(e0)) * EPS
+        if !(err2 > tol2 || err3 > tol3) { return (e2, std.f64.max(err2 + err3, 5.0 * EPS * std.f64.abs(e2))) }
+        let e3 = s.table[k]
+        s.table[k] = e1
+        let d1 = e1 - e3
+        let err1 = std.f64.abs(d1)
+        let tol1 = std.f64.max(size1, std.f64.abs(e3)) * EPS
+        if err1 <= tol1 || err2 <= tol2 || err3 <= tol3 {
+            s.n = 2 * i
+            break
+        }
+        let ss = 1.0 / d1 + 1.0 / d2 - 1.0 / d3
+        if !(std.f64.abs(ss * e1) > 1e-4) {
+            s.n = 2 * i
+            break
+        }
+        let guess = e1 + 1.0 / ss
+        s.table[k] = guess
+        k -= 2
+        let err = err2 + std.f64.abs(guess - e2) + err3
+        if !(err > error) {
+            error = err
+            result = guess
+        }
+    }
+    if s.n == 49 { s.n = 48 }
+    for i in 0..=steps { s.table[2 * i + from % 2] = s.table[2 * i + 2 + from % 2] }
+    if s.n != from { for i in 0..=s.n { s.table[i] = s.table[from - s.n + i] } }
+    if s.calls < 4 {
+        s.last[s.calls - 1] = result
+        error = HUGE
+    } else {
+        error = std.f64.abs(result - s.last[2]) + std.f64.abs(result - s.last[1]) + std.f64.abs(result - s.last[0])
+        s.last = [s.last[1], s.last[2], result]
+    }
+    (result, std.f64.max(error, 5.0 * EPS * std.f64.abs(result)))
+}
+
+/// Roundoff shows when halving a piece changes nothing, or makes the error larger.
+struct Doubts { plain: u64 = 0, extrapolated: u64 = 0, grown: u64 = 0 }
+fn Doubts.watch(mut d: Doubts, was: f64, now: f64, error: f64, worst: f64, extrapolating: bool, pieces: u64) {
+    if !(std.f64.abs(was - now) > 1e-5 * std.f64.abs(now) || error < 0.99 * worst) {
+        if extrapolating { d.extrapolated += 1 } else { d.plain += 1 }
+    }
+    if pieces > 10 && error > worst { d.grown += 1 }
+}
+fn Doubts.many(d: Doubts) -> bool { d.plain + d.extrapolated >= 10 || d.grown >= 20 }
+
+/// Too short to be halved.
+fn is_point(a: f64, middle: f64, b: f64, least: f64) -> bool { std.f64.max(std.f64.abs(a), std.f64.abs(b)) <= (1.0 + 100.0 * EPS) * (std.f64.abs(middle) + 1000.0 * least) }
+
+/// What the adaptive loops with extrapolation end with.
+struct Ending { value: f64, error: f64, ier: u64, stalled: bool, area: f64, errsum: f64, correction: f64, same_sign: bool, size: f64, strict: bool = false }
+/// Chooses between the extrapolated value and the sum of the pieces, and tells divergence: the end of dqagse and its like.
+fn Ending.choose(move z: Ending, p: Pieces) -> (f64, f64, u64) {
+    let ier = z.ier
+    let error = z.error
+    let use_sum = error == HUGE
+    let checked = true
+    if !use_sum && (ier > 0 || z.stalled) {
+        if z.stalled { error += z.correction }
+        if ier == 0 { ier = 3 }
+        if z.value != 0.0 && z.area != 0.0 {
+            use_sum = error / std.f64.abs(z.value) > z.errsum / std.f64.abs(z.area)
+        } else if error > z.errsum {
+            use_sum = true
+        } else if z.area == 0.0 {
+            checked = false
+        }
+    }
+    if use_sum { return (p.sum(), z.errsum, if ier > 2 { ier - 1 } else { ier }) }
+    if checked && !(!z.same_sign && std.f64.max(std.f64.abs(z.value), std.f64.abs(z.area)) <= z.size * 0.01) {
+        let ratio = z.value / z.area
+        if 0.01 > ratio || ratio > 100.0 || z.errsum > std.f64.abs(z.area) || (z.strict && z.errsum == std.f64.abs(z.area)) { ier = 6 }
+    }
+    (z.value, error, if ier > 2 { ier - 1 } else { ier })
+}
+
+/// What a rule tells of a piece: the integral, its error, the integral of |f| and that of |f - mean|.
+@derive(Copy)
+struct Rule { value: f64, error: f64, size: f64, spread: f64 }
+
+/// Halves the worst piece until the errors are small, and extrapolates the sums: dqagse for a finite interval, dqagie on (0, 1] for an
+/// infinite one.
+fn adapt(a: f64, b: f64, o: Quad, infinite: bool, rule: (f64, f64) -> Rule from { rule }) -> QuadResult {
+    let p = Pieces.new(o.limit)
+    let first = rule(a, b)
+    let dres = std.f64.abs(first.value)
+    let bound = std.f64.max(o.epsabs, o.epsrel * dres)
+    p.push(a, b, first.value, first.error)
+    let ier: u64 = 0
+    if first.error <= 100.0 * EPS * first.size && first.error > bound { ier = 2 }
+    if o.limit == 1 { ier = 1 }
+    if ier != 0 || (first.error <= bound && first.error != first.spread) || first.error == 0.0 { return (move p).result(first.value, first.error, ier, 0) }
+    p.most = first.error
+    let table = Epsilon { n: 1 }
+    table.table[0] = first.value
+    let value = first.value
+    let error = HUGE
+    let area = first.value
+    let errsum = first.error
+    let doubts = Doubts {}
+    let stale: u64 = 0
+    let stalled = false
+    let extrapolating = false
+    let tired = false
+    let small: f64 = 0.0
+    // the error of the pieces longer than `small`
+    let long_error: f64 = 0.0
+    let goal: f64 = 0.0
+    let correction: f64 = 0.0
+    let summed = false
+    let far = (1.0 - 50.0 * EPS) * first.size
+    let same_sign = if infinite { dres > far } else { dres >= far }
+    for count in 2..=o.limit {
+        let a1 = p.a[p.worst]
+        let b2 = p.b[p.worst]
+        let middle = 0.5 * (a1 + b2)
+        let was = p.r[p.worst]
+        let worst = p.most
+        let one = rule(a1, middle)
+        let two = rule(middle, b2)
+        let both = one.value + two.value
+        let both_error = one.error + two.error
+        errsum = errsum + both_error - worst
+        area = area + both - was
+        if one.spread != one.error && two.spread != two.error { doubts.watch(was, both, both_error, worst, extrapolating, count) }
+        bound = std.f64.max(o.epsabs, o.epsrel * std.f64.abs(area))
+        if doubts.many() { ier = 2 }
+        if doubts.extrapolated >= 5 { stalled = true }
+        if count == o.limit { ier = 1 }
+        if is_point(a1, middle, b2, TINY) { ier = 4 }
+        p.halve(middle, one.value, one.error, two.value, two.error)
+        if errsum <= bound {
+            summed = true
+            break
+        }
+        if ier != 0 { break }
+        if count == 2 {
+            small = std.f64.abs(b - a) * 0.375
+            long_error = errsum
+            goal = bound
+            table.table[1] = area
+            continue
+        }
+        if tired { continue }
+        long_error -= worst
+        if std.f64.abs(middle - a1) > small { long_error += both_error }
+        if !extrapolating {
+            if p.width() > small { continue }
+            extrapolating = true
+            p.rank = 1
+        }
+        if !stalled && !(long_error <= goal) && next_long(mut p, { q => q.width() > small }) { continue }
+        table.n += 1
+        table.table[table.n] = area
+        let (guess, guess_error) = table.limit()
+        stale += 1
+        if stale > 5 && error < 1e-3 * errsum { ier = 5 }
+        if !(guess_error >= error) {
+            stale = 0
+            error = guess_error
+            value = guess
+            correction = long_error
+            goal = std.f64.max(o.epsabs, o.epsrel * std.f64.abs(guess))
+            if error <= goal { break }
+        }
+        if table.n == 0 { tired = true }
+        if ier == 5 { break }
+        p.aim(0)
+        extrapolating = false
+        small *= 0.5
+        long_error = errsum
+    }
+    if summed { error = HUGE }
+    let (v, e, status) = (Ending { value, error, ier, stalled, area, errsum, correction, same_sign, size: first.size }).choose(p)
+    (move p).result(v, e, status, 0)
+}
+/// Goes down the order to a piece that is still long, before the sums are extrapolated.
+fn next_long(mut p: Pieces, long: Pieces -> bool from { long }) -> bool {
+    let end = if p.len() > 2 + p.limit / 2 { p.limit + 3 - p.len() } else { p.len() }
+    let k = p.rank
+    while k < end {
+        p.aim(p.rank)
+        if long(p) { return true }
+        p.rank += 1
+        k += 1
+    }
+    false
+}
+
+/// The same with places where the interval is cut from the start; pieces count as small by how often they were halved: dqagpe.
+fn adapt_at(a: f64, b: f64, points: [f64], o: Quad, rule: (f64, f64) -> Rule from { rule }) -> QuadResult {
+    let count = points.len() + 1
+    assert o.limit > points.len()
+    let p = Pieces.new(std.num.max(o.limit, count))
+    p.limit = o.limit
+    let level = std.Vec.filled(count, 0u64)
+    let odd = Vec.new<bool>()
+    let value: f64 = 0.0
+    let error: f64 = 0.0
+    let size: f64 = 0.0
+    let left = a
+    for i in 0..count {
+        let right = if i < points.len() { points[i] } else { b }
+        let r = rule(left, right)
+        value += r.value
+        error += r.error
+        size += r.size
+        odd.push(r.error == r.spread && r.error != 0.0)
+        p.push(left, right, r.value, r.error)
+        left = right
+    }
+    let errsum: f64 = 0.0
+    for i in 0..count {
+        if odd[i] { p.e[i] = error }
+        errsum += p.e[i]
+        p.order[i] = i
+    }
+    let neval = 21 * count
+    let dres = std.f64.abs(value)
+    let bound = std.f64.max(o.epsabs, o.epsrel * dres)
+    let ier: u64 = 0
+    if error <= 100.0 * EPS * size && error > bound { ier = 2 }
+    for i in 0..count {
+        let best = i
+        for j in i + 1..count { if !(p.e[p.order[best]] > p.e[p.order[j]]) { best = j } }
+        let other = p.order[best]
+        p.order[best] = p.order[i]
+        p.order[i] = other
+    }
+    if count != 1 && o.limit < count + 1 { ier = 1 }
+    if ier != 0 || error <= bound { return (move p).result(value, error, ier, neval) }
+    p.aim(0)
+    let table = Epsilon {}
+    table.table[0] = value
+    error = HUGE
+    let area = value
+    let doubts = Doubts {}
+    let stale: u64 = 0
+    let stalled = false
+    let extrapolating = false
+    let tired = false
+    let deepest: u64 = 1
+    let long_error = errsum
+    let goal = bound
+    let correction: f64 = 0.0
+    let summed = false
+    let same_sign = dres >= (1.0 - 50.0 * EPS) * size
+    for now in count + 1..=o.limit {
+        let depth = level[p.worst] + 1
+        let a1 = p.a[p.worst]
+        let b2 = p.b[p.worst]
+        let middle = 0.5 * (a1 + b2)
+        let was = p.r[p.worst]
+        let worst = p.most
+        let one = rule(a1, middle)
+        let two = rule(middle, b2)
+        neval += 42
+        let both = one.value + two.value
+        let both_error = one.error + two.error
+        errsum = errsum + both_error - worst
+        area = area + both - was
+        if one.spread != one.error && two.spread != two.error { doubts.watch(was, both, both_error, worst, extrapolating, now) }
+        level[p.worst] = depth
+        level.push(depth)
+        bound = std.f64.max(o.epsabs, o.epsrel * std.f64.abs(area))
+        if doubts.many() { ier = 2 }
+        if doubts.extrapolated >= 5 { stalled = true }
+        if now == o.limit { ier = 1 }
+        if is_point(a1, middle, b2, TINY) { ier = 4 }
+        p.halve(middle, one.value, one.error, two.value, two.error)
+        if errsum <= bound {
+            summed = true
+            break
+        }
+        if ier != 0 { break }
+        if tired { continue }
+        long_error -= worst
+        if depth + 1 <= deepest { long_error += both_error }
+        if !extrapolating {
+            if level[p.worst] + 1 <= deepest { continue }
+            extrapolating = true
+            p.rank = 1
+        }
+        if !stalled && !(long_error <= goal) && next_long(mut p, { q => level[q.worst] + 1 <= deepest }) { continue }
+        table.n += 1
+        table.table[table.n] = area
+        if table.n > 1 {
+            let (guess, guess_error) = table.limit()
+            stale += 1
+            if stale > 5 && error < 1e-3 * errsum { ier = 5 }
+            if !(guess_error >= error) {
+                stale = 0
+                error = guess_error
+                value = guess
+                correction = long_error
+                goal = std.f64.max(o.epsabs, o.epsrel * std.f64.abs(guess))
+                if error < goal { break }
+            }
+            if table.n == 0 { tired = true }
+            if ier >= 5 { break }
+        }
+        p.aim(0)
+        extrapolating = false
+        deepest += 1
+        long_error = errsum
+    }
+    if summed { error = HUGE }
+    let (v, e, status) = (Ending { value, error, ier, stalled, area, errsum, correction, same_sign, size }).choose(p)
+    (move p).result(v, e, status, neval)
+}
