@@ -26,7 +26,7 @@ Not here: `py_vq` (deprecated in scipy), drawing with matplotlib, `float32`.
 
 ## How it was checked
 
-scipy 1.18.1's own tests ran with a recorder around the functions. Of the 450 recorded calls, 438 give the same answer, 11 cannot be asked here (`RandomState` seeds, tables of whole numbers, the global palette), and one is the draw with free signs. The calls of its `DisjointSet` tests do not say which sets were joined before, so they are left out and replaced by own cases.
+scipy 1.18.1's own tests ran with a recorder around the functions. Of the 450 recorded calls, 439 give the same answer, 10 cannot be asked here (`RandomState` seeds, tables of whole numbers, the global palette), and one is the draw with free signs. The calls of its `DisjointSet` tests do not say which sets were joined before, so they are left out and replaced by own cases.
 
 10,951 own cases cover all methods, metrics, criteria and options, with ties, equal points and trees of two points. 10,819 agree. In 130 calls of `cut_tree` and one of `is_isomorphic` scipy is wrong, and in one Ward linkage equal distances are told apart only by rounding. A part of the calls is kept as tests in [`cluster_check`](../cluster_check).
 
