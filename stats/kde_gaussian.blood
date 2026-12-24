@@ -1,0 +1,250 @@
+namespace stats
+
+/// How wide the kernels of a density estimate are, as a factor on the standard deviations of the data.
+pub enum Bandwidth {
+    /// neff^(-1/(d + 4)), by D. W. Scott, Multivariate Density Estimation (1992)
+    Scott
+    /// (neff (d + 2)/4)^(-1/(d + 4)), by B. W. Silverman, Density Estimation for Statistics and Data Analysis (1986)
+    Silverman
+    Factor(f64)
+}
+pub struct GaussianKde {
+    pub bw_method: Bandwidth = .Scott
+    /// One for each point, in any unit. Without them all points count the same.
+    pub weights: Option<Vec<f64>> = .None
+}
+/// A density estimated from points: a normal bump at each of them, all with the covariance of the data times the square of the bandwidth.
+pub struct gaussian_kde {
+    /// A row for each dimension and a column for each point.
+    pub dataset: nd.Array<f64>
+    pub d: u64
+    pub n: u64
+    /// They add up to 1.
+    pub weights: Vec<f64>
+    /// How many points of equal weight would tell as much.
+    pub neff: f64
+    pub factor: f64
+    /// The covariance of a bump.
+    pub covariance: nd.Array<f64>
+    /// The covariance of the data and its lower Cholesky factor.
+    data_covariance: nd.Array<f64>
+    data_root: nd.Array<f64>
+}
+/// Fails when the data lie in a plane of fewer dimensions than they have. A list is data of one dimension.
+pub fn gaussian_kde.new(dataset: nd.Array<f64>, o: GaussianKde = GaussianKde {}) -> gaussian_kde fails { scilinalg.Error } {
+    let data = k_rows(dataset)
+    let (d, n) = (data.shape[0], data.shape[1])
+    assert data.data.len() > 1 && d <= n
+    let weights = if o.weights is .Some(w) { w.clone() } else { Vec.filled(n, 1.0f64) }
+    assert weights.len() == n
+    let total: f64 = 0.0
+    for w in weights { total += w }
+    let squares: f64 = 0.0
+    for i in 0..n {
+        weights[i] /= total
+        squares += weights[i] * weights[i]
+    }
+    let spread = k_covariance(data, weights, squares)
+    let root = scilinalg.cholesky(spread, scilinalg.Half { lower: true })?
+    let k = gaussian_kde { dataset: data, d, n, weights, neff: 1.0 / squares, factor: 1.0, covariance: spread.clone(), data_covariance: spread, data_root: root }
+    k.set_bandwidth(o.bw_method)
+    k
+}
+priv fn k_rows(x: nd.Array<f64>) -> nd.Array<f64> {
+    assert x.shape.len() < 3
+    if x.shape.len() == 2 { x.clone() } else { nd.of([1, x.data.len()], x.data.clone()) }
+}
+/// The covariance without bias for weights that say how much a point is worth.
+priv fn k_covariance(x: nd.Array<f64>, weights: [f64], squares: f64) -> nd.Array<f64> {
+    let (d, n) = (x.shape[0], x.shape[1])
+    let dev = x.data.clone()
+    for i in 0..d {
+        let mean: f64 = 0.0
+        for j in 0..n { mean += x.data[i * n + j] * weights[j] }
+        for j in 0..n { dev[i * n + j] -= mean }
+    }
+    let out = nd.zeros([d, d])
+    for a in 0..d {
+        for b in 0..=a {
+            let sum: f64 = 0.0
+            for j in 0..n { sum += dev[a * n + j] * dev[b * n + j] * weights[j] }
+            out.data[a * d + b] = sum / (1.0 - squares)
+            out.data[b * d + a] = out.data[a * d + b]
+        }
+    }
+    out
+}
+pub fn gaussian_kde.scotts_factor(k: gaussian_kde) -> f64 { std.f64.pow(k.neff, -1.0 / (k.d.to_f64() + 4.0)) }
+pub fn gaussian_kde.silverman_factor(k: gaussian_kde) -> f64 { std.f64.pow(k.neff * (k.d.to_f64() + 2.0) / 4.0, -1.0 / (k.d.to_f64() + 4.0)) }
+/// Makes the bumps wider or narrower.
+pub fn gaussian_kde.set_bandwidth(mut k: gaussian_kde, bw_method: Bandwidth) {
+    k.factor = match bw_method {
+        .Scott => k.scotts_factor(),
+        .Silverman => k.silverman_factor(),
+        .Factor(f) => f,
+    }
+    k.covariance = k.data_covariance.with(.Mul, k.factor * k.factor)
+}
+/// The inverse of `covariance`.
+pub fn gaussian_kde.inv_cov(k: gaussian_kde) -> nd.Array<f64> {
+    scilinalg.cho_solve(k.root(), nd.eye(k.d, k.d, 0), scilinalg.Half { lower: true })
+}
+priv fn gaussian_kde.root(k: gaussian_kde) -> nd.Array<f64> { k.data_root.with(.Mul, k.factor) }
+
+/// The points of x as columns of coordinates in which a bump is round: L^-1 x for the lower factor L.
+priv fn k_round(root: nd.Array<f64>, x: [f64]) -> Vec<f64> {
+    let d = root.shape[0]
+    let m = x.len() / d
+    let y = x.to_vec()
+    for i in 0..d {
+        for k in 0..i {
+            let l = root.data[i * d + k]
+            for j in 0..m { y[i * m + j] -= l * y[k * m + j] }
+        }
+        let l = root.data[i * d + i]
+        for j in 0..m { y[i * m + j] /= l }
+    }
+    y
+}
+/// Half the squared distances from point j of x to all the n points of y.
+priv fn k_half_squares(x: [f64], j: u64, y: [f64], n: u64, mut out: [f64]) {
+    let d = y.len() / n
+    let m = x.len() / d
+    for i in 0..n { out[i] = 0.0 }
+    for k in 0..d {
+        let at = x[k * m + j]
+        let row = y[k * n..(k + 1) * n]
+        for i in 0..n {
+            let far = row[i] - at
+            out[i] += far * far
+        }
+    }
+    for i in 0..n { out[i] *= 0.5 }
+}
+/// Columns of x as points of the data. One column may be given as a list.
+priv fn gaussian_kde.columns(k: gaussian_kde, x: nd.Array<f64>) -> nd.Array<f64> {
+    let p = k_rows(x)
+    if p.shape[0] != k.d && p.shape[0] == 1 && p.shape[1] == k.d { return nd.of([k.d, 1], p.data.clone()) }
+    assert p.shape[0] == k.d
+    p
+}
+/// ln((2 pi)^(d/2) det L)
+priv fn k_log_norm(root: nd.Array<f64>) -> f64 {
+    let d = root.shape[0]
+    let sum = d.to_f64() * LN_ROOT_2PI
+    for i in 0..d { sum += std.f64.ln(root.data[i * d + i]) }
+    sum
+}
+/// The density at the columns of x.
+pub fn gaussian_kde.pdf(k: gaussian_kde, x: nd.Array<f64>) -> nd.Array<f64> {
+    let p = k.columns(x)
+    let root = k.root()
+    let (at, data) = (k_round(root, p.data), k_round(root, k.dataset.data))
+    let scale = std.f64.exp(-k_log_norm(root))
+    let far = Vec.filled(k.n, 0.0f64)
+    let out = Vec.with_capacity<f64>(p.shape[1])
+    for j in 0..p.shape[1] {
+        k_half_squares(at, j, data, k.n, mut far)
+        let sum: f64 = 0.0
+        for i in 0..k.n { sum += std.f64.exp(-far[i]) * k.weights[i] }
+        out.push(sum * scale)
+    }
+    nd.list(out)
+}
+pub fn gaussian_kde.evaluate(k: gaussian_kde, points: nd.Array<f64>) -> nd.Array<f64> { k.pdf(points) }
+/// The logarithm of the density at the columns of x, also where the density is too small for a number.
+pub fn gaussian_kde.logpdf(k: gaussian_kde, x: nd.Array<f64>) -> nd.Array<f64> {
+    let p = k.columns(x)
+    let root = k.root()
+    let (at, data) = (k_round(root, p.data), k_round(root, k.dataset.data))
+    let base = k_log_norm(root)
+    let far = Vec.filled(k.n, 0.0f64)
+    let out = Vec.with_capacity<f64>(p.shape[1])
+    for j in 0..p.shape[1] {
+        k_half_squares(at, j, data, k.n, mut far)
+        let near = std.f64.INFINITY
+        for i in 0..k.n { if k.weights[i] > 0.0 { near = std.num.min(near, far[i]) } }
+        let sum: f64 = 0.0
+        for i in 0..k.n { if k.weights[i] > 0.0 { sum += std.f64.exp(near - far[i]) * k.weights[i] } }
+        out.push(if near == std.f64.INFINITY { -near } else { std.f64.ln(sum) - near - base })
+    }
+    nd.list(out)
+}
+/// The sum over the points of weight times a normal density at `at` with the covariance `spread`.
+priv fn k_sum(k: gaussian_kde, root: nd.Array<f64>, at: [f64], by: [f64]) -> f64 {
+    let (x, data) = (k_round(root, at), k_round(root, k.dataset.data))
+    let far = Vec.filled(k.n, 0.0f64)
+    let total: f64 = 0.0
+    for j in 0..by.len() {
+        k_half_squares(x, j, data, k.n, mut far)
+        let sum: f64 = 0.0
+        for i in 0..k.n { sum += std.f64.exp(-far[i]) * k.weights[i] }
+        total += sum * by[j]
+    }
+    total * std.f64.exp(-k_log_norm(root))
+}
+/// The integral of the estimate times a normal density.
+pub fn gaussian_kde.integrate_gaussian(k: gaussian_kde, mean: [f64], cov: nd.Array<f64>) -> f64 fails { scilinalg.Error } requires mean.len() == k.d {
+    assert cov.shape == [k.d, k.d]
+    let root = scilinalg.cholesky(k.covariance.add(cov), scilinalg.Half { lower: true })?
+    k_sum(k, root, mean, [1.0])
+}
+/// The integral of the product of two estimates.
+pub fn gaussian_kde.integrate_kde(k: gaussian_kde, other: gaussian_kde) -> f64 fails { scilinalg.Error } requires k.d == other.d {
+    let root = scilinalg.cholesky(k.covariance.add(other.covariance), scilinalg.Half { lower: true })?
+    k_sum(k, root, other.dataset.data, other.weights)
+}
+/// The chance of an interval, for data of one dimension.
+pub fn gaussian_kde.integrate_box_1d(k: gaussian_kde, low: f64, high: f64) -> f64 requires k.d == 1 {
+    let dev = std.f64.sqrt(k.covariance.data[0])
+    let sum: f64 = 0.0
+    for i in 0..k.n {
+        let x = k.dataset.data[i]
+        sum += (special.ndtr((high - x) / dev) - special.ndtr((low - x) / dev)) * k.weights[i]
+    }
+    sum
+}
+/// The chance of a box. In three dimensions and more it is an estimate from random shifts of a lattice, with at most `maxpts` places for each point.
+pub fn gaussian_kde.integrate_box<R: nprand.Draws>(k: gaussian_kde, low_bounds: [f64], high_bounds: [f64], mut g: R, maxpts: Option<u64> = .None) -> f64 fails { linalg.Error } requires low_bounds.len() == k.d && high_bounds.len() == k.d {
+    let (low, high) = (nd.zeros([k.n, k.d]), nd.zeros([k.n, k.d]))
+    for i in 0..k.n {
+        for j in 0..k.d {
+            let x = k.dataset.data[j * k.n + i]
+            low.data[i * k.d + j] = low_bounds[j] - x
+            high.data[i * k.d + j] = high_bounds[j] - x
+        }
+    }
+    let bump = multivariate_normal(Vec.filled(k.d, 0.0f64), Covariance.from_matrix(k.covariance)?)
+    let shares = bump.cdf(high, mut g, MultivariateCdf { lower_limit: .Some(low), maxpts })
+    let sum: f64 = 0.0
+    for i in 0..k.n { sum += shares.data[i] * k.weights[i] }
+    sum
+}
+/// Draws from the estimate as columns, `size` of them or as many as `neff` says.
+pub fn gaussian_kde.resample<R: nprand.Draws>(k: gaussian_kde, mut g: R, size: Option<u64> = .None) -> nd.Array<f64> fails { linalg.Error } {
+    let m = size ?? k.neff.to_u64()
+    let bump = multivariate_normal(Vec.filled(k.d, 0.0f64), Covariance.from_matrix(k.covariance)?)
+    let out = bump.rvs([m], mut g)?.t()
+    let upto = Vec.with_capacity<f64>(k.n)
+    let sum: f64 = 0.0
+    for w in k.weights {
+        sum += w
+        upto.push(sum)
+    }
+    for j in 0..m {
+        let u = g.uniform_draw()
+        let (from, to) = (0u64, k.n - 1)
+        while from < to {
+            let mid = (from + to) / 2
+            if upto[mid] / sum <= u { from = mid + 1 } else { to = mid }
+        }
+        for i in 0..k.d { out.data[i * m + j] += k.dataset.data[i * k.n + from] }
+    }
+    out
+}
+/// The estimate of some of the dimensions, in the order asked, with the same bandwidth factor.
+pub fn gaussian_kde.marginal(k: gaussian_kde, dimensions: [i64]) -> gaussian_kde fails { scilinalg.Error } {
+    let out = Vec.new<f64>()
+    for i in m_kept(dimensions, k.d) { out.append_copy(k.dataset.data[i * k.n..(i + 1) * k.n].to_vec()) }
+    gaussian_kde.new(nd.of([dimensions.len(), k.n], out), GaussianKde { bw_method: .Factor(k.factor), weights: .Some(k.weights.clone()) })?
+}

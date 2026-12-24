@@ -1,0 +1,142 @@
+namespace stats
+
+/// How much of the variance of a function each of its inputs explains, alone (`first_order`) and with all its interactions (`total_order`).
+pub struct SobolResult {
+    /// A row for each output of the function, a column for each input.
+    pub first_order: nd.Array<f64>
+    pub total_order: nd.Array<f64>
+    /// The function at two independent samples of its inputs, a row for each output, less its mean over both.
+    pub f_a: nd.Array<f64>
+    pub f_b: nd.Array<f64>
+    /// The same at the first sample with one input taken from the second: input, output, point.
+    pub f_ab: nd.Array<f64>
+}
+/// The variance of an output over both samples.
+priv fn sobol_variance(a: [f64], b: [f64]) -> f64 {
+    let n = 2.0 * a.len().to_f64()
+    let mean: f64 = 0.0
+    for i in 0..a.len() { mean += a[i] + b[i] }
+    mean /= n
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i] - mean) * (a[i] - mean) + (b[i] - mean) * (b[i] - mean) }
+    sum / n
+}
+/// The two indices of an input by the estimators in A. Saltelli and others, Variance based sensitivity analysis of model output (2010), at the
+/// points in `at`.
+priv fn saltelli(a: [f64], b: [f64], ab: [f64], variance: f64) -> (f64, f64) {
+    let (first, total): (f64, f64) = (0.0, 0.0)
+    for i in 0..a.len() {
+        let step = ab[i] - a[i]
+        first += b[i] * step
+        total += step * step
+    }
+    let n = a.len().to_f64()
+    (first / n / variance, 0.5 * (total / n) / variance)
+}
+/// Sobol' indices of `func`, which takes an input in each row and a point in each column and gives an output in each row. `n` is a power of
+/// two; the function is asked for n*(d + 2) points. An output that does not vary has indices of 0.
+pub fn sobol_indices(func: nd.Array<f64> -> nd.Array<f64> from {}, n: u64, dists: [Continuous], move seed: nprand.SeedSequence) -> SobolResult fails { spatial.QhullError } requires n > 0 && n & (n - 1) == 0 && dists.len() > 0 {
+    let d = dists.len()
+    let engine = Sobol.new(2 * d, move seed, SobolOptions { bits: 64 })
+    let points = engine.random(n)?
+    let (a, b) = (nd.zeros([d, n]), nd.zeros([d, n]))
+    for i in 0..n {
+        for k in 0..d {
+            a.data[k * n + i] = dists[k].ppf(points.data[i * 2 * d + k])
+            b.data[k * n + i] = dists[k].ppf(points.data[i * 2 * d + d + k])
+        }
+    }
+    let mixed = Vec.with_capacity<f64>(d * d * n)
+    for k in 0..d {
+        for i in 0..n { for j in 0..d { mixed.push(if j == k { b.data[k * n + i] } else { a.data[k * n + i] }) } }
+    }
+    let f_a = outputs(func(a), n)
+    let f_b = outputs(func(b), n)
+    let all = outputs(func(nd.of([d, n * d], mixed)), n * d)
+    let s = f_a.shape[0]
+    let f_ab = nd.zeros([d, s, n])
+    for j in 0..d { for k in 0..s { for i in 0..n { f_ab.data[(j * s + k) * n + i] = all.data[k * n * d + i * d + j] } } }
+    sobol_indices_of(f_a, f_b, f_ab)
+}
+priv fn outputs(f: nd.Array<f64>, n: u64) -> nd.Array<f64> {
+    let y = if f.shape.len() == 1 { nd.of([1, f.data.len()], f.data.clone()) } else { f.clone() }
+    assert y.shape.len() == 2 && y.shape[1] == n
+    y
+}
+/// Sobol' indices from the values of a function: at two samples of its inputs, an output in each row, and at the first of them with one input
+/// taken from the second, in the order input, output, point.
+pub fn sobol_indices_of(f_a: nd.Array<f64>, f_b: nd.Array<f64>, f_ab: nd.Array<f64>) -> SobolResult requires f_a.shape.len() == 2 {
+    let (s, n) = (f_a.shape[0], f_a.shape[1])
+    assert f_ab.shape.len() == 3
+    let d = f_ab.shape[0]
+    assert f_b.shape == f_a.shape && f_ab.shape == [d, s, n]
+    let r = SobolResult { first_order: nd.zeros([s, d]), total_order: nd.zeros([s, d]), f_a: f_a.clone(), f_b: f_b.clone(), f_ab: f_ab.clone() }
+    for k in 0..s {
+        let mean: f64 = 0.0
+        for i in k * n..(k + 1) * n { mean += f_a.data[i] + f_b.data[i] }
+        mean /= 2.0 * n.to_f64()
+        for i in k * n..(k + 1) * n {
+            r.f_a.data[i] -= mean
+            r.f_b.data[i] -= mean
+            for j in 0..d { r.f_ab.data[j * s * n + i] -= mean }
+        }
+        let (a, b) = (r.f_a.data[k * n..(k + 1) * n], r.f_b.data[k * n..(k + 1) * n])
+        let variance = sobol_variance(a, b)
+        for j in 0..d {
+            let (first, total) = saltelli(a, b, r.f_ab.data[(j * s + k) * n..(j * s + k + 1) * n], variance)
+            r.first_order.data[k * d + j] = if std.f64.is_finite(first) { first } else { 0.0 }
+            r.total_order.data[k * d + j] = if std.f64.is_finite(total) { total } else { 0.0 }
+        }
+    }
+    r
+}
+/// How a bootstrap of the indices is made.
+pub struct SobolBootstrap {
+    pub confidence_level: f64 = 0.95
+    pub n_resamples: u64 = 999
+    /// none: the generator of seed 0
+    pub rng: Option<nprand.Generator> = .None
+    /// Resamples of an earlier call, to which the new ones are added.
+    pub bootstrap_result: Option<BootstrapSobolResult> = .None
+}
+/// In each array the dimensions are output and input, and the resamples last.
+pub struct BootstrapSobolResult { pub first_order: BootstrapResult, pub total_order: BootstrapResult }
+/// Intervals of the indices, bias-corrected and accelerated, from points drawn with replacement. Every index sees the same draws.
+pub fn SobolResult.bootstrap(r: SobolResult, o: SobolBootstrap = SobolBootstrap {}) -> BootstrapSobolResult {
+    BootstrapSobolResult { first_order: r.resampled(o, false), total_order: r.resampled(o, true) }
+}
+priv fn SobolResult.resampled(r: SobolResult, o: SobolBootstrap, total: bool) -> BootstrapResult {
+    let (s, n, d) = (r.f_a.shape[0], r.f_a.shape[1], r.f_ab.shape[0])
+    let places = Vec.with_capacity<f64>(n)
+    for i in 0..n { places.push(i.to_f64()) }
+    let (low, high, error) = (nd.zeros([s, d]), nd.zeros([s, d]), nd.zeros([s, d]))
+    let draws = Vec.new<f64>()
+    for k in 0..s {
+        for j in 0..d {
+            let old: Option<BootstrapResult> = if o.bootstrap_result is .Some(b) {
+                let all = if total { b.total_order.bootstrap_distribution.clone() } else { b.first_order.bootstrap_distribution.clone() }
+                let m = all.shape[2]
+                let from = (k * d + j) * m
+                .Some(BootstrapResult { confidence_interval: ConfidenceInterval { low: nd.scalar(0.0f64), high: nd.scalar(0.0f64) }, bootstrap_distribution: nd.list(all.data[from..from + m].to_vec()), standard_error: nd.scalar(0.0f64) })
+            } else { .None }
+            let (a, b, ab) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            let one = bootstrap([nd.list(places)], { x =>
+                for i in 0..x[0].len() {
+                    let at = x[0][i].to_u64()
+                    a[i] = r.f_a.data[k * n + at]
+                    b[i] = r.f_b.data[k * n + at]
+                    ab[i] = r.f_ab.data[(j * s + k) * n + at]
+                }
+                let m = x[0].len()
+                let (first, all) = saltelli(a[0..m], b[0..m], ab[0..m], sobol_variance(a[0..m], b[0..m]))
+                if total { all } else { first }
+            }, Bootstrap { n_resamples: o.n_resamples, confidence_level: o.confidence_level, rng: if o.rng is .Some(g) { .Some(g.clone()) } else { .None }, bootstrap_result: old })
+            low.data[k * d + j] = one.confidence_interval.low.data[0]
+            high.data[k * d + j] = one.confidence_interval.high.data[0]
+            error.data[k * d + j] = one.standard_error.data[0]
+            draws.append_copy(one.bootstrap_distribution.data)
+        }
+    }
+    let each = draws.len() / (s * d)
+    BootstrapResult { confidence_interval: ConfidenceInterval { low, high }, bootstrap_distribution: nd.of([s, d, each], draws), standard_error: error }
+}

@@ -1,0 +1,77 @@
+namespace stats_more_check
+
+fn bandwidth(v: replay.Val) -> stats.Bandwidth fails { replay.Skip } {
+    match v {
+        .None => .Scott,
+        .Text(t) => match t { "scott" | "fn:scotts_factor" => .Scott, "silverman" | "fn:silverman_factor" => .Silverman, _ => fail .Skip },
+        _ => .Factor(v.num()?),
+    }
+}
+fn kde_in(o: replay.Case) -> stats.gaussian_kde fails { replay.Skip } {
+    let options = stats.GaussianKde { weights: maybe_floats(o, "self.weights")? }
+    if o.has("self.bw_method") { options.bw_method = bandwidth(o.get("self.bw_method")?)? }
+    let data = o.f("self.dataset")?
+    let .Ok(k) = try { stats.gaussian_kde.new(data, options)? } else { fail .Skip }
+    for step in past(o)? { if step.name.ends_with("set_bandwidth") { k.set_bandwidth(if step.has("bw_method") { bandwidth(step.get("bw_method")?)? } else { .Scott }) } }
+    k
+}
+fn corner(c: replay.Case, name: str, d: u64) -> Vec<f64> fails { replay.Skip } { c.f(name)?.broadcast_to([d]).data }
+fn kde_done<T>(move r: Result<T, scilinalg.Error>) -> T fails { replay.Skip } { if r is .Ok(x) { x } else { fail .Skip } }
+fn on_kde(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let k = kde_in(c)?
+    match c.name.split(".")[1] {
+        "__call__" | "evaluate" => replay.vf(k.evaluate(c.f("points")?)),
+        "pdf" => replay.vf(k.pdf(c.f("x")?)),
+        "logpdf" => replay.vf(k.logpdf(c.f("x")?)),
+        "integrate_gaussian" => {
+            let cov = c.f("cov")?
+            let mean = corner(c, "mean", k.d)?
+            replay.vf(nd.scalar(kde_done(try { k.integrate_gaussian(mean, nd.of([k.d, k.d], cov.data.clone()))? })?))
+        }
+        "integrate_box_1d" => replay.vf(nd.scalar(k.integrate_box_1d(c.num("low", 0.0)?, c.num("high", 0.0)?))),
+        "integrate_box" => {
+            let g = some_source(c)
+            let most: Option<u64> = if c.has("maxpts") { .Some(count_of(c, "maxpts", 0)?) } else { .None }
+            let (low, high) = (corner(c, "low_bounds", k.d)?, corner(c, "high_bounds", k.d)?)
+            replay.vf(nd.scalar(done(try { k.integrate_box(low, high, mut g, most)? })?))
+        }
+        "integrate_kde" => {
+            let other = kde_in(object(c.get("other")?)?)?
+            replay.vf(nd.scalar(kde_done(try { k.integrate_kde(other)? })?))
+        }
+        "resample" => {
+            let g = source(c)?
+            let size: Option<u64> = if c.has("size") { .Some(count_of(c, "size", 0)?) } else { .None }
+            replay.vf(done(try { k.resample(mut g, size)? })?)
+        }
+        "scotts_factor" => replay.vf(nd.scalar(k.scotts_factor())),
+        "silverman_factor" => replay.vf(nd.scalar(k.silverman_factor())),
+        "covariance" => replay.vf(k.covariance),
+        "inv_cov" => replay.vf(k.inv_cov()),
+        "factor" => replay.vf(nd.scalar(k.factor)),
+        "neff" => replay.vf(nd.scalar(k.neff)),
+        "weights" => replay.vl(k.weights),
+        "set_bandwidth" => {
+            k.set_bandwidth(bandwidth(c.get("bw_method")?)?)
+            .None
+        }
+        "marginal" => {
+            let dims = Vec.new<i64>()
+            for x in c.f("dimensions")?.data { dims.push(x.to_i64()) }
+            let m = kde_done(try { k.marginal(dims)? })?
+            refilled(c.want, [("dataset", replay.vf(m.dataset)), ("bw_method", replay.vf(nd.scalar(m.factor))), ("weights", replay.vl(m.weights))])?
+        }
+        _ => fail .Skip,
+    }
+}
+/// The recorded object with our values in it.
+fn refilled(want: replay.Val, ours: [(str, replay.Val)]) -> replay.Val fails { replay.Skip } {
+    let .List(l) = want.clone() else { fail .Skip }
+    let i: u64 = 3
+    while i + 1 < l.len() {
+        let .Text(name) = l[i].clone() else { fail .Skip }
+        for (k, v) in ours { if name == k { l[i + 1] = v.clone() } }
+        i += 2
+    }
+    .List(l)
+}

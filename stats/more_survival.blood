@@ -1,0 +1,134 @@
+namespace stats
+
+/// How a confidence interval of an empirical distribution is made from Greenwood's formula: on the values, or on ln(-ln S), which keeps it
+/// between 0 and 1.
+@derive(Copy, Eq)
+pub enum EcdfInterval { Linear, LogLog }
+/// A step function that holds each value from its quantile to the next one.
+pub struct EmpiricalDistributionFunction {
+    pub quantiles: Vec<f64>
+    pub probabilities: Vec<f64>
+    /// How many had not yet died or left before each quantile, and how many died at it. The bounds of an interval have none.
+    counts: Option<(Vec<f64>, Vec<f64>)>
+    survival: bool
+}
+pub struct ECDFResult { pub cdf: EmpiricalDistributionFunction, pub sf: EmpiricalDistributionFunction }
+pub struct EcdfBounds { pub low: EmpiricalDistributionFunction, pub high: EmpiricalDistributionFunction }
+
+/// The empirical distribution and survival functions of a sample. With values censored on the right it is the estimate of Kaplan and Meier,
+/// Nonparametric Estimation from Incomplete Observations (1958). Values censored in another way are not allowed.
+pub fn ecdf(sample: CensoredData) -> ECDFResult requires sample.left.len() == 0 && sample.interval.len() == 0 {
+    let (exact, gone) = (sample.uncensored.clone(), sample.right.clone())
+    std.slice.sort(mut exact)
+    std.slice.sort(mut gone)
+    let n = exact.len() + gone.len()
+    let censored = sample.right.len() > 0
+    let (times, at_risk, deaths) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    let (cdf, sf) = (Vec.new<f64>(), Vec.new<f64>())
+    let left: f64 = 1.0
+    let (i, k) = (0u64, 0u64)
+    while i + k < n {
+        let now = if k == gone.len() || (i < exact.len() && exact[i] <= gone[k]) { exact[i] } else { gone[k] }
+        let risk = (n - i - k).to_f64()
+        let before = i
+        while i < exact.len() && exact[i] == now { i += 1 }
+        while k < gone.len() && gone[k] == now { k += 1 }
+        let died = (i - before).to_f64()
+        times.push(now)
+        at_risk.push(risk)
+        deaths.push(died)
+        if censored {
+            left *= (risk - died) / risk
+            sf.push(left)
+            cdf.push(1.0 - left)
+        } else {
+            let share = i.to_f64() / n.to_f64()
+            cdf.push(share)
+            sf.push(1.0 - share)
+        }
+    }
+    let counts = (at_risk, deaths)
+    ECDFResult {
+        cdf: EmpiricalDistributionFunction { quantiles: times.clone(), probabilities: cdf, counts: .Some(counts.clone()), survival: false },
+        sf: EmpiricalDistributionFunction { quantiles: times, probabilities: sf, counts: .Some(counts), survival: true },
+    }
+}
+/// The value at x: before the first quantile 0 for a distribution function and 1 for a survival function, and the other one at infinity.
+pub fn EmpiricalDistributionFunction.evaluate(f: EmpiricalDistributionFunction, x: f64) -> f64 {
+    let (first, last): (f64, f64) = if f.survival { (1.0, 0.0) } else { (0.0, 1.0) }
+    if x != x { return x }
+    if x == std.f64.INFINITY { return last }
+    let (from, to) = (0u64, f.quantiles.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if f.quantiles[mid] <= x { from = mid + 1 } else { to = mid }
+    }
+    if from == 0 { first } else { f.probabilities[from - 1] }
+}
+/// Bounds that hold at each quantile by itself with the chance `confidence_level`. Where the formula divides by zero they are nan.
+pub fn EmpiricalDistributionFunction.confidence_interval(f: EmpiricalDistributionFunction, confidence_level: f64 = 0.95, method: EcdfInterval = .Linear) -> EcdfBounds requires confidence_level >= 0.0 && confidence_level <= 1.0 {
+    // a bound has no bounds of its own
+    assert f.counts is .Some(_)
+    let (at_risk, deaths) = f.counts ?? ([], [])
+    let z = special.ndtri(0.5 + confidence_level / 2.0)
+    let (low, high) = (Vec.new<f64>(), Vec.new<f64>())
+    let greenwood: f64 = 0.0
+    for i in 0..f.quantiles.len() {
+        let (n, d, p) = (at_risk[i], deaths[i], f.probabilities[i])
+        let sf = if f.survival { p } else { 1.0 - p }
+        greenwood += d / (n * (n - d))
+        let (a, b) = match method {
+            .Linear => {
+                let far = z * std.f64.sqrt(sf * sf * greenwood)
+                (p - far, p + far)
+            }
+            .LogLog => {
+                let log = std.f64.ln(sf)
+                let far = z * std.f64.sqrt(1.0 / (log * log) * greenwood)
+                let mid = std.f64.ln(-log)
+                let (a, b) = (std.f64.exp(-std.f64.exp(mid + far)), std.f64.exp(-std.f64.exp(mid - far)))
+                if f.survival { (a, b) } else { (1.0 - b, 1.0 - a) }
+            }
+        }
+        low.push(inside_unit(a))
+        high.push(inside_unit(b))
+    }
+    EcdfBounds {
+        low: EmpiricalDistributionFunction { quantiles: f.quantiles.clone(), probabilities: low, counts: .None, survival: f.survival },
+        high: EmpiricalDistributionFunction { quantiles: f.quantiles.clone(), probabilities: high, counts: .None, survival: f.survival },
+    }
+}
+priv fn joined(a: [f64], b: [f64]) -> Vec<f64> {
+    let out = a.to_vec()
+    out.append_copy(b.to_vec())
+    out
+}
+/// Nan stays nan.
+priv fn inside_unit(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+pub struct LogRankResult { pub statistic: f64, pub pvalue: f64 }
+/// Whether two samples, exact or censored on the right, come from the same distribution of survival, by Mantel's log-rank test (1966). With
+/// `.Greater` the alternative is that deaths in x come sooner than in y.
+pub fn logrank(x: CensoredData, y: CensoredData, alternative: Alternative = .TwoSided) -> LogRankResult {
+    let both = ecdf(CensoredData.new(joined(x.uncensored, y.uncensored), Censored { right: joined(x.right, y.right) }))
+    let (risk_xy, deaths) = both.sf.counts ?? ([], [])
+    let alone = ecdf(x)
+    let (risk_x, _) = alone.sf.counts ?? ([], [])
+    let (spread, expected): (f64, f64) = (0.0, 0.0)
+    let at: u64 = 0
+    for i in 0..deaths.len() {
+        while at < alone.sf.quantiles.len() && alone.sf.quantiles[at] < both.sf.quantiles[i] { at += 1 }
+        let (n, d) = (risk_xy[i], deaths[i])
+        if d == 0.0 { continue }
+        let of_x = if at < risk_x.len() { risk_x[at] } else { 0.0 }
+        if n > 1.0 { spread += of_x * (n - of_x) * d * (n - d) / (n * n * (n - 1.0)) }
+        expected += of_x * (d / n)
+    }
+    let z = (x.uncensored.len().to_f64() - expected) / std.f64.sqrt(spread)
+    let pvalue = match alternative {
+        .TwoSided => 2.0 * special.ndtr(-std.f64.abs(z)),
+        .Less => special.ndtr(z),
+        .Greater => special.ndtr(-z),
+    }
+    LogRankResult { statistic: z, pvalue }
+}
