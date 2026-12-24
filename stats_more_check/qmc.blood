@@ -1,0 +1,167 @@
+namespace stats_more_check
+
+/// Any of the engines, for calls that name theirs: one of the lists holds it.
+struct Engine { sobol: Vec<stats.Sobol> = [], halton: Vec<stats.Halton> = [], latin: Vec<stats.LatinHypercube> = [], poisson: Vec<stats.PoissonDisk> = [] }
+impl stats.QMCEngine for Engine {
+    fn random(mut e: Self, n: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+        if e.sobol.len() > 0 { return e.sobol[0].random(n)? }
+        if e.halton.len() > 0 { return e.halton[0].random(n)? }
+        if e.latin.len() > 0 { return e.latin[0].random(n)? }
+        e.poisson[0].random(n)?
+    }
+    fn fast_forward(mut e: Self, n: u64) fails { spatial.QhullError } {
+        if e.sobol.len() > 0 { return e.sobol[0].fast_forward(n)? }
+        if e.halton.len() > 0 { return e.halton[0].fast_forward(n)? }
+        if e.latin.len() > 0 { return e.latin[0].fast_forward(n)? }
+        e.poisson[0].fast_forward(n)?
+    }
+    fn reset(mut e: Self) {
+        if e.sobol.len() > 0 { return e.sobol[0].reset() }
+        if e.halton.len() > 0 { return e.halton[0].reset() }
+        if e.latin.len() > 0 { return e.latin[0].reset() }
+        e.poisson[0].reset()
+    }
+    fn dims(e: Self) -> u64 {
+        if e.sobol.len() > 0 { return e.sobol[0].dims() }
+        if e.halton.len() > 0 { return e.halton[0].dims() }
+        if e.latin.len() > 0 { return e.latin[0].dims() }
+        e.poisson[0].dims()
+    }
+}
+/// The seed that an engine works with. One given as `seed` is it; a generator, and what is given as `rng`, lend it a child.
+fn seed_in(c: replay.Case, needed: bool) -> nprand.SeedSequence fails { replay.Skip } {
+    let plain = !c.has("self.rng")
+    if plain && !c.has("self.seed") {
+        if needed { fail .Skip }
+        return nprand.SeedSequence.of(0)
+    }
+    let v = c.get(if plain { "self.seed" } else { "self.rng" })?
+    let seed = any_seed(v)?
+    if v is .Text(t) { if t.starts_with("pcg64") { plain = false } }
+    if plain && !c.name.starts_with("Mult") { seed } else { seed.child() }
+}
+/// Whether an engine without a seed gives the same points each time.
+fn is_fixed(c: replay.Case) -> bool { !c.has("self.optimization") && !(c.flag("self.scramble", true) ?? true) && !c.name.starts_with("Latin") && !c.name.starts_with("Poisson") }
+fn engine(c: replay.Case) -> Engine fails { replay.Skip } {
+    let d = count_of(c, "self.d", 1)?
+    let seed = seed_in(c, !is_fixed(c))?
+    let optimization: stats.Optimization = match c.text("self.optimization", "")? {
+        "" => .None,
+        "random-cd" | "random-CD" => .RandomCd,
+        "lloyd" => .Lloyd,
+        _ => fail .Skip,
+    }
+    let scramble = c.flag("self.scramble", true)?
+    let e = match c.name.split(".")[0] {
+        "Sobol" => Engine { sobol: [stats.Sobol.new(d, move seed, stats.SobolOptions { scramble, bits: count_of(c, "self.bits", 30)?, optimization })] },
+        "Halton" => Engine { halton: [stats.Halton.new(d, move seed, stats.HaltonOptions { scramble, optimization })] },
+        "LatinHypercube" => Engine { latin: [stats.LatinHypercube.new(d, move seed, stats.LatinHypercubeOptions { scramble, strength: count_of(c, "self.strength", 1)?, optimization })] },
+        "PoissonDisk" => Engine { poisson: [stats.PoissonDisk.new(d, move seed, stats.PoissonDiskOptions {
+            radius: c.num("self.radius", 0.05)?
+            hypersphere: if c.text("self.hypersphere", "volume")? == "volume" { .Volume } else { .Surface }
+            ncandidates: count_of(c, "self.ncandidates", 30)?
+            optimization
+            l_bounds: maybe_floats(c, "self.l_bounds")?
+            u_bounds: maybe_floats(c, "self.u_bounds")?
+        })] },
+        _ => fail .Skip,
+    }
+    for step in past(c)? { let _ = ask(mut e, step)? }
+    e
+}
+/// One call of a method of an engine.
+fn ask(mut e: Engine, c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let n = count_of(c, "n", 1)?
+    match c.name {
+        "random" => replay.vf(drawn(try { e.random(n)? })?),
+        "random_base2" => {
+            let m = count_of(c, "m", 0)?
+            replay.vf(drawn(try { e.sobol[0].random_base2(m)? })?)
+        }
+        "fill_space" => {
+            replay.vf(drawn(try { e.poisson[0].fill_space()? })?)
+        }
+        "reset" => {
+            e.reset()
+            .None
+        }
+        "fast_forward" => {
+            let _ = try { e.fast_forward(n)? }
+            .None
+        }
+        "integers" => {
+            let low = c.get("l_bounds")?.list()?
+            let high = if c.has("u_bounds") { c.get("u_bounds")?.list()? } else { low.clone() }
+            if !c.has("u_bounds") { low = [0] }
+            let endpoint = c.flag("endpoint", false)?
+            match try { stats.qmc_integers(mut e, low, high, n, stats.Integers { endpoint })? } {
+                .Ok(x) => replay.vi(x),
+                .Err(_) => fail .Skip,
+            }
+        }
+        _ => fail .Skip,
+    }
+}
+fn drawn(move r: Result<nd.Array<f64>, spatial.QhullError>) -> nd.Array<f64> fails { replay.Skip } { r.ok() ?? fail .Skip }
+/// The engine of MultinomialQMC and MultivariateNormalQMC: the one that is given, or Sobol'.
+fn engine_in(c: replay.Case, d: u64) -> Engine fails { replay.Skip } {
+    if c.has("self.engine") { return engine(object(c.get("self.engine")?)?)? }
+    Engine { sobol: [stats.Sobol.new(d, seed_in(c, true)?)] }
+}
+fn on_qmc(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "scale" => replay.vf(stats.scale(c.f("sample")?, floats(c, "l_bounds")?, floats(c, "u_bounds")?, c.flag("reverse", false)?)),
+        "discrepancy" => {
+            let method: stats.Discrepancy = match c.text("method", "CD")? {
+                "CD" => .Centered,
+                "WD" => .WrapAround,
+                "MD" => .Mixture,
+                "L2-star" => .L2Star,
+                _ => fail .Skip,
+            }
+            .Num(stats.discrepancy(c.f("sample")?, method, c.flag("iterative", false)?))
+        }
+        "update_discrepancy" => .Num(stats.update_discrepancy(floats(c, "x_new")?, c.f("sample")?, c.num("initial_disc", 0.0)?)),
+        "geometric_discrepancy" => {
+            let metric: spatial.Metric = match c.text("metric", "euclidean")? {
+                "euclidean" => .Euclidean,
+                "cityblock" => .Cityblock,
+                "chebyshev" => .Chebyshev,
+                "sqeuclidean" => .Sqeuclidean,
+                _ => fail .Skip,
+            }
+            .Num(stats.geometric_discrepancy(c.f("sample")?, if c.text("method", "mindist")? == "mst" { .Mst } else { .Mindist }, metric))
+        }
+        "MultinomialQMC.random" => {
+            let e = stats.MultinomialQMC.new(floats(c, "self.pvals")?, count_of(c, "self.n_trials", 1)?, engine_in(c, 1)?)
+            for step in past(c)? {
+                let n = count_of(step, "n", 1)?
+                let _ = try { e.random(n)? }
+            }
+            let n = count_of(c, "n", 1)?
+            match try { e.random(n)? } {
+                .Ok(x) => replay.vi(x),
+                .Err(_) => fail .Skip,
+            }
+        }
+        "MultivariateNormalQMC.random" => {
+            let mean = floats(c, "self.mean")?
+            let inverse = c.flag("self.inv_transform", true)?
+            let spread = if c.has("self.cov") { stats.Spread.Cov(c.f("self.cov")?) } else { if c.has("self.cov_root") { stats.Spread.CovRoot(c.f("self.cov_root")?) } else { stats.Spread.Unit } }
+            let d = if inverse { mean.len() } else { 2 * ((mean.len() + 1) / 2) }
+            let own = engine_in(c, d)?
+            let .Ok(e) = try { stats.MultivariateNormalQMC.new(mean, spread, move own, inverse)? } else { fail .Skip }
+            for step in past(c)? {
+                let n = count_of(step, "n", 1)?
+                let _ = drawn(try { e.random(n)? })?
+            }
+            let n = count_of(c, "n", 1)?
+            replay.vf(drawn(try { e.random(n)? })?)
+        }
+        _ => {
+            let e = engine(c)?
+            let name = c.name.split(".")
+            ask(mut e, replay.Case { name: name[1].clone(), args: c.args.clone(), want: .None })?
+        }
+    }
+}

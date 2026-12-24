@@ -1,0 +1,425 @@
+namespace stats
+
+/// The points of x along its last dimension: how many, and the shape of the answer.
+priv fn m_tuples<T>(x: nd.Array<T>, k: u64) -> (u64, Vec<u64>) {
+    let rank = x.shape.len()
+    assert rank > 0 && x.shape[rank - 1] == k
+    let front = x.shape[0..rank - 1].to_vec()
+    (nd.count(front), front)
+}
+priv fn m_total(x: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for v in x { out += v }
+    out
+}
+
+/// Shares of a whole. The points lie along the last dimension; their last share may be left out.
+pub struct Dirichlet { pub alpha: Vec<f64> }
+pub fn dirichlet(alpha: [f64]) -> Dirichlet {
+    assert alpha.len() > 0
+    for a in alpha { assert a > 0.0 }
+    Dirichlet { alpha: alpha.to_vec() }
+}
+priv fn Dirichlet.log_beta(d: Dirichlet) -> f64 {
+    let out = -special.gammaln(m_total(d.alpha))
+    for a in d.alpha { out += special.gammaln(a) }
+    out
+}
+/// Each point has to lie on the simplex, and off its edge where the density is infinite.
+pub fn Dirichlet.logpdf(d: Dirichlet, x: nd.Array<f64>) -> nd.Array<f64> {
+    let k = d.alpha.len()
+    assert x.shape.len() > 0
+    let given = x.shape[x.shape.len() - 1]
+    assert given == k || given + 1 == k
+    let (n, front) = m_tuples(x, given)
+    let base = d.log_beta()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for j in 0..given { sum += x.data[i * given + j] }
+        let one: f64 = 0.0
+        for j in 0..k {
+            let v = if j < given { x.data[i * given + j] } else { 1.0 - sum }
+            assert v >= 0.0 && v <= 1.0 && !(v == 0.0 && d.alpha[j] < 1.0)
+            one += special.xlogy(d.alpha[j] - 1.0, v)
+        }
+        assert given < k || std.f64.abs(sum - 1.0) <= 1e-9
+        out.push(one - base)
+    }
+    nd.of(front, out)
+}
+pub fn Dirichlet.pdf(d: Dirichlet, x: nd.Array<f64>) -> nd.Array<f64> { d.logpdf(x).exp() }
+pub fn Dirichlet.mean(d: Dirichlet) -> Vec<f64> {
+    let all = m_total(d.alpha)
+    d.alpha.map { a => a / all }
+}
+pub fn Dirichlet.var(d: Dirichlet) -> Vec<f64> {
+    let all = m_total(d.alpha)
+    d.alpha.map { a => a * (all - a) / (all * all * (all + 1.0)) }
+}
+pub fn Dirichlet.cov(d: Dirichlet) -> nd.Array<f64> {
+    let k = d.alpha.len()
+    let all = m_total(d.alpha)
+    let mean = d.mean()
+    let out = nd.zeros([k, k])
+    for i in 0..k { for j in 0..k { out.data[i * k + j] = ((if i == j { mean[i] } else { 0.0 }) - mean[i] * mean[j]) / (all + 1.0) } }
+    out
+}
+pub fn Dirichlet.entropy(d: Dirichlet) -> f64 {
+    let all = m_total(d.alpha)
+    let out = d.log_beta() + (all - d.alpha.len().to_f64()) * special.psi(all)
+    for a in d.alpha { out -= (a - 1.0) * special.psi(a) }
+    out
+}
+/// Draws in an array of the shape `size`, each a row at its end.
+pub fn Dirichlet.rvs<R: nprand.Random + nprand.Draws>(d: Dirichlet, size: [u64], mut g: R) -> nd.Array<f64> {
+    let out = Vec.new<f64>()
+    for _ in 0..nd.count(size) { out.append_copy(g.dirichlet_draw(d.alpha)) }
+    nd.of(m_with(size, [d.alpha.len()]), out)
+}
+
+/// Counts of `n` trials whose chances are themselves drawn from a Dirichlet distribution.
+pub struct DirichletMultinomial { pub alpha: Vec<f64>, pub n: u64 }
+pub fn dirichlet_multinomial(alpha: [f64], n: u64) -> DirichletMultinomial { DirichletMultinomial { alpha: dirichlet(alpha).alpha, n } }
+/// The logarithm of the chance of the counts along the last dimension of x.
+pub fn DirichletMultinomial.logpmf(d: DirichletMultinomial, x: nd.Array<i64>) -> nd.Array<f64> {
+    let k = d.alpha.len()
+    let (many, front) = m_tuples(x, k)
+    let all = m_total(d.alpha)
+    let n = d.n.to_f64()
+    let base = special.loggamma(all) + special.loggamma(n + 1.0) - special.loggamma(n + all)
+    let out = Vec.with_capacity<f64>(many)
+    for i in 0..many {
+        let sum: f64 = 0.0
+        let one = base
+        for j in 0..k {
+            assert x.data[i * k + j] >= 0
+            let v = x.data[i * k + j].to_f64()
+            sum += v
+            one += special.loggamma(v + d.alpha[j]) - (special.loggamma(d.alpha[j]) + special.loggamma(v + 1.0))
+        }
+        out.push(if sum == n { one } else { -std.f64.INFINITY })
+    }
+    nd.of(front, out)
+}
+pub fn DirichletMultinomial.pmf(d: DirichletMultinomial, x: nd.Array<i64>) -> nd.Array<f64> { d.logpmf(x).exp() }
+pub fn DirichletMultinomial.mean(d: DirichletMultinomial) -> Vec<f64> {
+    let all = m_total(d.alpha)
+    d.alpha.map { a => d.n.to_f64() * a / all }
+}
+pub fn DirichletMultinomial.var(d: DirichletMultinomial) -> Vec<f64> {
+    let all = m_total(d.alpha)
+    let n = d.n.to_f64()
+    d.alpha.map { a => n * a / all * (1.0 - a / all) * (n + all) / (1.0 + all) }
+}
+pub fn DirichletMultinomial.cov(d: DirichletMultinomial) -> nd.Array<f64> {
+    let k = d.alpha.len()
+    let all = m_total(d.alpha)
+    let n = d.n.to_f64()
+    let var = d.var()
+    let out = nd.zeros([k, k])
+    for i in 0..k { for j in 0..k { out.data[i * k + j] = if i == j { var[i] } else { -n * d.alpha[i] * d.alpha[j] / (all * all) * (n + all) / (1.0 + all) } } }
+    out
+}
+
+/// Counts of `n` trials that each fall into one of several boxes.
+pub struct Multinomial { pub n: i64, pub p: Vec<f64> }
+/// With a negative `n`, or chances that do not add up to 1, every answer is nan.
+pub fn multinomial(n: i64, p: [f64]) -> Multinomial { Multinomial { n, p: p.to_vec() } }
+priv fn Multinomial.good(d: Multinomial) -> bool {
+    for p in d.p { if p < 0.0 || p > 1.0 { return false } }
+    d.n >= 0 && !(std.f64.abs(1.0 - m_total(d.p)) > 10.0 * 2.220446049250313e-16)
+}
+/// The logarithm of the chance of the counts along the last dimension of x.
+pub fn Multinomial.logpmf(d: Multinomial, x: nd.Array<i64>) -> nd.Array<f64> {
+    let k = d.p.len()
+    let (many, front) = m_tuples(x, k)
+    if !d.good() { return nd.full(front, std.f64.NAN) }
+    let out = Vec.with_capacity<f64>(many)
+    let base = special.gammaln(d.n.to_f64() + 1.0)
+    for i in 0..many {
+        let sum: i64 = 0
+        let bad = false
+        let one = base
+        for j in 0..k {
+            let v = x.data[i * k + j]
+            bad = bad || v < 0
+            sum += v
+            one += special.xlogy(v.to_f64(), d.p[j]) - special.gammaln(v.to_f64() + 1.0)
+        }
+        out.push(if bad || sum != d.n { -std.f64.INFINITY } else { one })
+    }
+    nd.of(front, out)
+}
+pub fn Multinomial.pmf(d: Multinomial, x: nd.Array<i64>) -> nd.Array<f64> { d.logpmf(x).exp() }
+pub fn Multinomial.mean(d: Multinomial) -> Vec<f64> {
+    let n = if d.good() { d.n.to_f64() } else { std.f64.NAN }
+    d.p.map { p => n * p }
+}
+pub fn Multinomial.cov(d: Multinomial) -> nd.Array<f64> {
+    let k = d.p.len()
+    let n = if d.good() { d.n.to_f64() } else { std.f64.NAN }
+    let out = nd.zeros([k, k])
+    for i in 0..k { for j in 0..k { out.data[i * k + j] = n * (-d.p[i] * d.p[j]) + (if i == j { n * d.p[i] } else { 0.0 }) } }
+    out
+}
+pub fn Multinomial.entropy(d: Multinomial) -> f64 {
+    if !d.good() { return std.f64.NAN }
+    let n = d.n.to_f64()
+    let out = -special.gammaln(n + 1.0)
+    for p in d.p { out += n * special.entr(p) }
+    for p in d.p {
+        let one = binom(n, p)
+        for x in 2..d.n + 1 { out += one.pmf(x.to_f64()) * special.gammaln(x.to_f64() + 1.0) }
+    }
+    out
+}
+/// Draws in an array of the shape `size`, each a row at its end.
+pub fn Multinomial.rvs(d: Multinomial, size: [u64], mut g: nprand.Generator) -> nd.Array<i64> {
+    assert d.good()
+    let out = Vec.new<i64>()
+    for _ in 0..nd.count(size) { out.append_copy(g.multinomial(d.n, d.p)) }
+    nd.of(m_with(size, [d.p.len()]), out)
+}
+
+/// `n` things taken without putting back from a store with `m[i]` of kind i.
+pub struct MultivariateHypergeom { pub m: Vec<i64>, pub n: i64 }
+/// With a negative number, or more taken than there are, every answer is nan.
+pub fn multivariate_hypergeom(m: [i64], n: i64) -> MultivariateHypergeom requires m.len() > 0 { MultivariateHypergeom { m: m.to_vec(), n } }
+priv fn MultivariateHypergeom.all(d: MultivariateHypergeom) -> i64 {
+    let out: i64 = 0
+    for m in d.m { out += m }
+    out
+}
+priv fn MultivariateHypergeom.good(d: MultivariateHypergeom) -> bool {
+    for m in d.m { if m < 0 { return false } }
+    d.n >= 0 && d.n <= d.all()
+}
+/// The logarithm of the number of ways to take k of n.
+priv fn m_log_choose(n: i64, k: i64) -> f64 { special.betaln(n.to_f64() + 1.0, 1.0) - special.betaln(k.to_f64() + 1.0, (n - k).to_f64() + 1.0) }
+/// The logarithm of the chance of the counts along the last dimension of x.
+pub fn MultivariateHypergeom.logpmf(d: MultivariateHypergeom, x: nd.Array<i64>) -> nd.Array<f64> {
+    let k = d.m.len()
+    let (many, front) = m_tuples(x, k)
+    if !d.good() { return nd.full(front, std.f64.NAN) }
+    let base = m_log_choose(d.all(), d.n)
+    let out = Vec.with_capacity<f64>(many)
+    for i in 0..many {
+        let sum: i64 = 0
+        let one: f64 = 0.0
+        for j in 0..k {
+            let v = x.data[i * k + j]
+            sum += v
+            one = if v < 0 || v > d.m[j] { -std.f64.INFINITY } else { one + m_log_choose(d.m[j], v) }
+        }
+        out.push(if sum == d.n { one - base } else { -std.f64.INFINITY })
+    }
+    nd.of(front, out)
+}
+pub fn MultivariateHypergeom.pmf(d: MultivariateHypergeom, x: nd.Array<i64>) -> nd.Array<f64> { d.logpmf(x).exp() }
+pub fn MultivariateHypergeom.mean(d: MultivariateHypergeom) -> Vec<f64> {
+    let all = d.all().to_f64()
+    let n = if d.good() { d.n.to_f64() } else { std.f64.NAN }
+    d.m.map { m => if all == 0.0 { 0.0 * n } else { n * (m.to_f64() / all) } }
+}
+pub fn MultivariateHypergeom.var(d: MultivariateHypergeom) -> Vec<f64> {
+    let all = d.all().to_f64()
+    let n = if d.good() { d.n.to_f64() } else { std.f64.NAN }
+    // one thing or none leaves nothing to chance
+    d.m.map { m => if all < 2.0 { 0.0 * n } else { n * m.to_f64() / all * (all - m.to_f64()) / all * (all - n) / (all - 1.0) } }
+}
+pub fn MultivariateHypergeom.cov(d: MultivariateHypergeom) -> nd.Array<f64> {
+    let k = d.m.len()
+    let all = d.all().to_f64()
+    let n = if d.good() { d.n.to_f64() } else { std.f64.NAN }
+    let var = d.var()
+    let out = nd.zeros([k, k])
+    for i in 0..k { for j in 0..k { out.data[i * k + j] = if i == j { var[i] } else if all < 2.0 { 0.0 * n } else { -n * (all - n) / (all - 1.0) * d.m[i].to_f64() * d.m[j].to_f64() / (all * all) } } }
+    out
+}
+/// Draws in an array of the shape `size`, each a row at its end.
+pub fn MultivariateHypergeom.rvs(d: MultivariateHypergeom, size: [u64], mut g: nprand.Generator) -> nd.Array<i64> {
+    assert d.good()
+    let k = d.m.len()
+    let many = nd.count(size)
+    let out = nd.full(m_with(size, [k]), 0i64)
+    let left = Vec.filled(many, d.n)
+    let rest = d.all()
+    for c in 0..k - 1 {
+        rest -= d.m[c]
+        for i in 0..many {
+            if left[i] == 0 {
+                // the draw is made and dropped, so that the next ones stay in step with SciPy's
+                let _ = g.hypergeometric(d.m[c], rest + 1, 1)
+                continue
+            }
+            let x = g.hypergeometric(d.m[c], rest, left[i])
+            out.data[i * k + c] = x
+            left[i] -= x
+        }
+    }
+    for i in 0..many { out.data[i * k + k - 1] = left[i] }
+    out
+}
+
+/// Tables of counts with given sums of rows and columns, as they come when rows and columns have nothing to do with each other.
+pub struct RandomTable { pub row: Vec<i64>, pub col: Vec<i64>, priv n: i64 }
+/// How tables are drawn: by shuffling all things in them, or place by place. `Auto` takes what is faster.
+@derive(Copy, Eq)
+pub enum TableMethod { Auto, Boyett, Patefield }
+pub fn random_table(row: [i64], col: [i64]) -> RandomTable {
+    let n: i64 = 0
+    for r in row {
+        assert r >= 0
+        n += r
+    }
+    let across: i64 = 0
+    for c in col {
+        assert c >= 0
+        across += c
+    }
+    assert across == n
+    RandomTable { row: row.to_vec(), col: col.to_vec(), n }
+}
+/// The logarithm of the chance of the tables in the last two dimensions of x.
+pub fn RandomTable.logpmf(d: RandomTable, x: nd.Array<i64>) -> nd.Array<f64> {
+    let rows = d.row.len()
+    let cols = d.col.len()
+    let rank = x.shape.len()
+    assert rank >= 2 && x.shape[rank - 2] == rows && x.shape[rank - 1] == cols
+    let front = x.shape[0..rank - 2].to_vec()
+    let base = -special.gammaln(d.n.to_f64() + 1.0)
+    for r in d.row { base += special.gammaln(r.to_f64() + 1.0) }
+    for c in d.col { base += special.gammaln(c.to_f64() + 1.0) }
+    let out = Vec.new<f64>()
+    for t in 0..nd.count(front) {
+        let row = d.row.clone()
+        let col = d.col.clone()
+        let one = base
+        for i in 0..rows {
+            for j in 0..cols {
+                let v = x.data[(t * rows + i) * cols + j]
+                assert v >= 0
+                row[i] -= v
+                col[j] -= v
+                one -= special.gammaln(v.to_f64() + 1.0)
+            }
+        }
+        out.push(if row.any({ r => r != 0 }) || col.any({ c => c != 0 }) { -std.f64.INFINITY } else { one })
+    }
+    nd.of(front, out)
+}
+pub fn RandomTable.pmf(d: RandomTable, x: nd.Array<i64>) -> nd.Array<f64> { d.logpmf(x).exp() }
+pub fn RandomTable.mean(d: RandomTable) -> nd.Array<f64> {
+    let out = Vec.new<f64>()
+    for r in d.row { for c in d.col { out.push(r.to_f64() * c.to_f64() / d.n.to_f64()) } }
+    nd.of([d.row.len(), d.col.len()], out)
+}
+/// Tables in an array of the shape `size`.
+pub fn RandomTable.rvs<R: nprand.Random + nprand.Draws>(d: RandomTable, size: [u64], mut g: R, method: TableMethod = .Auto) -> nd.Array<i64> {
+    let rows = d.row.len()
+    let cols = d.col.len()
+    let many = nd.count(size)
+    let out = nd.full(m_with(size, [rows, cols]), 0i64)
+    if d.n == 0 { return out }
+    let n = d.n.to_f64()
+    let by_place = method == .Patefield || (method == .Auto && n > std.f64.ln(n + 1.0) * (rows * cols).to_f64())
+    let things = Vec.new<u64>()
+    if !by_place { for j in 0..cols { for _ in 0..d.col[j] { things.push(j) } } }
+    for t in 0..many {
+        let table = if by_place { d.patefield(mut g) } else { boyett(mut things, d.row, cols, mut g) }
+        for i in 0..rows * cols { out.data[t * rows * cols + i] = table[i] }
+    }
+    out
+}
+/// Boyett's shuffle, Applied Statistics 144 (1979). `things` holds the column of each thing and stays shuffled for the next table.
+priv fn boyett<R: nprand.Random + nprand.Draws>(mut things: [u64], row: [i64], cols: u64, mut g: R) -> Vec<i64> {
+    for step in 1..things.len() {
+        let i = things.len() - step
+        things.swap(i, g.whole_draw(i))
+    }
+    let table = Vec.filled(row.len() * cols, 0i64)
+    let at: u64 = 0
+    for i in 0..row.len() {
+        for _ in 0..row[i] {
+            table[i * cols + things[at]] += 1
+            at += 1
+        }
+    }
+    table
+}
+/// Patefield's way, Applied Statistics 159 (1981): each place given those before it, from its likeliest value outwards.
+priv fn RandomTable.patefield<R: nprand.Random>(d: RandomTable, mut g: R) -> Vec<i64> {
+    let rows = d.row.len()
+    let cols = d.col.len()
+    let table = Vec.filled(rows * cols, 0i64)
+    let below = d.col.clone()
+    let rest = d.n
+    for l in 0..rows - 1 {
+        let ia = d.row[l]
+        if ia == 0 { continue }
+        let ic = rest
+        rest -= ia
+        for m in 0..cols - 1 {
+            let id = below[m]
+            let ie = ic
+            ic -= id
+            if d.col[m] == 0 { continue }
+            if ie == 0 {
+                ia = 0
+                break
+            }
+            let x = patefield_place(ia, ie - ia, ic, id, ie, mut g)
+            table[l * cols + m] = x
+            ia -= x
+            below[m] -= x
+        }
+        table[l * cols + cols - 1] = ia
+        below[cols - 1] -= ia
+    }
+    for m in 0..cols { table[(rows - 1) * cols + m] = below[m] }
+    table
+}
+/// How many of the `id` things of a column go into a row that still takes `ia` of the `ie` left; `ib` go to other rows, `ic` to later columns.
+priv fn patefield_place<R: nprand.Random>(ia: i64, ib: i64, ic: i64, id: i64, ie: i64, mut g: R) -> i64 {
+    let ii = ib - id
+    let z = g.random()
+    let base = nprand.log_factorial(ia) + nprand.log_factorial(ib) + nprand.log_factorial(ic) + nprand.log_factorial(id) - nprand.log_factorial(ie)
+    while true {
+        let up = std.f64.floor((ia * id).to_f64() / ie.to_f64() + 0.5).to_i64()
+        let x = std.f64.exp(base - nprand.log_factorial(up) - nprand.log_factorial(id - up) - nprand.log_factorial(ia - up) - nprand.log_factorial(ii + up))
+        if x >= z { return up }
+        let sum = x
+        let y = x
+        let down = up
+        let top = false
+        let bottom = false
+        while !(top && bottom) {
+            if !top {
+                let j = (id - up) * (ia - up)
+                if j == 0 {
+                    top = true
+                } else {
+                    up += 1
+                    x *= j.to_f64() / (up * (ii + up)).to_f64()
+                    sum += x
+                    if sum >= z { return up }
+                }
+            }
+            if !bottom {
+                let j = down * (ii + down)
+                if j == 0 {
+                    bottom = true
+                } else {
+                    down -= 1
+                    y *= j.to_f64() / ((id - down) * (ia - down)).to_f64()
+                    sum += y
+                    if sum >= z { return down }
+                }
+            }
+        }
+        // rounding left the sum below 1
+        z = g.random() * sum
+    }
+    0
+}

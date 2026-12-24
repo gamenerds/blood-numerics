@@ -1,0 +1,210 @@
+namespace stats
+
+/// How x becomes white and gets its colour back.
+priv enum Factor {
+    /// The standard deviations, and what divides by them: 0 for a direction of no width.
+    Diagonal { root: Vec<f64>, white: Vec<f64> }
+    /// P = L L^T for the inverse P.
+    Precision(nd.Array<f64>)
+    /// A = L L^T.
+    Cholesky(nd.Array<f64>)
+    /// x times `white`, and x times `root` back.
+    Eigen { white: nd.Array<f64>, root: nd.Array<f64> }
+    /// x times this. The way back starts from the matrix.
+    Plain(nd.Array<f64>)
+}
+/// The directions of no width, and how far along them a point may lie by rounding.
+priv struct Flat { basis: nd.Array<f64>, eps: f64 }
+
+/// A covariance matrix in the form it is known in. Zero eigenvalues are left out of `log_pdet` and `rank`.
+pub struct Covariance {
+    /// The logarithm of the product of the eigenvalues that are not zero.
+    pub log_pdet: f64
+    pub rank: u64
+    priv dim: u64
+    priv factor: Factor
+    priv flat: Option<Flat>
+    /// The matrix, when it was given or costs nothing.
+    priv matrix: Option<nd.Array<f64>>
+}
+priv fn m_square(a: nd.Array<f64>) -> u64 {
+    assert a.shape.len() == 2 && a.shape[0] == a.shape[1]
+    a.shape[0]
+}
+priv fn m_log_diagonal(l: nd.Array<f64>) -> f64 {
+    let n = l.shape[0]
+    let out: f64 = 0.0
+    for i in 0..n { out += std.f64.ln(l.data[i * n + i]) }
+    out
+}
+/// Eigenvalues closer to zero than this are taken for zero.
+priv fn m_eigen_eps(w: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for x in w { most = std.num.max(most, std.f64.abs(x)) }
+    1e6 * 2.220446049250313e-16 * most
+}
+/// Each column k of a, times by[k].
+priv fn m_columns_by(a: nd.Array<f64>, by: [f64]) -> nd.Array<f64> {
+    let out = a.clone()
+    let n = by.len()
+    for i in 0..out.data.len() { out.data[i] *= by[i % n] }
+    out
+}
+/// The variances of independent parts. One of 0 is a direction of no width.
+pub fn Covariance.from_diagonal(diagonal: [f64]) -> Covariance requires diagonal.len() > 0 {
+    let root = Vec.with_capacity<f64>(diagonal.len())
+    let white = Vec.with_capacity<f64>(diagonal.len())
+    let log_pdet: f64 = 0.0
+    let rank: u64 = 0
+    for v in diagonal {
+        root.push(std.f64.sqrt(v))
+        if v <= 0.0 {
+            white.push(0.0)
+        } else {
+            white.push(1.0 / std.f64.sqrt(v))
+            log_pdet += std.f64.ln(v)
+            rank += 1
+        }
+    }
+    Covariance { log_pdet, rank, dim: diagonal.len(), factor: .Diagonal { root, white }, flat: .None, matrix: .Some(nd.diag(diagonal, 0)) }
+}
+/// The inverse of the matrix, and the matrix itself when it is at hand.
+pub fn Covariance.from_precision(precision: nd.Array<f64>, covariance: Option<nd.Array<f64>> = .None) -> Covariance fails { linalg.Error } {
+    let n = m_square(precision)
+    if covariance is .Some(c) { assert m_square(c) == n }
+    let l = nd.cholesky(precision)?
+    Covariance { log_pdet: -2.0 * m_log_diagonal(l), rank: n, dim: n, factor: .Precision(l), flat: .None, matrix: covariance.clone() }
+}
+/// The lower triangle L of L L^T.
+pub fn Covariance.from_cholesky(cholesky: nd.Array<f64>) -> Covariance {
+    let n = m_square(cholesky)
+    Covariance { log_pdet: 2.0 * m_log_diagonal(cholesky), rank: n, dim: n, factor: .Cholesky(cholesky.clone()), flat: .None, matrix: .None }
+}
+/// Eigenvalues, and the eigenvectors in the columns of a matrix. Eigenvalues of 0 or less count as directions of no width.
+pub fn Covariance.from_eigendecomposition(eigenvalues: [f64], eigenvectors: nd.Array<f64>) -> Covariance {
+    let n = m_square(eigenvectors)
+    assert eigenvalues.len() == n
+    let white = Vec.with_capacity<f64>(n)
+    let root = Vec.with_capacity<f64>(n)
+    let gone = Vec.with_capacity<f64>(n)
+    let log_pdet: f64 = 0.0
+    let rank: u64 = 0
+    for w in eigenvalues {
+        let zero = w <= 0.0
+        white.push(if zero { 0.0 } else { 1.0 / std.f64.sqrt(w) })
+        root.push(std.f64.sqrt(w))
+        gone.push(if zero { 1.0 } else { 0.0 })
+        if !zero {
+            log_pdet += std.f64.ln(w)
+            rank += 1
+        }
+    }
+    Covariance {
+        log_pdet
+        rank
+        dim: n
+        factor: .Eigen { white: m_columns_by(eigenvectors, white), root: m_columns_by(eigenvectors, root).t() }
+        flat: .Some(Flat { basis: m_columns_by(eigenvectors, gone), eps: 1e3 * m_eigen_eps(eigenvalues) })
+        matrix: .Some(nd.matmul(m_columns_by(eigenvectors, eigenvalues), eigenvectors.t()))
+    }
+}
+/// The matrix itself. It fails when an eigenvalue is negative, and when one is zero unless `allow_singular`.
+pub fn Covariance.from_matrix(matrix: nd.Array<f64>, allow_singular: bool = false) -> Covariance fails { linalg.Error } {
+    let n = m_square(matrix)
+    for x in matrix.data { if !std.f64.is_finite(x) { fail .NotConverged } }
+    let (w, v) = nd.eigh(matrix)?
+    let eps = m_eigen_eps(w.data)
+    let white = Vec.with_capacity<f64>(n)
+    let gone = Vec.with_capacity<f64>(n)
+    let log_pdet: f64 = 0.0
+    let rank: u64 = 0
+    for x in w.data {
+        if x < -eps { fail .NotPositiveDefinite }
+        let zero = x <= eps
+        white.push(if zero { 0.0 } else { 1.0 / std.f64.sqrt(x) })
+        gone.push(if zero { 1.0 } else { 0.0 })
+        if !zero {
+            log_pdet += std.f64.ln(x)
+            rank += 1
+        }
+    }
+    if rank < n && !allow_singular { fail .Singular }
+    Covariance { log_pdet, rank, dim: n, factor: .Plain(m_columns_by(v, white)), flat: .Some(Flat { basis: m_columns_by(v, gone), eps: 1e3 * eps }), matrix: .Some(matrix.clone()) }
+}
+/// The matrix.
+pub fn Covariance.covariance(c: Covariance) -> nd.Array<f64> {
+    if c.matrix is .Some(m) { return m.clone() }
+    match c.factor {
+        .Precision(l) => scilinalg.cho_solve(l, nd.eye(c.dim, c.dim, 0), lower: true),
+        .Cholesky(l) => nd.matmul(l, l.t()),
+        .Eigen { root, .. } => nd.matmul(root.t(), root),
+        .Diagonal { root, .. } => nd.diag(root, 0).square(),
+        .Plain(m) => m.clone(),
+    }
+}
+/// The sizes of the matrix.
+pub fn Covariance.shape(c: Covariance) -> (u64, u64) { (c.dim, c.dim) }
+/// The x of L x = b for points b in rows; `turned` for L^T.
+priv fn m_solve_rows(l: nd.Array<f64>, turned: bool, b: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let x = b.t()
+    let n = l.shape[0]
+    let side = if turned { linalg.Grid { data: l.data, start: 0, down: 1, along: n } } else { linalg.grid(l.data, n) }
+    linalg.solve_triangle(side, !turned, false, n, mut x.data, x.shape[1])?
+    x.t()
+}
+/// Points in the last dimension, as the rows of a matrix.
+priv fn m_rows(x: nd.Array<f64>, dim: u64) -> nd.Array<f64> {
+    assert x.shape.len() > 0 && x.shape[x.shape.len() - 1] == dim
+    nd.of([x.data.len() / dim, dim], x.data.clone())
+}
+/// Points of this covariance, in the last dimension of x, become points of variance 1 in every direction.
+pub fn Covariance.whiten(c: Covariance, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let rows = m_rows(x, c.dim)
+    let out = match c.factor {
+        .Diagonal { white, .. } => m_columns_by(rows, white),
+        .Precision(l) => nd.matmul(rows, l),
+        .Cholesky(l) => m_solve_rows(l, false, rows)?,
+        .Eigen { white, .. } => nd.matmul(rows, white),
+        .Plain(white) => nd.matmul(rows, white),
+    }
+    nd.of(x.shape.clone(), out.data)
+}
+/// Points of variance 1 in every direction, in the last dimension of x, get this covariance.
+pub fn Covariance.colorize(c: Covariance, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let rows = m_rows(x, c.dim)
+    let out = match c.factor {
+        .Diagonal { root, .. } => m_columns_by(rows, root),
+        .Precision(l) => m_solve_rows(l, true, rows)?,
+        .Cholesky(l) => nd.matmul(rows, l.t()),
+        .Eigen { root, .. } => nd.matmul(rows, root),
+        .Plain(_) => {
+            // numpy.random colours its draws by the singular values and vectors
+            let (s, vh) = if c.dim <= 25 { m_right_vectors(c.covariance())? } else { m_other_vectors(c.covariance())? }
+            for i in 0..s.len() { s[i] = std.f64.sqrt(s[i]) }
+            nd.matmul(m_columns_by(rows, s), nd.of([c.dim, c.dim], vh))
+        }
+    }
+    nd.of(x.shape.clone(), out.data)
+}
+/// The same for a larger matrix, where signs may differ from numpy's.
+fn m_other_vectors(a: nd.Array<f64>) -> (Vec<f64>, Vec<f64>) fails { linalg.Error } {
+    let (_, s, vh) = nd.svd(a)?
+    (s.data, vh.data)
+}
+/// Which rows have a density: all, unless a row leaves the plane of a singular matrix.
+fn Covariance.in_support(c: Covariance, rows: nd.Array<f64>) -> Vec<bool> {
+    let n = rows.shape[0]
+    let out = Vec.filled(n, true)
+    if c.rank == c.dim { return out }
+    if c.factor is .Diagonal { white, .. } {
+        for i in 0..rows.data.len() { if white[i % c.dim] == 0.0 && rows.data[i] != 0.0 { out[i / c.dim] = false } }
+    } else if c.flat is .Some(flat) {
+        let off = nd.matmul(rows, flat.basis)
+        for i in 0..n {
+            let square: f64 = 0.0
+            for k in 0..c.dim { square += off.data[i * c.dim + k] * off.data[i * c.dim + k] }
+            out[i] = std.f64.sqrt(square) < flat.eps
+        }
+    }
+    out
+}

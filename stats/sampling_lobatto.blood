@@ -1,0 +1,104 @@
+namespace stats
+
+// The points and weights of Gauss-Lobatto quadrature with five points on [0, 1].
+priv const LOBATTO: f64 = 0.17267316464601146
+
+/// The integral over (x, x + h). `fx` is the function at x, or -1 when it is not known, and becomes the function at x + h.
+priv fn lobatto(x: f64, h: f64, mut fx: f64, f: f64 -> f64 from {}) -> f64 {
+    let left = if fx >= 0.0 { fx } else { f(x) }
+    fx = f(x + h)
+    (9.0 * (left + fx) + 49.0 * (f(x + h * LOBATTO) + f(x + h * (1.0 - LOBATTO))) + 64.0 * f(x + h / 2.0)) * h / 180.0
+}
+priv struct LobattoSearch { calls: u64 = 0, nodes: Vec<(f64, f64)> = [], keep: bool = false }
+/// The integral over (x, x + h), halved until two estimates differ by less than `tol`. Infinite when that takes too long.
+fn lobatto_adaptive(x: f64, h: f64, tol: f64, f: f64 -> f64 from {}) -> f64 {
+    let s = LobattoSearch {}
+    s.over(x, h, tol, f)
+}
+priv fn LobattoSearch.over(mut s: LobattoSearch, x: f64, h: f64, tol: f64, f: f64 -> f64 from {}) -> f64 {
+    if h == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x + h) { return std.f64.INFINITY }
+    s.calls = 0
+    let (left, middle, right) = (f(x), f(x + h / 2.0), f(x + h))
+    let whole = (9.0 * (left + right) + 49.0 * (f(x + h * LOBATTO) + f(x + h * (1.0 - LOBATTO))) + 64.0 * middle) * h / 180.0
+    s.halve(x, h, tol, whole, left, middle, right, f)
+}
+priv fn LobattoSearch.halve(mut s: LobattoSearch, x: f64, h: f64, tol: f64, whole: f64, left: f64, middle: f64, right: f64, f: f64 -> f64 from {}) -> f64 {
+    s.calls += 1
+    if s.calls > 1000000 { return std.f64.INFINITY }
+    let (near, far) = (f(x + h / 4.0), f(x + 3.0 * h / 4.0))
+    let (w1, w2) = (LOBATTO, 1.0 - LOBATTO)
+    let a = (9.0 * (left + middle) + 49.0 * (f(x + h * w1 * 0.5) + f(x + h * w2 * 0.5)) + 64.0 * near) * h / 360.0
+    let b = (9.0 * (middle + right) + 49.0 * (f(x + h * (0.5 + w1 * 0.5)) + f(x + h * (0.5 + w2 * 0.5))) + 64.0 * far) * h / 360.0
+    if std.f64.abs(whole - (a + b)) >= tol && !s_equal(x + h / 2.0, x) {
+        let first = s.halve(x, h / 2.0, tol, a, left, near, middle, f)
+        return first + s.halve(x + h / 2.0, h / 2.0, tol, b, middle, far, right, f)
+    }
+    if s.keep {
+        s.append(x + h / 2.0, a)
+        s.append(x + h, b)
+    }
+    a + b
+}
+priv fn LobattoSearch.append(mut s: LobattoSearch, x: f64, area: f64) { if s.nodes.len() < 20000 { s.nodes.push((x, area)) } }
+
+/// The integral of a density from `left`, known at many nodes.
+struct LobattoTable {
+    /// The end of each part and the area of the part.
+    nodes: Vec<(f64, f64)>
+    left: f64
+    right: f64
+    tol: f64
+    integral: f64
+    /// No node before this one is asked for any more.
+    from: u64 = 0
+}
+fn LobattoTable.new(left: f64, center: f64, right: f64, tol: f64, f: f64 -> f64 from {}) -> LobattoTable {
+    let s = LobattoSearch { keep: true }
+    s.append(left, 0.0)
+    let area = s.over(left, center - left, tol, f)
+    area += s.over(center, right - center, tol, f)
+    LobattoTable { nodes: s.nodes.clone(), left, right, tol, integral: area }
+}
+fn LobattoTable.pass(mut t: LobattoTable, x: f64) { while t.from < t.nodes.len() && t.nodes[t.from].0 < x { t.from += 1 } }
+/// The integral over (x, x + h); `fx` as in `lobatto`.
+fn LobattoTable.between(t: LobattoTable, x: f64, h: f64, mut fx: f64, f: f64 -> f64 from {}) -> f64 {
+    let n = t.nodes.len()
+    let at = t.from
+    if !std.f64.is_finite(x + h) {
+        fx = -1.0
+        return std.f64.INFINITY
+    }
+    while at < n && t.nodes[at].0 < x { at += 1 }
+    if x < t.left || x + h > t.right || at >= n {
+        fx = -1.0
+        return lobatto_adaptive(x, h, t.tol, f)
+    }
+    let reached = t.nodes[at].0
+    at += 1
+    if at >= n || t.nodes[at].0 > x + h { return lobatto(x, h, mut fx, f) }
+    let sum = lobatto(x, reached - x, mut fx, f)
+    while at < n && t.nodes[at].0 <= x + h {
+        sum += t.nodes[at].1
+        reached = t.nodes[at].0
+        at += 1
+    }
+    fx = -1.0
+    if at >= n { sum + lobatto_adaptive(reached, x + h - reached, t.tol, f) } else { sum + lobatto(reached, x + h - reached, mut fx, f) }
+}
+/// The share of the area to the left of x.
+fn LobattoTable.share(t: LobattoTable, x: f64, f: f64 -> f64 from {}) -> f64 {
+    if x <= t.left { return 0.0 }
+    if x >= t.right { return 1.0 }
+    let sum: f64 = 0.0
+    let reached = t.left
+    let at: u64 = 0
+    while at < t.nodes.len() && x > t.nodes[at].0 {
+        sum += t.nodes[at].1
+        reached = t.nodes[at].0
+        at += 1
+    }
+    let fx = -1.0
+    sum += if at >= t.nodes.len() { lobatto_adaptive(reached, x - reached, t.tol, f) } else { lobatto(reached, x - reached, mut fx, f) }
+    s_clip(sum / t.integral, (0.0, 1.0))
+}

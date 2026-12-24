@@ -1,0 +1,495 @@
+namespace stats
+
+/// A distribution with its parameters as a value: one of SciPy's new ones, one of the old, or one made from others by arithmetic, by `truncate`,
+/// `order_statistic`, `abs`, `exp`, `log`, or by mixing. All that can be asked of it is in the trait `Distribution`.
+pub struct RandomVariable {
+    kind: VariableKind
+    /// what it is made of
+    of: Vec<RandomVariable> = []
+    /// The relative accuracy of quadratures and roots, if not the best.
+    pub tol: Option<f64> = .None
+}
+enum VariableKind {
+    Normal(f64, f64)
+    Logistic
+    Uniform(f64, f64)
+    Binomial(f64, f64)
+    Continuous(Continuous)
+    Discrete(Discrete)
+    /// loc and scale, which may be negative
+    Shifted(f64, f64)
+    /// the bounds within the support, and ln of the chance to be between them
+    Truncated(f64, f64, f64)
+    OrderStatistic(f64, f64)
+    Exp
+    Log
+    /// x to a whole power; an even one is of |x|
+    Power(f64)
+    /// 1 / x
+    Reciprocal
+    /// a number to the power of x
+    Raised(f64)
+    Folded
+    Mixture(Vec<f64>)
+}
+pub fn Normal(mu: f64 = 0.0, sigma: f64 = 1.0) -> RandomVariable { RandomVariable { kind: .Normal(mu, sigma) } }
+pub fn Logistic() -> RandomVariable { RandomVariable { kind: .Logistic } }
+/// Every number from a to b is as likely.
+pub fn Uniform(a: f64, b: f64) -> RandomVariable { RandomVariable { kind: .Uniform(a, b) } }
+/// The number of hits in n trials with the chance p.
+pub fn Binomial(n: f64, p: f64) -> RandomVariable { RandomVariable { kind: .Binomial(n, p) } }
+/// One of the other distributions with the methods of `Distribution`.
+pub fn make_distribution(d: Continuous) -> RandomVariable requires d.family != .Vonmises {
+    let standard = RandomVariable { kind: .Continuous(d.scaled(0.0, 1.0)) }
+    if d.loc == 0.0 && d.scale == 1.0 { standard } else if d.scale > 0.0 { standard.moved(d.loc, d.scale) } else { standard.moved(std.f64.NAN, 1.0) }
+}
+pub fn make_discrete_distribution(d: Discrete) -> RandomVariable requires d.loc == 0.0 && !(d.family is .Hypergeom | .PoissonBinom) { RandomVariable { kind: .Discrete(d.clone()) } }
+
+/// loc + scale x
+fn RandomVariable.moved(x: RandomVariable, loc: f64, scale: f64) -> RandomVariable {
+    match x.kind {
+        .Shifted(l, s) => RandomVariable { kind: .Shifted(l * scale + loc, s * scale), of: [x.of[0].clone()] },
+        _ => x.wrapped(.Shifted(loc, scale)),
+    }
+}
+priv fn RandomVariable.wrapped(x: RandomVariable, move kind: VariableKind) -> RandomVariable {
+    assert !x.discrete() && !(x.kind is .Mixture(_))
+    RandomVariable { kind, of: [x.clone()] }
+}
+pub fn RandomVariable.plus(x: RandomVariable, c: f64) -> RandomVariable { x.moved(c, 1.0) }
+pub fn RandomVariable.minus(x: RandomVariable, c: f64) -> RandomVariable { x.moved(-c, 1.0) }
+pub fn RandomVariable.times(x: RandomVariable, c: f64) -> RandomVariable { x.moved(0.0, c) }
+pub fn RandomVariable.over(x: RandomVariable, c: f64) -> RandomVariable {
+    match x.kind {
+        .Shifted(l, s) => RandomVariable { kind: .Shifted(l / c, s / c), of: [x.of[0].clone()] },
+        _ => x.moved(0.0, 1.0 / c),
+    }
+}
+/// c - x
+pub fn RandomVariable.from(x: RandomVariable, c: f64) -> RandomVariable { x.times(-1.0).plus(c) }
+/// x to the power n
+pub fn RandomVariable.power(x: RandomVariable, n: u64) -> RandomVariable requires n > 0 { (if n % 2 == 0 { abs(x) } else { x.clone() }).wrapped(.Power(n.to_f64())) }
+/// c / x, for x that never changes its sign
+pub fn RandomVariable.under(x: RandomVariable, c: f64) -> RandomVariable {
+    let (a, b) = x.support()
+    assert a >= 0.0 || b <= 0.0
+    let r = x.wrapped(.Reciprocal)
+    if c == 1.0 { r } else { r.times(c) }
+}
+/// c to the power x
+pub fn RandomVariable.raised(x: RandomVariable, c: f64) -> RandomVariable requires c > 0.0 && c != 1.0 { x.wrapped(.Raised(c)) }
+/// |x|
+pub fn abs(x: RandomVariable) -> RandomVariable { x.wrapped(.Folded) }
+pub fn exp(x: RandomVariable) -> RandomVariable { x.wrapped(.Exp) }
+/// The logarithm of a variable that is never negative.
+pub fn log(x: RandomVariable) -> RandomVariable {
+    assert !(x.support().0 < 0.0)
+    x.wrapped(.Log)
+}
+/// x given that it lies between lb and ub
+pub fn truncate(x: RandomVariable, lb: f64 = std.f64.NEG_INFINITY, ub: f64 = std.f64.INFINITY) -> RandomVariable {
+    let (low, high) = x.span()
+    let (a, b) = if lb < ub { (std.f64.max(low, lb), std.f64.min(high, ub)) } else { (std.f64.NAN, std.f64.NAN) }
+    x.wrapped(.Truncated(a, b, if a <= b { x.ask2(.Logcdf, a, b, .None) } else { std.f64.NAN }))
+}
+/// The r-th smallest of n draws, both whole; nan where r is not from 1 to n.
+pub fn order_statistic(x: RandomVariable, r: f64, n: f64) -> RandomVariable {
+    assert r >= 0.0 && r == std.f64.floor(r) && n >= 0.0 && n == std.f64.floor(n)
+    x.wrapped(.OrderStatistic(r, n))
+}
+/// A draw from one of the components, which are continuous and no mixtures, chosen with the weights; without weights each is as likely.
+/// It has no other ways to find an answer and no L-moments.
+pub fn Mixture(components: Vec<RandomVariable>, weights: Option<Vec<f64>> = .None) -> RandomVariable requires components.len() > 0 {
+    for c in components { assert !c.discrete() && !(c.kind is .Mixture(_)) }
+    let n = components.len()
+    let w = Vec.with_capacity<f64>(n)
+    if weights is .Some(given) {
+        assert given.len() == n
+        let sum: f64 = 0.0
+        for x in given {
+            assert x >= 0.0
+            sum += x
+            w.push(x)
+        }
+        assert std.f64.abs(sum - 1.0) <= 1.001e-5
+    } else { for _ in 0..n { w.push(1.0 / n.to_f64()) } }
+    RandomVariable { kind: .Mixture(w), of: components.clone() }
+}
+/// Of a mixture.
+pub fn RandomVariable.components(x: RandomVariable) -> Vec<RandomVariable> requires x.kind is .Mixture(_) { x.of.clone() }
+pub fn RandomVariable.weights(x: RandomVariable) -> Vec<f64> { if x.kind is .Mixture(w) { w.clone() } else { [] } }
+
+/// The ends of the support, whatever the parameters are.
+fn RandomVariable.span(v: RandomVariable) -> (f64, f64) {
+    let all = (-std.f64.INFINITY, std.f64.INFINITY)
+    match v.kind {
+        .Normal(_, _) | .Logistic => all,
+        .Uniform(a, b) => (a, b),
+        .Binomial(n, _) => (0.0, n),
+        .Continuous(d) => (d.low(), d.high()),
+        .Discrete(d) => (d.low(), d.high()),
+        .Shifted(loc, scale) => {
+            let (a, b) = v.of[0].span()
+            let (x, y) = (a * scale + loc, b * scale + loc)
+            if scale > 0.0 { (x, y) } else { (y, x) }
+        }
+        .Truncated(a, b, _) => (a, b),
+        .OrderStatistic(_, _) => v.of[0].span(),
+        .Folded => {
+            let (a, b) = v.of[0].span()
+            let (x, y) = (std.f64.abs(a), std.f64.abs(b))
+            (if a < 0.0 && b > 0.0 { 0.0 } else { std.f64.min(x, y) }, std.f64.max(x, y))
+        }
+        .Mixture(_) => {
+            let (a, b) = (std.f64.INFINITY, -std.f64.INFINITY)
+            for c in v.of {
+                let (x, y) = c.support()
+                a = std.f64.min(a, x)
+                b = std.f64.max(b, y)
+            }
+            (a, b)
+        }
+        _ => {
+            let (a, b) = v.of[0].span()
+            // 1 / x of a variable below 0 ends at minus infinity
+            let (x, y) = (v.along(a), v.along(if b == 0.0 { -0.0 } else { b }))
+            if v.rising() { (x, y) } else { (y, x) }
+        }
+    }
+}
+/// What a monotonic transformation does to a number.
+priv fn RandomVariable.along(v: RandomVariable, x: f64) -> f64 {
+    match v.kind {
+        .Exp => std.f64.exp(x),
+        .Log => std.f64.ln(x),
+        .Power(n) => std.f64.pow(x, n),
+        .Reciprocal => 1.0 / x,
+        .Raised(c) => std.f64.pow(c, x),
+        _ => x,
+    }
+}
+/// The number that is taken to y.
+priv fn RandomVariable.back(v: RandomVariable, y: f64) -> f64 {
+    match v.kind {
+        .Exp => std.f64.ln(y),
+        .Log => std.f64.exp(y),
+        .Power(n) => std.f64.copysign(std.f64.pow(std.f64.abs(y), 1.0 / n), y),
+        .Reciprocal => 1.0 / y,
+        .Raised(c) => std.f64.ln(y) / std.f64.ln(c),
+        _ => y,
+    }
+}
+/// The derivative of `back` without its sign, and its logarithm.
+priv fn RandomVariable.stretch(v: RandomVariable, y: f64) -> f64 {
+    match v.kind {
+        .Exp => 1.0 / y,
+        .Log => std.f64.exp(y),
+        .Power(n) => std.f64.pow(std.f64.abs(y), 1.0 / n - 1.0) / n,
+        .Reciprocal => 1.0 / (y * y),
+        .Raised(c) => 1.0 / std.f64.abs(y * std.f64.ln(c)),
+        _ => 1.0,
+    }
+}
+priv fn RandomVariable.log_stretch(v: RandomVariable, y: f64) -> f64 { if v.kind is .Log { y } else { std.f64.ln(v.stretch(y)) } }
+priv fn RandomVariable.rising(v: RandomVariable) -> bool {
+    match v.kind {
+        .Reciprocal => false,
+        .Raised(c) => c > 1.0,
+        _ => true,
+    }
+}
+priv fn RandomVariable.is_monotonic(v: RandomVariable) -> bool { v.kind is .Exp | .Log | .Power(_) | .Reciprocal | .Raised(_) }
+
+impl Distribution for RandomVariable {
+    fn support(d: Self) -> (f64, f64) { if d.valid() { d.span() } else { (std.f64.NAN, std.f64.NAN) } }
+    fn closed(d: Self) -> (bool, bool) {
+        match d.kind {
+            .Normal(_, _) | .Logistic => (false, false),
+            .Uniform(_, _) | .Binomial(_, _) | .Continuous(_) | .Discrete(_) | .Mixture(_) => (true, true),
+            .Folded => (true, d.of[0].closed().1),
+            _ => d.of[0].closed(),
+        }
+    }
+    fn discrete(d: Self) -> bool { d.kind is .Binomial(_, _) | .Discrete(_) }
+    fn jump(d: Self) -> Option<f64> {
+        if !(d.kind is .Folded) { return .None }
+        let (a, b) = d.of[0].span()
+        // the nearer end of what is folded over
+        let end = std.f64.min(-a, b)
+        if end > 0.0 && std.f64.is_finite(end) && -a != b { .Some(end) } else { .None }
+    }
+    fn accuracy(d: Self) -> Option<f64> { d.tol }
+    fn valid(d: Self) -> bool {
+        match d.kind {
+            .Normal(mu, sigma) => std.f64.is_finite(mu) && sigma > 0.0 && std.f64.is_finite(sigma),
+            .Logistic => true,
+            .Uniform(a, b) => a < b && std.f64.is_finite(a) && std.f64.is_finite(b),
+            .Binomial(n, p) => n > 0.0 && n == std.f64.floor(n) && std.f64.is_finite(n) && p > 0.0 && p < 1.0,
+            .Continuous(c) => c.valid(),
+            .Discrete(c) => c.valid(),
+            .Shifted(loc, scale) => !std.f64.is_nan(loc) && !std.f64.is_nan(scale) && d.of[0].valid(),
+            .Truncated(a, _, _) => !std.f64.is_nan(a) && d.of[0].valid(),
+            .OrderStatistic(r, n) => r >= 1.0 && r <= n && d.of[0].valid(),
+            _ => {
+                for c in d.of { if !c.valid() { return false } }
+                true
+            }
+        }
+    }
+    fn formula(d: Self, q: Quantity, x: f64) -> Option<f64> {
+        match d.kind {
+            .Normal(mu, sigma) => normal_formula(q, x, mu, sigma),
+            .Logistic => logistic_formula(q, x),
+            .Uniform(a, b) => uniform_formula(q, x, a, b),
+            .Binomial(n, p) => binomial_formula(q, x, n, p),
+            .Continuous(c) => old_formula(q, { ask, at => c.own(ask, at) }, x),
+            .Discrete(c) => old_formula(q, { ask, at => c.own(ask, at) }, x),
+            .OrderStatistic(r, n) => d.of[0].ranked(q, x, r, n),
+            _ => .None,
+        }
+    }
+    fn has(d: Self, q: Quantity) -> bool {
+        match d.kind {
+            .OrderStatistic(_, _) => q is .Logpdf | .Pdf | .Cdf | .Ccdf | .Icdf | .Iccdf,
+            .Truncated(_, _, _) | .Folded | .Exp | .Log | .Power(_) | .Reciprocal | .Raised(_) | .Shifted(_, _) | .Mixture(_) => false,
+            _ => d.formula(q, 0.5) is .Some(_),
+        }
+    }
+    fn ask(d: Self, q: Quantity, x: f64, way: Option<DistMethod>) -> f64 {
+        match d.kind {
+            .Shifted(loc, scale) => shifted_answer(d.of[0], q, x, way, loc, scale),
+            .Truncated(a, b, mass) => truncated_answer(d, q, x, way, a, b, mass),
+            .Folded => folded_answer(d, q, x, way),
+            .Mixture(w) => {
+                assert way is .None
+                d.mixed(q, x, w)
+            }
+            // of the old ones what they answer themselves is the formula, whichever tail or logarithm it is made of
+            .Continuous(_) | .Discrete(_) if way == .Some(.Formula) && d.formula(q, x) is .None => m_ask(d, q, x, .None),
+            _ => if d.is_monotonic() { d.monotonic(q, x, way) } else { m_ask(d, q, x, way) },
+        }
+    }
+    fn ask2(d: Self, q: Quantity, x: f64, y: f64, way: Option<DistMethod>) -> f64 {
+        match d.kind {
+            .Shifted(loc, scale) => {
+                let (s, t) = ((x - loc) / scale, (y - loc) / scale)
+                if scale > 0.0 { d.of[0].ask2(q, s, t, way) } else { d.of[0].ask2(q, t, s, way) }
+            }
+            .Truncated(_, _, mass) => if way is .None && q == .Logcdf { d.of[0].ask2(.Logcdf, x, y, .None) - mass } else if way is .None && q == .Cdf {
+                std.f64.exp(d.of[0].ask2(.Logcdf, x, y, .None) - mass)
+            } else { m_ask2(d, q, x, y, way) },
+            .Mixture(w) => {
+                assert way is .None
+                match q {
+                    .Cdf => d.weighed(w, { c => c.cdf2(x, y, .None) }),
+                    .Ccdf => d.weighed(w, { c => c.ccdf2(x, y, .None) }),
+                    .Logcdf => d.log_weighed(w, { c => c.logcdf2(x, y, .None).re }),
+                    _ => d.log_weighed(w, { c => c.logccdf2(x, y, .None) }),
+                }
+            }
+            _ => m_ask2(d, q, x, y, way),
+        }
+    }
+    fn ask_logentropy(d: Self, way: Option<DistMethod>) -> fourier.Complex {
+        match d.kind {
+            .Shifted(_, scale) => {
+                // ln of the sum of the entropy and ln |scale|
+                let h = d.of[0].ask_logentropy(way)
+                let s = m_log_signed(std.f64.ln(std.f64.abs(scale)))
+                special.logsumexp_complex(nd.list([h, s])).data[0]
+            }
+            .Mixture(_) => {
+                assert way is .None
+                let (a, b) = d.span()
+                m_log_integral(.None, a, b, { x => d.logpdf(x, .None) })
+            }
+            _ => m_logentropy(d, way),
+        }
+    }
+    fn raw_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> {
+        match d.kind {
+            .Shifted(loc, scale) => {
+                let raw = Vec.with_capacity<f64>(order + 1)
+                for i in 0..=order {
+                    let y = d.of[0].raw_moment(i, if i < order { ALL_WAYS } else { m }) ?? return .None
+                    raw.push(y * std.f64.pow(scale, i.to_f64()))
+                }
+                .Some(m_recentred(raw, loc, 0.0))
+            }
+            .Mixture(w) => .Some(d.weighed(w, { c => c.moment(order, .Raw, .None) })),
+            _ => m_raw(d, order, m),
+        }
+    }
+    fn central_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> {
+        match d.kind {
+            .Shifted(_, scale) => if d.of[0].central_moment(order, m) is .Some(y) { .Some(y * std.f64.pow(scale, order.to_f64())) } else { .None },
+            .Mixture(w) => {
+                let mean = d.mean(.None)
+                .Some(d.weighed(w, { c =>
+                    let about = Vec.with_capacity<f64>(order + 1)
+                    for i in 0..=order { about.push(c.moment(i, .Central, .None)) }
+                    m_recentred(about, c.mean(.None), mean)
+                }))
+            }
+            _ => m_central(d, order, m),
+        }
+    }
+    fn standardized_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> {
+        match d.kind {
+            .Shifted(_, scale) => if d.of[0].standardized_moment(order, m) is .Some(y) { .Some(if scale < 0.0 && order % 2 == 1 { -y } else { y }) } else { .None },
+            .Mixture(_) => .Some((d.central_moment(order, m) ?? std.f64.NAN) / std.f64.pow(d.standard_deviation(.None), order.to_f64())),
+            _ => m_standardized(d, order, m),
+        }
+    }
+    fn l_moment(d: Self, order: u64, m: MomentWays) -> Option<f64> {
+        assert !(d.kind is .Mixture(_))
+        let .Shifted(loc, scale) = d.kind else { return m_lmoment(d, order, m) }
+        let y = (d.of[0].l_moment(order, m) ?? return .None) * std.f64.abs(scale) * (if scale < 0.0 && order % 2 == 1 { -1.0 } else { 1.0 })
+        .Some(if order == 1 { y + loc } else { y })
+    }
+    fn sample(d: Self, n: u64, mut g: nprand.Generator, way: Option<DistMethod>) -> Vec<f64> {
+        match d.kind {
+            .Shifted(loc, scale) => return d.of[0].sample(n, mut g, way).map { x => x * scale + loc },
+            .Folded => return d.of[0].sample(n, mut g, way).map { x => std.f64.abs(x) },
+            .Mixture(w) => {
+                assert way is .None
+                let out = Vec.with_capacity<f64>(n)
+                let counts = g.multinomial(n.to_i64(), w)
+                for i in 0..d.of.len() { for x in d.of[i].sample(counts[i].to_u64(), mut g, .None) { out.push(x) } }
+                g.shuffle(mut out)
+                return out
+            }
+            _ => {}
+        }
+        if d.is_monotonic() { return d.of[0].sample(n, mut g, way).map { x => d.along(x) } }
+        assert way is .None || way is .Some(.InverseTransform) | .Some(.Formula)
+        if way != .Some(.InverseTransform) {
+            match d.kind {
+                // a wrong parameter costs its draw too
+                .Normal(mu, sigma) => return m_draws(n, { => g.normal(mu, if d.valid() { sigma } else { std.f64.NAN }) }),
+                .Uniform(a, b) => return m_draws(n, { => g.uniform(a, if d.valid() { b } else { std.f64.NAN }) }),
+                .Logistic => return m_draws(n, { => g.logistic(0.0, 1.0) }),
+                .Continuous(c) if d.valid() => return c.rvs(n, mut g),
+                .Discrete(c) if d.valid() => return c.rvs(n, mut g),
+                _ => assert way is .None
+            }
+        }
+        m_draws(n, { => g.random() }).map { p => if d.valid() { d.ask(.Icdf, p, .None) } else { std.f64.NAN } }
+    }
+}
+fn m_draws(n: u64, one: () -> f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(one()) }
+    out
+}
+
+priv fn shifted_answer(x: RandomVariable, q: Quantity, at: f64, way: Option<DistMethod>, loc: f64, scale: f64) -> f64 {
+    let place = (at - loc) / scale
+    let size = std.f64.abs(scale)
+    match q {
+        .Pdf => x.ask(.Pdf, place, way) / size,
+        .Logpdf => x.ask(.Logpdf, place, way) - std.f64.ln(size),
+        .Cdf | .Ccdf | .Logcdf | .Logccdf => x.ask(if scale > 0.0 { q } else { q.other() }, place, way),
+        .Icdf | .Iccdf | .Ilogcdf | .Ilogccdf => x.ask(if scale > 0.0 { q } else { q.other() }, at, way) * scale + loc,
+        .Entropy => x.ask(.Entropy, 0.0, way) + std.f64.ln(size),
+        _ => x.ask(q, 0.0, way) * scale + loc,
+    }
+}
+priv fn truncated_answer(d: RandomVariable, q: Quantity, at: f64, way: Option<DistMethod>, a: f64, b: f64, mass: f64) -> f64 {
+    let x = d.of[0]
+    match q {
+        .Logpdf => x.ask(.Logpdf, at, way) - mass,
+        .Logcdf => x.ask2(.Logcdf, a, at, way) - mass,
+        .Logccdf => x.ask2(.Logcdf, at, b, way) - mass,
+        .Ilogcdf => x.ask(.Ilogcdf, m_log_add(x.ask(.Logcdf, a, .None), at + mass), way),
+        .Ilogccdf => x.ask(.Ilogccdf, m_log_add(x.ask(.Logccdf, b, .None), at + mass), way),
+        .Icdf => x.ask(.Icdf, x.ask(.Cdf, a, .None) + at * std.f64.exp(mass), way),
+        .Iccdf => x.ask(.Iccdf, x.ask(.Ccdf, b, .None) + at * std.f64.exp(mass), way),
+        // no quadrature is needed where the variable itself has a cdf
+        .Cdf if way is .None => std.f64.exp(d.ask(.Logcdf, at, .None)),
+        .Ccdf if way is .None => std.f64.exp(d.ask(.Logccdf, at, .None)),
+        _ => m_ask(d, q, at, way),
+    }
+}
+/// The sum of what lies at x and at -x.
+priv fn folded_answer(d: RandomVariable, q: Quantity, at: f64, way: Option<DistMethod>) -> f64 {
+    let x = d.of[0]
+    let (a, b) = x.span()
+    let size = std.f64.abs(at)
+    let (left, right) = (std.f64.max(-size, a), std.f64.min(size, b))
+    match q {
+        .Pdf => (if -size < a { 0.0 } else { x.ask(.Pdf, -size, way) }) + (if size > b { 0.0 } else { x.ask(.Pdf, size, way) }),
+        .Logpdf => m_log_add(if -size < a { -std.f64.INFINITY } else { x.ask(.Logpdf, -size, way) }, if size > b { -std.f64.INFINITY } else { x.ask(.Logpdf, size, way) }),
+        .Cdf => x.ask2(q, left, right, .None),
+        .Ccdf | .Logcdf | .Logccdf => x.ask2(q, left, right, way),
+        _ => m_ask(d, q, at, way),
+    }
+}
+priv fn RandomVariable.monotonic(d: RandomVariable, q: Quantity, at: f64, way: Option<DistMethod>) -> f64 {
+    let x = d.of[0]
+    let same = if d.rising() { q } else { q.other() }
+    match q {
+        .Pdf => x.ask(.Pdf, d.back(at), way) * d.stretch(at),
+        .Logpdf => x.ask(.Logpdf, d.back(at), way) + d.log_stretch(at),
+        .Cdf | .Ccdf | .Logcdf | .Logccdf => x.ask(same, d.back(at), way),
+        .Icdf | .Iccdf | .Ilogcdf | .Ilogccdf => d.along(x.ask(same, at, way)),
+        _ => m_ask(d, q, at, way),
+    }
+}
+/// The r-th smallest of n draws.
+priv fn RandomVariable.ranked(x: RandomVariable, q: Quantity, at: f64, r: f64, n: f64) -> Option<f64> {
+    let s = n - r + 1.0
+    .Some(match q {
+        .Pdf => m_order_pdf(x, at, r, n),
+        .Logpdf => {
+            let (below, above) = (x.ask(.Logcdf, at, .None), x.ask(.Logccdf, at, .None))
+            x.ask(.Logpdf, at, .None) + (if r == 1.0 { 0.0 } else { (r - 1.0) * below }) + (if n == r { 0.0 } else { (n - r) * above }) - special.betaln(r, s)
+        }
+        .Cdf => special.betainc(r, s, x.ask(.Cdf, at, .None)),
+        .Ccdf => special.betaincc(r, s, x.ask(.Cdf, at, .None)),
+        .Icdf => x.ask(.Icdf, special.betaincinv(r, s, at), .None),
+        .Iccdf => x.ask(.Icdf, special.betainccinv(r, s, at), .None),
+        _ => return .None,
+    })
+}
+priv fn RandomVariable.weighed(d: RandomVariable, w: [f64], f: RandomVariable -> f64 from {}) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..w.len() { sum += f(d.of[i]) * w[i] }
+    sum
+}
+priv fn RandomVariable.log_weighed(d: RandomVariable, w: [f64], f: RandomVariable -> f64 from {}) -> f64 {
+    let sum = -std.f64.INFINITY
+    for i in 0..w.len() { sum = m_log_add(sum, f(d.of[i]) + std.f64.ln(w[i])) }
+    sum
+}
+priv fn RandomVariable.mixed(d: RandomVariable, q: Quantity, x: f64, w: [f64]) -> f64 {
+    let (a, b) = d.span()
+    match q {
+        .Pdf => d.weighed(w, { c => c.pdf(x, .None) }),
+        .Logpdf => d.log_weighed(w, { c => c.logpdf(x, .None) }),
+        .Cdf => d.weighed(w, { c => c.cdf(x, .None) }),
+        .Ccdf => d.weighed(w, { c => c.ccdf(x, .None) }),
+        .Logcdf => d.log_weighed(w, { c => c.logcdf(x, .None) }),
+        .Logccdf => d.log_weighed(w, { c => c.logccdf(x, .None) }),
+        .Icdf => m_solve(a, b, .None, .None, { t => d.mixed(.Cdf, t, w) - x }).x,
+        .Iccdf => m_solve(a, b, .None, .None, { t => d.mixed(.Ccdf, t, w) - x }).x,
+        .Ilogcdf => m_solve(a, b, .None, .None, { t => d.mixed(.Logcdf, t, w) - x }).x,
+        .Ilogccdf => m_solve(a, b, .None, .None, { t => d.mixed(.Logccdf, t, w) - x }).x,
+        .Entropy => integrate.tanhsinh({ t =>
+            let p = d.mixed(.Pdf, t, w)
+            if p == 0.0 { 0.0 } else { -p * d.mixed(.Logpdf, t, w) }
+        }, a, b).integral,
+        .Median => d.mixed(.Icdf, 0.5, w),
+        _ => {
+            let f = optimize.bracket_minimum(1.0, .None, .None, { t => -d.mixed(.Pdf, t, w) }, optimize.Spread { xmin: a, xmax: b }).bracket
+            optimize.find_minimum(f.0, f.1, f.2, { t => -d.mixed(.Pdf, t, w) }).x
+        }
+    }
+}
+test "|x| of a uniform x, whose density jumps where the shorter side ends" {
+    let x = abs(Uniform(-3.0, 1.0))
+    assert std.f64.abs(x.mean(.None) - 1.25) < 1e-14
+    assert std.f64.abs(x.variance(.None) - (28.0 / 12.0 - 1.5625)) < 1e-14
+    assert std.f64.abs(x.moment(3, .Raw, .None) - 82.0 / 16.0) < 1e-13
+    assert std.f64.abs(x.cdf(1.0, .None) - 0.5) < 1e-15
+}

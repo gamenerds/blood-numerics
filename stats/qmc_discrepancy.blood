@@ -1,0 +1,253 @@
+namespace stats
+
+/// How the unevenness of points is measured.
+@derive(Copy, Eq)
+pub enum Discrepancy {
+    /// "CD", centred on the middle of the cube
+    Centered
+    /// "WD", on a cube whose opposite sides are joined
+    WrapAround
+    /// "MD", between the two
+    Mixture
+    /// "L2-star", which looks at the boxes that begin in the origin
+    L2Star
+}
+
+priv fn in_unit_cube(sample: nd.Array<f64>) {
+    assert sample.shape.len() == 2
+    for x in sample.data { assert x >= 0.0 && x <= 1.0 }
+}
+/// The sum over the points of the product over the columns of `f`.
+@inline
+priv fn sum_of_products(x: [f64], d: u64, f: f64 -> f64 from { f }) -> f64 {
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at < x.len() {
+        let p: f64 = 1.0
+        for k in at..at + d { p *= f(x[k]) }
+        sum += p
+        at += d
+    }
+    sum
+}
+/// The same over all pairs of points.
+@inline
+priv fn sum_of_pairs(x: [f64], n: u64, d: u64, f: (f64, f64) -> f64 from { f }) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let a = x[i * d..i * d + d]
+        for j in 0..n {
+            let b = x[j * d..j * d + d]
+            let p: f64 = 1.0
+            for k in 0..d { p *= f(a[k], b[k]) }
+            sum += p
+        }
+    }
+    sum
+}
+@inline
+priv fn off(x: f64) -> f64 { std.f64.abs(x - 0.5) }
+
+/// How unevenly the rows of `sample` fill the unit cube; less is better. With `iterative` one more point is counted, whose part
+/// `update_discrepancy` adds. The products and sums are rounded as the original's are on arm64, since `Optimization.RandomCd`
+/// follows the last bit.
+pub fn discrepancy(sample: nd.Array<f64>, method: Discrepancy = .Centered, iterative: bool = false) -> f64 {
+    in_unit_cube(sample)
+    let x = sample.data.view_of()
+    let n = sample.shape[0]
+    let d = sample.shape[1]
+    let one = n.to_f64()
+    let all = (if iterative { n + 1 } else { n }).to_f64()
+    let dims = d.to_f64()
+    match method {
+        .Centered => {
+            let single = sum_of_products(x, d) { x => 1.0 + 0.5 * off(x) - 0.5 * (off(x) * off(x)) }
+            let pairs = sum_of_pairs(x, n, d) { x, y => 1.0 + 0.5 * off(x) + 0.5 * off(y) - 0.5 * std.f64.abs(x - y) }
+            std.f64.fma(1.0 / (all * all), pairs, std.f64.fma(-(2.0 / all), single, std.f64.pow(13.0 / 12.0, dims)))
+        }
+        .WrapAround => {
+            let pairs = sum_of_pairs(x, n, d) { x, y =>
+                let s = std.f64.abs(x - y)
+                1.5 - s + s * s
+            }
+            -std.f64.pow(4.0 / 3.0, dims) + 1.0 / (all * all) * pairs
+        }
+        .Mixture => {
+            let single = sum_of_products(x, d) { x => 5.0 / 3.0 - 0.25 * off(x) - 0.25 * (off(x) * off(x)) }
+            let pairs = sum_of_pairs(x, n, d) { x, y =>
+                let s = std.f64.abs(x - y)
+                15.0 / 8.0 - 0.25 * off(x) - 0.25 * off(y) - 0.75 * s + 0.5 * (s * s)
+            }
+            std.f64.pow(19.0 / 12.0, dims) - 2.0 / all * single + 1.0 / (all * all) * pairs
+        }
+        .L2Star => {
+            let single = sum_of_products(x, d) { x => 1.0 - x * x }
+            let pairs = sum_of_pairs(x, n, d) { x, y => 1.0 - std.f64.max(x, y) }
+            std.f64.sqrt(std.f64.pow(3.0, -dims) - 1.0 / all * std.f64.pow(2.0, 1.0 - dims) * single + pairs / (all * all))
+        }
+    }
+}
+/// The centred discrepancy of `sample` and the point `x_new` together, from `initial_disc`, the `iterative` one of `sample`.
+pub fn update_discrepancy(x_new: [f64], sample: nd.Array<f64>, initial_disc: f64) -> f64 {
+    in_unit_cube(sample)
+    assert x_new.len() == sample.shape[1]
+    for x in x_new { assert x >= 0.0 && x <= 1.0 }
+    let d = x_new.len()
+    let n = (sample.shape[0] + 1).to_f64()
+    let x = sample.data.view_of()
+    let single = sum_of_products(x_new, d) { x => 1.0 + 0.5 * off(x) - 0.5 * off(x) * off(x) }
+    let pairs: f64 = 0.0
+    for i in 0..sample.shape[0] {
+        let p: f64 = 1.0
+        for k in 0..d { p *= 1.0 + 0.5 * off(x_new[k]) + 0.5 * off(x[i * d + k]) - 0.5 * std.f64.abs(x_new[k] - x[i * d + k]) }
+        pairs += p
+    }
+    let own = sum_of_products(x_new, d) { x => 1.0 + off(x) }
+    initial_disc - 2.0 / n * single + 2.0 / (n * n) * pairs + own / (n * n)
+}
+
+@derive(Copy, Eq)
+pub enum GeometricDiscrepancy {
+    /// The least distance between two points that are not the same.
+    Mindist
+    /// The mean length of the edges of the minimum spanning tree.
+    Mst
+}
+/// How far the points keep apart; more is better. Points in the same place have no edge between them; when there are no others the
+/// answer is NaN.
+pub fn geometric_discrepancy(sample: nd.Array<f64>, method: GeometricDiscrepancy = .Mindist, metric: spatial.Metric = spatial.Metric.Euclidean) -> f64 {
+    in_unit_cube(sample)
+    let n = sample.shape[0]
+    assert n >= 2
+    let apart = spatial.pdist(sample, metric)
+    if method == .Mst { return mean_edge(apart.data, n) }
+    let least = std.f64.INFINITY
+    for x in apart.data { if x != 0.0 && !(x >= least) { least = x } }
+    if least == std.f64.INFINITY { std.f64.NAN } else { least }
+}
+/// Prim's algorithm on the distances of all pairs, zero for no edge, from one point of each part of the graph.
+priv fn mean_edge(apart: [f64], n: u64) -> f64 {
+    let near = std.Vec.filled(n, std.f64.INFINITY)
+    let done = std.Vec.filled(n, false)
+    let sum: f64 = 0.0
+    let edges: u64 = 0
+    for _ in 0..n {
+        let next = n
+        for i in 0..n { if !done[i] && (next == n || near[i] < near[next]) { next = i } }
+        done[next] = true
+        if near[next] < std.f64.INFINITY {
+            sum += near[next]
+            edges += 1
+        }
+        for i in 0..n {
+            if done[i] { continue }
+            let low = std.num.min(i, next)
+            let high = std.num.max(i, next)
+            let x = apart[n * low - low * (low + 1) / 2 + (high - low - 1)]
+            if x != 0.0 && x < near[i] { near[i] = x }
+        }
+    }
+    sum / edges.to_f64()
+}
+
+/// The centred discrepancy after the rows `i` and `j` have swapped their numbers in column `k`, from that of before (Jin, Chen,
+/// Sudjianto, "An efficient algorithm for constructing optimal design of computer experiments", J. Stat. Plan. Inference 134,
+/// 2005). `z` holds the points less 0.5. The order of the steps decides about the last bit, and the last bit about the search.
+priv fn swapped_discrepancy(z: [f64], n: u64, d: u64, i: u64, j: u64, k: u64, disc: f64) -> f64 {
+    let whole = n.to_f64()
+    let square = whole * whole
+    let a = z[i * d..i * d + d]
+    let b = z[j * d..j * d + d]
+    let g_a = run(a) { x => 1.0 + std.f64.abs(x) }
+    let g_b = run(b) { x => 1.0 + std.f64.abs(x) }
+    let h_a = run(a) { x => 1.0 + 0.5 * std.f64.abs(x) - 0.5 * (x * x) }
+    let h_b = run(b) { x => 1.0 + 0.5 * std.f64.abs(x) - 0.5 * (x * x) }
+    let own_a = 1.0 / square * g_a - 2.0 / whole * h_a
+    let own_b = 1.0 / square * g_b - 2.0 / whole * h_b
+    let alpha = (1.0 + std.f64.abs(b[k])) / (1.0 + std.f64.abs(a[k]))
+    let beta = (2.0 - std.f64.abs(b[k])) / (2.0 - std.f64.abs(a[k]))
+    let new_a = g_a * alpha / square - 2.0 * alpha * beta * h_a / whole
+    let new_b = g_b / (square * alpha) - 2.0 * h_b / (whole * alpha * beta)
+    let sum: f64 = 0.0
+    for r in 0..n {
+        if r == i || r == j { continue }
+        let c = z[r * d..r * d + d]
+        let with_a: f64 = 1.0
+        let with_b: f64 = 1.0
+        for q in 0..d {
+            let size = std.f64.abs(c[q])
+            with_a *= 0.5 * (2.0 + std.f64.abs(a[q]) + size - std.f64.abs(a[q] - c[q]))
+            with_b *= 0.5 * (2.0 + std.f64.abs(b[q]) + size - std.f64.abs(b[q] - c[q]))
+        }
+        with_a = 1.0 / square * with_a
+        with_b = 1.0 / square * with_b
+        let size = std.f64.abs(c[k])
+        let gamma = (2.0 + std.f64.abs(b[k]) + size - std.f64.abs(b[k] - c[k])) / (2.0 + std.f64.abs(a[k]) + size - std.f64.abs(a[k] - c[k]))
+        sum += gamma * with_a - with_a + with_b / gamma - with_b
+    }
+    disc + new_a - own_a + new_b - own_b + 2.0 * sum
+}
+@inline
+priv fn run(x: [f64], f: f64 -> f64 from { f }) -> f64 {
+    let p: f64 = 1.0
+    for y in x { p *= f(y) }
+    p
+}
+/// Swaps two numbers of a column at random where that lowers the centred discrepancy, until 100 swaps in a row have not.
+fn random_cd(mut x: Vec<f64>, n: u64, d: u64, mut g: nprand.Generator) {
+    if d <= 1 || n <= 1 { return }
+    let best = discrepancy(nd.array([n, d], x))
+    let z = Vec.with_capacity<f64>(x.len())
+    for v in x { z.push(v - 0.5) }
+    let vain: u64 = 0
+    let rounds: u64 = 0
+    while vain < 100 && rounds < 10000 {
+        rounds += 1
+        let col = g.below(d)
+        let i = g.below(n)
+        let j = g.below(n)
+        let now = swapped_discrepancy(z, n, d, i, j, col, best)
+        if now < best {
+            x.swap(i * d + col, j * d + col)
+            z.swap(i * d + col, j * d + col)
+            best = now
+            vain = 0
+        } else {
+            vain += 1
+        }
+    }
+}
+
+/// Lloyd's algorithm: points move to the mean of the corners of their Voronoi cells, by less and less, until the least distance
+/// between two of them settles.
+fn lloyd(move x: nd.Array<f64>) -> nd.Array<f64> fails { spatial.QhullError } {
+    assert x.shape[1] >= 2
+    in_unit_cube(x)
+    let d = x.shape[1]
+    let options = if d >= 5 { "Qbb Qc Qz QJ Qx" } else { "Qbb Qc Qz QJ" }
+    let least = spatial.pdist(x, .Cityblock).min()
+    let root = -10.0 / std.f64.ln(0.1)
+    for round in 0..10 {
+        let decay = std.f64.exp(-round.to_f64() / root) + 0.9
+        let cells = spatial.Voronoi.new(x, spatial.SiteOptions { qhull_options: .Some(options.clone()) })?
+        for i in 0..x.shape[0] {
+            let middle = std.Vec.filled(d, 0.0f64)
+            let count: f64 = 0.0
+            for v in cells.regions[cells.point_region.data[i].to_u64()] {
+                if v == -1 { continue }
+                count += 1.0
+                for k in 0..d { middle[k] += cells.vertices.data[v.to_u64() * d + k] }
+            }
+            let inside = true
+            for k in 0..d {
+                middle[k] = x.data[i * d + k] + (middle[k] / count - x.data[i * d + k]) * decay
+                if !(middle[k] >= 0.0 && middle[k] <= 1.0) { inside = false }
+            }
+            if inside { for k in 0..d { x.data[i * d + k] = middle[k] } }
+        }
+        let now = spatial.pdist(x, .Cityblock).min()
+        if std.f64.abs(now - least) < 1e-5 { break }
+        least = now
+    }
+    x
+}

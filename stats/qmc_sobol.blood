@@ -1,0 +1,136 @@
+namespace stats
+
+pub struct SobolOptions {
+    /// Mixes the digits and shifts the points at random (a left matrix scramble with a digital shift).
+    pub scramble: bool = true
+    /// How many binary digits the numbers have, 64 at most; 2^bits points can be drawn.
+    pub bits: u64 = 30
+    pub optimization: Optimization = .None
+}
+/// Sobol' points: 2^m of them from the start fill the cube evenly in every direction.
+pub struct Sobol {
+    pub d: u64
+    pub bits: u64
+    /// How many points have been drawn.
+    pub num_generated: u64
+    priv draws: QmcDraws
+    /// The direction numbers, `bits` for each dimension.
+    priv sv: Vec<u64>
+    priv shift: Vec<u64>
+    priv quasi: Vec<u64>
+}
+/// The most dimensions that `Sobol` has direction numbers for.
+pub const SOBOL_MAXDIM: u64 = 21201
+
+pub fn Sobol.new(d: u64, move seed: nprand.SeedSequence, o: SobolOptions = SobolOptions {}) -> Sobol requires d <= SOBOL_MAXDIM && o.bits > 0 && o.bits <= 64 {
+    let draws = QmcDraws.new(move seed, o.optimization)
+    let sv = directions(d, o.bits)
+    let shift = std.Vec.filled(d, 0u64)
+    if o.scramble { mix_digits(mut draws.rng, d, o.bits, mut sv, mut shift) }
+    Sobol { d, bits: o.bits, num_generated: 0, draws, sv, quasi: shift.clone(), shift }
+}
+
+/// Reads whole numbers of a few bits from SOBOL_TABLE.
+struct Bits { text: str, at: u64, have: u64, count: u64 }
+fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    while b.count < n {
+        b.have = b.have | (letter(b.text.byte(b.at)) << b.count)
+        b.at += 1
+        b.count += 6
+    }
+    let x = b.have & ((1u64 << n) - 1)
+    b.have = b.have >> n
+    b.count -= n
+    x
+}
+priv fn letter(c: u8) -> u64 {
+    let x = c.to_u64()
+    if x >= 97 { return x - 71 }
+    if x >= 65 { return x - 65 }
+    if x >= 48 { return x + 4 }
+    if x == 43 { 62 } else { 63 }
+}
+/// The direction numbers, `bits` for each dimension, shifted to the top digit (Bratley and Fox, Algorithm 659, ACM TOMS 14, 1988).
+@overflow(wrap)
+priv fn directions(d: u64, bits: u64) -> Vec<u64> {
+    let v = std.Vec.filled(d * bits, 1u64)
+    let table = Bits { text: SOBOL_TABLE.clone(), at: 0, have: 0, count: 0 }
+    let poly: u64 = 1
+    for i in 1..d {
+        poly += 2 * table.take(8)
+        let m = 63 - poly.leading_zeros()
+        let row = i * bits
+        for j in 1..m {
+            let x = 2 * table.take(j) + 1
+            if j < bits { v[row + j] = x }
+        }
+        for j in m..bits {
+            let x = v[row + j - m]
+            for k in 0..m { if (poly >> (m - 1 - k)) & 1 == 1 { x = x ^ (v[row + j - k - 1] << (k + 1)) } }
+            v[row + j] = x
+        }
+    }
+    for i in 0..d { for j in 0..bits { v[i * bits + j] = v[i * bits + j] << (bits - 1 - j) } }
+    v
+}
+/// Multiplies the digits of every direction number by a random lower triangular matrix of bits, and draws the shift.
+priv fn mix_digits(mut g: nprand.Generator, d: u64, bits: u64, mut sv: Vec<u64>, mut shift: Vec<u64>) {
+    for i in 0..d {
+        for j in 0..bits { shift[i] = shift[i] | (g.below(2) << j) }
+    }
+    let rows = std.Vec.filled(bits, 0u64)
+    for i in 0..d {
+        for p in 0..bits {
+            let row: u64 = 1 << (bits - 1 - p)
+            for k in 0..bits { if g.below(2) == 1 && k < p { row = row | (1u64 << (bits - 1 - k)) } }
+            rows[p] = row
+        }
+        for j in 0..bits {
+            let old = sv[i * bits + j]
+            let new: u64 = 0
+            for p in 0..bits { new = (new << 1) | ((rows[p] & old).popcount() & 1) }
+            sv[i * bits + j] = new
+        }
+    }
+}
+/// The next point of the Gray code order.
+@inline
+priv fn Sobol.step(mut e: Sobol, index: u64) {
+    let place = (index ^ 0xffff_ffff_ffff_ffff).trailing_zeros()
+    let bits = e.bits
+    let at = place
+    for i in 0..e.d {
+        e.quasi[i] = e.quasi[i] ^ e.sv[at]
+        at += bits
+    }
+}
+impl QMCEngine for Sobol {
+    fn random(mut e: Self, n: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+        assert e.bits == 64 || e.num_generated + n <= (1u64 << e.bits)
+        let size = std.f64.pow(2.0, -e.bits.to_f64())
+        let x = Vec.with_capacity<f64>(n * e.d)
+        for i in 0..n {
+            if e.num_generated + i > 0 { e.step(e.num_generated + i - 1) }
+            for q in e.quasi { x.push(q.to_f64() * size) }
+        }
+        let out = e.draws.finish(nd.of([n, e.d], x))?
+        e.num_generated += n
+        out
+    }
+    fn fast_forward(mut e: Self, n: u64) fails { spatial.QhullError } {
+        for i in 0..n { if e.num_generated + i > 0 { e.step(e.num_generated + i - 1) } }
+        e.num_generated += n
+    }
+    fn reset(mut e: Self) {
+        e.draws.reset()
+        e.num_generated = 0
+        e.quasi = e.shift.clone()
+    }
+    fn dims(e: Self) -> u64 { e.d }
+}
+/// 2^m points. With those drawn before they have to make a power of 2 again, or they would not be spread evenly.
+pub fn Sobol.random_base2(mut e: Sobol, m: u64) -> nd.Array<f64> fails { spatial.QhullError } {
+    let all = e.num_generated + (1u64 << m)
+    assert all & (all - 1) == 0
+    e.random(1u64 << m)?
+}

@@ -1,0 +1,409 @@
+namespace stats
+
+pub struct InversePolynomial {
+    pub mode: Option<f64> = .None
+    /// A place near the main part of the density: the mode, or else 0, when absent.
+    pub center: Option<f64> = .None
+    /// The whole line when absent.
+    pub domain: Option<(f64, f64)> = .None
+    /// The degree of the polynomials, from 3 to 17.
+    pub order: u64 = 5
+    /// How far the distribution function at a quantile may be from the probability, from 1e-15 to 1e-5.
+    pub u_resolution: f64 = 1e-10
+}
+/// Quantiles by polynomials through values of the integral of a density, the method PINV: G. Derflinger, W. Hoermann, J. Leydold, Random
+/// variate generation by numerical inversion when only the density is known (2010).
+pub struct NumericalInversePolynomial {
+    domain: (f64, f64)
+    order: u64
+    /// Where each polynomial begins and how much area lies before it; the last ones are the end.
+    starts: Vec<f64>
+    areas: Vec<f64>
+    /// The nodes and the coefficients of the polynomials in Newton's form, `order` of each in a row.
+    nodes: Vec<f64>
+    terms: Vec<f64>
+    guide: Vec<u64>
+    table: LobattoTable
+    /// The part of the domain that has the area.
+    left: f64
+    right: f64
+}
+/// Needs the density, up to a factor. The density has to be positive between the ends of its support.
+pub fn NumericalInversePolynomial.new(pdf: f64 -> f64 from {}, o: InversePolynomial = InversePolynomial {}) -> NumericalInversePolynomial fails { SamplingError } requires o.order >= 3 && o.order <= 17 && o.u_resolution >= 1e-15 && o.u_resolution <= 1e-5 {
+    let domain = s_domain(o.domain, o.mode)
+    let s = Support { domain, left: std.num.max(-1e100, domain.0), right: std.num.min(1e100, domain.1), out_left: domain.0, out_right: domain.1, center: s_clip(o.center ?? (o.mode ?? 0.0), domain) }
+    s.find_center(pdf)?
+    s.find_ends(pdf)?
+    let rough = s.rough_area(pdf)?
+    let cut = std.num.max(std.num.min(o.u_resolution * 0.05, 1e-10), 2.0 * std.f64.EPSILON) * rough * 0.9
+    s.cut_tails(cut, pdf)?
+    s.center = s_clip(s.center, (s.left, s.right))
+    let (left, right) = (s.left, s.right)
+    let table = LobattoTable.new(left, s.center, right, o.u_resolution * rough * 0.9 * 0.05, { x => bounded(x, left, right, pdf) })
+    let area = table.integral
+    if !std.f64.is_finite(area) || !(area >= 0.99 * rough) || area == 0.0 { fail .BadArea }
+    let p = NumericalInversePolynomial { domain, order: o.order, starts: [], areas: [], nodes: [], terms: [], guide: [], table: move table, left, right }
+    p.fill(o.u_resolution * area * 0.9, pdf)?
+    p.guide = s_guide(p.areas)
+    p
+}
+/// A guide to the interval of a probability: for each of as many equal shares as there are intervals, the interval its start is in.
+fn s_guide(ends: [f64]) -> Vec<u64> {
+    let n = ends.len() - 1
+    let size = std.num.max(n, 1)
+    let out = Vec.with_capacity<u64>(size)
+    let i: u64 = 0
+    for j in 0..size {
+        while i + 1 < n && ends[i + 1] / ends[n] < j.to_f64() / size.to_f64() { i += 1 }
+        out.push(i)
+    }
+    out
+}
+/// The density, a little inside a place where it is infinite.
+priv fn bounded(x: f64, left: f64, right: f64, pdf: f64 -> f64 from {}) -> f64 {
+    let y = pdf(x)
+    if y < std.f64.INFINITY || y != y { return y }
+    let step = std.num.max(2.0 * std.f64.abs(x) * std.f64.EPSILON, 2.0 * std.f64.MIN_POSITIVE)
+    pdf(if x - left < right - x { x + step } else { x - step })
+}
+/// The search for the part of the domain where the density counts.
+priv struct Support {
+    domain: (f64, f64)
+    left: f64
+    right: f64
+    /// The density is 0 beyond these.
+    out_left: f64
+    out_right: f64
+    center: f64
+    /// Whether an end is still to be cut off where the tail is light enough.
+    cut_left: bool = true
+    cut_right: bool = true
+}
+priv fn Support.at(s: Support, x: f64, pdf: f64 -> f64 from {}) -> f64 { bounded(x, s.left, s.right, pdf) }
+priv fn Support.find_center(mut s: Support, pdf: f64 -> f64 from {}) fails { SamplingError } {
+    let y = pdf(s.center)
+    if y > 0.0 && y < std.f64.INFINITY { return }
+    for end in [s.domain.0, s.domain.1] {
+        if s_equal(s.center, end) { continue }
+        let x = end
+        for _ in 0..50u64 {
+            x = s_arcmean(x, s.center)
+            y = pdf(x)
+            if y > 0.0 && y < std.f64.INFINITY {
+                s.center = x
+                return
+            }
+        }
+    }
+    fail .BadDensity
+}
+/// Ends beyond which the density is a tiny share of what it is at the center.
+priv fn Support.find_ends(mut s: Support, pdf: f64 -> f64 from {}) fails { SamplingError } {
+    let y = s.at(s.domain.0, pdf)
+    if y > 1e-20 && y < 1e300 {
+        s.left = s.domain.0
+        s.cut_left = false
+    }
+    y = s.at(s.domain.1, pdf)
+    if y > 1e-20 && y < 1e300 {
+        s.right = s.domain.1
+        s.cut_right = false
+    }
+    if s.cut_left {
+        let (x, out, more) = s.border(s.left, pdf)?
+        s.left = x
+        s.out_left = out ?? s.out_left
+        s.cut_left = more
+    }
+    if s.cut_right {
+        let (x, out, more) = s.border(s.right, pdf)?
+        s.right = x
+        s.out_right = out ?? s.out_right
+        s.cut_right = more
+    }
+}
+/// Such an end on the side of `bound`, a place where the density is 0 if one was met, and whether a tail remains there.
+priv fn Support.border(s: Support, bound: f64, pdf: f64 -> f64 from {}) -> (f64, Option<f64>, bool) fails { SamplingError } {
+    let least = s.at(s.center, pdf) * 1e-13
+    let most = 1e4 * least
+    if !(least > 0.0) { fail .BadDensity }
+    let (large, f_large) = (s.center, std.f64.INFINITY)
+    let x = s_arcmean(s.center, bound)
+    let y = s.at(x, pdf)
+    while y > least {
+        if s_same(x, bound) { return (bound, .None, true) }
+        large = x
+        f_large = y
+        x = s_arcmean(x, bound)
+        y = s.at(x, pdf)
+    }
+    if y < 0.0 { fail .BadDensity }
+    let (small, f_small) = (x, y)
+    let out: Option<f64> = .None
+    while !s_same(small, large) {
+        if f_small == 0.0 { out = .Some(small) }
+        x = small / 2.0 + large / 2.0
+        y = s.at(x, pdf)
+        if y < 0.0 { fail .BadDensity }
+        if y < least {
+            small = x
+            f_small = y
+        } else if f_large > most {
+            large = x
+            f_large = y
+        } else {
+            return (x, out, true)
+        }
+    }
+    (large, out, false)
+}
+priv fn Support.rough_area(mut s: Support, pdf: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    let area: f64 = 1.0
+    for _ in 0..2u64 {
+        let tol = 1e-5 * area
+        s.center = s_clip(s.center, (s.left, s.right))
+        let (left, right) = (s.left, s.right)
+        area = lobatto_adaptive(left, s.center - left, tol, { x => bounded(x, left, right, pdf) })
+        if std.f64.is_finite(area) { area += lobatto_adaptive(s.center, right - s.center, tol, { x => bounded(x, left, right, pdf) }) }
+        if !std.f64.is_finite(area) || area == 0.0 { fail .BadArea }
+        if area > 1e-2 { break }
+    }
+    area
+}
+priv fn Support.cut_tails(mut s: Support, crit: f64, pdf: f64 -> f64 from {}) fails { SamplingError } {
+    let range = s.right - s.left
+    if s.cut_left { s.left = s.cut_off(s.left, -range, crit, pdf)? }
+    if s.cut_right { s.right = s.cut_off(s.right, range, crit, pdf)? }
+}
+/// Where the area of the tail beyond is `crit`, by Newton steps on a tail of the form that the local concavity of the density tells.
+priv fn Support.cut_off(s: Support, w: f64, dw: f64, crit: f64, pdf: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    let size = std.f64.abs(dw)
+    if size == 0.0 { return w }
+    let rightward = dw > 0.0
+    let end = if rightward { s.out_right } else { s.out_left }
+    let x = w
+    let fx = s.at(x, pdf)
+    for _ in 1..100u64 {
+        let dx = (size + std.f64.abs(x - w)) * 1e-3
+        if x - dx < s.out_left { dx = x - s.out_left }
+        if x + dx > s.out_right { dx = s.out_right - x }
+        let (fl, fr): (f64, f64) = (0.0, 0.0)
+        while true {
+            dx /= 2.0
+            if dx < 128.0 * std.f64.EPSILON * size { return x }
+            fl = s.at(x - dx, pdf)
+            fr = s.at(x + dx, pdf)
+            if fl != 0.0 && fx != 0.0 && fr != 0.0 { break }
+        }
+        let slope = (fr - fl) / (2.0 * dx)
+        let lc = fl / (fl - fx) + fr / (fr - fx) - 1.0
+        let area = std.f64.abs(fx * fx / ((lc + 1.0) * slope))
+        if !std.f64.is_finite(slope) { fail .NoBoundary }
+        if (if rightward { slope } else { -slope }) > 0.0 { return s.edge(x, end, pdf)? }
+        if area != area || std.f64.abs(area / crit - 1.0) < 1e-4 { return x }
+        let next = if lc == 0.0 {
+            x + fx / slope * std.f64.ln(crit * std.f64.abs(slope) / (fx * fx))
+        } else {
+            x + fx / (lc * slope) * (std.f64.pow(crit * std.f64.abs(slope) * (lc + 1.0) / (fx * fx), lc / (lc + 1.0)) - 1.0)
+        }
+        if !std.f64.is_finite(next) { next = s_arcmean(x, end) }
+        if next < s.out_left || next > s.out_right {
+            if (rightward && next < s.out_left) || (!rightward && next > s.out_right) { fail .NoBoundary }
+            return s.edge(x, end, pdf)?
+        }
+        fx = s.at(next, pdf)
+        if fx == 0.0 { return s.edge(x, next, pdf)? }
+        x = next
+    }
+    x
+}
+/// The last place from x0 towards x1 where the density is positive.
+priv fn Support.edge(s: Support, x0: f64, x1: f64, pdf: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1) { fail .NoBoundary }
+    if s.at(x1, pdf) > 0.0 { return x1 }
+    let (a, b, x) = (x0, x1, x1)
+    while !s_equal(a, b) {
+        x = s_arcmean(a, b)
+        if s.at(x, pdf) > 0.0 { a = x } else { b = x }
+    }
+    x
+}
+
+/// Goes from left to right with polynomials as long as they stay within `tol`.
+priv fn NumericalInversePolynomial.fill(mut p: NumericalInversePolynomial, tol: f64, pdf: f64 -> f64 from {}) fails { SamplingError } {
+    let n = p.order
+    let (start, sum) = (p.left, 0.0f64)
+    let h = (p.right - p.left) / 128.0
+    let points = chebyshev_points(n)
+    let at = Vec.filled(n + 1, 0.0f64)
+    let piece = Piece { u: Vec.filled(n, 0.0f64), z: Vec.filled(n, 0.0f64) }
+    let (left, right) = (p.left, p.right)
+    p.table.pass(start)
+    let more = true
+    let turns: u64 = 0
+    while more {
+        turns += 1
+        if turns > 10000000 { fail .TooManyIntervals }
+        let last = !s_less(start + h, right)
+        if last {
+            h = right - start
+            more = false
+        }
+        for k in 0..=n { at[k] = start + h * points[k] }
+        let curved = piece.newton(p.table, at, { x => bounded(x, left, right, pdf) })
+        if !curved && !piece.line(p.table, at, { x => bounded(x, left, right, pdf) }) {
+            // no area here: skip it at the ends of the domain
+            if p.starts.len() == 0 {
+                start += h
+                continue
+            }
+            if last { break }
+            fail .BadDensity
+        }
+        let error = if curved { piece.newton_error(p.table, at, { x => bounded(x, left, right, pdf) }) } else { piece.line_error(p.table, start, { x => bounded(x, left, right, pdf) }) }
+        if !(error <= tol) {
+            h *= if error > 4.0 * tol { 0.81 } else { 0.9 }
+            more = true
+            continue
+        }
+        if p.starts.len() >= 1000000 { fail .TooManyIntervals }
+        p.starts.push(start)
+        p.areas.push(sum)
+        p.nodes.append_copy(piece.u)
+        p.terms.append_copy(piece.z)
+        start += h
+        sum += piece.u[n - 1]
+        p.table.pass(start)
+        if error < 0.3 * tol { h *= if error < 0.1 * tol { 2.0 } else { 1.2 } }
+    }
+    if p.starts.len() == 0 { fail .BadDensity }
+    p.starts.push(start)
+    p.areas.push(sum)
+    p.table.from = 0
+}
+/// Chebyshev points of (0, 1), stretched to begin at 0 and end at 1.
+priv fn chebyshev_points(order: u64) -> Vec<f64> {
+    let phi = std.f64.PI * 0.5 / (order + 1).to_f64()
+    let out: Vec<f64> = [0.0]
+    for i in 1..order { out.push(std.f64.sin(i.to_f64() * phi) * std.f64.sin((i + 1).to_f64() * phi) / std.f64.cos(phi)) }
+    out.push(1.0)
+    out
+}
+/// The polynomial x(u) = q (z0 + (q - u0)(z1 + (q - u1)(z2 + ...))) from the start of an interval.
+priv struct Piece { u: Vec<f64>, z: Vec<f64> }
+priv fn newton_value(q: f64, u: [f64], z: [f64]) -> f64 {
+    let k = z.len() - 1
+    let y = z[k]
+    while k > 0 {
+        k -= 1
+        y = y * (q - u[k]) + z[k]
+    }
+    y * q
+}
+/// Divided differences. False when an interval has no area or the numbers get out of hand.
+priv fn Piece.newton(mut p: Piece, table: LobattoTable, at: [f64], f: f64 -> f64 from {}) -> bool {
+    let n = p.u.len()
+    let fx = -1.0
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let dx = at[i + 1] - at[i]
+        let area = table.between(at[i], dx, mut fx, f)
+        if area == 0.0 { return false }
+        sum += area
+        p.u[i] = sum
+        p.z[i] = dx / area
+    }
+    for k in 1..n {
+        let i = n - 1
+        while i > k {
+            p.z[i] = (p.z[i] - p.z[i - 1]) / (p.u[i] - p.u[i - k - 1])
+            i -= 1
+        }
+        p.z[k] = (p.z[k] - p.z[k - 1]) / p.u[k]
+    }
+    for z in p.z { if !std.f64.is_finite(z) { return false } }
+    true
+}
+priv fn Piece.line(mut p: Piece, table: LobattoTable, at: [f64], f: f64 -> f64 from {}) -> bool {
+    let n = p.u.len()
+    for i in 0..n {
+        p.u[i] = 0.0
+        p.z[i] = 0.0
+    }
+    let fx = -1.0
+    let far = at[n] - at[0]
+    p.u[n - 1] = table.between(at[0], far, mut fx, f)
+    p.z[0] = far / p.u[n - 1]
+    std.f64.is_finite(p.z[0])
+}
+/// The largest error at places near the extremes of the product of all (u - node).
+priv fn Piece.newton_error(p: Piece, table: LobattoTable, at: [f64], f: f64 -> f64 from {}) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..p.u.len() {
+        let before = if i > 0 { p.u[i - 1] } else { 0.0 }
+        let u = p.u[i]
+        if !(if i == 0 { u == 0.0 } else { s_same(before, u) }) {
+            u = 0.5 * (before + u)
+            for _ in 0..2u64 {
+                let (sum, squares) = (1.0 / u, 1.0 / u * (1.0 / u))
+                for v in p.u {
+                    sum += 1.0 / (u - v)
+                    squares += 1.0 / ((u - v) * (u - v))
+                }
+                u += sum / squares
+            }
+        }
+        let x = newton_value(u, p.u, p.z)
+        if !(at[i] <= at[0] + x && at[0] + x <= at[i + 1]) && !s_same(at[i], at[i + 1]) { return 1002.0 }
+        let fx = -1.0
+        let got = if i == 0 { table.between(at[0], x, mut fx, f) } else { before + table.between(at[i], x + at[0] - at[i], mut fx, f) }
+        if !std.f64.is_finite(got) { return std.f64.INFINITY }
+        let error = std.f64.abs(got - u)
+        if error > most { most = error }
+    }
+    most
+}
+priv fn Piece.line_error(p: Piece, table: LobattoTable, start: f64, f: f64 -> f64 from {}) -> f64 {
+    let n = p.u.len()
+    if p.z[0] < 0.0 { return 1001.0 }
+    let most: f64 = 0.0
+    for i in 0..n {
+        let u = (i.to_f64() + 0.5) * (p.u[n - 1] / (n + 1).to_f64())
+        let fx = -1.0
+        let got = table.between(start, newton_value(u, p.u, p.z), mut fx, f)
+        if !std.f64.is_finite(got) { return std.f64.INFINITY }
+        let error = std.f64.abs(got - u)
+        if error > most { most = error }
+    }
+    most
+}
+
+/// How many polynomials there are.
+pub fn NumericalInversePolynomial.intervals(p: NumericalInversePolynomial) -> u64 { p.starts.len() - 1 }
+priv fn NumericalInversePolynomial.quantile(p: NumericalInversePolynomial, u: f64) -> f64 {
+    let area = u * p.areas[p.areas.len() - 1]
+    let i = p.guide[(u * p.guide.len().to_f64()).to_u64()]
+    while p.areas[i + 1] < area { i += 1 }
+    let n = p.order
+    s_clip(p.starts[i] + newton_value(area - p.areas[i], p.nodes[i * n..(i + 1) * n], p.terms[i * n..(i + 1) * n]), p.domain)
+}
+/// The quantile of u, nan outside [0, 1].
+pub fn NumericalInversePolynomial.ppf(p: NumericalInversePolynomial, u: f64) -> f64 {
+    if u > 0.0 && u < 1.0 { p.quantile(u) } else if u == 0.0 { p.domain.0 } else if u == 1.0 { p.domain.1 } else { std.f64.NAN }
+}
+/// The distribution function, from the density once more.
+pub fn NumericalInversePolynomial.cdf(p: NumericalInversePolynomial, x: f64, pdf: f64 -> f64 from {}) -> f64 {
+    if x <= p.domain.0 { return 0.0 }
+    if x >= p.domain.1 { return 1.0 }
+    let (left, right) = (p.left, p.right)
+    p.table.share(x, { y => bounded(y, left, right, pdf) })
+}
+pub fn NumericalInversePolynomial.rvs<R: nprand.Random>(p: NumericalInversePolynomial, n: u64, mut g: R) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(p.quantile(g.random())) }
+    out
+}
+/// Draws from points of [0, 1), such as those of a quasi-random engine, in an array of the same shape.
+pub fn NumericalInversePolynomial.qrvs(p: NumericalInversePolynomial, points: nd.Array<f64>) -> nd.Array<f64> { nd.of(points.shape.clone(), points.data.map { u => p.quantile(u) }) }
+/// How well `ppf` inverts the exact distribution function.
+pub fn NumericalInversePolynomial.u_error(p: NumericalInversePolynomial, cdf: f64 -> f64 from {}, sample_size: u64 = 100000) -> UError requires sample_size >= 1000 { s_error(sample_size, p.domain, cdf, { u => p.ppf(u) }) }

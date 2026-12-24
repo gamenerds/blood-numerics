@@ -1,0 +1,204 @@
+namespace stats
+
+priv const LN_2PI: f64 = 1.8378770664093453
+
+/// How a cdf over a box is found.
+pub struct MultivariateCdf {
+    /// The corner of the box opposite to x, everywhere below when absent. It is spread over the points of x.
+    pub lower_limit: Option<nd.Array<f64>> = .None
+    /// How many places the integrand is looked at, at most. None is SciPy's own: a million for each dimension of a normal, a thousand for each of a t.
+    pub maxpts: Option<u64> = .None
+    /// The error to stay below. The t distribution takes all its places and does not look at it.
+    pub abseps: f64 = 1e-5
+}
+/// The points in x as rows, and the shape of the answer. In one dimension a list is a list of points.
+priv fn m_points(x: nd.Array<f64>, dim: u64) -> (nd.Array<f64>, Vec<u64>) {
+    let rank = x.shape.len()
+    if dim == 1 && rank < 2 { return (nd.of([x.data.len(), 1], x.data.clone()), x.shape.clone()) }
+    assert rank > 0 && x.shape[rank - 1] == dim
+    (m_rows(x, dim), x.shape[0..rank - 1].to_vec())
+}
+priv fn m_less(rows: nd.Array<f64>, mean: [f64]) -> nd.Array<f64> {
+    let out = rows.clone()
+    for i in 0..out.data.len() { out.data[i] -= mean[i % mean.len()] }
+    out
+}
+/// The sum of squares of each row.
+priv fn m_squares(rows: nd.Array<f64>) -> Vec<f64> {
+    let d = rows.shape[1]
+    let out = Vec.with_capacity<f64>(rows.shape[0])
+    for i in 0..rows.shape[0] {
+        let sum: f64 = 0.0
+        for k in 0..d { sum += rows.data[i * d + k] * rows.data[i * d + k] }
+        out.push(sum)
+    }
+    out
+}
+/// Standard normal draws.
+priv fn m_normals<R: nprand.Random>(shape: [u64], mut g: R) -> nd.Array<f64> {
+    let n = nd.count(shape)
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(g.standard_normal()) }
+    nd.of(shape.to_vec(), out)
+}
+priv fn m_with(size: [u64], tail: [u64]) -> Vec<u64> {
+    let out = size.to_vec()
+    out.append_copy(tail.to_vec())
+    out
+}
+/// Dimensions counted from the front, each once.
+priv fn m_kept(dimensions: [i64], n: u64) -> Vec<u64> {
+    assert dimensions.len() > 0
+    let out = Vec.new<u64>()
+    for d in dimensions {
+        let at = nd.axis_of(d, n)
+        assert !out.contains(at)
+        out.push(at)
+    }
+    out
+}
+priv fn m_part(a: nd.Array<f64>, dims: [u64]) -> nd.Array<f64> {
+    let n = a.shape[0]
+    let out = Vec.with_capacity<f64>(dims.len() * dims.len())
+    for i in dims { for j in dims { out.push(a.data[i * n + j]) } }
+    nd.of([dims.len(), dims.len()], out)
+}
+/// The signed integral over the boxes between the lower limits and the points: a limit above its point turns the sign.
+priv fn m_boxes(x: nd.Array<f64>, center: [f64], o: MultivariateCdf, one: |[f64], [f64]| -> f64 from {}) -> nd.Array<f64> {
+    let dim = center.len()
+    let (rows, front) = m_points(x, dim)
+    let lower = if o.lower_limit is .Some(l) { l.broadcast_to(m_with(front, [dim])) } else { nd.full(m_with(front, [dim]), -std.f64.INFINITY) }
+    let out = Vec.with_capacity<f64>(rows.shape[0])
+    let low = Vec.filled(dim, 0.0f64)
+    let high = Vec.filled(dim, 0.0f64)
+    for i in 0..rows.shape[0] {
+        let sign: f64 = 1.0
+        for k in 0..dim {
+            low[k] = lower.data[i * dim + k] - center[k]
+            high[k] = rows.data[i * dim + k] - center[k]
+            if high[k] < low[k] {
+                std.mem.swap(mut low[k], mut high[k])
+                sign = -sign
+            }
+        }
+        out.push(sign * one(low, high))
+    }
+    nd.of(front, out)
+}
+
+/// The normal distribution in several dimensions.
+pub struct MultivariateNormal { pub mean: Vec<f64>, pub cov: Covariance }
+pub fn multivariate_normal(mean: [f64], cov: Covariance) -> MultivariateNormal requires mean.len() == cov.dim {
+    MultivariateNormal { mean: mean.to_vec(), cov: cov.clone() }
+}
+/// The logarithm of the density at the points in the last dimension of x. Away from the plane of a singular covariance it is -inf.
+pub fn MultivariateNormal.logpdf(d: MultivariateNormal, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let (rows, front) = m_points(x, d.mean.len())
+    let dev = m_less(rows, d.mean)
+    let far = m_squares(d.cov.whiten(dev)?)
+    let inside = d.cov.in_support(dev)
+    let base = d.cov.rank.to_f64() * LN_2PI + d.cov.log_pdet
+    for i in 0..far.len() { far[i] = if inside[i] { -0.5 * (base + far[i]) } else { -std.f64.INFINITY } }
+    nd.of(front, far)
+}
+pub fn MultivariateNormal.pdf(d: MultivariateNormal, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+/// The chance of the box between the lower limit and x. In three dimensions and more it is an estimate from random shifts of a lattice.
+pub fn MultivariateNormal.cdf<R: nprand.Random>(d: MultivariateNormal, x: nd.Array<f64>, mut g: R, o: MultivariateCdf = MultivariateCdf {}) -> nd.Array<f64> {
+    let n = d.mean.len()
+    let cov = d.cov.covariance().data
+    let known = Lattices { dims: n - 1, have: Vec.new() }
+    let limit = o.maxpts ?? 1000000 * n
+    m_boxes(x, d.mean, o) { low, high => mvn_box(cov, low, high, o.abseps, limit, mut known, mut g) }
+}
+/// The logarithm of `cdf`, nan for a box turned to a negative sign.
+pub fn MultivariateNormal.logcdf<R: nprand.Random>(d: MultivariateNormal, x: nd.Array<f64>, mut g: R, o: MultivariateCdf = MultivariateCdf {}) -> nd.Array<f64> { d.cdf(x, mut g, o).ln() }
+/// Draws in an array of the shape `size`, each a row at its end.
+pub fn MultivariateNormal.rvs<R: nprand.Random>(d: MultivariateNormal, size: [u64], mut g: R) -> nd.Array<f64> fails { linalg.Error } {
+    let out = d.cov.colorize(m_normals(m_with(size, [d.mean.len()]), mut g))?
+    for i in 0..out.data.len() { out.data[i] += d.mean[i % d.mean.len()] }
+    out
+}
+pub fn MultivariateNormal.entropy(d: MultivariateNormal) -> f64 { 0.5 * (d.cov.rank.to_f64() * (LN_2PI + 1.0) + d.cov.log_pdet) }
+/// The distribution of some of the dimensions, in the order asked.
+pub fn MultivariateNormal.marginal(d: MultivariateNormal, dimensions: [i64]) -> MultivariateNormal fails { linalg.Error } {
+    let dims = m_kept(dimensions, d.mean.len())
+    let singular = d.cov.flat is .Some(_) || d.cov.rank < d.mean.len()
+    let cov = Covariance.from_matrix(m_part(d.cov.covariance(), dims), singular)?
+    multivariate_normal(dims.map { k => d.mean[k] }, cov)
+}
+/// What to hold still in a fit.
+pub struct MultivariateNormalFit { pub fix_mean: Option<Vec<f64>> = .None, pub fix_cov: Option<nd.Array<f64>> = .None }
+/// The mean and the covariance that make the rows of x most likely.
+pub fn multivariate_normal_fit(x: nd.Array<f64>, o: MultivariateNormalFit = MultivariateNormalFit {}) -> (Vec<f64>, nd.Array<f64>) fails { linalg.Error } requires x.shape.len() == 2 {
+    let n = x.shape[0]
+    let dim = x.shape[1]
+    let mean = x.sum_axis(0).data
+    for k in 0..dim { mean[k] /= n.to_f64() }
+    if o.fix_mean is .Some(m) {
+        assert m.len() == dim
+        mean = m.clone()
+    }
+    if o.fix_cov is .Some(c) {
+        assert m_square(c) == dim
+        let _ = Covariance.from_matrix(c, true)?
+        return (mean, c.clone())
+    }
+    let dev = m_less(x, mean)
+    (mean, nd.matmul(dev.t(), dev).with(.Div, n.to_f64()))
+}
+
+/// Student's t distribution in several dimensions.
+pub struct MultivariateT { pub loc: Vec<f64>, pub shape: Covariance, pub df: f64 }
+/// `df` may be infinite, which gives the normal distribution.
+pub fn multivariate_t(loc: [f64], shape: Covariance, df: f64) -> MultivariateT requires loc.len() == shape.dim && df > 0.0 {
+    MultivariateT { loc: loc.to_vec(), shape: shape.clone(), df }
+}
+priv fn MultivariateT.normal(d: MultivariateT) -> MultivariateNormal { MultivariateNormal { mean: d.loc.clone(), cov: d.shape.clone() } }
+pub fn MultivariateT.logpdf(d: MultivariateT, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    if d.df == std.f64.INFINITY { return d.normal().logpdf(x)? }
+    let (rows, front) = m_points(x, d.loc.len())
+    let far = m_squares(d.shape.whiten(m_less(rows, d.loc))?)
+    let dim = d.loc.len().to_f64()
+    let t = 0.5 * (d.df + dim)
+    let base = special.gammaln(t) - special.gammaln(0.5 * d.df) - dim / 2.0 * std.f64.ln(d.df * std.f64.PI) - 0.5 * d.shape.log_pdet
+    for i in 0..far.len() { far[i] = base - t * std.f64.ln(1.0 + 1.0 / d.df * far[i]) }
+    nd.of(front, far)
+}
+pub fn MultivariateT.pdf(d: MultivariateT, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+/// The chance of the box between the lower limit and x, an estimate from random shifts of a lattice.
+pub fn MultivariateT.cdf<R: nprand.Random>(d: MultivariateT, x: nd.Array<f64>, mut g: R, o: MultivariateCdf = MultivariateCdf {}) -> nd.Array<f64> {
+    if d.df == std.f64.INFINITY { return d.normal().cdf(x, mut g, o) }
+    let n = d.loc.len()
+    let cov = d.shape.covariance().data
+    let known = Lattices { dims: n, have: Vec.new() }
+    let limit = o.maxpts ?? 1000 * n
+    m_boxes(x, d.loc, o) { low, high => qmvt(limit, d.df, cov, low, high, mut known, mut g) }
+}
+/// Draws in an array of the shape `size`, each a row at its end.
+pub fn MultivariateT.rvs<R: nprand.Random>(d: MultivariateT, size: [u64], mut g: R) -> nd.Array<f64> fails { linalg.Error } {
+    let n = d.loc.len()
+    let by = Vec.filled(nd.count(size), 1.0f64)
+    if d.df != std.f64.INFINITY { for i in 0..by.len() { by[i] = std.f64.sqrt(g.chisquare(d.df) / d.df) } }
+    let out = d.shape.colorize(m_normals(m_with(size, [n]), mut g))?
+    for i in 0..out.data.len() { out.data[i] = d.loc[i % n] + out.data[i] / by[i / n] }
+    out
+}
+pub fn MultivariateT.entropy(d: MultivariateT) -> f64 {
+    if d.df == std.f64.INFINITY { return d.normal().entropy() }
+    let dim = d.loc.len().to_f64()
+    let df = d.df
+    let spread = 0.5 * d.shape.log_pdet
+    if df >= dim * 400.0 / (std.f64.ln(dim) + 1.0) {
+        // the gamma functions cancel to nothing here; this is their series in 1/df
+        let d2 = dim * dim
+        return dim * (LN_ROOT_2PI + 0.5) + dim / df - dim * (dim - 2.0) * std.f64.pow(df, -2.0) / 4.0 + d2 * (dim - 2.0) * std.f64.pow(df, -3.0) / 6.0
+            + dim * (-3.0 * d2 * dim + 8.0 * d2 - 8.0) * std.f64.pow(df, -4.0) / 24.0 + d2 * (3.0 * d2 * dim - 10.0 * d2 + 16.0) * std.f64.pow(df, -5.0) / 30.0 + spread
+    }
+    let half = 0.5 * (dim + df)
+    -special.gammaln(half) + special.gammaln(0.5 * df) + 0.5 * dim * std.f64.ln(df * std.f64.PI) + half * (special.psi(half) - special.psi(0.5 * df)) + spread
+}
+/// The distribution of some of the dimensions, in the order asked.
+pub fn MultivariateT.marginal(d: MultivariateT, dimensions: [i64]) -> MultivariateT fails { linalg.Error } {
+    let part = d.normal().marginal(dimensions)?
+    MultivariateT { loc: part.mean, shape: part.cov, df: d.df }
+}

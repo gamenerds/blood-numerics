@@ -1,0 +1,156 @@
+namespace stats_more_check
+
+fn censored_in(v: replay.Val) -> stats.CensoredData fails { replay.Skip } {
+    if !is_object(v) { return stats.CensoredData.new(v.f()?.data) }
+    censored_of(object(v)?)?
+}
+fn censored_of(o: replay.Case) -> stats.CensoredData fails { replay.Skip } {
+    let options = stats.Censored { left: maybe_floats(o, "self.left")? ?? [], right: maybe_floats(o, "self.right")? ?? [] }
+    if maybe_floats(o, "self.interval")? is .Some(x) { for i in 0..x.len() / 2 { options.interval.push((x[2 * i], x[2 * i + 1])) } }
+    stats.CensoredData.new(maybe_floats(o, "self.uncensored")? ?? [], options)
+}
+fn flags_of(c: replay.Case, name: str) -> Vec<bool> fails { replay.Skip } { c.get(name)?.flags()?.data.clone() }
+fn pairs(l: [(f64, f64)]) -> nd.Array<f64> {
+    let out = Vec.new<f64>()
+    for (a, b) in l {
+        out.push(a)
+        out.push(b)
+    }
+    nd.of([l.len(), 2], out)
+}
+fn on_censored(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let d = match c.name.split(".")[1] {
+        "right_censored" => stats.CensoredData.right_censored(floats(c, "x")?, flags_of(c, "censored")?),
+        "left_censored" => stats.CensoredData.left_censored(floats(c, "x")?, flags_of(c, "censored")?),
+        "interval_censored" => stats.CensoredData.interval_censored(floats(c, "low")?, floats(c, "high")?),
+        "num_censored" => { return .Int(censored_of(c)?.num_censored().to_i64()) }
+        "__len__" => { return .Int(censored_of(c)?.len().to_i64()) }
+        "parts" => censored_of(c)?,
+        _ => fail .Skip,
+    }
+    .List([replay.vl(d.uncensored), replay.vl(d.left), replay.vl(d.right), replay.vf(pairs(d.interval))])
+}
+/// A recorded step function. One made without counts is made again from its numbers, which only `evaluate` needs.
+fn step_function(o: replay.Case) -> (Vec<f64>, Vec<f64>, bool) fails { replay.Skip } { (floats(o, "self.q")?, floats(o, "self.p")?, o.text("self.kind", "cdf")? == "sf") }
+/// The sample that has the recorded counts: so many deaths at each time and the others gone right after it.
+fn sample_of(o: replay.Case) -> stats.CensoredData fails { replay.Skip } {
+    let (q, n, d) = (floats(o, "self.q")?, floats(o, "self.n")?, floats(o, "self.d")?)
+    let out = stats.CensoredData.new([])
+    for i in 0..q.len() {
+        for _ in 0..d[i].to_u64() { out.uncensored.push(q[i]) }
+        let next = if i + 1 < q.len() { n[i + 1] } else { 0.0 }
+        for _ in 0..(n[i] - d[i] - next).to_u64() { out.right.push(q[i]) }
+    }
+    out
+}
+fn step_of(want: replay.Val, f: stats.EmpiricalDistributionFunction) -> replay.Val fails { replay.Skip } { refilled(want, [("q", replay.vl(f.quantiles)), ("p", replay.vl(f.probabilities))])? }
+fn on_survival(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "ecdf" => {
+            let r = stats.ecdf(censored_in(c.get("sample")?)?)
+            let .List(want) = c.want.clone() else { fail .Skip }
+            .List([replay.Val.Text("cdf"), step_of(want[1], r.cdf)?, replay.Val.Text("sf"), step_of(want[3], r.sf)?])
+        }
+        "logrank" => {
+            let side: stats.Alternative = match c.text("alternative", "two-sided")? { "less" => .Less, "greater" => .Greater, _ => .TwoSided }
+            let r = stats.logrank(censored_in(c.get("x")?)?, censored_in(c.get("y")?)?, side)
+            .List([replay.Val.Text("statistic"), replay.vf(nd.scalar(r.statistic)), replay.Val.Text("pvalue"), replay.vf(nd.scalar(r.pvalue))])
+        }
+        _ => {
+            let r = stats.ecdf(sample_of(c)?)
+            let f = if c.text("self.kind", "cdf")? == "sf" { r.sf } else { r.cdf }
+            if c.name.ends_with("evaluate") {
+                let x = c.f("x")?
+                return replay.vf(nd.of(x.shape.clone(), x.data.map { v => f.evaluate(v) }))
+            }
+            if !c.name.ends_with("confidence_interval") { fail .Skip }
+            let b = f.confidence_interval(c.num("confidence_level", 0.95)?, if c.text("method", "linear")? == "linear" { .Linear } else { .LogLog })
+            let .List(want) = c.want.clone() else { fail .Skip }
+            .List([step_of(want[0], b.low)?, step_of(want[1], b.high)?])
+        }
+    }
+}
+/// The functions of SciPy's tests and of our own cases: an input in each row.
+fn tested(name: str, x: nd.Array<f64>) -> nd.Array<f64> fails { replay.Skip } {
+    let (d, n) = (x.shape[0], x.shape[1])
+    let rows: u64 = match name { "f_ishigami" | "<lambda>" | "g_star" => 1, "f_ishigami_vec_const" | "f_ishigami_vec" => 3, _ => fail .Skip }
+    let out = nd.zeros([rows, n])
+    for i in 0..n {
+        let y: f64 = 1.0
+        if name == "g_star" {
+            for k in 0..d {
+                let a = k.to_f64() * 0.5
+                y *= (std.f64.abs(4.0 * x.data[k * n + i] - 2.0) + a) / (1.0 + a)
+            }
+        } else {
+            let (a, b, c) = (x.data[i], x.data[n + i], x.data[2 * n + i])
+            y = std.f64.sin(a) + 7.0 * std.f64.pow(std.f64.sin(b), 2.0) + 0.1 * std.f64.pow(c, 4.0) * std.f64.sin(a)
+        }
+        for r in 0..rows { out.data[r * n + i] = if name == "f_ishigami_vec_const" && r == 1 { 2.0 } else { y } }
+    }
+    out
+}
+fn frozen_in(v: replay.Val) -> stats.Continuous fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    let .Text(name) = l[0] else { fail .Skip }
+    let shapes = Vec.new<f64>()
+    if l[1] is .List(args) { for a in args { shapes.push(a.num()?) } } else { shapes = l[1].f()?.data.clone() }
+    let (loc, scale): (f64, f64) = (0.0, 1.0)
+    if l[2] is .List(kw) {
+        let i: u64 = 0
+        while i + 1 < kw.len() {
+            let .Text(k) = kw[i] else { fail .Skip }
+            if k == "loc" { loc = kw[i + 1].num()? } else if k == "scale" { scale = kw[i + 1].num()? } else { fail .Skip }
+            i += 2
+        }
+    }
+    let family = if name == "dist:reciprocal" { "loguniform" } else { name[5..std.text.len(name)] }
+    let d = stats.continuous(family, shapes) ?? fail .Skip
+    d.scaled(loc, scale)
+}
+fn sobol_answer(c: replay.Case) -> stats.SobolResult fails { replay.Skip } {
+    if c.has("f_AB") { return stats.sobol_indices_of(c.f("f_A")?, c.f("f_B")?, c.f("f_AB")?) }
+    let .List(l) = c.get("dists")? else { fail .Skip }
+    let dists = Vec.new<stats.Continuous>()
+    for v in l { dists.push(frozen_in(v)?) }
+    let name = c.text("func", "")?
+    let f = name[3..std.text.len(name)]
+    let _ = tested(f, nd.zeros([dists.len(), 1]))?
+    let seed = any_seed(c.get("rng")?)?
+    let n = count_of(c, "n", 0)?
+    let r = try { stats.sobol_indices({ x => tested(f, x) ?? nd.zeros([1, 1]) }, n, dists, move seed.child())? }
+    if r is .Ok(x) { x } else { fail .Skip }
+}
+fn boot_of(b: stats.BootstrapResult) -> replay.Val { .List([replay.vf(b.confidence_interval.low.squeeze()), replay.vf(b.confidence_interval.high.squeeze()), replay.vf(b.standard_error.squeeze()), replay.vf(b.bootstrap_distribution.squeeze())]) }
+fn on_sobol_indices(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let r = sobol_answer(c)?
+    if c.name == "SobolResult.bootstrap" {
+        let o = stats.SobolBootstrap { confidence_level: c.num("confidence_level", 0.95)?, n_resamples: count_of(c, "n_resamples", 999)?, rng: .Some(generator(c.get("boot_rng")?)?) }
+        let b = r.bootstrap(o)
+        if c.has("more") { b = r.bootstrap(stats.SobolBootstrap { confidence_level: o.confidence_level, n_resamples: count_of(c, "more", 0)?, rng: .Some(generator(c.get("more_rng")?)?), bootstrap_result: .Some(b) }) }
+        return .List([boot_of(b.first_order), boot_of(b.total_order)])
+    }
+    let (first, total) = if c.has("method") && c.text("method", "")? != "saltelli_2010" { jansen(r) } else { (r.first_order.clone(), r.total_order.clone()) }
+    .List([replay.Val.Text("first_order"), replay.vf(first.squeeze()), replay.Val.Text("total_order"), replay.vf(total.squeeze())])
+}
+/// The estimators, Jansen's and Sobol's, that SciPy's tests pass as a method, from the values that a result keeps.
+fn jansen(r: stats.SobolResult) -> (nd.Array<f64>, nd.Array<f64>) {
+    let (d, s, n) = (r.f_ab.shape[0], r.f_ab.shape[1], r.f_ab.shape[2])
+    let (first, total) = (nd.zeros([s, d]), nd.zeros([s, d]))
+    for k in 0..s {
+        let squares: f64 = 0.0
+        for i in 0..n { squares += r.f_a.data[k * n + i] * r.f_a.data[k * n + i] + r.f_b.data[k * n + i] * r.f_b.data[k * n + i] }
+        let variance = squares / (2.0 * n.to_f64())
+        for j in 0..d {
+            let (a, b): (f64, f64) = (0.0, 0.0)
+            for i in 0..n {
+                let y = r.f_ab.data[(j * s + k) * n + i]
+                a += (r.f_b.data[k * n + i] - y) * (r.f_b.data[k * n + i] - y)
+                b += r.f_a.data[k * n + i] * (r.f_a.data[k * n + i] - y)
+            }
+            first.data[k * d + j] = 1.0 - 0.5 * a / n.to_f64() / variance
+            total.data[k * d + j] = b / n.to_f64() / variance
+        }
+    }
+    (first, total)
+}

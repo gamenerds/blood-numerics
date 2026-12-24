@@ -1,0 +1,195 @@
+namespace stats
+
+pub struct InverseHermite {
+    /// The whole line when absent.
+    pub domain: Option<(f64, f64)> = .None
+    /// How far the distribution function at a quantile may be from the probability, at most 0.01. Less than 5 roundings is taken as that.
+    pub u_resolution: f64 = 1e-12
+    /// Where to begin splitting the domain, in rising order. A narrow peak should have one.
+    pub construction_points: Vec<f64> = [0.0]
+}
+/// Quantiles by polynomials that meet the inverse of a distribution function and its slopes, the method HINV: W. Hoermann, J. Leydold,
+/// Continuous random variate generation by fast numerical inversion (2003).
+pub struct NumericalInverseHermite {
+    domain: (f64, f64)
+    order: u64
+    points: Vec<HermitePoint>
+    guide: Vec<u64>
+}
+/// A point, the distribution function, density and slope there, and the polynomial on the way to the next point.
+@derive(Copy)
+priv struct HermitePoint { x: f64, u: f64, f: f64 = 0.0, df: f64 = 0.0, terms: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+
+/// Straight lines, for which the distribution function is enough.
+pub fn NumericalInverseHermite.linear(cdf: f64 -> f64 from {}, o: InverseHermite = InverseHermite {}) -> NumericalInverseHermite fails { SamplingError } requires o.u_resolution > 0.0 && o.u_resolution <= 1e-2 {
+    hermite(1, o, cdf, { _ => 0.0 }, { _ => 0.0 })?
+}
+/// Cubic polynomials, from the distribution function and the density.
+pub fn NumericalInverseHermite.cubic(cdf: f64 -> f64 from {}, pdf: f64 -> f64 from {}, o: InverseHermite = InverseHermite {}) -> NumericalInverseHermite fails { SamplingError } requires o.u_resolution > 0.0 && o.u_resolution <= 1e-2 {
+    hermite(3, o, cdf, pdf, { _ => 0.0 })?
+}
+/// Polynomials of degree 5, from the distribution function, the density and the derivative of the density.
+pub fn NumericalInverseHermite.quintic(cdf: f64 -> f64 from {}, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}, o: InverseHermite = InverseHermite {}) -> NumericalInverseHermite fails { SamplingError } requires o.u_resolution > 0.0 && o.u_resolution <= 1e-2 {
+    hermite(5, o, cdf, pdf, dpdf)?
+}
+/// What the points are measured with: the domain and the values of the distribution function at its ends.
+@derive(Copy)
+priv struct HermiteScale { order: u64, domain: (f64, f64), low: f64, high: f64 }
+priv fn HermiteScale.share(s: HermiteScale, x: f64, cdf: f64 -> f64 from {}) -> f64 {
+    if x <= s.domain.0 { return 0.0 }
+    if x >= s.domain.1 { return 1.0 }
+    let u = (cdf(x) - s.low) / (s.high - s.low)
+    if u > 1.0 && s_equal(u, 1.0) { 1.0 } else { u }
+}
+priv fn HermiteScale.point(s: HermiteScale, x: f64, u: f64, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) -> HermitePoint fails { SamplingError } {
+    if u < -1.490116119384765625e-08 || u > 1.0 { fail .BadCdf }
+    let range = s.high - s.low
+    let p = HermitePoint { x, u: if u < 0.0 { 0.0 } else { u } }
+    if s.order >= 3 { p.f = pdf(x) / range }
+    if s.order == 5 { p.df = dpdf(x) / range }
+    p
+}
+/// The first place from `start` towards the end of the domain that has no more than the tail beyond it, and the distribution function there.
+priv fn HermiteScale.edge(s: HermiteScale, leftward: bool, start: f64, tail: Option<f64>, cdf: f64 -> f64 from {}) -> (f64, f64) {
+    let end = if leftward { s.domain.0 } else { s.domain.1 }
+    let x = start
+    let u = s.share(x, cdf)
+    let cut = tail ?? return (x, u)
+    for _ in 0..300u64 {
+        if (if leftward { u <= cut } else { u >= 1.0 - cut }) { break }
+        let next = if std.f64.is_finite(end) { s_arcmean(x, end) } else if leftward { if x > -1.0 { -1.0 } else { 10.0 * x } } else if x < 1.0 { 1.0 } else { 10.0 * x }
+        if !std.f64.is_finite(next) || (std.f64.is_finite(end) && s_equal(next, end)) { break }
+        x = next
+        u = s.share(x, cdf)
+    }
+    (x, u)
+}
+priv fn hermite(order: u64, o: InverseHermite, cdf: f64 -> f64 from {}, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) -> NumericalInverseHermite fails { SamplingError } {
+    assert o.construction_points.len() > 0
+    for i in 1..o.construction_points.len() { assert o.construction_points[i - 1] < o.construction_points[i] }
+    let domain = s_domain(o.domain, .None)
+    let (low, high) = domain
+    let resolution = std.num.max(o.u_resolution, 5.0 * std.f64.EPSILON)
+    let s = HermiteScale { order, domain, low: if low > -std.f64.INFINITY { cdf(low) } else { 0.0 }, high: if high < std.f64.INFINITY { cdf(high) } else { 1.0 } }
+    if !s_less(s.low, s.high) { fail .BadCdf }
+    let cut = std.num.max(std.num.min(1e-10, 0.1 * resolution), 2.0 * std.f64.EPSILON)
+    let (cut_left, cut_right): (Option<f64>, Option<f64>) = (.None, .None)
+    if low == -std.f64.INFINITY || (order > 1 && pdf(low) <= 0.0) { cut_left = .Some(cut) }
+    if high == std.f64.INFINITY || (order > 1 && pdf(high) <= 0.0) { cut_right = .Some(cut) }
+    let (left, u_left) = s.edge(true, std.num.max(-1e20, low), cut_left, cdf)
+    let (right, u_right) = s.edge(false, std.num.min(1e20, high), cut_right, cdf)
+    // the points still ahead, the nearest one last
+    let ahead: Vec<HermitePoint> = [s.point(right, u_right, pdf, dpdf)?]
+    let here = s.point(left, u_left, pdf, dpdf)?
+    let begin = Vec.new<HermitePoint>()
+    for x in o.construction_points {
+        if !s_greater(x, left) { continue }
+        if !s_less(x, right) { break }
+        let u = s.share(x, cdf)
+        begin.push(s.point(x, u, pdf, dpdf)?)
+        if cut_right is .Some(c) && u > 1.0 - c { break }
+    }
+    for i in 0..begin.len() { ahead.push(begin[begin.len() - 1 - i]) }
+    let done = Vec.new<HermitePoint>()
+    while ahead.len() > 0 {
+        if done.len() + ahead.len() >= 1000000 { fail .TooManyIntervals }
+        let next = ahead[ahead.len() - 1]
+        if ahead.len() > 1 {
+            if cut_right is .Some(c) && next.u > 1.0 - c {
+                ahead = [next]
+                continue
+            }
+            if done.len() == 0 && cut_left is .Some(c) && next.u < c {
+                here = next
+                ahead.truncate(ahead.len() - 1)
+                continue
+            }
+        }
+        let middle = 0.5 * (next.x + here.x)
+        let short = s_equal(middle, here.x) || s_equal(middle, next.x)
+        if !short && (next.u - here.u > 0.05 || !rising(order, here, next)) {
+            ahead.push(s.point(middle, s.share(middle, cdf), pdf, dpdf)?)
+            continue
+        }
+        here.terms = hermite_terms(order, here, next)
+        if !short {
+            let x = hermite_value(0.5, here.terms, order)
+            if x != x { fail .BadCdf }
+            let u = s.share(x, cdf)
+            if !(std.f64.abs(u - 0.5 * (next.u + here.u)) < resolution * 0.9) {
+                let near = std.f64.abs(middle - x) < 0.05 * (next.x - here.x)
+                ahead.push(if near { s.point(x, u, pdf, dpdf)? } else { s.point(middle, s.share(middle, cdf), pdf, dpdf)? })
+                continue
+            }
+        }
+        done.push(here)
+        here = next
+        ahead.truncate(ahead.len() - 1)
+    }
+    here.terms[0] = here.x
+    done.push(here)
+    let guide = hermite_guide(done)
+    NumericalInverseHermite { domain, order, points: done, guide }
+}
+/// Whether the polynomial between two points surely rises.
+priv fn rising(order: u64, a: HermitePoint, b: HermitePoint) -> bool {
+    if order == 1 || a.u == 0.0 || s_approx(a.u, b.u) { return true }
+    let bound = 3.0 * (b.x - a.x) / (b.u - a.u)
+    !(1.0 / b.f > bound || 1.0 / a.f > bound)
+}
+/// The polynomial of the lower order where a density or a slope cannot be used.
+priv fn hermite_terms(order: u64, a: HermitePoint, b: HermitePoint) -> [f64; 6] {
+    let (du, dx) = (b.u - a.u, b.x - a.x)
+    if order == 1 || !(a.f > 0.0 && b.f > 0.0) { return [a.x, dx, 0.0, 0.0, 0.0, 0.0] }
+    if order == 5 && std.f64.is_finite(a.df) && std.f64.is_finite(b.df) {
+        let (s0, s1) = (du / a.f, du / b.f)
+        let (c0, c1) = (-du * du * a.df / (a.f * a.f * a.f), -du * du * b.df / (b.f * b.f * b.f))
+        return [a.x, s0, 0.5 * c0, 10.0 * dx - 6.0 * s0 - 4.0 * s1 - 1.5 * c0 + 0.5 * c1, -15.0 * dx + 8.0 * s0 + 7.0 * s1 + 1.5 * c0 - c1, 6.0 * dx - 3.0 * s0 - 3.0 * s1 - 0.5 * c0 + 0.5 * c1]
+    }
+    [a.x, du / a.f, 3.0 * dx - du * (2.0 / a.f + 1.0 / b.f), -2.0 * dx + du * (1.0 / a.f + 1.0 / b.f), 0.0, 0.0]
+}
+priv fn hermite_value(u: f64, terms: [f64; 6], order: u64) -> f64 {
+    let y = terms[order]
+    let k = order
+    while k > 0 {
+        k -= 1
+        y = u * y + terms[k]
+    }
+    y
+}
+priv fn hermite_guide(points: [HermitePoint]) -> Vec<u64> {
+    let n = points.len()
+    let out = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    for j in 0..n {
+        while i + 2 < n && points[i + 1].u < j.to_f64() / n.to_f64() { i += 1 }
+        out.push(i)
+    }
+    out
+}
+/// How many points there are between which the polynomials run.
+pub fn NumericalInverseHermite.intervals(h: NumericalInverseHermite) -> u64 { h.points.len() }
+priv fn NumericalInverseHermite.quantile(h: NumericalInverseHermite, share: f64) -> f64 {
+    let n = h.points.len()
+    let from = std.num.max(0.0, h.points[0].u)
+    let u = from + share * (std.num.min(1.0, h.points[n - 1].u) - from)
+    let i = h.guide[std.num.min((n.to_f64() * u).to_u64(), n - 1)]
+    while i + 2 < n && u > h.points[i + 1].u { i += 1 }
+    let p = h.points[i]
+    s_clip(hermite_value((u - p.u) / (h.points[i + 1].u - p.u), p.terms, h.order), h.domain)
+}
+/// The quantile of u, nan outside [0, 1].
+pub fn NumericalInverseHermite.ppf(h: NumericalInverseHermite, u: f64) -> f64 {
+    if u > 0.0 && u < 1.0 { h.quantile(u) } else if u == 0.0 { h.domain.0 } else if u == 1.0 { h.domain.1 } else { std.f64.NAN }
+}
+pub fn NumericalInverseHermite.rvs<R: nprand.Random>(h: NumericalInverseHermite, n: u64, mut g: R) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(h.quantile(g.random())) }
+    out
+}
+/// Draws from points of [0, 1), such as those of a quasi-random engine, in an array of the same shape.
+pub fn NumericalInverseHermite.qrvs(h: NumericalInverseHermite, points: nd.Array<f64>) -> nd.Array<f64> { nd.of(points.shape.clone(), points.data.map { u => h.quantile(u) }) }
+/// How well `ppf` inverts the distribution function.
+pub fn NumericalInverseHermite.u_error(h: NumericalInverseHermite, cdf: f64 -> f64 from {}, sample_size: u64 = 100000) -> UError requires sample_size >= 1000 { s_error(sample_size, h.domain, cdf, { u => h.ppf(u) }) }
+/// The largest of those errors.
+pub fn NumericalInverseHermite.midpoint_error(h: NumericalInverseHermite, cdf: f64 -> f64 from {}) -> f64 { h.u_error(cdf).max_error }

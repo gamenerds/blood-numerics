@@ -1,0 +1,212 @@
+namespace stats
+
+pub struct FastInversion {
+    /// The part of the support of the distribution, before loc and scale, to draw from.
+    pub domain: Option<(f64, f64)> = .None
+    /// Go on with shape parameters outside the range the method was tried on.
+    pub ignore_shape_range: bool = false
+}
+/// Quantiles and draws of many continuous distributions by `NumericalInversePolynomial`, with settings that suit each family.
+pub struct FastGeneratorInversion {
+    /// The distribution, whose `loc` and `scale` may be changed at any time.
+    pub dist: Continuous
+    domain: (f64, f64)
+    /// The share of the distribution that is in the domain, and the share before it.
+    share: f64
+    before: f64
+    inverse: NumericalInversePolynomial
+    trick: Trick
+}
+/// How the variable that the table is for becomes the variable of the distribution.
+@derive(Copy, Eq)
+priv enum Trick {
+    Plain
+    /// Argus: x = sqrt(1 - 2 y / chi^2) with y from the other end.
+    Root(f64)
+    /// Beta: x = y / (1 + y).
+    Odds
+}
+priv fn Trick.back(t: Trick, y: f64) -> f64 {
+    match t {
+        .Plain => y
+        .Root(chi) => std.f64.sqrt(1.0 - 2.0 * y / (chi * chi))
+        .Odds => y / (1.0 + y)
+    }
+}
+priv fn Trick.there(t: Trick, x: f64) -> f64 {
+    match t {
+        .Plain => x
+        .Root(chi) => 0.5 * chi * chi * (1.0 - x * x)
+        .Odds => if x < 1.0 { x / (1.0 - x) } else { std.f64.INFINITY }
+    }
+}
+/// How a family is dealt with: a point near the main part, and whether the shape parameters are in the range the method was tried on.
+priv struct FastPlan { center: f64, fits: bool = true, trick: Trick = .Plain }
+
+pub fn FastGeneratorInversion.new(dist: Continuous, o: FastInversion = FastInversion {}) -> FastGeneratorInversion fails { SamplingError } {
+    let plan = fast_plan(dist.family, dist.shapes) ?? fail .NoSettings
+    if !plan.fits && !o.ignore_shape_range { fail .NoSettings }
+    let trick = plan.trick
+    let base = dist.scaled(0.0, 1.0)
+    let domain = o.domain ?? base.support()
+    assert domain.0 < domain.1
+    let (before, share): (f64, f64) = (0.0, 1.0)
+    if o.domain is .Some(_) {
+        before = base.cdf(domain.0)
+        share = base.cdf(domain.1) - before
+    }
+    let (a, b) = (trick.there(domain.0), trick.there(domain.1))
+    let within = if a > b { (b, a) } else { (a, b) }
+    let (family, shapes) = (dist.family, dist.shapes)
+    let inverse = NumericalInversePolynomial.new({ x => fast_density(family, shapes, x) }, InversePolynomial { center: .Some(s_clip(plan.center, within)), domain: .Some(within) })?
+    FastGeneratorInversion { dist: dist.clone(), domain, share, before, inverse: move inverse, trick }
+}
+/// The quantile of u, nan outside [0, 1].
+pub fn FastGeneratorInversion.ppf(g: FastGeneratorInversion, u: f64) -> f64 {
+    let y = g.inverse.ppf(if g.trick is .Root(_) { 1.0 - u } else { u })
+    g.dist.loc + g.dist.scale * g.trick.back(y)
+}
+/// The ends of what is drawn, `loc` and `scale` among them.
+pub fn FastGeneratorInversion.support(g: FastGeneratorInversion) -> (f64, f64) { (g.domain.0 * g.dist.scale + g.dist.loc, g.domain.1 * g.dist.scale + g.dist.loc) }
+pub fn FastGeneratorInversion.rvs<R: nprand.Random>(g: FastGeneratorInversion, n: u64, mut rng: R) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(g.ppf(rng.random())) }
+    out
+}
+/// Draws from points of [0, 1), such as those of a quasi-random engine, in an array of the same shape.
+pub fn FastGeneratorInversion.qrvs(g: FastGeneratorInversion, points: nd.Array<f64>) -> nd.Array<f64> { nd.of(points.shape.clone(), points.data.map { u => g.ppf(u) }) }
+
+/// The largest errors at random probabilities.
+pub struct FastError {
+    /// Of the distribution function at the quantile.
+    pub u_error: f64
+    /// Of the quantile, the smaller one of the absolute and the relative error. Nan when not asked for.
+    pub x_error: f64
+}
+/// Compares `ppf` with the distribution's own functions at `size` probabilities, and the quantiles too with `x_error`, which takes longer.
+pub fn FastGeneratorInversion.evaluate_error<R: nprand.Random>(g: FastGeneratorInversion, size: u64, mut rng: R, x_error: bool = false) -> FastError requires size > 0 {
+    let (low, high) = g.support()
+    let (by_u, by_x): (f64, f64) = (0.0, 0.0)
+    for _ in 0..size {
+        let u = rng.random()
+        if g.trick is .Root(_) { u = 1.0 - u }
+        let x = g.ppf(u)
+        let back = g.dist.cdf(x)
+        if g.share != 1.0 { back = s_clip((back - g.before) / g.share, (0.0, 1.0)) }
+        by_u = larger(by_u, std.f64.abs(back - u))
+        if x_error {
+            let exact = if g.share == 1.0 { g.dist.ppf(u) } else { s_clip(g.dist.ppf(g.share * u + g.before), (low, high)) }
+            let far = std.f64.abs(x - exact)
+            by_x = larger(by_x, lesser(far, far / std.f64.abs(exact)))
+        }
+    }
+    FastError { u_error: by_u, x_error: if x_error { by_x } else { std.f64.NAN } }
+}
+// a nan stays
+priv fn larger(a: f64, b: f64) -> f64 { if a != a || a > b { a } else { b } }
+priv fn lesser(a: f64, b: f64) -> f64 { if a != a || a < b { a } else { b } }
+
+priv fn between(x: f64, low: f64, high: f64) -> bool { x >= low && x <= high }
+priv fn both(a: f64, b: f64, low: f64, high: f64) -> bool { between(a, low, high) && between(b, low, high) }
+/// None for a family without settings.
+priv fn fast_plan(family: Family, s: [f64; 4]) -> Option<FastPlan> {
+    let (a, b) = (s[0], s[1])
+    .Some(match family {
+        .Alpha => FastPlan { center: 0.25 * (std.f64.sqrt(a * a + 8.0) - a), fits: a >= 1e-11 && a < 2.1e5 }
+        .Anglit | .Cauchy | .Cosine | .Hypsecant | .Laplace | .Logistic | .Norm | .Semicircular => FastPlan { center: 0.0 }
+        .Argus => FastPlan { center: if a <= 5.0 { 0.7 } else { 0.5 }, fits: a > 1e-20 && a < 901.0, trick: if a <= 5.0 { .Plain } else { .Root(a) } }
+        .Beta => FastPlan { center: std.num.max(0.1, (a - 1.0) / (b + 1.0)), fits: both(a, b, 0.1, 700.0), trick: .Odds }
+        .Betaprime => FastPlan { center: std.num.max(0.1, (a - 1.0) / (b + 1.0)), fits: both(a, b, 0.1, 700.0) }
+        .Bradford => FastPlan { center: 0.5, fits: between(a, 1e-6, 1e9) }
+        .Burr => FastPlan { center: std.f64.pow(std.f64.pow(2.0, 1.0 / b) - 1.0, -1.0 / a), fits: both(a, b, 0.3, 50.0) }
+        .Burr12 => FastPlan { center: std.f64.pow(std.f64.pow(2.0, 1.0 / b) - 1.0, 1.0 / a), fits: both(a, b, 0.2, 50.0) }
+        .Chi => FastPlan { center: std.f64.sqrt(a), fits: between(a, 0.05, 1e6) }
+        .Chi2 => FastPlan { center: a, fits: between(a, 0.07, 1e6) }
+        .Crystalball => FastPlan { center: 0.0, fits: between(a, 0.01, 5.5) && between(b, 1.1, 75.1) }
+        .Expon | .Rayleigh => FastPlan { center: 1.0 }
+        .Gamma => FastPlan { center: a, fits: between(a, 0.04, 1e6) }
+        .Gennorm => FastPlan { center: 0.0, fits: between(a, 0.081, 45.0) }
+        .Geninvgauss => FastPlan { center: hump(a, b), fits: std.f64.abs(a) <= 1200.0 && between(b, 1e-10, 1200.0) }
+        .GumbelL => FastPlan { center: -0.6 }
+        .GumbelR => FastPlan { center: 0.6 }
+        .Invgamma => FastPlan { center: 1.0 / a, fits: between(a, 0.04, 1e6) }
+        .Invgauss => FastPlan { center: hump_of_mean(a), fits: between(a, 1e-10, 1e9) }
+        .Invweibull => FastPlan { center: 1.0, fits: between(a, 0.12, 512.0) }
+        .Maxwell => FastPlan { center: 1.41421 }
+        .Moyal => FastPlan { center: 1.2 }
+        .Pareto => FastPlan { center: if a > 2.0 { a / (a - 1.0) } else { 1.5 }, fits: between(a, 0.08, 4e5) }
+        .Powerlaw => FastPlan { center: 1.0, fits: between(a, 0.06, 1e5) }
+        .T => FastPlan { center: 0.0, fits: between(a, 0.07, 1e6) }
+        .Wald => FastPlan { center: 1.0 }
+        .WeibullMax => FastPlan { center: -1.0, fits: between(a, 0.25, 512.0) }
+        .WeibullMin => FastPlan { center: 1.0, fits: between(a, 0.25, 512.0) }
+        _ => return .None
+    })
+}
+/// Where the density of `geninvgauss` is largest.
+priv fn hump(p: f64, b: f64) -> f64 {
+    let size = std.f64.sqrt((1.0 - p) * (1.0 - p) + b * b)
+    if p > 1.0 { (size - (1.0 - p)) / b } else { b / (size + (1.0 - p)) }
+}
+/// Where the density of `invgauss` is largest.
+priv fn hump_of_mean(mu: f64) -> f64 { 1.0 / (std.f64.sqrt(1.5 * 1.5 + 1.0 / (mu * mu)) + 1.5) }
+/// The value at 0 of a density with x^(a - 1) in it.
+priv fn at_zero(a: f64) -> f64 { if a >= 1.0 { 0.0 } else { std.f64.INFINITY } }
+/// The densities, up to a factor, of the variables the tables are for.
+priv fn fast_density(family: Family, s: [f64; 4], x: f64) -> f64 {
+    let (a, b) = (s[0], s[1])
+    let lx = if x > 0.0 { std.f64.ln(x) } else { 0.0 }
+    match family {
+        .Alpha => if x > 0.0 { std.f64.exp(-2.0 * lx - 0.5 * (a - 1.0 / x) * (a - 1.0 / x)) } else { 0.0 }
+        .Anglit => std.f64.cos(2.0 * x) + 1e-13
+        .Argus => {
+            if a <= 5.0 {
+                let y = 1.0 - x * x
+                x * std.f64.sqrt(y) * std.f64.exp(-0.5 * a * a * y)
+            } else {
+                std.f64.sqrt(x) * std.f64.exp(-x)
+            }
+        }
+        .Beta | .Betaprime => if x > 0.0 {
+            std.f64.exp((a - 1.0) * lx - (a + b) * std.f64.log1p(x) - special.betaln(a, b))
+        } else if a > 1.0 { 0.0 } else if a < 1.0 { std.f64.INFINITY } else { std.f64.exp(-special.betaln(a, b)) }
+        .Bradford => if x >= 0.0 && x <= 1.0 { 1.0 / (1.0 + a * x) } else { 0.0 }
+        .Burr => if x > 0.0 { std.f64.exp(-(a + 1.0) * lx - (b + 1.0) * std.f64.log1p(std.f64.exp(-a * lx))) } else { 0.0 }
+        .Burr12 => if x > 0.0 { std.f64.exp((a - 1.0) * lx - (b + 1.0) * std.f64.log1p(std.f64.exp(a * lx)) + std.f64.ln(a * b)) } else { 0.0 }
+        .Cauchy => 1.0 / (1.0 + x * x)
+        .Chi => if x > 0.0 { std.f64.exp((a - 1.0) * lx - 0.5 * (x * x) - (a / 2.0 - 1.0) * LN_2 - special.gammaln(0.5 * a)) } else { at_zero(a) }
+        .Chi2 => if x > 0.0 { std.f64.exp((a / 2.0 - 1.0) * lx - 0.5 * x - a / 2.0 * LN_2 - special.gammaln(0.5 * a)) } else { at_zero(a) }
+        .Cosine => 1.0 + std.f64.cos(x)
+        .Crystalball => if x > -a { std.f64.exp(-0.5 * x * x) } else { std.f64.exp(b * std.f64.ln(b / a) - 0.5 * a * a - b * std.f64.ln(b / a - a - x)) }
+        .Expon => std.f64.exp(-x)
+        .Gamma => if x > 0.0 { std.f64.exp(-special.gammaln(a) + (a - 1.0) * lx - x) } else { at_zero(a) }
+        .Gennorm => std.f64.exp(-std.f64.pow(std.f64.abs(x), a))
+        .Geninvgauss => if x > 0.0 {
+            let top = hump(a, b)
+            std.f64.exp((a - 1.0) * lx - 0.5 * b * (x + 1.0 / x) - ((a - 1.0) * std.f64.ln(top) - 0.5 * b * (top + 1.0 / top)))
+        } else { 0.0 }
+        .GumbelL => std.f64.exp(x - std.f64.exp(x))
+        .GumbelR => std.f64.exp(-x - std.f64.exp(-x))
+        .Hypsecant => 1.0 / (std.f64.exp(x) + std.f64.exp(-x))
+        .Invgamma => if x > 0.0 { std.f64.exp(-(a + 1.0) * lx - special.gammaln(a) - 1.0 / x) } else { at_zero(a) }
+        .Invgauss => if x > 0.0 {
+            let top = hump_of_mean(a)
+            std.f64.exp(-1.5 * lx - (x - a) * (x - a) / (2.0 * x * (a * a)) - (-1.5 * std.f64.ln(top) - (top - a) * (top - a) / (2.0 * top * (a * a))))
+        } else { 0.0 }
+        .Invweibull => if x > 0.0 { a * std.f64.exp(-(a + 1.0) * lx - std.f64.pow(x, -a)) } else { 0.0 }
+        .Laplace => std.f64.exp(-std.f64.abs(x))
+        .Logistic => std.f64.exp(-x) / ((1.0 + std.f64.exp(-x)) * (1.0 + std.f64.exp(-x)))
+        .Maxwell => x * x * std.f64.exp(-0.5 * x * x)
+        .Moyal => std.f64.exp(-(x + std.f64.exp(-x)) / 2.0)
+        .Norm => std.f64.exp(-x * x / 2.0)
+        .Pareto => std.f64.pow(x, -(a + 1.0))
+        .Powerlaw => if x > 0.0 { std.f64.pow(x, a - 1.0) } else { 0.0 }
+        .T => std.f64.pow(1.0 + x * x / a, -0.5 * (a + 1.0))
+        .Rayleigh => x * std.f64.exp(-0.5 * (x * x))
+        .Semicircular => std.f64.sqrt(1.0 - x * x)
+        .Wald => if x > 0.0 { std.f64.exp(-(x - 1.0) * (x - 1.0) / (2.0 * x)) / std.f64.sqrt(x * x * x) } else { 0.0 }
+        .WeibullMax => if x < 0.0 { a * std.f64.exp((a - 1.0) * std.f64.ln(-x) - std.f64.pow(-x, a)) } else { 0.0 }
+        .WeibullMin => if x > 0.0 { a * std.f64.exp((a - 1.0) * lx - std.f64.pow(x, a)) } else { 0.0 }
+        _ => 0.0
+    }
+}

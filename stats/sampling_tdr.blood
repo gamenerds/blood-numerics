@@ -1,0 +1,573 @@
+namespace stats
+
+pub struct DensityRejection {
+    /// Where the density is largest, if known.
+    pub mode: Option<f64> = .None
+    /// A place near the main part of the density. The construction points spread around it.
+    pub center: Option<f64> = .None
+    /// The whole line when absent.
+    pub domain: Option<(f64, f64)> = .None
+    /// The transformation that makes the density concave: -0.5 is -1/sqrt(x) and 0 is ln(x), for lighter tails.
+    pub c: f64 = -0.5
+    /// How many points the hat is first made at.
+    pub construction_points: u64 = 30
+    /// These points, rising, in place of points chosen by their number.
+    pub points: Option<Vec<f64>> = .None
+    /// Adds points where hat and squeeze are far apart before the first draw.
+    pub use_dars: bool = true
+    pub max_squeeze_hat_ratio: f64 = 0.99
+}
+/// What is known at a construction point: the density, its transform and the slope of that. The tangent there is the hat from `ip` to the `ip` of
+/// the next point.
+@derive(Copy)
+priv struct HatPiece {
+    x: f64
+    fx: f64
+    tfx: f64 = 0.0
+    dtfx: f64 = 0.0
+    /// Squeeze over hat.
+    sq: f64 = 0.0
+    ip: f64 = 0.0
+    fip: f64 = 0.0
+    /// The area below the hat up to the end of this piece.
+    acum: f64 = 0.0
+    ahat: f64 = 0.0
+    /// The part of `ahat` to the right of x.
+    ahatr: f64 = 0.0
+    asqueeze: f64 = 0.0
+    next: u64 = NOWHERE
+    prev: u64 = NOWHERE
+}
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+/// How making a piece of the hat ended: well, with an infinite area, without anything done, or against the shape a density must have.
+@derive(Copy, Eq)
+priv enum PieceFit { Good, Unbounded, Silent, Broken }
+
+/// Draws from a density by rejection from a hat of tangents to the transformed density, the method TDR with proportional squeezes. The density
+/// has to be concave after the transformation; it need not have the area 1.
+pub struct TransformedDensityRejection {
+    pieces: Vec<HatPiece>
+    first: u64
+    count: u64
+    most: u64
+    guide: Vec<u64>
+    hat: f64
+    squeeze: f64
+    log: bool
+    domain: (f64, f64)
+    max_ratio: f64
+}
+/// Needs the density and its derivative. The generator is used to look for places where the hat is bad.
+pub fn TransformedDensityRejection.new<R: nprand.Random>(pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}, mut g: R, o: DensityRejection = DensityRejection {}) -> TransformedDensityRejection fails { SamplingError } requires (o.c == 0.0 || o.c == -0.5) && o.construction_points > 0 {
+    let domain = s_domain(o.domain, o.mode)
+    let points = if o.points is .Some(p) { p.len() } else { o.construction_points }
+    if o.points is .Some(p) { for i in 1..p.len() { assert p[i] > p[i - 1] } }
+    let t = TransformedDensityRejection { pieces: [], first: 0, count: 0, most: std.num.max(2 * points, 10000), guide: [], hat: 0.0, squeeze: 0.0, log: o.c == 0.0, domain, max_ratio: o.max_squeeze_hat_ratio }
+    t.spread_points(o, points, pdf, dpdf)?
+    t.close_hat(pdf, dpdf)?
+    if t.count > t.most { t.most = t.count }
+    t.make_guide()
+    if o.use_dars {
+        for _ in 0..3u64 {
+            t.refine(pdf, dpdf)?
+            t.make_guide()
+            if t.count >= t.most { break }
+            for _ in 0..5u64 { let _ = t.draw(mut g, pdf, dpdf)? }
+        }
+    }
+    if !(t.hat > 0.0) || !std.f64.is_finite(t.hat) { fail .BadArea }
+    t
+}
+/// The area of the squeeze over the area of the hat.
+pub fn TransformedDensityRejection.squeeze_hat_ratio(t: TransformedDensityRejection) -> f64 { t.squeeze / t.hat }
+pub fn TransformedDensityRejection.hat_area(t: TransformedDensityRejection) -> f64 { t.hat }
+pub fn TransformedDensityRejection.squeeze_area(t: TransformedDensityRejection) -> f64 { t.squeeze }
+/// `n` draws. The density and its derivative are asked where the squeeze does not decide, and the hat gets better there.
+pub fn TransformedDensityRejection.rvs<R: nprand.Random>(mut t: TransformedDensityRejection, n: u64, mut g: R, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) -> Vec<f64> fails { SamplingError } {
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0..n { out.push(t.draw(mut g, pdf, dpdf)?) }
+    out
+}
+/// The quantile of the hat, nan outside [0, 1].
+pub fn TransformedDensityRejection.ppf_hat(t: TransformedDensityRejection, u: f64) -> f64 {
+    if !(u >= 0.0 && u <= 1.0) { return std.f64.NAN }
+    if u == 0.0 { return t.domain.0 }
+    if u == 1.0 { return t.domain.1 }
+    t.under_hat(u).0
+}
+/// Where the hat has the share u of its area to the left, and the piece it is in.
+priv fn TransformedDensityRejection.under_hat(t: TransformedDensityRejection, u: f64) -> (f64, u64) {
+    let k = t.guide[(u * t.guide.len().to_f64()).to_u64()]
+    let area = u * t.hat
+    while t.pieces[k].acum < area { k = t.pieces[k].next }
+    let p = t.pieces[k]
+    let from = area - (p.acum - p.ahatr)
+    let x = if p.dtfx == 0.0 {
+        p.x + from / p.fx
+    } else if t.log {
+        let s = p.dtfx * from / p.fx
+        if std.f64.abs(s) > 1e-6 {
+            p.x + std.f64.ln(s + 1.0) * from / (p.fx * s)
+        } else if std.f64.abs(s) > 1e-8 {
+            p.x + from / p.fx * (1.0 - s / 2.0 + s * s / 3.0)
+        } else {
+            p.x + from / p.fx * (1.0 - s / 2.0)
+        }
+    } else {
+        p.x + p.tfx * p.tfx * from / (1.0 - p.tfx * p.dtfx * from)
+    }
+    (x, k)
+}
+priv fn TransformedDensityRejection.draw<R: nprand.Random>(mut t: TransformedDensityRejection, mut g: R, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    while true {
+        let (x, k) = t.under_hat(g.random())
+        let v = g.random()
+        let p = t.pieces[k]
+        if v <= p.sq { return x }
+        if t.log { v *= p.fx * std.f64.exp(p.dtfx * (x - p.x)) } else {
+            let h = p.tfx + p.dtfx * (x - p.x)
+            v *= 1.0 / (h * h)
+        }
+        let fx = pdf(x)
+        if v <= fx { return x }
+        if t.count < t.most {
+            if !(t.max_ratio * t.hat > t.squeeze) { t.most = t.count } else {
+                let _ = t.split(k, x, fx, pdf, dpdf)?
+                t.make_guide()
+            }
+        }
+    }
+    std.f64.NAN
+}
+priv fn TransformedDensityRejection.add(mut t: TransformedDensityRejection, x: f64, fx: f64, is_mode: bool, dpdf: f64 -> f64 from {}) -> u64 fails { SamplingError } {
+    if !(fx >= 0.0) || fx == std.f64.INFINITY { fail .BadDensity }
+    let p = HatPiece { x, fx }
+    if fx == 0.0 {
+        p.tfx = -std.f64.INFINITY
+        p.dtfx = std.f64.INFINITY
+    } else {
+        p.tfx = if t.log { std.f64.ln(fx) } else { -1.0 / std.f64.sqrt(fx) }
+        if !is_mode {
+            let slope = dpdf(x)
+            if slope != 0.0 {
+                p.dtfx = if t.log {
+                    1.0 / fx * slope
+                } else {
+                    let size = std.f64.exp(-LN_2 - 1.5 * std.f64.ln(fx) + std.f64.ln(std.f64.abs(slope)))
+                    if slope < 0.0 { -size } else { size }
+                }
+            }
+        }
+        if !(p.dtfx > -std.f64.INFINITY) { p.dtfx = std.f64.INFINITY }
+    }
+    t.pieces.push(p)
+    t.count += 1
+    t.pieces.len() - 1
+}
+/// The first construction points: at equal angles around the center, or where the caller put them, and at the mode or the center.
+priv fn TransformedDensityRejection.spread_points(mut t: TransformedDensityRejection, o: DensityRejection, n: u64, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) fails { SamplingError } {
+    let (low, high) = t.domain
+    let known = if o.center is .None { o.mode } else { o.center }
+    let center = if known is .Some(c) { s_clip(c, t.domain) } else { 0.0 }
+    let use_mode = o.mode is .Some(_)
+    let use_center = !use_mode && o.center is .Some(_)
+    let extra = if use_mode { o.mode ?? 0.0 } else { center }
+    let angle = std.f64.atan(low - center)
+    let turn = (std.f64.atan(high - center) - angle) / (n + 1).to_f64()
+    let x = low
+    let is_mode = false
+    let rising = true
+    if use_mode && extra <= x {
+        is_mode = true
+        use_mode = false
+        rising = false
+    } else if use_center && extra <= x {
+        use_center = false
+    }
+    let last = if x == -std.f64.INFINITY { 0.0 } else { pdf(x) }
+    let at = t.add(x, last, is_mode, dpdf)?
+    t.first = at
+    let i: u64 = 0
+    while i <= n {
+        let was_mode = is_mode
+        let inside = i < n
+        i += 1
+        if !inside {
+            x = high
+        } else if o.points is .Some(p) {
+            x = p[i - 1]
+            if x < low || x > high { continue }
+        } else {
+            angle += turn
+            x = std.f64.tan(angle) + center
+        }
+        is_mode = false
+        if (use_mode || use_center) && x >= extra {
+            is_mode = use_mode
+            use_mode = false
+            use_center = false
+            if x > extra {
+                // the point that was next comes again after this one
+                x = extra
+                i -= 1
+                inside = true
+                angle -= turn
+            }
+        }
+        let fx = if x == std.f64.INFINITY { 0.0 } else { pdf(x) }
+        if !rising && fx > last * (1.0 + std.f64.EPSILON) { fail .NotConcave }
+        if is_mode && fx < last * (1.0 - std.f64.EPSILON) { continue }
+        if was_mode && fx > last * (1.0 + std.f64.EPSILON) { fail .NotConcave }
+        if fx <= 0.0 && last <= 0.0 {
+            if !rising { break }
+            if inside {
+                t.pieces[at].x = x
+                continue
+            }
+        }
+        let new = t.add(x, fx, is_mode, dpdf)?
+        t.pieces[at].next = new
+        t.pieces[new].prev = at
+        at = new
+        if rising && fx < last { rising = false }
+        last = fx
+    }
+    t.pieces[at].acum = std.f64.INFINITY
+    t.pieces[at].ip = t.pieces[at].x
+    t.pieces[at].fip = t.pieces[at].fx
+    t.count -= 1
+}
+/// Fits the pieces together and adds points until the area below the hat is finite.
+priv fn TransformedDensityRejection.close_hat(mut t: TransformedDensityRejection, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) fails { SamplingError } {
+    let at = t.first
+    let (from, height) = (t.pieces[at].x, t.pieces[at].fx)
+    if t.pieces[at].dtfx == std.f64.INFINITY {
+        at = t.pieces[at].next
+        if at == NOWHERE { fail .BadDensity }
+        t.first = at
+        t.pieces[at].prev = NOWHERE
+        t.count -= 1
+    }
+    t.pieces[at].ip = from
+    t.pieces[at].fip = height
+    while at != NOWHERE {
+        let p = t.pieces[at]
+        if p.next == NOWHERE {
+            if p.dtfx == std.f64.INFINITY { break }
+            let end = t.add(p.x, 0.0, false, dpdf)?
+            t.pieces[end].prev = at
+            t.pieces[end].ip = p.x
+            t.pieces[end].fip = p.fx
+            t.pieces[end].acum = std.f64.INFINITY
+            t.pieces[at].next = end
+        }
+        match t.shape_piece(at, pdf) {
+            .Good => {
+                at = t.pieces[at].next
+                continue
+            }
+            .Broken | .Silent => fail .NotConcave,
+            .Unbounded => {}
+        }
+        if t.count >= t.most { fail .BadArea }
+        p = t.pieces[at]
+        if p.ahatr >= std.f64.INFINITY {
+            let x = s_arcmean(p.x, t.pieces[p.next].ip)
+            let fx = pdf(x)
+            let new = t.add(x, fx, false, dpdf)?
+            t.pieces[new].prev = at
+            if fx <= 0.0 {
+                if t.pieces[p.next].fx > 0.0 { fail .NotConcave }
+                t.count -= 1
+            } else {
+                t.pieces[new].next = p.next
+                t.pieces[p.next].prev = new
+            }
+            t.pieces[at].next = new
+        } else {
+            let x = s_arcmean(p.ip, p.x)
+            let fx = pdf(x)
+            let new = t.add(x, fx, false, dpdf)?
+            t.pieces[new].ip = p.ip
+            if fx <= 0.0 {
+                if p.fx > 0.0 { fail .NotConcave }
+                t.pieces[new].next = p.next
+                t.pieces[new].prev = p.prev
+                t.pieces[new].fip = p.fip
+                t.count -= 1
+                t.first = new
+                at = new
+            } else {
+                t.pieces[new].next = at
+                t.pieces[new].prev = p.prev
+                t.pieces[at].prev = new
+                if p.prev != NOWHERE {
+                    t.pieces[p.prev].next = new
+                    at = p.prev
+                } else {
+                    t.pieces[new].fip = p.fip
+                    t.first = new
+                    at = new
+                }
+            }
+        }
+    }
+}
+/// Derandomized adaptive rejection sampling: splits the pieces with much area between hat and squeeze until the squeeze is good enough.
+priv fn TransformedDensityRejection.refine(mut t: TransformedDensityRejection, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) fails { SamplingError } {
+    while t.max_ratio * t.hat > t.squeeze && t.count < t.most {
+        let limit = if t.count > 1 { 0.99 * ((t.hat - t.squeeze) / t.count.to_f64()) } else { 0.0 }
+        let splits: u64 = 0
+        let at = t.first
+        while at != NOWHERE && t.count < t.most {
+            let p = t.pieces[at]
+            let start = p.ip
+            let between = (p.ahat - p.ahatr) * (1.0 - p.sq)
+            if p.prev != NOWHERE {
+                let q = t.pieces[p.prev]
+                start = q.x
+                between = (1.0 - q.sq) * q.ahatr + (1.0 - p.sq) * (p.ahat - p.ahatr)
+            }
+            if between > limit {
+                for rule in 1..=3u64 {
+                    let open = start == -std.f64.INFINITY || p.x == std.f64.INFINITY
+                    let x = if rule == 1 {
+                        if open || s_approx(start, p.x) { continue }
+                        t.mean_point(at) ?? continue
+                    } else if rule == 2 {
+                        s_arcmean(start, p.x)
+                    } else {
+                        if open { continue }
+                        0.5 * (start + p.x)
+                    }
+                    let into = if x < p.ip { p.prev } else { at }
+                    if into == NOWHERE { continue }
+                    let done = t.split(into, x, pdf(x), pdf, dpdf)?
+                    if done == .Silent { continue }
+                    if done == .Good { splits += 1 }
+                    if t.pieces[at].next != p.next { at = t.pieces[at].next }
+                    break
+                }
+            }
+            at = t.pieces[at].next
+        }
+        if splits == 0 { break }
+    }
+    if !(t.max_ratio * t.hat > t.squeeze) { t.most = t.count }
+}
+/// The mean of the distribution with a density of hat less squeeze between two construction points.
+priv fn TransformedDensityRejection.mean_point(t: TransformedDensityRejection, at: u64) -> Option<f64> {
+    let p = t.pieces[at]
+    let moment = t.moment(p, p.dtfx, p.ip)
+    let area = p.ahat - p.ahatr
+    if p.prev != NOWHERE {
+        let q = t.pieces[p.prev]
+        moment += t.moment(q, q.dtfx, p.ip)
+        area += q.ahatr
+        if p.asqueeze > 0.0 {
+            let chord = (p.tfx - q.tfx) / (p.x - q.x)
+            let (from, to) = if p.tfx > q.tfx { (p, q.x) } else { (q, p.x) }
+            moment -= t.moment(from, chord, to)
+            let below = t.area(from, chord, to)
+            if !std.f64.is_finite(below) { below = 0.0 }
+            if s_equal(area, below) { return .None }
+            area -= below
+        }
+    }
+    if !std.f64.is_finite(moment) || s_equal(area, 0.0) { return .None }
+    .Some(moment / area)
+}
+/// The ends of the hat above a construction point, its area and the squeeze.
+priv fn TransformedDensityRejection.shape_piece(mut t: TransformedDensityRejection, at: u64, pdf: f64 -> f64 from {}) -> PieceFit {
+    let after = t.pieces[at].next
+    if t.cross(at) == .Broken { return .Broken }
+    let end = t.pieces[after].ip
+    t.pieces[after].fip = if end == std.f64.INFINITY { 0.0 } else { pdf(end) }
+    let p = t.pieces[at]
+    let left = t.area(p, p.dtfx, p.ip)
+    t.pieces[at].ahatr = t.area(p, p.dtfx, end)
+    if !(std.f64.is_finite(left) && std.f64.is_finite(t.pieces[at].ahatr)) { return .Unbounded }
+    t.pieces[at].ahat = t.pieces[at].ahatr + left
+    let least = std.f64.INFINITY
+    for (x, fx) in [(p.ip, p.fip), (end, t.pieces[after].fip)] {
+        let hat = t.height(p, x)
+        if s_greater(fx, hat) && !(fx < 1e-50 || s_approx(fx, hat)) { return .Broken }
+        let share = if hat == std.f64.INFINITY || hat <= 0.0 { 0.0 } else { fx / hat }
+        if least > share { least = share }
+    }
+    t.pieces[at].sq = least
+    t.pieces[at].asqueeze = t.pieces[at].ahat * least
+    .Good
+}
+/// Sets `ip` of the next piece: where the two tangents cross.
+priv fn TransformedDensityRejection.cross(mut t: TransformedDensityRejection, at: u64) -> PieceFit {
+    let p = t.pieces[at]
+    let q = t.pieces[p.next]
+    let x = 0.5 * (p.x + q.x)
+    if p.dtfx > 1e140 {
+        x = p.x
+    } else if q.dtfx < -1e140 || q.dtfx == std.f64.INFINITY {
+        x = q.x
+    } else if s_less(p.dtfx, q.dtfx) {
+        // a slope lost to rounding; anything else is a density of the wrong shape
+        if std.f64.abs(p.dtfx) < std.f64.EPSILON * std.f64.abs(q.dtfx) {
+            x = p.x
+            t.pieces[at].dtfx = std.f64.INFINITY
+        } else if std.f64.abs(q.dtfx) < std.f64.EPSILON * std.f64.abs(p.dtfx) {
+            x = q.x
+            t.pieces[p.next].dtfx = std.f64.INFINITY
+        } else {
+            return .Broken
+        }
+    } else if !s_approx(p.dtfx, q.dtfx) {
+        let cut = (q.tfx - p.tfx - q.dtfx * q.x + p.dtfx * p.x) / (p.dtfx - q.dtfx)
+        if !(s_less(cut, p.x) || s_greater(cut, q.x)) { x = cut }
+    }
+    t.pieces[p.next].ip = x
+    .Good
+}
+/// The area between p.x and x below the line through the point of p with the given slope, transformed back.
+priv fn TransformedDensityRejection.area(t: TransformedDensityRejection, p: HatPiece, slope: f64, x: f64) -> f64 {
+    let open = !std.f64.is_finite(x)
+    if std.f64.is_infinite(p.x) || s_same(x, p.x) { return 0.0 }
+    if slope == std.f64.INFINITY || (x == -std.f64.INFINITY && slope <= 0.0) || (x == std.f64.INFINITY && slope >= 0.0) { return std.f64.INFINITY }
+    let far = x - p.x
+    let area = if slope == 0.0 {
+        p.fx * far
+    } else if t.log {
+        let s = slope * far
+        if open {
+            p.fx / slope
+        } else if s > 70.97827128933840 {
+            std.f64.exp(std.f64.ln(p.fx) + std.f64.ln(std.f64.abs(far)) + s - std.f64.ln(s))
+        } else if std.f64.abs(s) > 1e-6 {
+            p.fx * far * (std.f64.exp(s) - 1.0) / s
+        } else if std.f64.abs(s) > 1e-8 {
+            p.fx * far * (1.0 + s / 2.0 + s * s / 6.0)
+        } else {
+            p.fx * far * (1.0 + s / 2.0)
+        }
+    } else if open {
+        1.0 / (p.tfx * slope)
+    } else {
+        let h = p.tfx + slope * far
+        if h >= 0.0 { return std.f64.INFINITY }
+        far / (p.tfx * h)
+    }
+    std.f64.abs(area)
+}
+/// The integral of x over the same area.
+priv fn TransformedDensityRejection.moment(t: TransformedDensityRejection, p: HatPiece, slope: f64, x: f64) -> f64 {
+    let open = !std.f64.is_finite(x)
+    if std.f64.is_infinite(p.x) || s_same(x, p.x) { return 0.0 }
+    if slope == std.f64.INFINITY || (x == -std.f64.INFINITY && slope <= 0.0) || (x == std.f64.INFINITY && slope >= 0.0) { return std.f64.INFINITY }
+    let far = x - p.x
+    let sum = if t.log {
+        let s = far * slope
+        if open {
+            p.fx / (slope * slope) * (1.0 - slope * p.x)
+        } else if std.f64.abs(s) > 1e-6 {
+            p.fx / (slope * slope) * (std.f64.exp(s) * (slope * x - 1.0) - slope * p.x + 1.0)
+        } else {
+            p.fx * far * (0.5 * (x + p.x) + (2.0 * x + p.x) * s / 6.0 + (3.0 * x + p.x) * s * s / 24.0)
+        }
+    } else {
+        if open { return std.f64.INFINITY }
+        let h = p.tfx + slope * far
+        if h >= 0.0 { return std.f64.INFINITY }
+        let s = far * slope / p.tfx
+        if std.f64.abs(s) > 1e-6 {
+            p.x / (slope * p.tfx) - x / (slope * h) + std.f64.ln(h / p.tfx) / (slope * slope)
+        } else {
+            p.fx * far * (0.5 * (x + p.x) - (2.0 * x + p.x) * s / 3.0 + (3.0 * x + p.x) * s * s / 4.0)
+        }
+    }
+    if x > p.x { sum } else { -sum }
+}
+priv fn TransformedDensityRejection.height(t: TransformedDensityRejection, p: HatPiece, x: f64) -> f64 {
+    if p.tfx == -std.f64.INFINITY || p.dtfx == std.f64.INFINITY { return std.f64.INFINITY }
+    if std.f64.is_infinite(x) || std.f64.is_infinite(p.x) { return 0.0 }
+    if t.log { return p.fx * std.f64.exp(p.dtfx * (x - p.x)) }
+    let h = p.tfx + p.dtfx * (x - p.x)
+    if h < 0.0 { 1.0 / (h * h) } else { std.f64.INFINITY }
+}
+/// Puts a construction point at x into the piece `at`. When that does not work everything stays as it was.
+priv fn TransformedDensityRejection.split(mut t: TransformedDensityRejection, at: u64, x: f64, fx: f64, pdf: f64 -> f64 from {}, dpdf: f64 -> f64 from {}) -> PieceFit fails { SamplingError } {
+    let p = t.pieces[at]
+    if !std.f64.is_finite(x) || p.next == NOWHERE { return .Silent }
+    if t.count.to_f64() * (p.ahat - p.asqueeze) / (t.hat - t.squeeze) < 0.5 { return .Silent }
+    if x < p.ip || x > t.pieces[p.next].ip { return .Silent }
+    if !(fx >= 0.0) { fail .BadDensity }
+    let (left, right) = if x < p.x { (p.prev, at) } else { (at, p.next) }
+    let old_left = if left == NOWHERE { HatPiece { x, fx } } else { t.pieces[left] }
+    let old_right = t.pieces[right]
+    let count = t.count
+    let new = NOWHERE
+    if fx == 0.0 {
+        if old_right.fip > 0.0 || (left != NOWHERE && old_right.next != NOWHERE) { fail .NotConcave }
+        if left != NOWHERE { t.pieces[right].x = x }
+        t.pieces[right].ip = x
+        t.pieces[right].fip = 0.0
+    } else {
+        new = t.add(x, fx, false, dpdf)?
+        t.pieces[new].prev = left
+        t.pieces[new].next = right
+        t.pieces[right].prev = new
+        if left != NOWHERE { t.pieces[left].next = new }
+    }
+    let result = PieceFit.Good
+    if left != NOWHERE { result = t.shape_piece(left, pdf) }
+    if new != NOWHERE {
+        if left == NOWHERE {
+            t.pieces[new].ip = old_right.ip
+            t.pieces[new].fip = old_right.fip
+        }
+        result = worse(result, t.shape_piece(new, pdf))
+    }
+    if t.pieces[right].next != NOWHERE { result = worse(result, t.shape_piece(right, pdf)) }
+    if result != .Good {
+        if left != NOWHERE { t.pieces[left] = old_left }
+        t.pieces[right] = old_right
+        if new != NOWHERE { t.pieces.truncate(new) }
+        t.count = count
+        if result == .Broken { fail .NotConcave }
+        return result
+    }
+    if left == NOWHERE && new != NOWHERE { t.first = new }
+    t.hat += t.pieces[right].ahat - old_right.ahat
+    t.squeeze += t.pieces[right].asqueeze - old_right.asqueeze
+    if left != NOWHERE {
+        t.hat += t.pieces[left].ahat - old_left.ahat
+        t.squeeze += t.pieces[left].asqueeze - old_left.asqueeze
+    }
+    if new != NOWHERE {
+        t.hat += t.pieces[new].ahat
+        t.squeeze += t.pieces[new].asqueeze
+    }
+    if t.hat <= 1e10 * std.f64.MIN_POSITIVE { fail .BadArea }
+    .Good
+}
+priv fn worse(a: PieceFit, b: PieceFit) -> PieceFit { if a == .Broken || b == .Good { a } else { b } }
+/// Sums the areas and notes the piece in which each of twice as many equal shares of the hat begins.
+priv fn TransformedDensityRejection.make_guide(mut t: TransformedDensityRejection) {
+    let (hat, squeeze): (f64, f64) = (0.0, 0.0)
+    let at = t.first
+    while at != NOWHERE {
+        hat += t.pieces[at].ahat
+        squeeze += t.pieces[at].asqueeze
+        t.pieces[at].acum = if t.pieces[at].next == NOWHERE { std.f64.INFINITY } else { hat }
+        at = t.pieces[at].next
+    }
+    t.hat = hat
+    t.squeeze = squeeze
+    let size = 2 * t.count
+    let step = hat / size.to_f64()
+    t.guide = []
+    at = t.first
+    let sum: f64 = 0.0
+    for _ in 0..size {
+        while t.pieces[at].acum < sum { at = t.pieces[at].next }
+        t.guide.push(at)
+        sum += step
+    }
+}

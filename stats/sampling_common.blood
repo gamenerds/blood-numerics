@@ -1,0 +1,201 @@
+namespace stats
+
+// The generators in the files sampling_* follow UNU.RAN 1.8.1 by W. Hoermann and J. Leydold, which SciPy builds on. The method behind each is in
+// W. Hoermann, J. Leydold, G. Derflinger, Automatic Nonuniform Random Variate Generation (2004).
+
+/// Why a generator cannot be made for a density or a distribution function.
+@derive(Copy, Eq)
+pub enum SamplingError {
+    /// The density is negative, infinite or not a number, or is 0 where it has to be positive.
+    BadDensity
+    /// The density is not unimodal, or not concave after the transformation, or its derivative does not belong to it.
+    NotConcave
+    /// The distribution function does not rise from 0 to 1.
+    BadCdf
+    /// The area below the density is 0 or infinite at the points it was looked at.
+    BadArea
+    /// The ends of the part of the domain that matters cannot be found.
+    NoBoundary
+    /// The mode cannot be found.
+    NoMode
+    TooManyIntervals
+    /// No draw was accepted in 50000 attempts.
+    NothingAccepted
+    /// The method has no settings for the family, or the shape parameters are outside the range it was tried on.
+    NoSettings
+}
+/// The largest and the mean difference between a probability and the distribution function at its quantile.
+pub struct UError { pub max_error: f64, pub mean_absolute_error: f64 }
+
+priv const S_EPSILON: f64 = 2.220446049250313e-14
+priv const S_ROOT_EPSILON: f64 = 1.490116119384765625e-08
+/// The sign of a - b, 0 when they differ by less than a share `eps` of the smaller.
+priv fn s_compare(a: f64, b: f64, eps: f64) -> f64 {
+    let (size_a, size_b) = (std.f64.abs(a), std.f64.abs(b))
+    if size_a <= 2.0 * std.f64.MIN_POSITIVE && size_b <= 2.0 * std.f64.MIN_POSITIVE { return 0.0 }
+    let room = eps * (if size_a < size_b { size_a } else { size_b })
+    if room == std.f64.INFINITY { room = eps * std.f64.MAX }
+    let far = a - b
+    if far > room { 1.0 } else if far < -room { -1.0 } else { 0.0 }
+}
+fn s_same(a: f64, b: f64) -> bool { s_compare(a, b, std.f64.EPSILON) == 0.0 }
+fn s_equal(a: f64, b: f64) -> bool { s_compare(a, b, S_EPSILON) == 0.0 }
+fn s_approx(a: f64, b: f64) -> bool { s_compare(a, b, S_ROOT_EPSILON) == 0.0 }
+fn s_less(a: f64, b: f64) -> bool { s_compare(a, b, S_EPSILON) < 0.0 }
+fn s_greater(a: f64, b: f64) -> bool { s_compare(a, b, S_EPSILON) > 0.0 }
+
+/// A mean of two numbers that is finite when one is infinite: of their arctangents, or harmonic far from 0.
+fn s_arcmean(x: f64, y: f64) -> f64 {
+    let (a, b) = if x > y { (y, x) } else { (x, y) }
+    if b < -1e3 || a > 1e3 { return 2.0 / (1.0 / a + 1.0 / b) }
+    let (from, to) = (std.f64.atan(a), std.f64.atan(b))
+    if std.f64.abs(from - to) < 1e-6 { 0.5 * a + 0.5 * b } else { std.f64.tan((from + to) / 2.0) }
+}
+/// The domain asked for, which has to hold the mode.
+fn s_domain(domain: Option<(f64, f64)>, mode: Option<f64>) -> (f64, f64) {
+    let (low, high) = domain ?? (-std.f64.INFINITY, std.f64.INFINITY)
+    assert low < high
+    if mode is .Some(m) { assert m >= low && m <= high }
+    (low, high)
+}
+/// `x` moved into the domain.
+fn s_clip(x: f64, domain: (f64, f64)) -> f64 { if x < domain.0 { domain.0 } else if x > domain.1 { domain.1 } else { x } }
+
+/// The place of the maximum of a unimodal function, searched from `guess`.
+fn s_mode(domain: (f64, f64), guess: f64, f: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    let (low, high) = domain
+    let open_left = low == -std.f64.INFINITY
+    let open_right = high == std.f64.INFINITY
+    let at = guess
+    let (reach_low, reach_high) = (low, high)
+    if open_left && open_right {
+        reach_low = at - 100.0
+        reach_high = at + 100.0
+    } else if open_right {
+        if at < low {
+            at = low + 100.0
+            reach_high = at + 100.0
+        } else {
+            reach_high = 2.0 * at - low
+        }
+    } else if open_left {
+        if at > high {
+            at = high - 100.0
+            reach_low = at - 100.0
+        } else {
+            reach_low = high - 2.0 * at
+        }
+    } else if at < low || at > high {
+        at = low / 2.0 + high / 2.0
+    }
+    let start = at
+    let here = f(at)
+    // away from a place where nothing is seen, first to the left, then to the right
+    let step = std.f64.pow(at - reach_low, 0.01)
+    let i: f64 = 0.0
+    while i <= 100.0 && s_same(0.0, here) {
+        at = start - std.f64.pow(step, i)
+        here = f(at)
+        i += 1.0
+    }
+    if s_same(0.0, here) {
+        step = std.f64.pow(reach_high - at, 0.01)
+        i = 0.0
+        while i <= 100.0 && s_same(0.0, here) {
+            at = start + std.f64.pow(step, i)
+            here = f(at)
+            i += 1.0
+        }
+    }
+    if s_same(here, 0.0) { fail .NoMode }
+    let (x, y): ([f64; 3], [f64; 3]) = ([low, at, high], [0.0, here, 0.0])
+    if open_left {
+        x = [at - 2.0, at - 1.0, at]
+        y = [f(at - 2.0), f(at - 1.0), here]
+    } else if open_right {
+        x = [at, at + 1.0, at + 2.0]
+        y = [here, f(at + 1.0), f(at + 2.0)]
+    } else {
+        if s_same(at, low) || s_same(at, high) { x[1] = low / 2.0 + high / 2.0 }
+        y = [f(low), f(x[1]), f(high)]
+    }
+    if open_right {
+        let wide: f64 = 1.0
+        while y[0] <= y[1] && y[1] <= y[2] {
+            wide *= 2.0
+            x = [x[1], x[2], x[2] + wide]
+            y = [y[1], y[2], f(x[2])]
+        }
+    }
+    if open_left {
+        let wide: f64 = 1.0
+        while y[0] >= y[1] && y[1] >= y[2] {
+            wide *= 2.0
+            x = [x[0] - wide, x[0], x[1]]
+            y = [f(x[0]), y[0], y[1]]
+        }
+    }
+    let mode = s_brent(x[0], x[2], x[1], f)?
+    if !std.f64.is_finite(mode) { fail .NoMode }
+    mode
+}
+/// The maximum inside (a, b) by R. P. Brent, Algorithms for Minimization without Derivatives (1973), chapter 5, from the point c.
+priv fn s_brent(from: f64, to: f64, c: f64, f: f64 -> f64 from {}) -> f64 fails { SamplingError } {
+    let (a, b) = (from, to)
+    if !(a < c && c < b) { fail .NoMode }
+    let golden = (3.0 - std.f64.sqrt(5.0)) / 2.0
+    let (v, w, x) = (c, c, c)
+    let fx = -f(c)
+    let (fv, fw) = (fx, fx)
+    for _ in 0..1000u64 {
+        let middle = (a + b) / 2.0
+        let room = 1e-7 * std.f64.abs(x) + 1.17549435e-38 / 3.0
+        if std.f64.abs(x - middle) + (b - a) / 2.0 <= 2.0 * room { return x }
+        let step = golden * (if x < middle { b - x } else { a - x })
+        if std.f64.abs(x - w) >= room {
+            let t = (x - w) * (fx - fv)
+            let q = (x - v) * (fx - fw)
+            let p = (x - v) * q - (x - w) * t
+            q = 2.0 * (q - t)
+            if q > 0.0 { p = -p } else { q = -q }
+            if std.f64.abs(p) < std.f64.abs(step * q) && p > q * (a - x + 2.0 * room) && p < q * (b - x - 2.0 * room) { step = p / q }
+        }
+        if std.f64.abs(step) < room { step = if step > 0.0 { room } else { -room } }
+        let t = x + step
+        let ft = -f(t)
+        if ft <= fx {
+            if t < x { b = x } else { a = x }
+            v = w
+            w = x
+            x = t
+            fv = fw
+            fw = fx
+            fx = ft
+        } else {
+            if t < x { a = t } else { b = t }
+            if ft <= fw || s_same(w, x) {
+                v = w
+                w = t
+                fv = fw
+                fw = ft
+            } else if ft <= fv || s_same(v, x) || s_same(v, w) {
+                v = t
+                fv = ft
+            }
+        }
+    }
+    fail .NoMode
+}
+/// The errors of a quantile function at equally spaced probabilities, against a distribution function that need not reach 0 and 1 in the domain.
+fn s_error(sample_size: u64, domain: (f64, f64), cdf: f64 -> f64 from {}, ppf: f64 -> f64 from {}) -> UError requires sample_size >= 1000 {
+    let from = if domain.0 > -std.f64.INFINITY { cdf(domain.0) } else { 0.0 }
+    let to = if domain.1 < std.f64.INFINITY { cdf(domain.1) } else { 1.0 }
+    let (most, sum): (f64, f64) = (0.0, 0.0)
+    for j in 0..sample_size {
+        let u = (j.to_f64() + 0.5) / sample_size.to_f64()
+        let error = std.f64.abs(u * (to - from) - (cdf(ppf(u)) - from))
+        sum += error
+        if error > most { most = error }
+    }
+    UError { max_error: most, mean_absolute_error: sum / sample_size.to_f64() }
+}

@@ -1,0 +1,243 @@
+namespace stats
+
+/// The lower triangle L of a = L L^T.
+priv fn m_lower(a: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let _ = m_square(a)
+    for x in a.data { if !std.f64.is_finite(x) { fail .NotConverged } }
+    nd.cholesky(a)?
+}
+/// Matrices in the last two dimensions of x, with the shape of what is before them.
+priv fn m_matrices(x: nd.Array<f64>, rows: u64, cols: u64) -> (u64, Vec<u64>) {
+    let rank = x.shape.len()
+    assert rank >= 2 && x.shape[rank - 2] == rows && x.shape[rank - 1] == cols
+    (x.data.len() / (rows * cols), x.shape[0..rank - 2].to_vec())
+}
+/// The matrix at place i of a stack.
+priv fn m_layer(x: nd.Array<f64>, i: u64, rows: u64, cols: u64) -> nd.Array<f64> { nd.array([rows, cols], x.data[i * rows * cols..(i + 1) * rows * cols]) }
+/// The draws of matrices whose rows and columns go with `left` and `right`: numpy fills them column by column, all samples of a column together.
+priv fn m_normal_layers<R: nprand.Random>(n: u64, rows: u64, cols: u64, mut g: R) -> nd.Array<f64> {
+    let out = nd.zeros([n, rows, cols])
+    for k in 0..cols { for i in 0..n { for j in 0..rows { out.data[(i * rows + j) * cols + k] = g.standard_normal() } } }
+    out
+}
+
+/// Normal matrices: rows have the covariance `rowcov` among them, columns `colcov`.
+pub struct MatrixNormal { pub mean: nd.Array<f64>, pub rowcov: nd.Array<f64>, pub colcov: nd.Array<f64>, priv row: Covariance, priv col: Covariance }
+pub fn matrix_normal(mean: nd.Array<f64>, rowcov: nd.Array<f64>, colcov: nd.Array<f64>) -> MatrixNormal fails { linalg.Error } {
+    assert mean.shape.len() == 2 && mean.shape[0] == m_square(rowcov) && mean.shape[1] == m_square(colcov)
+    MatrixNormal { mean: mean.clone(), rowcov: rowcov.clone(), colcov: colcov.clone(), row: Covariance.from_matrix(rowcov)?, col: Covariance.from_matrix(colcov)? }
+}
+/// The logarithm of the density at the matrices in the last two dimensions of x.
+pub fn MatrixNormal.logpdf(d: MatrixNormal, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let rows = d.mean.shape[0]
+    let cols = d.mean.shape[1]
+    let (n, front) = m_matrices(x, rows, cols)
+    let out = Vec.with_capacity<f64>(n)
+    let base = (rows * cols).to_f64() * LN_2PI + cols.to_f64() * d.row.log_pdet + rows.to_f64() * d.col.log_pdet
+    for i in 0..n {
+        let by_col = d.col.whiten(m_layer(x, i, rows, cols).sub(d.mean))?
+        let far: f64 = 0.0
+        for v in d.row.whiten(by_col.t())?.data { far += v * v }
+        out.push(-0.5 * (base + far))
+    }
+    nd.of(front, out)
+}
+pub fn MatrixNormal.pdf(d: MatrixNormal, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+/// `size` matrices, one behind another.
+pub fn MatrixNormal.rvs<R: nprand.Random>(d: MatrixNormal, size: u64, mut g: R) -> nd.Array<f64> fails { linalg.Error } {
+    let left = m_lower(d.rowcov)?
+    let right = m_lower(d.colcov)?
+    let z = m_normal_layers(size, d.mean.shape[0], d.mean.shape[1], mut g)
+    nd.matmul(nd.matmul(left, z), right.t()).add(d.mean)
+}
+pub fn MatrixNormal.entropy(d: MatrixNormal) -> f64 {
+    let n = d.mean.shape[0].to_f64()
+    let p = d.mean.shape[1].to_f64()
+    0.5 * n * p * (1.0 + LN_2PI) + 0.5 * p * d.row.log_pdet + 0.5 * n * d.col.log_pdet
+}
+
+/// Matrices with Student's t distribution.
+pub struct MatrixT { pub mean: nd.Array<f64>, pub row_spread: nd.Array<f64>, pub col_spread: nd.Array<f64>, pub df: f64, priv row: Covariance, priv col: Covariance }
+pub fn matrix_t(mean: nd.Array<f64>, row_spread: nd.Array<f64>, col_spread: nd.Array<f64>, df: f64) -> MatrixT fails { linalg.Error } {
+    assert mean.shape.len() == 2 && mean.shape[0] == m_square(row_spread) && mean.shape[1] == m_square(col_spread) && df > 0.0
+    MatrixT {
+        mean: mean.clone(), row_spread: row_spread.clone(), col_spread: col_spread.clone(), df
+        row: Covariance.from_matrix(row_spread)?, col: Covariance.from_matrix(col_spread)?
+    }
+}
+/// The logarithm of the density at the matrices in the last two dimensions of x.
+pub fn MatrixT.logpdf(d: MatrixT, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let rows = d.mean.shape[0]
+    let cols = d.mean.shape[1]
+    let m = rows.to_f64()
+    let n = cols.to_f64()
+    let (many, front) = m_matrices(x, rows, cols)
+    let half = (d.df + m + n - 1.0) / 2.0
+    let base = special.multigammaln(half, cols) - special.multigammaln((d.df + n - 1.0) / 2.0, cols) - m * n / 2.0 * std.f64.ln(std.f64.PI)
+        - n / 2.0 * d.row.log_pdet - m / 2.0 * d.col.log_pdet
+    let out = Vec.with_capacity<f64>(many)
+    for i in 0..many {
+        let z = d.col.whiten(d.row.whiten(m_layer(x, i, rows, cols).sub(d.mean).t())?.t())?
+        let (_, log_det) = nd.slogdet(nd.matmul(z.t(), z).add(nd.eye(cols, cols, 0)))
+        out.push(base - half * log_det.data[0])
+    }
+    nd.of(front, out)
+}
+pub fn MatrixT.pdf(d: MatrixT, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+/// `size` matrices, one behind another.
+pub fn MatrixT.rvs<R: nprand.Random>(d: MatrixT, size: u64, mut g: R) -> nd.Array<f64> fails { linalg.Error } {
+    let rows = d.mean.shape[0]
+    let cols = d.mean.shape[1]
+    let z = m_normal_layers(size, rows, cols, mut g)
+    // the inverse Wishart factor goes to the shorter side
+    let by_rows = rows <= cols
+    let spread = if by_rows { d.row_spread } else { d.col_spread }
+    let k = spread.shape[0]
+    let drawn = invwishart(d.df + k.to_f64() - 1.0, spread)?.rvs([size], mut g)
+    let lower = nd.cholesky(drawn)?
+    let other = m_lower(if by_rows { d.col_spread } else { d.row_spread })?
+    let out = if by_rows { nd.matmul(nd.matmul(lower, z), other.t()) } else { nd.matmul(nd.matmul(other, z), lower.swapaxes(-1, -2)) }
+    out.add(d.mean)
+}
+
+/// Covariances of `df` normal draws, times `df`.
+pub struct Wishart { pub df: f64, pub scale: nd.Array<f64>, priv lower: nd.Array<f64>, priv log_det: f64 }
+pub fn wishart(df: f64, scale: nd.Array<f64>) -> Wishart fails { linalg.Error } {
+    assert df > m_square(scale).to_f64() - 1.0
+    let lower = m_lower(scale)?
+    Wishart { df, scale: scale.clone(), log_det: 2.0 * m_log_diagonal(lower), lower }
+}
+/// The sum of the squares of L^-1 M for lower triangles L and M.
+priv fn m_ratio_square(l: nd.Array<f64>, m: nd.Array<f64>) -> f64 fails { linalg.Error } {
+    let out: f64 = 0.0
+    for v in m_solve_rows(l, false, m.t())?.data { out += v * v }
+    out
+}
+/// The logarithm of the density at the matrices in the last two dimensions of x. It fails when one of them is not positive definite.
+pub fn Wishart.logpdf(d: Wishart, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let k = d.scale.shape[0]
+    let dim = k.to_f64()
+    let (n, front) = m_matrices(x, k, k)
+    let base = 0.5 * d.df * dim * LN_2 + 0.5 * d.df * d.log_det + special.multigammaln(0.5 * d.df, k)
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let one = m_layer(x, i, k, k)
+        let log_det = 2.0 * m_log_diagonal(m_lower(one)?)
+        out.push(0.5 * (d.df - dim - 1.0) * log_det - 0.5 * scilinalg.cho_solve(d.lower, one, lower: true).trace() - base)
+    }
+    nd.of(front, out)
+}
+pub fn Wishart.pdf(d: Wishart, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+pub fn Wishart.mean(d: Wishart) -> nd.Array<f64> { d.scale.with(.Mul, d.df) }
+/// None when the density has no highest place.
+pub fn Wishart.mode(d: Wishart) -> Option<nd.Array<f64>> {
+    let dim = d.scale.shape[0].to_f64()
+    if d.df >= dim + 1.0 { .Some(d.scale.with(.Mul, d.df - dim - 1.0)) } else { .None }
+}
+/// The variance of each element.
+pub fn Wishart.var(d: Wishart) -> nd.Array<f64> {
+    let n = d.scale.shape[0]
+    let out = d.scale.square()
+    for i in 0..n { for j in 0..n { out.data[i * n + j] = d.df * (out.data[i * n + j] + d.scale.data[i * n + i] * d.scale.data[j * n + j]) } }
+    out
+}
+/// Bartlett's way: a triangle with normal draws below its diagonal and chi draws on it. An array of the shape `size` with a matrix at each place.
+pub fn Wishart.rvs<R: nprand.Random>(d: Wishart, size: [u64], mut g: R) -> nd.Array<f64> {
+    let k = d.scale.shape[0]
+    let n = nd.count(size)
+    let a = nd.zeros([n, k, k])
+    for i in 0..n { for r in 0..k { for c in 0..r { a.data[(i * k + r) * k + c] = g.standard_normal() } } }
+    for r in 0..k {
+        // several dimensions are filled with the first one running fastest
+        for i in 0..n { a.data[(m_other_order(i, size) * k + r) * k + r] = std.f64.sqrt(g.chisquare(d.df - r.to_f64())) }
+    }
+    let root = nd.matmul(d.lower, a)
+    let whole = nd.matmul(root, root.swapaxes(-1, -2))
+    nd.of(m_with(size, [k, k]), move whole.data)
+}
+/// The place, counted with the last dimension running fastest, of number i with the first running fastest.
+priv fn m_other_order(i: u64, size: [u64]) -> u64 {
+    let left = i
+    let out: u64 = 0
+    let step = nd.count(size)
+    for s in size {
+        step /= s
+        out += left % s * step
+        left /= s
+    }
+    out
+}
+pub fn Wishart.entropy(d: Wishart) -> f64 {
+    let k = d.scale.shape[0]
+    let dim = k.to_f64()
+    let sum: f64 = 0.0
+    for i in 0..k { sum += special.psi(0.5 * (d.df - i.to_f64())) }
+    0.5 * (dim + 1.0) * d.log_det + 0.5 * dim * (dim + 1.0) * LN_2 + special.multigammaln(0.5 * d.df, k) - 0.5 * (d.df - dim - 1.0) * sum + 0.5 * d.df * dim
+}
+
+/// The inverses of Wishart matrices.
+pub struct InvWishart { pub df: f64, pub scale: nd.Array<f64>, priv lower: nd.Array<f64>, priv log_det: f64 }
+pub fn invwishart(df: f64, scale: nd.Array<f64>) -> InvWishart fails { linalg.Error } {
+    let w = wishart(df, scale)?
+    InvWishart { df, scale: w.scale, lower: w.lower, log_det: w.log_det }
+}
+/// The logarithm of the density at the matrices in the last two dimensions of x. It fails when one of them is not positive definite.
+pub fn InvWishart.logpdf(d: InvWishart, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } {
+    let k = d.scale.shape[0]
+    let dim = k.to_f64()
+    let (n, front) = m_matrices(x, k, k)
+    let base = 0.5 * d.df * d.log_det - 0.5 * d.df * dim * LN_2 - special.multigammaln(0.5 * d.df, k)
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let lower = m_lower(m_layer(x, i, k, k))?
+        out.push(base - 0.5 * m_ratio_square(lower, d.lower)? - (d.df + dim + 1.0) * m_log_diagonal(lower))
+    }
+    nd.of(front, out)
+}
+pub fn InvWishart.pdf(d: InvWishart, x: nd.Array<f64>) -> nd.Array<f64> fails { linalg.Error } { d.logpdf(x)?.exp() }
+/// None when there is no mean.
+pub fn InvWishart.mean(d: InvWishart) -> Option<nd.Array<f64>> {
+    let dim = d.scale.shape[0].to_f64()
+    if d.df > dim + 1.0 { .Some(d.scale.with(.Div, d.df - dim - 1.0)) } else { .None }
+}
+pub fn InvWishart.mode(d: InvWishart) -> nd.Array<f64> { d.scale.with(.Div, d.df + d.scale.shape[0].to_f64() + 1.0) }
+/// The variance of each element, None when there is none.
+pub fn InvWishart.var(d: InvWishart) -> Option<nd.Array<f64>> {
+    let n = d.scale.shape[0]
+    let dim = n.to_f64()
+    if !(d.df > dim + 3.0) { return .None }
+    let e = d.df - dim
+    let out = d.scale.square()
+    for i in 0..n { for j in 0..n { out.data[i * n + j] = ((e + 1.0) * out.data[i * n + j] + (e - 1.0) * d.scale.data[i * n + i] * d.scale.data[j * n + j]) / (e * (e - 1.0) * (e - 1.0) * (e - 3.0)) } }
+    .Some(out)
+}
+/// An array of the shape `size` with a matrix at each place, from Bartlett's triangle turned round.
+pub fn InvWishart.rvs<R: nprand.Random>(d: InvWishart, size: [u64], mut g: R) -> nd.Array<f64> {
+    let k = d.scale.shape[0]
+    let n = nd.count(size)
+    let a = nd.zeros([n, k, k])
+    for i in 0..n { for r in 0..k { for c in 0..r { a.data[(i * k + r) * k + c] = g.standard_normal() } } }
+    for i in 0..n { for r in 0..k { a.data[(i * k + r) * k + r] = std.f64.sqrt(g.chisquare(d.df - (k - 1 - r).to_f64())) } }
+    let root = nd.zeros([n, k, k])
+    for i in 0..n {
+        let at = i * k * k
+        for r in 0..k {
+            // the row x of x A = L[r]
+            for step in 0..k {
+                let c = k - 1 - step
+                let left = d.lower.data[r * k + c]
+                for q in c + 1..k { left -= root.data[at + r * k + q] * a.data[at + q * k + c] }
+                root.data[at + r * k + c] = left / a.data[at + c * k + c]
+            }
+        }
+    }
+    let whole = nd.matmul(root, root.swapaxes(-1, -2))
+    nd.of(m_with(size, [k, k]), move whole.data)
+}
+pub fn InvWishart.entropy(d: InvWishart) -> f64 {
+    let k = d.scale.shape[0]
+    let dim = k.to_f64()
+    let sum: f64 = 0.0
+    for i in 1..k + 1 { sum += special.psi(0.5 * (d.df - dim + i.to_f64())) }
+    special.multigammaln(0.5 * d.df, k) + 0.5 * dim * d.df + 0.5 * (dim + 1.0) * (d.log_det - LN_2) - 0.5 * (d.df + dim + 1.0) * sum
+}

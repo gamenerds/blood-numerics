@@ -1,0 +1,96 @@
+namespace stats_more_check
+
+/// A whole number of any size in decimal digits, as words of 32 bits, the lowest first.
+fn words(text: str) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    for i in 0..std.text.len(text) {
+        let carry = (text.byte(i) - 48).to_u64()
+        for k in 0..out.len() {
+            let x = out[k].to_u64() * 10 + carry
+            out[k] = (x & 0xffff_ffff).to_u32()
+            carry = x >> 32
+        }
+        if carry > 0 { out.push(carry.to_u32()) }
+    }
+    out
+}
+/// The seed sequence of a recorded generator with the children it has had: "pcg64:state:increment:has a spare:spare:seed:key:children".
+fn seed_of(text: str) -> nprand.SeedSequence fails { replay.Skip } {
+    let p = text.split(":")
+    if p[0] == "int" { return nprand.SeedSequence.new(words(p[1])) }
+    if p[0] != "pcg64" { fail .Skip }
+    let w = words(p[5])
+    if p[6] != "" {
+        while w.len() < 4 { w.push(0) }
+        for k in p[6].split(".") { w.push((std.num.parse_u64(k) ?? 0).to_u32()) }
+    }
+    let s = nprand.SeedSequence.new(w)
+    let _ = s.spawn((std.num.parse_u64(p[7]) ?? 0).to_u32())
+    s
+}
+/// A seed or the seed of a generator.
+fn any_seed(v: replay.Val) -> nprand.SeedSequence fails { replay.Skip } {
+    match v {
+        .Int(i) => nprand.SeedSequence.of(i.to_u64()),
+        .Text(t) => seed_of(t)?,
+        _ => fail .Skip,
+    }
+}
+fn half(w: [u32], i: u64) -> u64 { w[i].to_u64() | (w[i + 1].to_u64() << 32) }
+/// The generator of a recorded call, in the state in which it was given.
+fn generator(v: replay.Val) -> nprand.Generator fails { replay.Skip } {
+    match v {
+        .Int(i) => nprand.default_rng(i.to_u64()),
+        .Text(t) => {
+            let p = t.split(":")
+            if p[0] == "int" { return nprand.Generator.new(seed_of(t)?) }
+            if p[0] != "pcg64" { fail .Skip }
+            let (state, inc) = (words(p[1]), words(p[2]))
+            while state.len() < 4 { state.push(0) }
+            while inc.len() < 4 { inc.push(0) }
+            nprand.Generator.from_state(half(state, 2), half(state, 0), half(inc, 2), half(inc, 0), if p[3] == "1" { .Some((std.num.parse_u64(p[4]) ?? 0).to_u32()) } else { .None })
+        }
+        _ => fail .Skip,
+    }
+}
+/// An object inside a recorded call as a call of its own: its class for a name, "self." before what it was made with, and what was asked of it
+/// as "self.past".
+fn object(v: replay.Val) -> replay.Case fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    if l.len() < 3 { fail .Skip }
+    let .Text(name) = l[0] else { fail .Skip }
+    if !name.starts_with("obj:") { fail .Skip }
+    let args = Vec.new<replay.Arg>()
+    args.push(replay.Arg { name: "self.past", val: l[1].clone() })
+    let i: u64 = 3
+    while i + 1 < l.len() {
+        let .Text(k) = l[i] else { fail .Skip }
+        args.push(replay.Arg { name: "self.$k", val: l[i + 1].clone() })
+        i += 2
+    }
+    replay.Case { name: name[4..std.text.len(name)].clone(), args, want: .None }
+}
+/// What was asked of an object before, as calls.
+fn past(c: replay.Case) -> Vec<replay.Case> fails { replay.Skip } {
+    let out = Vec.new<replay.Case>()
+    if !c.has("self.past") { return out }
+    let .List(steps) = c.get("self.past")? else { fail .Skip }
+    for s in steps {
+        let .List(l) = s else { fail .Skip }
+        let .Text(name) = l[0] else { fail .Skip }
+        let .List(pairs) = l[1] else { fail .Skip }
+        let args = Vec.new<replay.Arg>()
+        let i: u64 = 0
+        while i + 1 < pairs.len() {
+            let .Text(k) = pairs[i] else { fail .Skip }
+            args.push(replay.Arg { name: k.clone(), val: pairs[i + 1].clone() })
+            i += 2
+        }
+        out.push(replay.Case { name: name.clone(), args, want: .None })
+    }
+    out
+}
+fn floats(c: replay.Case, name: str) -> Vec<f64> fails { replay.Skip } { c.f(name)?.data.clone() }
+/// An argument that may be missing.
+fn maybe_floats(c: replay.Case, name: str) -> Option<Vec<f64>> fails { replay.Skip } { if c.has(name) { .Some(floats(c, name)?) } else { .None } }
+fn count_of(c: replay.Case, name: str, other: u64) -> u64 fails { replay.Skip } { c.int(name, other.to_i64())?.to_u64() }
