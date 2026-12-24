@@ -1,0 +1,194 @@
+namespace stats
+
+/// Chances of neighbouring whole numbers: `p[i]` is that of `from + i`.
+struct Chances { from: f64, p: Vec<f64> }
+/// What a table answers: sums from its ends, and moments about the mean.
+fn Chances.ask(t: Chances, ask: Ask, x: f64) -> Option<f64> {
+    let n = t.p.len()
+    let past = if x + 1.0 <= t.from { 0 } else { std.f64.min(x + 1.0 - t.from, n.to_f64()).to_u64() }
+    .Some(match ask {
+        .Pdf => if x >= t.from && past > 0 && x < t.from + n.to_f64() { t.p[past - 1] } else { 0.0 },
+        .Cdf => pairwise(t.p[0..past]),
+        .Sf => pairwise(t.p[past..n]),
+        .Mean => t.mean(),
+        .Var => t.about(t.mean(), 2.0),
+        .Skew => t.about(t.mean(), 3.0) / std.f64.pow(t.about(t.mean(), 2.0), 1.5),
+        .Kurtosis => t.about(t.mean(), 4.0) / std.f64.pow(t.about(t.mean(), 2.0), 2.0) - 3.0,
+        .Moment => t.about(0.0, x),
+        .Entropy => sum_up({ i => special.entr(t.p[i.to_u64()]) }, 0.0, n.to_f64() - 1.0),
+        _ => return .None,
+    })
+}
+fn Chances.about(t: Chances, c: f64, order: f64) -> f64 { sum_up({ i => std.f64.pow(t.from + i - c, order) * t.p[i.to_u64()] }, 0.0, t.p.len().to_f64() - 1.0) }
+fn Chances.mean(t: Chances) -> f64 { t.from + sum_up({ i => i * t.p[i.to_u64()] }, 0.0, t.p.len().to_f64() - 1.0) }
+
+/// An urn with `first` balls of one kind and `rest` of the other, `drawn` of them taken; a ball of the first kind is `odds` times as likely.
+@derive(Copy)
+struct Urn { first: f64, rest: f64, drawn: f64, odds: f64 }
+fn urn_of(s: [f64; 4]) -> Urn { Urn { first: s[1], rest: s[0] - s[1], drawn: s[2], odds: s[3] } }
+fn Urn.low(u: Urn) -> f64 { std.f64.max(u.drawn - u.rest, 0.0) }
+fn Urn.high(u: Urn) -> f64 { std.f64.min(u.drawn, u.first) }
+/// What both distributions answer without a table.
+fn Urn.common(u: Urn, ask: Ask) -> Option<f64> {
+    match ask {
+        .Valid => .Some(truth(u.first >= 0.0 && u.rest >= 0.0 && u.drawn >= 0.0 && u.odds > 0.0 && u.drawn <= u.first + u.rest && whole(u.first) && whole(u.rest) && whole(u.drawn))),
+        .Low => .Some(u.low()),
+        .High => .Some(u.high()),
+        _ => .None,
+    }
+}
+/// The mean of Fisher's distribution, nearly (Cornfield).
+fn Urn.cornfield(u: Urn) -> f64 {
+    if u.odds == 1.0 { return u.first * u.drawn / (u.first + u.rest) }
+    let a = (u.first + u.drawn) * u.odds + (u.rest - u.drawn)
+    let b = std.f64.max(a * a - 4.0 * u.odds * (u.odds - 1.0) * u.first * u.drawn, 0.0)
+    (a - std.f64.sqrt(b)) / (2.0 * (u.odds - 1.0))
+}
+
+/// The balls are taken independently of each other, and then it is known that there were `drawn`: C(first, x) C(rest, drawn - x) odds^x over the sum.
+fn nchypergeom_fisher_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    let u = urn_of(s)
+    if u.common(ask) is .Some(y) { return .Some(y) }
+    if ask == .Logpdf {
+        let top = clip(std.f64.floor(u.cornfield()), u.low(), u.high())
+        let t = u.fisher(top)
+        return .Some(u.fisher_weight(std.f64.floor(x)) - u.fisher_weight(top) + std.f64.ln(t.p[(top - t.from).to_u64()]))
+    }
+    if ask == .Ppf || ask == .Isf || ask == .Logcdf || ask == .Logsf { return .None }
+    u.fisher(clip(std.f64.floor(u.cornfield()), u.low(), u.high())).ask(ask, std.f64.floor(x))
+}
+fn clip(x: f64, low: f64, high: f64) -> f64 { std.f64.max(low, std.f64.min(x, high)) }
+fn Urn.fisher_weight(u: Urn, x: f64) -> f64 { log_choose(u.first, x) + log_choose(u.rest, u.drawn - x) + x * std.f64.ln(u.odds) }
+fn log_choose(n: f64, k: f64) -> f64 { -special.betaln(n - k + 1.0, k + 1.0) - std.f64.ln(n + 1.0) }
+/// All chances from `top` outwards, each from the one before, as long as they are numbers.
+fn Urn.fisher(u: Urn, top: f64) -> Chances {
+    let down = Vec.new<f64>()
+    let p: f64 = 1.0
+    let x = top
+    while x > u.low() && p > 0.0 {
+        p *= x * (u.rest - u.drawn + x) / ((u.first - x + 1.0) * (u.drawn - x + 1.0) * u.odds)
+        down.push(p)
+        x -= 1.0
+    }
+    let all = Vec.with_capacity<f64>(down.len() * 2)
+    for i in 0..down.len() { all.push(down[down.len() - 1 - i]) }
+    all.push(1.0)
+    p = 1.0
+    x = top
+    while x < u.high() && p > 0.0 {
+        x += 1.0
+        p *= (u.first - x + 1.0) * (u.drawn - x + 1.0) * u.odds / (x * (u.rest - u.drawn + x))
+        all.push(p)
+    }
+    let sum = pairwise(all)
+    for i in 0..all.len() { all[i] /= sum }
+    Chances { from: top - down.len().to_f64(), p: all }
+}
+
+/// The balls are taken one after another (Wallenius).
+fn nchypergeom_wallenius_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    let u = urn_of(s)
+    if u.common(ask) is .Some(y) { return .Some(y) }
+    let k = std.f64.floor(x)
+    match ask {
+        .Pdf => .Some(std.f64.exp(u.wallenius(k))),
+        .Logpdf => .Some(u.wallenius(k)),
+        .Cdf => .Some(if k < u.high() { if k < std.f64.floor(u.wallenius_mean()) { u.wallenius_tail(k, -1.0) } else { 1.0 - u.wallenius_tail(k + 1.0, 1.0) } } else { 1.0 }),
+        .Sf => .Some(if k >= std.f64.floor(u.wallenius_mean()) { u.wallenius_tail(k + 1.0, 1.0) } else { 1.0 - u.wallenius_tail(k, -1.0) }),
+        .Ppf | .Isf | .Logcdf | .Logsf => .None,
+        _ => u.wallenius_table().ask(ask, x),
+    }
+}
+/// The logarithm of the chance of x: C(first, x) C(rest, y) times the integral over v from 0 on of d e^(-d v) (1 - e^(-odds v))^x (1 - e^-v)^y, where
+/// y = drawn - x and d is the weight that stays in the urn. In s = ln v the integrand has one peak and falls on both sides, so that equal steps give
+/// all digits.
+fn Urn.wallenius(u: Urn, x: f64) -> f64 {
+    let y = u.drawn - x
+    let d = u.odds * (u.first - x) + (u.rest - y)
+    if u.low() == u.high() { return 0.0 }
+    // Where the derivative by s is 0. Without the two parts it would be at `high`.
+    let high = std.f64.ln((1.0 + u.drawn) / d)
+    let low = high
+    while u.slope(x, d, low) < 0.0 { low -= 1.0 }
+    for i in 0..30u64 {
+        let middle = (low + high) / 2.0
+        if u.slope(x, d, middle) < 0.0 { high = middle } else { low = middle }
+    }
+    let width = 1.0 / std.f64.sqrt((u.slope(x, d, low - 1e-3) - u.slope(x, d, low + 1e-3)) / 2e-3)
+    let step = std.f64.min(width / 2.5, 0.15)
+    let top = u.integrand(x, d, low)
+    let sum: f64 = 1.0
+    for side in [-step, step] {
+        let i: f64 = 1.0
+        while true {
+            let part = std.f64.exp(u.integrand(x, d, low + i * side) - top)
+            sum += part
+            if part < 1e-18 { break }
+            i += 1.0
+        }
+    }
+    log_choose(u.first, x) + log_choose(u.rest, y) + top + std.f64.ln(step * sum)
+}
+fn Urn.integrand(u: Urn, x: f64, d: f64, s: f64) -> f64 {
+    let v = std.f64.exp(s)
+    std.f64.ln(d) + s - d * v + special.xlogy(x, -std.f64.expm1(-u.odds * v)) + special.xlogy(u.drawn - x, -std.f64.expm1(-v))
+}
+fn Urn.slope(u: Urn, x: f64, d: f64, s: f64) -> f64 {
+    let v = std.f64.exp(s)
+    1.0 - d * v + x * planck_part(u.odds * v) + (u.drawn - x) * planck_part(v)
+}
+/// t / (e^t - 1)
+fn planck_part(t: f64) -> f64 { if t == 0.0 { 1.0 } else { t / std.f64.expm1(t) } }
+/// The mean, nearly: where (1 - mean / first) = (1 - (drawn - mean) / rest)^odds, by Newton's steps from the mean of Fisher's distribution.
+fn Urn.wallenius_mean(u: Urn) -> f64 {
+    if u.odds == 1.0 || u.low() == u.high() { return if u.low() == u.high() { u.low() } else { u.cornfield() } }
+    let mean = clip(u.cornfield(), u.low(), u.high())
+    for i in 0..41u64 {
+        let before = mean
+        if u.odds > 1.0 {
+            let e = 1.0 - (u.drawn - mean) / u.rest
+            let part = if e < 1e-14 { 0.0 } else { std.f64.pow(e, u.odds - 1.0) }
+            mean -= (part * e + (mean - u.first) / u.first) / (part * u.odds / u.rest + 1.0 / u.first)
+        } else {
+            let e = 1.0 - mean / u.first
+            let part = if e < 1e-14 { 0.0 } else { std.f64.pow(e, 1.0 / u.odds - 1.0) }
+            mean -= (1.0 - (u.drawn - mean) / u.rest - part * e) / (part / u.odds / u.first + 1.0 / u.rest)
+        }
+        mean = clip(mean, u.low(), u.high())
+        if std.f64.abs(mean - before) <= 2e-6 { break }
+    }
+    mean
+}
+/// The chances from k on, one way, until they no longer count.
+fn Urn.wallenius_tail(u: Urn, k: f64, way: f64) -> f64 {
+    let sum: f64 = 0.0
+    let x = k
+    while x >= u.low() && x <= u.high() {
+        let p = std.f64.exp(u.wallenius(x))
+        sum += p
+        if p < 1e-18 * sum || p == 0.0 { break }
+        x += way
+    }
+    sum
+}
+fn Urn.wallenius_table(u: Urn) -> Chances {
+    let middle = std.f64.floor(u.wallenius_mean())
+    let down = Vec.new<f64>()
+    let x = middle
+    while x >= u.low() {
+        let p = std.f64.exp(u.wallenius(x))
+        down.push(p)
+        if p < 1e-30 { break }
+        x -= 1.0
+    }
+    let all = Vec.with_capacity<f64>(down.len() * 2)
+    for i in 0..down.len() { all.push(down[down.len() - 1 - i]) }
+    x = middle + 1.0
+    while x <= u.high() {
+        let p = std.f64.exp(u.wallenius(x))
+        all.push(p)
+        if p < 1e-30 { break }
+        x += 1.0
+    }
+    Chances { from: middle - down.len().to_f64() + 1.0, p: all }
+}
