@@ -1,0 +1,158 @@
+namespace stats
+
+/// What a measure of spread is divided by: a number, or the value that makes it the standard deviation of a normal distribution.
+@derive(Copy)
+pub enum Scale { By(f64), Normal }
+/// `from` and `to` are the two percentiles, 0 to 100, in any order.
+pub struct Iqr {
+    pub from: f64 = 25.0
+    pub to: f64 = 75.0
+    pub scale: Scale = .By(1.0)
+    pub method: QuantileMethod = .Linear
+    pub along: Along = Along { axis: .All }
+}
+/// The distance between two percentiles, the quartiles unless told otherwise.
+pub fn iqr(a: nd.Array<f64>, o: Iqr = Iqr {}) -> nd.Array<f64> {
+    let low = std.f64.min(o.from, o.to) / 100.0
+    let high = std.f64.max(o.from, o.to) / 100.0
+    assert low >= 0.0 && high <= 1.0
+    let by = match o.scale {
+        .By(s) => s,
+        .Normal => 1.3489795003921634,
+    }
+    t_reduce(a, o.along) { x =>
+        let y = nd.sorted(x)
+        let n = y.len().to_f64()
+        let even: [f64; 0] = []
+        (t_quantiles(y, n, high, o.method, even) - t_quantiles(y, n, low, o.method, even)) / by
+    }
+}
+
+pub struct Mad { pub scale: Scale = .By(1.0), pub along: Along = Along {} }
+/// The median distance from the median.
+pub fn median_abs_deviation(a: nd.Array<f64>, o: Mad = Mad {}) -> nd.Array<f64> { median_abs_deviation_from(a, { x => nd.median_of(x) }, o) }
+/// The median distance from the centre that `center` finds in each lane.
+pub fn median_abs_deviation_from(a: nd.Array<f64>, center: [f64] -> f64 from { center }, o: Mad = Mad {}) -> nd.Array<f64> {
+    let by = match o.scale {
+        .By(s) => s,
+        .Normal => 0.6744897501960817,
+    }
+    t_reduce(a, o.along) { x =>
+        let c = center(x)
+        let y = Vec.with_capacity<f64>(x.len())
+        for v in x { y.push(std.f64.abs(v - c)) }
+        nd.median_of(y) / by
+    }
+}
+
+pub struct SigmaclipResult { pub clipped: nd.Array<f64>, pub lower: f64, pub upper: f64 }
+/// Takes away the numbers further than `low` and `high` standard deviations from the mean, again and again until none is. Nans leave nothing,
+/// or are left out first.
+pub fn sigmaclip(a: nd.Array<f64>, low: f64 = 4.0, high: f64 = 4.0, nan: NanPolicy = .Propagate) -> SigmaclipResult {
+    let c = nd.numbers(a.data)
+    if c.len() < a.data.len() && nan == .Propagate { return SigmaclipResult { clipped: nd.zeros([0]), lower: std.f64.NAN, upper: std.f64.NAN } }
+    loop {
+        let sd = std.f64.sqrt(nd.variance(c, 0))
+        let mean = nd.mean_of(c)
+        let from = mean - sd * low
+        let to = mean + sd * high
+        let before = c.len()
+        c.retain { x => x >= from && x <= to }
+        if c.len() == before { return SigmaclipResult { clipped: nd.list(c), lower: from, upper: to } }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Tail { Left, Right }
+/// Sorts each lane and cuts a share of it off at both ends.
+pub fn trimboth(a: nd.Array<f64>, proportiontocut: f64, axis: Axis = .At(0)) -> nd.Array<f64> {
+    if a.data.len() == 0 { return a.clone() }
+    t_trimmed(a, proportiontocut, proportiontocut, axis)
+}
+/// Sorts each lane and cuts a share of it off at one end.
+pub fn trim1(a: nd.Array<f64>, proportiontocut: f64, tail: Tail = .Right, axis: Axis = .At(0)) -> nd.Array<f64> {
+    if proportiontocut >= 1.0 { return nd.zeros([0]) }
+    if tail == .Left { t_trimmed(a, proportiontocut, 0.0, axis) } else { t_trimmed(a, 0.0, proportiontocut, axis) }
+}
+priv fn t_trimmed(a: nd.Array<f64>, left: f64, right: f64, axis: Axis) -> nd.Array<f64> {
+    let whole = axis is .All
+    let i = if axis is .At(k) { k } else { 0 }
+    assert whole || axis is .At(_)
+    (if whole { a.ravel() } else { a.clone() }).along(i) { x =>
+        let n = x.len().to_f64()
+        let from = std.f64.trunc(left * n).to_u64()
+        let to = x.len() - std.f64.trunc(right * n).to_u64()
+        assert from < to || x.len() == 0
+        nd.sorted(x)[from..to].to_vec()
+    }
+}
+/// The mean of what is left of a sorted lane without a share at both ends.
+pub fn trim_mean(a: nd.Array<f64>, proportiontocut: f64, o: Along = Along {}) -> nd.Array<f64> { t_reduce(a, o) { x => t_trim_mean(x, proportiontocut) } }
+priv fn t_trim_mean(x: [f64], share: f64) -> f64 {
+    let cut = std.f64.trunc(share * x.len().to_f64()).to_u64()
+    assert 2 * cut <= x.len()
+    nd.mean_of(nd.sorted(x)[cut..x.len() - cut])
+}
+
+/// `limits` are the ends of the first and the last bin. Without them they lie half a bin beyond the least and the greatest number.
+pub struct Freq { pub numbins: u64 = 10, pub limits: Option<(f64, f64)> = .None, pub weights: Option<nd.Array<f64>> = .None }
+pub struct CumfreqResult { pub cumcount: nd.Array<f64>, pub lowerlimit: f64, pub binsize: f64, pub extrapoints: u64 }
+pub struct RelfreqResult { pub frequency: nd.Array<f64>, pub lowerlimit: f64, pub binsize: f64, pub extrapoints: u64 }
+priv fn t_histogram(a: nd.Array<f64>, o: Freq) -> CumfreqResult {
+    let x = a.data.view_of()
+    let bins = o.numbins.to_f64()
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    if o.limits is .Some(l) {
+        let (from, to) = l
+        assert from < to
+        low = from
+        high = to
+    } else if x.len() > 0 {
+        let (least, most) = (a.min(), a.max())
+        let s = (most - least) / (2.0 * (bins - 1.0))
+        low = least - s
+        high = most + s
+    }
+    let edges = nd.linspace(low, high, o.numbins + 1)
+    let sums = Vec.with_capacity<f64>(x.len() + 1)
+    sums.push(0.0)
+    let order = nd.order_of(x)
+    let sorted = Vec.with_capacity<f64>(x.len())
+    for i in order {
+        sorted.push(x[i])
+        let w = if o.weights is .Some(w) { w.data[i] } else { 1.0 }
+        sums.push(sums[sums.len() - 1] + w)
+    }
+    let last = edges.data[o.numbins]
+    let hist = Vec.with_capacity<f64>(o.numbins)
+    for b in 0..o.numbins {
+        let to = nd.search(sorted, edges.data[b + 1], b + 1 == o.numbins)
+        hist.push(sums[to] - sums[nd.search(sorted, edges.data[b], false)])
+    }
+    let inside = nd.search(sorted, last, true) - nd.search(sorted, edges.data[0], false)
+    CumfreqResult { cumcount: nd.list(hist), lowerlimit: low, binsize: edges.data[1] - edges.data[0], extrapoints: x.len() - inside }
+}
+/// How many numbers, or how much weight, there is up to the end of each bin. `extrapoints` lie outside all bins.
+pub fn cumfreq(a: nd.Array<f64>, o: Freq = Freq {}) -> CumfreqResult requires o.numbins > 0 {
+    let h = t_histogram(a, o)
+    CumfreqResult { cumcount: h.cumcount.cumsum(0), ..h }
+}
+/// The share of the numbers, or of the weight, in each bin.
+pub fn relfreq(a: nd.Array<f64>, o: Freq = Freq {}) -> RelfreqResult requires o.numbins > 0 {
+    let h = t_histogram(a, o)
+    let all = if o.weights is .Some(w) { w.sum() } else { a.data.len().to_f64() }
+    RelfreqResult { frequency: h.cumcount.map { x => x / all }, lowerlimit: h.lowerlimit, binsize: h.binsize, extrapoints: h.extrapoints }
+}
+
+/// Turns each sample into numbers whose mean is its variance, so that a test for means becomes one for variances. O'Brien, 1979.
+pub fn obrientransform(samples: [nd.Array<f64>], nan: NanPolicy = .Propagate) -> Vec<nd.Array<f64>> {
+    let out = Vec.new<nd.Array<f64>>()
+    for a in samples {
+        let x = if nan == .Omit { nd.numbers(a.data) } else { a.data.clone() }
+        let n = nd.numbers(a.data).len().to_f64()
+        let mean = nd.mean_of(x)
+        let all = t_central(x, 2, mean) * n
+        out.push(a.map { v => ((n - 1.5) * n * (v - mean) * (v - mean) - 0.5 * all) / ((n - 1.0) * (n - 2.0)) })
+    }
+    out
+}

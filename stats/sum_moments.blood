@@ -1,0 +1,337 @@
+namespace stats
+
+/// A mean with weights, one for each number; they are paired with the numbers and go along the same lanes.
+pub struct Weighted { pub weights: Option<nd.Array<f64>> = .None, pub along: Along = Along {} }
+
+priv fn t_sum(x: [f64]) -> f64 { nd.mean_of(x) * x.len().to_f64() }
+/// The mean of f(x), by weights when `b` holds them after the numbers.
+priv fn t_mean_by(b: [Vec<f64>], f: f64 -> f64 from { f }) -> f64 {
+    let y = Vec.with_capacity<f64>(b[0].len())
+    for x in b[0] { y.push(f(x)) }
+    if b.len() == 1 { return nd.mean_of(y) }
+    let sum: f64 = 0.0
+    let norm: f64 = 0.0
+    for i in 0..y.len() {
+        sum += y[i] * b[1][i]
+        norm += b[1][i]
+    }
+    sum / norm
+}
+priv fn t_weighted(a: nd.Array<f64>, o: Weighted) -> Vec<nd.Array<f64>> { if o.weights is .Some(w) { [a.clone(), w.clone()] } else { [a.clone()] } }
+priv fn t_unsigned(x: f64) -> f64 { if x < 0.0 { std.f64.NAN } else { x } }
+
+/// The geometric mean.
+pub fn gmean(a: nd.Array<f64>, o: Weighted = Weighted {}) -> nd.Array<f64> {
+    t_first(t_each(t_weighted(a, o), o.along, Way { paired: true }, 1, 1) { b => [t_gmean(b)] })
+}
+priv fn t_gmean(b: [Vec<f64>]) -> f64 { std.f64.exp(t_mean_by(b) { x => std.f64.ln(x) }) }
+/// The harmonic mean; nan where a number is below zero.
+pub fn hmean(a: nd.Array<f64>, o: Weighted = Weighted {}) -> nd.Array<f64> {
+    t_first(t_each(t_weighted(a, o), o.along, Way { paired: true }, 1, 1) { b => [1.0 / t_mean_by(b) { x => 1.0 / t_unsigned(x) }] })
+}
+/// The power mean, (mean of x^p)^(1/p); nan where a number is below zero.
+pub fn pmean(a: nd.Array<f64>, p: f64, o: Weighted = Weighted {}) -> nd.Array<f64> {
+    assert std.f64.is_finite(p)
+    if p == 0.0 { return gmean(a, o) }
+    t_first(t_each(t_weighted(a, o), o.along, Way { paired: true }, 1, 1) { b =>
+        if std.f64.abs(p) > 2e-6 { [std.f64.pow(t_mean_by(b) { x => std.f64.pow(t_unsigned(x), p) }, 1.0 / p)] }
+        else {
+            // near zero the powers lose all digits: the first two terms in p
+            let ln_mean = t_mean_by(b) { x => std.f64.ln(t_unsigned(x)) }
+            let square = t_mean_by(b) { x =>
+                let l = std.f64.ln(t_unsigned(x))
+                l * l
+            }
+            [std.f64.exp(ln_mean) * (1.0 + 0.5 * p * (square - ln_mean * ln_mean))]
+        }
+    })
+}
+
+/// The value that is met most often, the least one of several, and how often.
+pub struct ModeResult { pub mode: nd.Array<f64>, pub count: nd.Array<i64> }
+/// An empty lane has the mode nan and the count 0. With `.Propagate` nans count like any other value.
+pub fn mode(a: nd.Array<f64>, o: Along = Along {}) -> ModeResult {
+    let r = t_each([a.clone()], o, Way { through: true }, 2, 0) { b =>
+        let y = nd.sorted(b[0])
+        let best = std.f64.NAN
+        let most: u64 = 0
+        let i: u64 = 0
+        while i < y.len() {
+            let j = i + 1
+            while j < y.len() && (y[j] == y[i] || y[i] != y[i]) { j += 1 }
+            if j - i > most {
+                most = j - i
+                best = y[i]
+            }
+            i = j
+        }
+        [best, most.to_f64()]
+    }
+    ModeResult { mode: r[0].clone(), count: r[1].to_i64() }
+}
+
+/// Only numbers between two limits count, and the limits themselves unless told otherwise.
+pub struct Limits {
+    pub low: Option<f64> = .None
+    pub high: Option<f64> = .None
+    pub low_inclusive: bool = true
+    pub high_inclusive: bool = true
+    /// taken from the number of values when a variance is divided by it
+    pub ddof: f64 = 1.0
+    pub along: Along = Along {}
+}
+priv fn Limits.kept(l: Limits, x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for v in x {
+        if l.low is .Some(t) { if v < t || (v == t && !l.low_inclusive) { continue } }
+        if l.high is .Some(t) { if v > t || (v == t && !l.high_inclusive) { continue } }
+        out.push(v)
+    }
+    out
+}
+/// A variance that is nan where nothing is left to divide by.
+priv fn t_var(x: [f64], ddof: f64) -> f64 {
+    if x.len() == 0 || (ddof != 0.0 && x.len().to_f64() - ddof <= 0.0) { return std.f64.NAN }
+    nd.variance_by(x, ddof)
+}
+/// The mean of the numbers between two limits. scipy goes over the whole array here unless told otherwise; so does this without `Limits`.
+pub fn tmean(a: nd.Array<f64>, l: Limits = Limits { along: Along { axis: .All } }) -> nd.Array<f64> {
+    t_reduce(a, l.along) { x =>
+        let k = l.kept(x)
+        if k.len() == 0 { std.f64.NAN } else { nd.mean_of(k) }
+    }
+}
+pub fn tvar(a: nd.Array<f64>, l: Limits = Limits {}) -> nd.Array<f64> { t_reduce(a, l.along) { x => t_var(l.kept(x), l.ddof) } }
+pub fn tstd(a: nd.Array<f64>, l: Limits = Limits {}) -> nd.Array<f64> { t_reduce(a, l.along) { x => std.f64.sqrt(t_var(l.kept(x), l.ddof)) } }
+/// The standard error of the mean of the numbers between two limits.
+pub fn tsem(a: nd.Array<f64>, l: Limits = Limits {}) -> nd.Array<f64> {
+    t_reduce(a, l.along) { x =>
+        let k = l.kept(x)
+        std.f64.sqrt(t_var(k, l.ddof)) / std.f64.sqrt(k.len().to_f64())
+    }
+}
+/// The least number between two limits, nan if there is none.
+pub fn tmin(a: nd.Array<f64>, l: Limits = Limits {}) -> nd.Array<f64> {
+    t_reduce(a, l.along) { x =>
+        let best = std.f64.NAN
+        for v in l.kept(x) { if !(v >= best) { best = v } }
+        best
+    }
+}
+pub fn tmax(a: nd.Array<f64>, l: Limits = Limits {}) -> nd.Array<f64> {
+    t_reduce(a, l.along) { x =>
+        let best = std.f64.NAN
+        for v in l.kept(x) { if !(v <= best) { best = v } }
+        best
+    }
+}
+
+/// `center` is the point that moments are taken about, the mean if none.
+pub struct Moment { pub center: Option<f64> = .None, pub along: Along = Along {} }
+@overflow(wrap)
+priv fn t_central(x: [f64], order: u64, center: f64) -> f64 {
+    let y = Vec.with_capacity<f64>(x.len())
+    match order {
+        2 => for v in x {
+            let d = v - center
+            y.push(d * d)
+        },
+        3 => for v in x {
+            let d = v - center
+            y.push(d * d * d)
+        },
+        4 => for v in x {
+            let d = (v - center) * (v - center)
+            y.push(d * d)
+        },
+        _ => for v in x { y.push(std.f64.pow(v - center, order.to_f64())) },
+    }
+    nd.mean_of(y)
+}
+priv fn t_moment(x: [f64], order: u64, center: Option<f64>) -> f64 {
+    if order == 0 { return 1.0 }
+    match center {
+        .Some(c) => t_central(x, order, c),
+        .None => if order == 1 { 0.0 } else { t_central(x, order, nd.mean_of(x)) },
+    }
+}
+/// The mean of (x - center)^order.
+pub fn moment(a: nd.Array<f64>, order: u64, o: Moment = Moment {}) -> nd.Array<f64> { t_reduce(a, o.along) { x => t_moment(x, order, o.center) } }
+/// Moments of several orders, one layer for each at the front.
+pub fn moments(a: nd.Array<f64>, orders: [u64], o: Moment = Moment {}) -> nd.Array<f64> requires orders.len() > 0 {
+    nd.stack(t_each([a.clone()], o.along, Way {}, orders.len(), 1) { b =>
+        let out = Vec.new<f64>()
+        for k in orders { out.push(t_moment(b[0], k, o.center)) }
+        out
+    }, 0)
+}
+
+/// `bias: false` corrects for the size of the sample. `fisher` takes 3 from a kurtosis, so that the normal distribution has 0.
+pub struct Shape { pub bias: bool = true, pub fisher: bool = true, pub along: Along = Along {} }
+priv fn t_flat(m2: f64, mean: f64) -> bool { m2 <= std.f64.EPSILON * mean * (std.f64.EPSILON * mean) }
+priv fn t_skew(x: [f64], bias: bool) -> f64 {
+    let n = x.len().to_f64()
+    let mean = nd.mean_of(x)
+    let m2 = t_central(x, 2, mean)
+    if t_flat(m2, mean) { return std.f64.NAN }
+    let g = t_central(x, 3, mean) / (m2 * std.f64.sqrt(m2))
+    if bias || n <= 2.0 { g } else { std.f64.sqrt((n - 1.0) * n) / (n - 2.0) * g }
+}
+/// Without 3 taken away.
+priv fn t_kurtosis(x: [f64], bias: bool) -> f64 {
+    let n = x.len().to_f64()
+    let mean = nd.mean_of(x)
+    let m2 = t_central(x, 2, mean)
+    if t_flat(m2, mean) { return std.f64.NAN }
+    let k = t_central(x, 4, mean) / (m2 * m2)
+    if bias || n <= 3.0 { k } else { 1.0 / (n - 2.0) / (n - 3.0) * ((n * n - 1.0) * k - 3.0 * (n - 1.0) * (n - 1.0)) + 3.0 }
+}
+/// The third moment by the cube of the standard deviation; nan where all numbers are the same.
+pub fn skew(a: nd.Array<f64>, o: Shape = Shape {}) -> nd.Array<f64> { t_reduce(a, o.along) { x => t_skew(x, o.bias) } }
+/// The fourth moment by the square of the variance; nan where all numbers are the same.
+pub fn kurtosis(a: nd.Array<f64>, o: Shape = Shape {}) -> nd.Array<f64> { t_reduce(a, o.along) { x => t_kurtosis(x, o.bias) - (if o.fisher { 3.0 } else { 0.0 }) } }
+
+pub struct Describe { pub ddof: f64 = 1.0, pub bias: bool = true, pub along: Along = Along {} }
+pub struct DescribeResult {
+    pub nobs: nd.Array<i64>
+    pub minmax: (nd.Array<f64>, nd.Array<f64>)
+    pub mean: nd.Array<f64>
+    pub variance: nd.Array<f64>
+    pub skewness: nd.Array<f64>
+    pub kurtosis: nd.Array<f64>
+}
+/// Count, least and greatest number, mean, variance, skewness and kurtosis.
+pub fn describe(a: nd.Array<f64>, o: Describe = Describe {}) -> DescribeResult {
+    let r = t_each([a.clone()], o.along, Way { through: true }, 7, 0) { b =>
+        let x = b[0].view_of()
+        let n = x.len().to_f64()
+        let low = std.f64.INFINITY
+        let high = -std.f64.INFINITY
+        let holes = x.len() == 0
+        for v in x {
+            low = std.f64.min(low, v)
+            high = std.f64.max(high, v)
+            if v != v { holes = true }
+        }
+        if holes { [n, std.f64.NAN, std.f64.NAN, std.f64.NAN, std.f64.NAN, std.f64.NAN, std.f64.NAN] }
+        else { [n, low, high, nd.mean_of(x), t_central(x, 2, nd.mean_of(x)) * (n / (n - o.ddof)), t_skew(x, o.bias), t_kurtosis(x, o.bias) - 3.0] }
+    }
+    DescribeResult { nobs: r[0].to_i64(), minmax: (r[1].clone(), r[2].clone()), mean: r[3].clone(), variance: r[4].clone(), skewness: r[5].clone(), kurtosis: r[6].clone() }
+}
+
+/// `ddof` is taken from the number of values when a variance is divided by it.
+pub struct Ddof { pub ddof: f64, pub along: Along = Along {} }
+/// The standard error of the mean.
+pub fn sem(a: nd.Array<f64>, o: Ddof = Ddof { ddof: 1.0 }) -> nd.Array<f64> {
+    t_first(t_each([a.clone()], o.along, Way {}, 1, 2) { b => [std.f64.sqrt(nd.variance_by(b[0], o.ddof)) / std.f64.sqrt(b[0].len().to_f64())] })
+}
+/// The standard deviation by the mean.
+pub fn variation(a: nd.Array<f64>, o: Ddof = Ddof { ddof: 0.0 }) -> nd.Array<f64> {
+    t_reduce(a, o.along) { x =>
+        let n = x.len().to_f64()
+        let mean = nd.mean_of(x)
+        let sd = std.f64.sqrt(nd.variance_by(x, 0.0))
+        if n == o.ddof { if sd > 0.0 { std.f64.copysign(std.f64.INFINITY, mean) } else { std.f64.NAN } }
+        else { sd * t_root(n / (n - o.ddof)) / mean }
+    }
+}
+priv fn t_root(x: f64) -> f64 { if x < 0.0 { std.f64.NAN } else { std.f64.sqrt(x) } }
+
+priv fn t_scores(scores: nd.Array<f64>, compare: nd.Array<f64>, o: Ddof, own: bool) -> nd.Array<f64> {
+    if scores.data.len() == 0 { return scores.clone() }
+    let r = t_each([compare.clone()], Along { keepdims: true, ..o.along.clone() }, Way {}, 2, 1) { b => [nd.mean_of(b[0]), std.f64.sqrt(t_var(b[0], o.ddof))] }
+    // with its own numbers a lane of equal ones has no scale
+    let scale = if own { r[1].zip(r[0]) { sd, mean => if sd <= std.f64.abs(std.f64.EPSILON * mean) { std.f64.NAN } else { sd } } } else { r[1].clone() }
+    scores.sub(r[0]).div(scale)
+}
+/// How many standard deviations each number is from the mean of its lane.
+pub fn zscore(a: nd.Array<f64>, o: Ddof = Ddof { ddof: 0.0 }) -> nd.Array<f64> { t_scores(a, a, o, true) }
+/// The same for the logarithms.
+pub fn gzscore(a: nd.Array<f64>, o: Ddof = Ddof { ddof: 0.0 }) -> nd.Array<f64> { zscore(a.ln(), o) }
+/// How many standard deviations of `compare` each score is from the mean of `compare`.
+pub fn zmap(scores: nd.Array<f64>, compare: nd.Array<f64>, o: Ddof = Ddof { ddof: 0.0 }) -> nd.Array<f64> { t_scores(scores, compare, o, false) }
+/// The geometric standard deviation, the exponential of the one of the logarithms.
+pub fn gstd(a: nd.Array<f64>, o: Ddof = Ddof { ddof: 1.0 }) -> nd.Array<f64> { t_reduce(a.ln(), o.along) { x => std.f64.exp(std.f64.sqrt(t_var(x, o.ddof))) } }
+
+/// The unbiased estimate of the cumulant of order `n`, 1 to 4.
+pub fn kstat(a: nd.Array<f64>, n: u64 = 2, o: Along = Along { axis: .All }) -> nd.Array<f64> requires n >= 1 && n <= 4 { t_reduce(a, o) { x => t_kstat(x, n) } }
+priv fn t_kstat(x: [f64], n: u64) -> f64 {
+    let m = x.len().to_f64()
+    let s = [0.0f64, 0.0, 0.0, 0.0]
+    for v in x {
+        let p: f64 = 1.0
+        for k in 0..n {
+            p *= v
+            s[k] += p
+        }
+    }
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3])
+    match n {
+        1 => a / m,
+        2 => (m * b - a * a) / (m * (m - 1.0)),
+        3 => (2.0 * a * a * a - 3.0 * m * a * b + m * m * c) / (m * (m - 1.0) * (m - 2.0)),
+        _ => (-6.0 * a * a * a * a + 12.0 * m * a * a * b - 3.0 * m * (m - 1.0) * b * b - 4.0 * m * (m + 1.0) * a * c + m * m * (m + 1.0) * d) / (m * (m - 1.0) * (m - 2.0) * (m - 3.0)),
+    }
+}
+/// The unbiased estimate of the variance of `kstat`, for the orders 1 and 2.
+pub fn kstatvar(a: nd.Array<f64>, n: u64 = 2, o: Along = Along { axis: .All }) -> nd.Array<f64> requires n == 1 || n == 2 {
+    t_reduce(a, o) { x =>
+        let m = x.len().to_f64()
+        let k2 = t_kstat(x, 2)
+        if n == 1 { k2 / m } else { (2.0 * m * k2 * k2 + (m - 1.0) * t_kstat(x, 4)) / (m * (m + 1.0)) }
+    }
+}
+
+/// `sorted` tells that each lane is in rising order already. `standardize` divides the moments from the third on by the second.
+pub struct LMoment { pub sorted: bool = false, pub standardize: bool = true, pub along: Along = Along {} }
+/// L-moments, one layer for each order at the front. Hosking, "L-moments", 1990. An order above the number of values gives nan.
+pub fn lmoment(a: nd.Array<f64>, orders: [u64], o: LMoment = LMoment {}) -> nd.Array<f64> requires orders.len() > 0 {
+    let most: u64 = 0
+    for k in orders {
+        assert k > 0
+        most = std.num.max(most, k)
+    }
+    nd.stack(t_each([a.clone()], o.along, Way {}, orders.len(), 1) { b =>
+        let x = if o.sorted { b[0].clone() } else { nd.sorted(b[0]) }
+        let n = x.len()
+        // probability-weighted moments
+        let weight = Vec.with_capacity<f64>(most)
+        for r in 0..most {
+            let sum: f64 = 0.0
+            if r < n { for j in r..n { sum += special.binom(j.to_f64(), r.to_f64()) * x[j] } }
+            weight.push(if r < n { sum / special.binom((n - 1).to_f64(), r.to_f64()) / n.to_f64() } else { 0.0 })
+        }
+        let l = Vec.with_capacity<f64>(most)
+        for r in 0..most {
+            let sum: f64 = 0.0
+            for k in 0..=r {
+                let c = special.binom(r.to_f64(), k.to_f64()) * special.binom((r + k).to_f64(), k.to_f64())
+                sum += (if (r - k) % 2 == 1 { -c } else { c }) * weight[k]
+            }
+            l.push(if r >= 2 && o.standardize { sum / l[1] } else { sum })
+        }
+        let out = Vec.new<f64>()
+        for k in orders { out.push(if k > n { std.f64.NAN } else { l[k - 1] }) }
+        out
+    }, 0)
+}
+
+/// The number t that balances the numbers above it, weighing `alpha`, against those below it, weighing 1 - `alpha`, by their distance.
+pub fn expectile(a: nd.Array<f64>, alpha: f64 = 0.5, o: Weighted = Weighted {}) -> nd.Array<f64> requires alpha >= 0.0 && alpha <= 1.0 {
+    t_first(t_each(t_weighted(a, o), o.along, Way { paired: true }, 1, 1) { b =>
+        // The condition is linear between two neighbours, so stepping to the root of the current piece ends after a few steps.
+        let t = t_mean_by(b) { x => x }
+        for _ in 0..200 {
+            let top: f64 = 0.0
+            let bottom: f64 = 0.0
+            for i in 0..b[0].len() {
+                let w = (if b[0][i] <= t { 1.0 - alpha } else { alpha }) * (if b.len() == 2 { b[1][i] } else { 1.0 })
+                top += w * b[0][i]
+                bottom += w
+            }
+            if bottom == 0.0 || top / bottom == t { break }
+            t = top / bottom
+        }
+        [t]
+    })
+}

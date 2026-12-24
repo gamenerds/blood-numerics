@@ -1,0 +1,264 @@
+namespace optimize
+
+// What the least squares methods with a trust region share. After Coleman and Li, "An interior trust region approach for nonlinear
+// minimization subject to bounds" (1996), and Moré, "The Levenberg-Marquardt algorithm: implementation and theory" (1977).
+
+
+/// The two t at which x + t s is `delta` long, the smaller one first.
+fn intersect_trust_region(x: [f64], s: [f64], delta: f64) -> (f64, f64) {
+    let a = dot(s, s)
+    let b = dot(x, s)
+    let c = dot(x, x) - delta * delta
+    let d = std.f64.sqrt(b * b - a * c)
+    let q = -(b + std.f64.copysign(d, b))
+    let t1 = q / a
+    let t2 = c / q
+    if t1 < t2 { (t1, t2) } else { (t2, t1) }
+}
+/// The step no longer than `delta` that makes the length of J p + f least, from the singular values `s` of J, its right vectors
+/// `v` (a row for each) and `uf`, the left ones times f. `guess` is the first guess of the multiplier. Gives the step and the multiplier.
+fn solve_lsq_trust_region(n: u64, m: u64, uf: [f64], s: [f64], v: [f64], delta: f64, guess: f64) -> (Vec<f64>, f64) {
+    let k = s.len()
+    let suf = times(s, uf)
+    let full_rank = m >= n && s[k - 1] > EPS * m.to_f64() * s[0]
+    if full_rank {
+        let p = rows_added(v, std.Vec.from_fn(k, { i => -uf[i] / s[i] }), k, n)
+        if norm2(p) <= delta { return (p, 0.0) }
+    }
+    let upper = norm2(suf) / delta
+    let lower: f64 = 0.0
+    if full_rank {
+        let (phi, slope) = too_long(0.0, suf, s, delta)
+        lower = -phi / slope
+    }
+    let middle = std.f64.max(0.001 * upper, std.f64.sqrt(lower * upper))
+    let alpha = if !full_rank && guess == 0.0 { middle } else { guess }
+    for _ in 0..10 {
+        if alpha < lower || alpha > upper { alpha = std.f64.max(0.001 * upper, std.f64.sqrt(lower * upper)) }
+        let (phi, slope) = too_long(alpha, suf, s, delta)
+        if phi < 0.0 { upper = alpha }
+        let ratio = phi / slope
+        lower = std.f64.max(lower, alpha - ratio)
+        alpha -= (phi + delta) * ratio / delta
+        if std.f64.abs(phi) < 0.01 * delta { break }
+    }
+    let p = rows_added(v, std.Vec.from_fn(k, { i => -suf[i] / (s[i] * s[i] + alpha) }), k, n)
+    (scaled(p, delta / norm2(p)), alpha)
+}
+/// By how much the step for a multiplier is longer than `delta`, and the derivative of that.
+priv fn too_long(alpha: f64, suf: [f64], s: [f64], delta: f64) -> (f64, f64) {
+    let long: f64 = 0.0
+    let slope: f64 = 0.0
+    for i in 0..s.len() {
+        let d = s[i] * s[i] + alpha
+        long += (suf[i] / d) * (suf[i] / d)
+        slope += suf[i] * suf[i] / (d * d * d)
+    }
+    long = std.f64.sqrt(long)
+    (long - delta, -slope / long)
+}
+/// The least of 0.5 p B p + g p for p of two numbers no longer than `delta`; `b` is symmetric, four numbers.
+fn solve_trust_region_2d(b: [f64], g: [f64], delta: f64) -> (f64, f64) {
+    if b[0] > 0.0 {
+        // Cholesky: b = r' r
+        let r0 = std.f64.sqrt(b[0])
+        let r1 = b[1] / r0
+        let left = b[3] - r1 * r1
+        if left > 0.0 {
+            let r2 = std.f64.sqrt(left)
+            let y0 = -g[0] / r0
+            let p1 = (-g[1] - r1 * y0) / r2 / r2
+            let p0 = (y0 - r1 * p1) / r0
+            if p0 * p0 + p1 * p1 <= delta * delta { return (p0, p1) }
+        }
+    }
+    let a = b[0] * delta * delta
+    let q = b[1] * delta * delta
+    let c = b[3] * delta * delta
+    let d = g[0] * delta
+    let f = g[1] * delta
+    let best = std.f64.INFINITY
+    let out = (0.0f64, 0.0f64)
+    let first = true
+    let quartic = [-q + d, 2.0 * (a - c + f), 6.0 * q, 2.0 * (-a + c + f), -q - d]
+    if (try { nd.roots(quartic)? }) is .Ok(roots) {
+        for z in roots.data {
+            if z.im != 0.0 { continue }
+            let t = sharpened(quartic, z.re)
+            let p0 = delta * (2.0 * t / (1.0 + t * t))
+            let p1 = delta * ((1.0 - t * t) / (1.0 + t * t))
+            let value = 0.5 * (p0 * (b[0] * p0 + b[1] * p1) + p1 * (b[2] * p0 + b[3] * p1)) + (g[0] * p0 + g[1] * p1)
+            if value < best || first {
+                best = value
+                out = (p0, p1)
+                first = false
+            }
+        }
+    }
+    out
+}
+/// A root with all its digits: next to one that is far larger only the size of a small one is right at first.
+priv fn sharpened(c: [f64], t: f64) -> f64 {
+    let (off, slope) = value_and_slope(c, t)
+    let out = t
+    for _ in 0..4 {
+        let next = out - off / slope
+        let (rest, bend) = value_and_slope(c, next)
+        if !(std.f64.abs(rest) < std.f64.abs(off)) { break }
+        out = next
+        off = rest
+        slope = bend
+    }
+    out
+}
+priv fn value_and_slope(c: [f64], t: f64) -> (f64, f64) {
+    let v: f64 = 0.0
+    let s: f64 = 0.0
+    for a in c {
+        s = s * t + v
+        v = v * t + a
+    }
+    (v, s)
+}
+/// The new radius, and what was gained as a share of what was promised.
+fn update_tr_radius(delta: f64, gained: f64, promised: f64, long: f64, at_edge: bool) -> (f64, f64) {
+    let ratio = if promised > 0.0 { gained / promised } else if promised == 0.0 && gained == 0.0 { 1.0 } else { 0.0 }
+    if ratio < 0.25 { return (0.25 * long, ratio) }
+    (if ratio > 0.75 && at_edge { delta * 2.0 } else { delta }, ratio)
+}
+/// a and b of a t^2 + b t, the value of 0.5 |J s t|^2 + 0.5 diag (s t)^2 + g s t. An empty `diag` is 0.
+fn quadratic_1d(j: Matrix, g: [f64], s: [f64], diag: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> (f64, f64) {
+    let v = j.dot(s, tell)
+    (0.5 * (dot(v, v) + diag_part(s, diag, s)), dot(g, s))
+}
+/// The same from the place s0, with the constant.
+fn quadratic_1d_from(j: Matrix, g: [f64], s: [f64], diag: [f64], s0: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> (f64, f64, f64) {
+    let v = j.dot(s, tell)
+    let u = j.dot(s0, tell)
+    (0.5 * (dot(v, v) + diag_part(s, diag, s)), dot(g, s) + dot(u, v) + diag_part(s0, diag, s), 0.5 * dot(u, u) + dot(g, s0) + 0.5 * diag_part(s0, diag, s0))
+}
+priv fn diag_part(a: [f64], diag: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    if diag.len() > 0 { for i in 0..a.len() { sum += a[i] * diag[i] * b[i] } }
+    sum
+}
+/// Where in [lb, ub] a t^2 + b t + c is least, and its value there.
+fn minimize_quadratic_1d(a: f64, b: f64, lb: f64, ub: f64, c: f64) -> (f64, f64) {
+    let best = lb
+    let value = lb * (a * lb + b) + c
+    let try_t = [ub, -0.5 * b / a]
+    for k in 0..2 {
+        let t = try_t[k]
+        if k == 1 && !(a != 0.0 && lb < t && t < ub) { continue }
+        let y = t * (a * t + b) + c
+        if y < value || (std.f64.is_nan(y) && !std.f64.is_nan(value)) {
+            best = t
+            value = y
+        }
+    }
+    (best, value)
+}
+fn evaluate_quadratic(j: Matrix, g: [f64], s: [f64], diag: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}) -> f64 {
+    let v = j.dot(s, tell)
+    0.5 * (dot(v, v) + diag_part(s, diag, s)) + dot(s, g)
+}
+fn in_bounds(x: [f64], lb: [f64], ub: [f64]) -> bool {
+    for i in 0..x.len() { if !(x[i] >= lb[i] && x[i] <= ub[i]) { return false } }
+    true
+}
+/// How far along s from x the first bound is, and for each variable whether it meets its bound there: -1 the lower, 1 the upper one.
+fn step_size_to_bound(x: [f64], s: [f64], lb: [f64], ub: [f64]) -> (f64, Vec<i64>) {
+    let steps = std.Vec.filled(x.len(), std.f64.INFINITY)
+    let least = std.f64.INFINITY
+    for i in 0..x.len() {
+        if s[i] != 0.0 { steps[i] = std.f64.maximum((lb[i] - x[i]) / s[i], (ub[i] - x[i]) / s[i]) }
+        least = std.f64.minimum(least, steps[i])
+    }
+    (least, std.Vec.from_fn(x.len(), { i => if steps[i] != least || s[i] == 0.0 { 0 } else if s[i] > 0.0 { 1 } else { -1 } }))
+}
+/// -1 for a variable at its lower bound, 1 at its upper one, to `rtol` of the bound's size.
+fn find_active_constraints(x: [f64], lb: [f64], ub: [f64], rtol: f64) -> Vec<i64> {
+    std.Vec.from_fn(x.len(), { i =>
+        let low = x[i] - lb[i]
+        let up = ub[i] - x[i]
+        if rtol == 0.0 {
+            if x[i] >= ub[i] { 1 } else if x[i] <= lb[i] { -1 } else { 0 }
+        } else if std.f64.is_finite(ub[i]) && up <= std.f64.min(low, rtol * std.f64.max(1.0, std.f64.abs(ub[i]))) {
+            1
+        } else if std.f64.is_finite(lb[i]) && low <= std.f64.min(up, rtol * std.f64.max(1.0, std.f64.abs(lb[i]))) {
+            -1
+        } else {
+            0
+        }
+    })
+}
+/// x moved off the bounds: by the least there is for `rstep` 0, otherwise by that share of the bound's size.
+fn make_strictly_feasible(x: [f64], lb: [f64], ub: [f64], rstep: f64) -> Vec<f64> {
+    let active = find_active_constraints(x, lb, ub, rstep)
+    std.Vec.from_fn(x.len(), { i =>
+        let v = if active[i] == -1 {
+            if rstep == 0.0 { next_after(lb[i], ub[i]) } else { lb[i] + rstep * std.f64.max(1.0, std.f64.abs(lb[i])) }
+        } else if active[i] == 1 {
+            if rstep == 0.0 { next_after(ub[i], lb[i]) } else { ub[i] - rstep * std.f64.max(1.0, std.f64.abs(ub[i])) }
+        } else {
+            x[i]
+        }
+        if v < lb[i] || v > ub[i] { 0.5 * (lb[i] + ub[i]) } else { v }
+    })
+}
+/// The number after x on the way to `to`.
+fn next_after(x: f64, to: f64) -> f64 {
+    if x == to || std.f64.is_nan(x) || std.f64.is_nan(to) { return if x == to { to } else { std.f64.NAN } }
+    if x == 0.0 { return if to > 0.0 { std.f64.from_bits(1) } else { -std.f64.from_bits(1) } }
+    let bits = std.f64.to_bits(x)
+    std.f64.from_bits(if (to > x) == (x > 0.0) { bits + 1 } else { bits - 1 })
+}
+/// How far each variable is from the bound that the gradient drives it to (1 without one), and the derivative of that.
+fn scaling_vector(x: [f64], g: [f64], lb: [f64], ub: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let v = std.Vec.filled(x.len(), 1.0f64)
+    let dv = zeros(x.len())
+    for i in 0..x.len() {
+        if g[i] < 0.0 && std.f64.is_finite(ub[i]) {
+            v[i] = ub[i] - x[i]
+            dv[i] = -1.0
+        }
+        if g[i] > 0.0 && std.f64.is_finite(lb[i]) {
+            v[i] = x[i] - lb[i]
+            dv[i] = 1.0
+        }
+    }
+    (v, dv)
+}
+/// Numbers beyond a bound thrown back from it, as often as it takes.
+fn reflected(y: [f64], lb: [f64], ub: [f64]) -> Vec<f64> {
+    if in_bounds(y, lb, ub) { return y.to_vec() }
+    std.Vec.from_fn(y.len(), { i =>
+        let low = std.f64.is_finite(lb[i])
+        let up = std.f64.is_finite(ub[i])
+        if low && up {
+            let d = ub[i] - lb[i]
+            let t = nd.modulo(y[i] - lb[i], 2.0 * d)
+            lb[i] + std.f64.min(t, 2.0 * d - t)
+        } else if low {
+            std.f64.max(y[i], 2.0 * lb[i] - y[i])
+        } else if up {
+            std.f64.min(y[i], 2.0 * ub[i] - y[i])
+        } else {
+            y[i]
+        }
+    })
+}
+/// The lengths of the columns, never less than `old`; without old ones a 0 becomes 1.
+fn column_scale(j: Matrix, old: [f64]) -> Vec<f64> {
+    let s = j.column_squares()
+    std.Vec.from_fn(s.len(), { i =>
+        let v = std.f64.sqrt(s[i])
+        if old.len() > 0 { std.f64.maximum(v, old[i]) } else if v == 0.0 { 1.0 } else { v }
+    })
+}
+/// The status of a step: 2 when the cost hardly fell, 3 when x hardly moved, 4 for both, 0 to go on.
+fn check_termination(gained: f64, cost: f64, moved: f64, size: f64, ratio: f64, ftol: f64, xtol: f64) -> i64 {
+    let by_f = gained < ftol * cost && ratio > 0.25
+    let by_x = moved < xtol * (xtol + size)
+    if by_f && by_x { 4 } else if by_f { 2 } else if by_x { 3 } else { 0 }
+}

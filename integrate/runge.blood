@@ -1,0 +1,130 @@
+namespace integrate
+
+/// A Runge-Kutta method: `a` is the triangle below the diagonal, row after row; `p` has a row for each stage with the powers of the dense output.
+struct Tableau { stages: u64, a: Vec<f64>, b: Vec<f64>, c: Vec<f64>, e: Vec<f64>, p: Vec<f64> }
+/// P. Bogacki and L. F. Shampine, A 3(2) pair of Runge-Kutta formulas, Applied Mathematics Letters 2 (1989), 321-325.
+priv const A23: [f64; 3] = [0.5, 0.0, 0.75]
+priv const B23: [f64; 3] = [
+    0.2222222222222222, 0.3333333333333333, 0.4444444444444444,
+]
+priv const C23: [f64; 3] = [0.0, 0.5, 0.75]
+priv const E23: [f64; 4] = [
+    0.06944444444444445, -0.08333333333333333, -0.1111111111111111, 0.125,
+]
+priv const P23: [f64; 12] = [
+    1.0, -1.3333333333333333, 0.5555555555555556, 0.0, 1.0, -0.6666666666666666, 0.0, 1.3333333333333333, -0.8888888888888888, 0.0, -1.0,
+    1.0,
+]
+/// J. R. Dormand and P. J. Prince, A family of embedded Runge-Kutta formulae, Journal of Computational and Applied Mathematics 6 (1980), 19-26, and
+/// for the dense output L. F. Shampine, Some practical Runge-Kutta formulas, Mathematics of Computation 46 (1986), 135-150.
+priv const A45: [f64; 15] = [
+    0.2, 0.075, 0.225, 0.9777777777777777, -3.7333333333333334, 3.5555555555555554, 2.9525986892242035, -11.595793324188385,
+    9.822892851699436, -0.2908093278463649, 2.8462752525252526, -10.757575757575758, 8.906422717743473, 0.2784090909090909,
+    -0.2735313036020583,
+]
+priv const B45: [f64; 6] = [
+    0.09114583333333333, 0.0, 0.44923629829290207, 0.6510416666666666, -0.322376179245283, 0.13095238095238096,
+]
+priv const C45: [f64; 6] = [0.0, 0.2, 0.3, 0.8, 0.8888888888888888, 1.0]
+priv const E45: [f64; 7] = [
+    -0.0012326388888888888, 0.0, 0.0042527702905061394, -0.03697916666666667, 0.05086379716981132, -0.0419047619047619, 0.025,
+]
+priv const P45: [f64; 28] = [
+    1.0, -2.8535800653862835, 3.0717434641059005, -1.1270175653862835, 0.0, 0.0, 0.0, 0.0, 0.0, 4.023133379230305, -6.249321565289,
+    2.675424484351598, 0.0, -3.7324019615885042, 10.068970589843675, -5.685526961588504, 0.0, 2.5548038301849423, -6.399112377351017,
+    3.5219323679207912, 0.0, -1.3744241142186024, 3.272657752246729, -1.7672812570757455, 0.0, 1.3824689317781436, -3.764937863556287,
+    2.382468931778144,
+]
+fn tableau(m: Method) -> Tableau {
+    match m {
+        .RK23 => Tableau { stages: 3, a: A23.to_vec(), b: B23.to_vec(), c: C23.to_vec(), e: E23.to_vec(), p: P23.to_vec() },
+        .RK45 => Tableau { stages: 6, a: A45.to_vec(), b: B45.to_vec(), c: C45.to_vec(), e: E45.to_vec(), p: P45.to_vec() },
+        _ => Tableau { stages: 12, a: DOP_A[0..66].to_vec(), b: DOP_A[66..78].to_vec(), c: DOP_C[0..12].to_vec(), e: DOP_E5.to_vec(), p: [] },
+    }
+}
+/// y + h (a_0 k_0 + a_1 k_1 + ...)
+fn combined(y: [f64], h: f64, a: [f64], k: [f64]) -> Vec<f64> {
+    let n = y.len()
+    let sum = std.Vec.filled(n, 0.0f64)
+    for j in 0..a.len() { if a[j] != 0.0 { add_row(mut sum, k[j * n..(j + 1) * n], a[j]) } }
+    for i in 0..n { sum[i] = y[i] + h * sum[i] }
+    sum
+}
+/// The combinations of the slopes whose weights are the columns of `p`.
+priv fn columns(p: [f64], count: u64, k: [f64], n: u64, h: f64) -> Vec<f64> {
+    let out = std.Vec.filled(count * n, 0.0f64)
+    for s in 0..p.len() / count { for c in 0..count { if p[s * count + c] != 0.0 { add_row(mut out[c * n..(c + 1) * n], k[s * n..(s + 1) * n], h * p[s * count + c]) } } }
+    out
+}
+fn OdeSolver.runge_step(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }) -> bool {
+    let w = tableau(s.method)
+    let m = s.y.len()
+    if s.stages.len() == 0 { s.stages = std.Vec.filled((if s.method == .DOP853 { 16 } else { w.stages + 1 }) * m, 0.0f64) }
+    let least = 10.0 * spacing(s.t, s.direction)
+    let size = if s.h_abs > s.max_step { s.max_step } else if s.h_abs < least { least } else { s.h_abs }
+    let power = match s.method { .RK23 => -1.0 / 3.0, .RK45 => -0.2, _ => -0.125 }
+    let rejected = false
+    while true {
+        if size < least { return false }
+        let to = s.t + size * s.direction
+        if s.direction * (to - s.t_bound) > 0.0 { to = s.t_bound }
+        let h = to - s.t
+        size = std.f64.abs(h)
+        for i in 0..m { s.stages[i] = s.slope[i] }
+        let row: u64 = 0
+        for i in 1..w.stages {
+            let there = combined(s.y, h, w.a[row..row + i], s.stages)
+            f(s.t + w.c[i] * h, there, mut s.stages[i * m..(i + 1) * m])
+            row += i
+        }
+        let y = combined(s.y, h, w.b, s.stages)
+        f(s.t + h, y, mut s.stages[w.stages * m..(w.stages + 1) * m])
+        s.nfev += w.stages
+        let error = s.runge_error(w, h, y)
+        if error < 1.0 {
+            let factor = if error == 0.0 { 10.0 } else { lower(10.0, 0.9 * std.f64.pow(error, power)) }
+            s.h_abs = size * (if rejected { lower(1.0, factor) } else { factor })
+            s.slope = s.stages[w.stages * m..(w.stages + 1) * m].to_vec()
+            s.y_old = s.y.clone()
+            s.y = y
+            s.t = to
+            return true
+        }
+        size *= upper(0.2, 0.9 * std.f64.pow(error, power))
+        rejected = true
+    }
+    false
+}
+priv fn OdeSolver.runge_error(s: OdeSolver, w: Tableau, h: f64, y: [f64]) -> f64 {
+    let m = y.len()
+    let scale = s.scale_of_two(s.y, y)
+    let zero = std.Vec.filled(m, 0.0f64)
+    if s.method != .DOP853 { return mean_norm(combined(zero, h, w.e, s.stages), scale, s.complex) }
+    let root = std.f64.sqrt(s.n.to_f64())
+    let fifth = mean_norm(combined(zero, 1.0, DOP_E5, s.stages), scale, s.complex) * root
+    let third = mean_norm(combined(zero, 1.0, DOP_E3, s.stages), scale, s.complex) * root
+    if fifth == 0.0 && third == 0.0 { return 0.0 }
+    std.f64.abs(h) * (fifth * fifth) / std.f64.sqrt((fifth * fifth + 0.01 * (third * third)) * s.n.to_f64())
+}
+fn OdeSolver.runge_dense(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, old: f64) -> DenseOutput {
+    let w = tableau(s.method)
+    let m = s.y.len()
+    let h = s.t - old
+    if s.method != .DOP853 { return DenseOutput { t_old: old, t: s.t, kind: .Powers, base: s.y_old.clone(), rows: columns(w.p, w.p.len() / (w.stages + 1), s.stages, m, h), h } }
+    let row: u64 = 78
+    for i in 13..16u64 {
+        let there = combined(s.y_old, h, DOP_A[row..row + i], s.stages)
+        f(old + DOP_C[i] * h, there, mut s.stages[i * m..(i + 1) * m])
+        row += i
+    }
+    s.nfev += 3
+    let rows = std.Vec.filled(7 * m, 0.0f64)
+    for i in 0..m {
+        let long = s.y[i] - s.y_old[i]
+        rows[i] = long
+        rows[m + i] = h * s.stages[i] - long
+        rows[2 * m + i] = 2.0 * long - h * (s.slope[i] + s.stages[i])
+    }
+    for r in 0..4u64 { for k in 0..16u64 { if DOP_D[r * 16 + k] != 0.0 { add_row(mut rows[(3 + r) * m..(4 + r) * m], s.stages[k * m..(k + 1) * m], h * DOP_D[r * 16 + k]) } } }
+    DenseOutput { t_old: old, t: s.t, kind: .Dop853, base: s.y_old.clone(), rows, h }
+}

@@ -1,0 +1,169 @@
+namespace integrate
+
+@derive(Copy, Eq)
+pub enum Integrator { Vode, Zvode, Lsoda, Dopri5, Dop853 }
+@derive(Copy, Eq)
+pub enum Multistep { Adams, Bdf }
+pub struct OdeOptions {
+    pub integrator: Integrator = .Vode
+    /// The error of each unknown is kept below atol + rtol |y|. One number, or one for each unknown.
+    pub rtol: Vec<f64> = [1e-6]
+    pub atol: Vec<f64> = [1e-12]
+    /// the most steps in one call
+    pub nsteps: u64 = 500
+    /// 0 is no limit, and for the first step the solver's own choice
+    pub max_step: f64 = 0.0
+    pub min_step: f64 = 0.0
+    pub first_step: f64 = 0.0
+    /// The unknowns are complex: a real part and an imaginary part in turn. Zvode takes them so always; for the others they are twice as many
+    /// real unknowns.
+    pub complex: bool = false
+    /// Vode and Zvode: Adams methods for problems that are not stiff, or backward differentiation
+    pub method: Multistep = .Adams
+    pub order: u64 = 12
+    /// Vode and Zvode: solve each step with derivatives from differences, instead of repeated substitution
+    pub with_jacobian: bool = false
+    /// The function `jac` gives the derivatives.
+    pub jac: bool = false
+    /// How many diagonals below and above the main one are not zero. `jac` then writes `lband + uband + 1` rows, with df_i / dy_j in row
+    /// i - j + uband and column j.
+    pub lband: Option<u64> = .None
+    pub uband: Option<u64> = .None
+    /// Lsoda: the highest orders for problems that are not stiff and for those that are
+    pub max_order_ns: u64 = 12
+    pub max_order_s: u64 = 5
+    /// Dopri5 and Dop853
+    pub safety: f64 = 0.9
+    /// how much longer a step may become at once, 10 and 6 without a choice, and how much shorter, 0.2 and 0.3
+    pub ifactor: Option<f64> = .None
+    pub dfactor: Option<f64> = .None
+    /// how much the error of the step before counts; 0 means 0.04 for Dopri5
+    pub beta: f64 = 0.0
+}
+/// A solution that is asked for at one time after another. The function is given to every call anew.
+pub struct Ode {
+    pub t: f64
+    pub y: Vec<f64>
+    /// Above zero when all went well; the meaning of the numbers is in `message`. 0 before the first call.
+    pub istate: i64 = 0
+    integrator: Integrator
+    /// `jac` gives complex numbers for a solver of real ones.
+    doubled: bool = false
+    ml: u64 = 0
+    mu: u64 = 0
+    banded: bool = false
+    vode: Vode = Vode {}
+    lsoda: Lsoda = Lsoda {}
+    dop: Dop = Dop {}
+}
+pub fn Ode.start(y0: [f64], t0: f64, o: OdeOptions = OdeOptions {}) -> Ode {
+    let pairs = o.complex || o.integrator == .Zvode
+    assert !pairs || y0.len() % 2 == 0
+    assert o.max_step >= 0.0 && o.min_step >= 0.0
+    let real = o.integrator != .Zvode
+    let n = if real { y0.len() } else { y0.len() / 2 }
+    let hmxi = if o.max_step > 0.0 { 1.0 / o.max_step } else { 0.0 }
+    let banded = o.lband is .Some(_) || o.uband is .Some(_)
+    let (ml, mu) = (o.lband ?? 0, o.uband ?? 0)
+    let s = Ode { t: t0, y: y0.to_vec(), integrator: o.integrator, doubled: real && pairs, banded, ml, mu }
+    // the diagonals of the matrix of real numbers that stands for a complex one
+    if real && pairs && banded {
+        ml = 2 * ml + 1
+        mu = 2 * mu + 1
+    }
+    assert !banded || (ml < n && mu < n)
+    match o.integrator {
+        .Vode | .Zvode => {
+            let bdf = o.method == .Bdf
+            let iteration: VodeIteration = if o.jac { .Given } else if banded { if ml == 0 && mu == 0 { .Diagonal } else { .Differences } } else if o.with_jacobian { .Differences } else { .Functional }
+            s.vode = Vode { n, complex: !real, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n), meth: if bdf { 2 } else { 1 }, iteration, banded, ml, mu, maxord: highest_order(o.order, if bdf { 5 } else { 12 }), mxstep: if o.nsteps == 0 { 500 } else { o.nsteps }, hmxi, hmin: o.min_step, first_step: o.first_step }
+        }
+        .Lsoda => s.lsoda = Lsoda { n, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n), given: o.jac, banded, ml, mu, first_step: o.first_step, hmxi, hmin: o.min_step, mxstep: if o.nsteps == 0 { 500 } else { o.nsteps }, mxordn: highest_order(o.max_order_ns, 12), mxords: highest_order(o.max_order_s, 5) },
+        _ => {
+            let eighth = o.integrator == .Dop853
+            assert o.safety > 1e-4 && o.safety < 1.0 && o.beta <= 0.2
+            let beta = if o.beta < 0.0 { 0.0 } else if o.beta == 0.0 && !eighth { 0.04 } else { o.beta }
+            s.dop = Dop { eighth, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n), nsteps: if o.nsteps == 0 { 100000 } else { o.nsteps }, max_step: o.max_step, first_step: o.first_step, safety: o.safety, ifactor: o.ifactor ?? (if eighth { 6.0 } else { 10.0 }), dfactor: o.dfactor ?? (if eighth { 0.3 } else { 0.2 }), beta }
+        }
+    }
+    s
+}
+pub fn Ode.successful(s: Ode) -> bool { s.istate >= 0 }
+pub fn Ode.message(s: Ode) -> str {
+    if s.integrator == .Dopri5 || s.integrator == .Dop853 {
+        return match s.istate {
+            1 => "computation successful",
+            2 => "computation successful (interrupted by solout)",
+            -2 => "larger nsteps is needed",
+            -3 => "step size becomes too small",
+            -4 => "problem is probably stiff (interrupted)",
+            _ => "",
+        }
+    }
+    match s.istate {
+        2 => "Integration successful.",
+        -1 => "Excess work done on this call. (Perhaps wrong method.)",
+        -2 => "Excess accuracy requested. (Tolerances too small.)",
+        -3 => "Illegal input detected.",
+        -4 => "Repeated error test failures. (Check all input.)",
+        -5 => "Repeated convergence failures. (Perhaps bad Jacobian supplied or wrong choice of method or tolerances.)",
+        -6 => "Error weight became zero during problem. (Solution component i vanished, and atol or atol[i] = 0.)",
+        _ => "",
+    }
+}
+
+/// Goes on to the time `to` and gives the unknowns there; `successful` tells whether they are.
+pub fn Ode.integrate(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, to: f64) -> Vec<f64> { s.run({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, { _, _ => true }, to, .At) }
+/// The same with the function for the derivatives, for `jac: true`.
+pub fn Ode.integrate_with(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, to: f64) -> Vec<f64> { s.run({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, { _, _ => true }, to, .At) }
+/// Dopri5 and Dop853: at the beginning and after each step `goes_on(t, y)` is asked, and the integration stops when it says no.
+pub fn Ode.integrate_while(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, goes_on: (f64, [f64]) -> bool from { goes_on }, to: f64) -> Vec<f64> {
+    assert s.integrator == .Dopri5 || s.integrator == .Dop853
+    s.run({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, { t, y => goes_on(t, y) }, to, .At)
+}
+/// One step of Vode, Zvode or Lsoda in the direction of `to`.
+pub fn Ode.step(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, to: f64) -> Vec<f64> { s.step_with({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, to) }
+pub fn Ode.step_with(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, to: f64) -> Vec<f64> {
+    assert s.integrator != .Dopri5 && s.integrator != .Dop853
+    s.run({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, { _, _ => true }, to, .Step)
+}
+/// Goes on with Vode, Zvode or Lsoda to the end of the first step that reaches `to`.
+pub fn Ode.relax(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, to: f64) -> Vec<f64> { s.relax_with({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, to) }
+pub fn Ode.relax_with(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, to: f64) -> Vec<f64> {
+    assert s.integrator != .Dopri5 && s.integrator != .Dop853
+    s.run({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, { _, _ => true }, to, .Past)
+}
+priv fn Ode.run(mut s: Ode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, goes_on: (f64, [f64]) -> bool from { goes_on }, to: f64, task: Task) -> Vec<f64> {
+    let y = s.y.clone()
+    let (doubled, banded, ml, mu, n) = (s.doubled, s.banded, s.ml, s.mu, y.len() / 2)
+    let (t, state) = match s.integrator {
+        .Vode | .Zvode => s.vode.run({ t, y, out => f(t, y, mut out) }, { t, y, out => derivatives({ t, y, out => jac(t, y, mut out) }, t, y, doubled, n, banded, ml, mu, mut out) }, mut y, s.t, to, task),
+        .Lsoda => s.lsoda.run({ t, y, out => f(t, y, mut out) }, { t, y, out => derivatives({ t, y, out => jac(t, y, mut out) }, t, y, doubled, n, banded, ml, mu, mut out) }, mut y, s.t, to, task, 0.0),
+        _ => s.dop.run({ t, y, out => f(t, y, mut out) }, { t, y => goes_on(t, y) }, mut y, s.t, to),
+    }
+    s.t = t
+    s.istate = if state == 1 && s.dop.rtol.len() == 0 { 2 } else { state }
+    s.y = y.clone()
+    y
+}
+/// The matrix `jac` writes, or if it is `doubled` the matrix of real numbers for its complex one of n rows, whole or in packed form: a + b i
+/// becomes the block a, -b, b, a.
+priv fn derivatives(jac: (f64, [f64], mut [f64]) -> () from { jac }, t: f64, y: [f64], doubled: bool, n: u64, banded: bool, ml: u64, mu: u64, mut out: [f64]) {
+    if !doubled {
+        jac(t, y, mut out)
+        return
+    }
+    let rows = if banded { ml + mu + 1 } else { n }
+    let given = std.Vec.filled(2 * rows * n, 0.0f64)
+    jac(t, y, mut given)
+    for i in 0..n {
+        for j in 0..n {
+            if banded && (j + ml < i || i + mu < j) { continue }
+            let at = 2 * ((if banded { i + mu - j } else { i }) * n + j)
+            let (re, im) = (given[at], given[at + 1])
+            for (r, c, v) in [(2 * i, 2 * j, re), (2 * i, 2 * j + 1, -im), (2 * i + 1, 2 * j, im), (2 * i + 1, 2 * j + 1, re)] {
+                out[(if banded { r + 2 * mu + 1 - c } else { r }) * 2 * n + c] = v
+            }
+        }
+    }
+}
