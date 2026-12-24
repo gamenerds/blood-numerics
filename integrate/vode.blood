@@ -1,0 +1,584 @@
+namespace integrate
+
+/// VODE, with coefficients that follow every change of the step: P. N. Brown, G. D. Byrne and A. C. Hindmarsh, VODE, a variable-coefficient ODE
+/// solver, SIAM Journal on Scientific and Statistical Computing 10 (1989), 1038-1051. With pairs it is ZVODE.
+struct Vode {
+    n: u64 = 0
+    complex: bool = false
+    rtol: Vec<f64> = []
+    atol: Vec<f64> = []
+    /// 1 for Adams, 2 for backward differentiation
+    meth: u64 = 1
+    iteration: VodeIteration = .Functional
+    banded: bool = false
+    ml: u64 = 0
+    mu: u64 = 0
+    maxord: u64 = 12
+    mxstep: u64 = 500
+    hmxi: f64 = 0.0
+    hmin: f64 = 0.0
+    first_step: f64 = 0.0
+    begun: bool = false
+    first: bool = true
+    tn: f64 = 0.0
+    h: f64 = 0.0
+    hu: f64 = 0.0
+    hscal: f64 = 0.0
+    /// the last sizes of the step, the newest first
+    tau: Vec<f64> = []
+    nq: u64 = 1
+    l: u64 = 2
+    newq: u64 = 1
+    changed: bool = false
+    nqwait: u64 = 2
+    eta: f64 = 1.0
+    etamax: f64 = 0.0
+    nst: u64 = 0
+    nslp: u64 = 0
+    nslj: u64 = 0
+    rc: f64 = 0.0
+    prl1: f64 = 1.0
+    rl1: f64 = 1.0
+    crate: f64 = 1.0
+    acnrm: f64 = 0.0
+    conp: f64 = 0.0
+    due: bool = false
+    /// The derivatives are of this step.
+    fresh: bool = false
+    /// The iteration failed.
+    stuck: bool = false
+    el: Vec<f64> = []
+    tq: Vec<f64> = []
+    yh: Vec<f64> = []
+    ewt: Vec<f64> = []
+    savf: Vec<f64> = []
+    acor: Vec<f64> = []
+    j: Vec<f64> = []
+    held: Option<Factors> = .None
+    diagonal: Vec<fourier.Complex> = []
+    /// h rl1 when `diagonal` was made
+    hrl1: f64 = 0.0
+}
+@derive(Copy, Eq)
+enum VodeIteration { Functional, Given, Differences, Diagonal }
+@derive(Copy, Eq)
+priv enum Outcome { Good, Unsolved, Rejected }
+
+fn Vode.norm(s: Vode, v: [f64]) -> f64 {
+    let pair: u64 = if s.complex { 2 } else { 1 }
+    let sum: f64 = 0.0
+    for i in 0..v.len() {
+        let x = v[i] * s.ewt[i / pair]
+        sum += x * x
+    }
+    std.f64.sqrt(sum / s.n.to_f64())
+}
+/// The coefficients `el` of the step and the constants `tq` of the error tests, from the sizes of the last steps.
+priv fn Vode.coefficients(mut s: Vode) {
+    let nq = s.nq
+    if s.meth == 2 { s.backward_coefficients() } else if nq == 1 {
+        s.el[0] = 1.0
+        s.el[1] = 1.0
+        s.tq = [1.0, 2.0, 12.0, 0.0, 1.0]
+    } else {
+        let em = std.Vec.filled(14, 0.0f64)
+        em[0] = 1.0
+        let sum = s.h
+        for j in 1..nq {
+            if j == nq - 1 && s.nqwait == 1 { s.tq[0] = em[nq - 2] / ((s.l - 1).to_f64() * alternating(em, nq - 1, 1)) }
+            let xi = s.h / sum
+            for back in 1..=j { em[j + 1 - back] += em[j - back] * xi }
+            sum += s.tau[j - 1]
+        }
+        let em0 = alternating(em, nq, 0)
+        s.el[0] = 1.0
+        for i in 1..=nq { s.el[i] = 1.0 / em0 * em[i - 1] / i.to_f64() }
+        let xi = sum / s.h
+        s.tq[1] = xi * em0 / alternating(em, nq, 1)
+        s.tq[4] = xi / s.el[s.l - 1]
+        if s.nqwait == 1 {
+            for back in 1..=nq { em[s.l - back] += em[s.l - back - 1] / xi }
+            s.tq[2] = s.l.to_f64() * em0 / alternating(em, s.l, 1)
+        }
+    }
+    s.tq[3] = 0.1 * s.tq[1]
+}
+/// em_0 / (1 + k) - em_1 / (2 + k) + ...
+priv fn alternating(em: [f64], count: u64, k: u64) -> f64 {
+    let (sum, sign): (f64, f64) = (0.0, 1.0)
+    for i in 1..=count {
+        sum += sign * em[i - 1] / (i + k).to_f64()
+        sign = -sign
+    }
+    sum
+}
+priv fn Vode.backward_coefficients(mut s: Vode) {
+    let nq = s.nq
+    let q = nq.to_f64()
+    for j in 2..s.l { s.el[j] = 0.0 }
+    s.el[0] = 1.0
+    s.el[1] = 1.0
+    let (alph0, ahatn0, sum, xi, xis): (f64, f64, f64, f64, f64) = (-1.0, -1.0, s.h, 1.0, 1.0)
+    if nq != 1 {
+        for j in 1..nq - 1 {
+            sum += s.tau[j - 1]
+            xi = s.h / sum
+            alph0 -= 1.0 / (j + 1).to_f64()
+            for back in 1..=j + 1 { s.el[j + 2 - back] += s.el[j + 1 - back] * xi }
+        }
+        alph0 -= 1.0 / q
+        xis = -s.el[1] - alph0
+        sum += s.tau[nq - 2]
+        xi = s.h / sum
+        ahatn0 = -s.el[1] - xi
+        for back in 1..=nq { s.el[nq + 1 - back] += s.el[nq - back] * xis }
+    }
+    let t1 = 1.0 - ahatn0 + alph0
+    let t2 = 1.0 + q * t1
+    s.tq[1] = std.f64.abs(alph0 * t2 / t1)
+    s.tq[4] = std.f64.abs(t2 / (s.el[s.l - 1] * xi / xis))
+    if s.nqwait != 1 { return }
+    let below = xis / s.el[s.l - 1]
+    let t3 = alph0 + 1.0 / q
+    s.tq[0] = std.f64.abs(t3 / (1.0 - (ahatn0 + xi) + t3) / below)
+    xi = s.h / (sum + s.tau[nq - 1])
+    let t5 = alph0 - 1.0 / (q + 1.0)
+    s.tq[2] = std.f64.abs(t2 / (1.0 - (ahatn0 - xi) + t5) * xi * (s.l.to_f64() + 1.0) * t5)
+}
+/// Makes the rows of `yh` fit an order that is one higher or lower.
+priv fn Vode.fit(mut s: Vode, raise: bool) {
+    let w = s.savf.len()
+    let nq = s.nq
+    if nq == 2 && !raise { return }
+    if s.meth == 1 && raise {
+        for i in s.l * w..(s.l + 1) * w { s.yh[i] = 0.0 }
+        return
+    }
+    for j in 0..=s.maxord { s.el[j] = 0.0 }
+    if raise {
+        s.el[2] = 1.0
+        let (alph0, alph1, prod, before, sum): (f64, f64, f64, f64, f64) = (-1.0, 1.0, 1.0, 1.0, s.hscal)
+        for j in 1..nq {
+            sum += s.tau[j]
+            let xi = sum / s.hscal
+            prod *= xi
+            alph0 -= 1.0 / (j + 1).to_f64()
+            alph1 += 1.0 / xi
+            for back in 0..=j { s.el[j + 2 - back] = s.el[j + 2 - back] * before + s.el[j + 1 - back] }
+            before = xi
+        }
+        let by = (-alph0 - alph1) / prod
+        for i in 0..w { s.yh[s.l * w + i] = by * s.yh[s.maxord * w + i] }
+        let last = s.yh[s.l * w..(s.l + 1) * w].to_vec()
+        for j in 2..=nq { add_row(mut s.yh[j * w..(j + 1) * w], last, s.el[j]) }
+        return
+    }
+    // the polynomial with zeros at the last times, and for the Adams methods its integral
+    let lowest: u64 = if s.meth == 1 { 1 } else { 2 }
+    s.el[lowest] = 1.0
+    let sum: f64 = 0.0
+    for j in 0..nq - 2 {
+        sum += s.tau[j]
+        let xi = sum / s.hscal
+        for back in 0..j + 2 { s.el[j + 1 + lowest - back] = s.el[j + 1 + lowest - back] * xi + s.el[j + lowest - back] }
+    }
+    if s.meth == 1 { for j in 1..nq - 1 { s.el[j + 1] = nq.to_f64() * s.el[j] / (j + 1).to_f64() } }
+    let last = s.yh[nq * w..(nq + 1) * w].to_vec()
+    for j in 2..nq { add_row(mut s.yh[j * w..(j + 1) * w], last, -s.el[j]) }
+}
+
+/// A first step whose error at order 1 is about half of what is allowed.
+priv fn Vode.begin(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, y0: [f64], t0: f64, tout: f64) -> Option<f64> {
+    let w = y0.len()
+    let long = std.f64.abs(tout - t0)
+    let fuzz = EPS * std.f64.max(std.f64.abs(t0), std.f64.abs(tout))
+    if long < 2.0 * fuzz { return .None }
+    let (low, high) = (100.0 * fuzz, 0.1 * long)
+    for i in 0..s.n {
+        let least = 0.1 * size_at(y0, i, s.complex) + s.atol[i]
+        let slope = size_at(s.yh[w..2 * w], i, s.complex)
+        if slope * high > least { high = least / slope }
+    }
+    let guess = std.f64.sqrt(low * high)
+    if high < low { return .Some(std.f64.copysign(guess, tout - t0)) }
+    let found = guess
+    let (there, slope) = (std.Vec.filled(w, 0.0f64), std.Vec.filled(w, 0.0f64))
+    for round in 1..=4u64 {
+        let h = std.f64.copysign(guess, tout - t0)
+        for i in 0..w { there[i] = y0[i] + h * s.yh[w + i] }
+        f(t0 + h, there, mut slope)
+        for i in 0..w { slope[i] = (slope[i] - s.yh[w + i]) / h }
+        let second = s.norm(slope)
+        found = if second * high * high > 2.0 { std.f64.sqrt(2.0 / second) } else { std.f64.sqrt(guess * high) }
+        let more = found / guess
+        if round == 4 || (more > 0.5 && more < 2.0) { break }
+        if round >= 2 && more > 2.0 {
+            found = guess
+            break
+        }
+        guess = found
+    }
+    .Some(std.f64.copysign(std.f64.min(std.f64.max(found * 0.5, low), high), tout - t0))
+}
+priv fn Vode.weigh(mut s: Vode) -> bool {
+    for i in 0..s.n {
+        let w = s.rtol[i] * size_at(s.yh, i, s.complex) + s.atol[i]
+        if w <= 0.0 { return false }
+        s.ewt[i] = 1.0 / w
+    }
+    true
+}
+/// Goes on from t to `tout`, as `task` says, and gives the time reached and 2, or a negative number for what went wrong; 1 if there was nothing to do.
+fn Vode.run(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64], t: f64, tout: f64, task: Task) -> (f64, i64) {
+    let w = y.len()
+    let before = s.nst
+    if !s.begun {
+        if tout == t { return (t, 1) }
+        let h0 = s.first_step
+        if (tout - t) * h0 < 0.0 { return (t, -3) }
+        s.first = true
+        s.tn = t
+        s.yh = std.Vec.filled((s.maxord + 1) * w, 0.0f64)
+        s.ewt = std.Vec.filled(s.n, 0.0f64)
+        s.savf = std.Vec.filled(w, 0.0f64)
+        s.acor = std.Vec.filled(w, 0.0f64)
+        s.el = std.Vec.filled(14, 0.0f64)
+        s.tau = std.Vec.filled(14, 0.0f64)
+        s.tq = std.Vec.filled(5, 0.0f64)
+        f(t, y, mut s.yh[w..2 * w])
+        for i in 0..w { s.yh[i] = y[i] }
+        if !s.weigh() { return (t, -3) }
+        if h0 == 0.0 { h0 = s.begin({ t, y, out => f(t, y, mut out) }, y, t, tout) ?? return (t, -3) }
+        let over = std.f64.abs(h0) * s.hmxi
+        if over > 1.0 { h0 /= over }
+        s.h = h0
+        for i in w..2 * w { s.yh[i] *= h0 }
+    } else if task == .At {
+        if (s.tn - tout) * s.h >= 0.0 { return s.between(mut y, tout) }
+    } else if task == .Past {
+        if (s.tn - s.hu * (1.0 + 100.0 * EPS) - tout) * s.h > 0.0 { return (t, -3) }
+        if (s.tn - tout) * s.h >= 0.0 { return s.handed(mut y, 2) }
+    }
+    while true {
+        if s.nst - before >= s.mxstep { return s.handed(mut y, -1) }
+        if !s.weigh() { return s.handed(mut y, -6) }
+        if EPS * s.norm(s.yh[0..w]) > 1.0 { return if s.nst == 0 { (t, -3) } else { s.handed(mut y, -2) } }
+        let how = s.advance({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y)
+        if how != .Good { return s.handed(mut y, if how == .Rejected { -4 } else { -5 }) }
+        s.begun = true
+        if task == .Step { return s.handed(mut y, 2) }
+        if (s.tn - tout) * s.h >= 0.0 { return if task == .At { s.between(mut y, tout) } else { s.handed(mut y, 2) } }
+    }
+    (t, -3)
+}
+priv fn Vode.handed(s: Vode, mut y: [f64], state: i64) -> (f64, i64) {
+    for i in 0..y.len() { y[i] = s.yh[i] }
+    (s.tn, state)
+}
+/// The solution at a time within the last step.
+priv fn Vode.between(s: Vode, mut y: [f64], t: f64) -> (f64, i64) {
+    let fuzz = 100.0 * EPS * std.f64.copysign(std.f64.abs(s.tn) + std.f64.abs(s.hu), s.hu)
+    if (t - (s.tn - s.hu - fuzz)) * (t - (s.tn + fuzz)) > 0.0 { return (t, -3) }
+    let x = (t - s.tn) / s.h
+    let w = y.len()
+    for i in 0..w {
+        let v = s.yh[i + s.nq * w]
+        for back in 1..=s.nq { v = s.yh[i + (s.nq - back) * w] + x * v }
+        y[i] = v
+    }
+    (t, 2)
+}
+
+/// The derivatives and the factors of I - h rl1 J; false if there are none.
+priv fn Vode.prepare(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64]) -> bool {
+    let n = s.n
+    let w = y.len()
+    let hrl1 = s.h * s.rl1
+    if s.iteration == .Diagonal { return s.prepare_diagonal({ t, y, out => f(t, y, mut out) }, mut y, hrl1) }
+    let pair: u64 = if s.complex { 2 } else { 1 }
+    let rows = if s.banded { s.ml + s.mu + 1 } else { n }
+    // derivatives from up to 50 steps ago will do as long as the iteration goes well with them
+    let anew = s.nst == 0 || s.nst > s.nslj + 50 || s.stuck
+    s.fresh = anew
+    if anew {
+        s.nslj = s.nst
+        s.j = std.Vec.filled(pair * rows * n, 0.0f64)
+        if s.iteration == .Given { jac(s.tn, y, mut s.j) } else {
+            let r0 = 1000.0 * std.f64.abs(s.h) * EPS * n.to_f64() * s.norm(s.savf)
+            if r0 == 0.0 { r0 = 1.0 }
+            let there = std.Vec.filled(w, 0.0f64)
+            let apart = std.num.min(rows, n)
+            for first in 0..apart {
+                let kept = y.to_vec()
+                for k in first..n { if (k - first) % apart == 0 { y[pair * k] += std.f64.max(std.f64.sqrt(EPS) * size_at(kept, k, s.complex), r0 / s.ewt[k]) } }
+                f(s.tn, y, mut there)
+                for k in first..n {
+                    if (k - first) % apart != 0 { continue }
+                    y[pair * k] = kept[pair * k]
+                    let r = std.f64.max(std.f64.sqrt(EPS) * size_at(kept, k, s.complex), r0 / s.ewt[k])
+                    let (from, to): (u64, u64) = if s.banded { (k - std.num.min(k, s.mu), std.num.min(k + s.ml + 1, n)) } else { (0, n) }
+                    for i in from..to {
+                        let at = if s.banded { (i + s.mu - k) * n + k } else { i * n + k }
+                        for c in 0..pair { s.j[pair * at + c] = (there[pair * i + c] - s.savf[pair * i + c]) / r }
+                    }
+                }
+            }
+        }
+    }
+    let held = if s.banded { banded_factors(s.j, n, s.ml, s.mu, hrl1, s.complex) } else { factors(Matrix { n, complex: s.complex, entries: s.j.clone() }, .None, fourier.complex(1.0, 0.0), hrl1) }
+    let good = !held.singular()
+    s.held = .Some(held)
+    good
+}
+/// Takes only the main diagonal, from one difference along the correction.
+priv fn Vode.prepare_diagonal(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, mut y: [f64], hrl1: f64) -> bool {
+    let w = y.len()
+    s.fresh = true
+    s.hrl1 = hrl1
+    let way = Vec.with_capacity<f64>(w)
+    for i in 0..w {
+        way.push(s.h * s.savf[i] - s.yh[w + i])
+        y[i] += s.rl1 * 0.1 * way[i]
+    }
+    let there = std.Vec.filled(w, 0.0f64)
+    f(s.tn, y, mut there)
+    s.diagonal = []
+    for i in 0..s.n {
+        let (r, d) = if s.complex {
+            (fourier.complex(way[2 * i], way[2 * i + 1]), fourier.complex(0.1 * way[2 * i] - s.h * (there[2 * i] - s.savf[2 * i]), 0.1 * way[2 * i + 1] - s.h * (there[2 * i + 1] - s.savf[2 * i + 1])))
+        } else { (fourier.complex(way[i], 0.0), fourier.complex(0.1 * way[i] - s.h * (there[i] - s.savf[i]), 0.0)) }
+        if std.f64.hypot(r.re, r.im) < EPS / s.ewt[i] {
+            s.diagonal.push(fourier.complex(1.0, 0.0))
+            continue
+        }
+        if d.re == 0.0 && d.im == 0.0 { return false }
+        s.diagonal.push(quotient(r.scale(0.1), d))
+    }
+    true
+}
+/// Solves (I - h rl1 J) x = b in place; false if that cannot be done.
+priv fn Vode.solve(mut s: Vode, mut b: [f64]) -> bool {
+    if s.iteration != .Diagonal {
+        let x = if s.held is .Some(held) { held.solve(.None, b) } else { b.to_vec() }
+        for i in 0..x.len() { b[i] = x[i] }
+        return true
+    }
+    let hrl1 = s.h * s.rl1
+    if hrl1 != s.hrl1 {
+        let r = hrl1 / s.hrl1
+        s.hrl1 = hrl1
+        let one = fourier.complex(1.0, 0.0)
+        for i in 0..s.n {
+            let d = one.sub(one.sub(quotient(one, s.diagonal[i])).scale(r))
+            if d.re == 0.0 && d.im == 0.0 { return false }
+            s.diagonal[i] = quotient(one, d)
+        }
+    }
+    for i in 0..s.n {
+        if s.complex {
+            let x = s.diagonal[i].mul(fourier.complex(b[2 * i], b[2 * i + 1]))
+            b[2 * i] = x.re
+            b[2 * i + 1] = x.im
+        } else { b[i] *= s.diagonal[i].re }
+    }
+    true
+}
+/// Solves for the correction `acor`; false if the iteration does not converge.
+priv fn Vode.correct(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64], after: Outcome) -> bool {
+    let w = y.len()
+    let newton = s.iteration != .Functional
+    if s.first { s.nslp = 0 }
+    if after == .Good { s.stuck = false }
+    if newton { if after == .Rejected || s.first || std.f64.abs(s.rc - 1.0) > 0.3 || s.nst >= s.nslp + 20 { s.due = true } } else { s.crate = 1.0 }
+    while true {
+        for i in 0..w { y[i] = s.yh[i] }
+        f(s.tn, y, mut s.savf)
+        if s.due {
+            let good = s.prepare({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y)
+            s.due = false
+            s.rc = 1.0
+            s.crate = 1.0
+            s.nslp = s.nst
+            if !good {
+                s.stuck = true
+                s.due = true
+                return false
+            }
+        }
+        for i in 0..w { s.acor[i] = 0.0 }
+        let (m, before): (u64, f64) = (0, 0.0)
+        while true {
+            if newton {
+                for i in 0..w { y[i] = s.rl1 * s.h * s.savf[i] - (s.rl1 * s.yh[w + i] + s.acor[i]) }
+                if !s.solve(mut y) { break }
+                // the matrix is for another step size
+                if s.meth == 2 && s.rc != 1.0 { for i in 0..w { y[i] *= 2.0 / (1.0 + s.rc) } }
+            } else { for i in 0..w { y[i] = s.rl1 * (s.h * s.savf[i] - s.yh[w + i]) - s.acor[i] } }
+            let change = s.norm(y)
+            for i in 0..w {
+                s.acor[i] += y[i]
+                y[i] = s.yh[i] + s.acor[i]
+            }
+            if m != 0 { s.crate = std.f64.max(0.3 * s.crate, change / before) }
+            if change * std.f64.min(1.0, s.crate) / s.tq[3] <= 1.0 {
+                s.fresh = false
+                s.stuck = false
+                s.acnrm = if m == 0 { change } else { s.norm(s.acor) }
+                return true
+            }
+            m += 1
+            if m == 3 || (m >= 2 && change > 2.0 * before) { break }
+            before = change
+            f(s.tn, y, mut s.savf)
+        }
+        s.due = newton
+        s.stuck = true
+        if !newton || s.fresh { return false }
+    }
+    false
+}
+priv fn Vode.rescale(mut s: Vode) {
+    let w = s.savf.len()
+    let r: f64 = 1.0
+    for j in 1..s.l {
+        r *= s.eta
+        for i in j * w..(j + 1) * w { s.yh[i] *= r }
+    }
+    s.h = s.hscal * s.eta
+    s.hscal = s.h
+    s.rc *= s.eta
+}
+priv fn Vode.at_least(s: Vode, eta: f64) -> f64 { std.f64.max(eta, s.hmin / std.f64.abs(s.h)) }
+priv fn step_growth(error: f64, power: f64, safety: f64) -> f64 { 1.0 / (std.f64.pow(safety * error, power) + 1e-6) }
+priv fn Vode.advance(mut s: Vode, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, mut y: [f64]) -> Outcome {
+    let w = y.len()
+    let told = s.tn
+    s.fresh = false
+    if s.first {
+        s.nq = 1
+        s.l = 2
+        s.tau[0] = s.h
+        s.prl1 = 1.0
+        s.rc = 0.0
+        s.etamax = 10000.0
+        s.nqwait = 2
+        s.hscal = s.h
+    } else if s.changed {
+        if s.newq != s.nq {
+            s.fit(s.newq > s.nq)
+            s.nq = s.newq
+            s.l = s.nq + 1
+            s.nqwait = s.l
+        }
+        s.rescale()
+    }
+    let (failed, unsolved, after): (u64, u64, Outcome) = (0, 0, .Good)
+    while true {
+        s.tn += s.h
+        for back in 1..=s.nq { for i in (s.nq - back) * w..s.nq * w { s.yh[i] += s.yh[i + w] } }
+        s.coefficients()
+        s.rl1 = 1.0 / s.el[1]
+        s.rc *= s.rl1 / s.prl1
+        s.prl1 = s.rl1
+        let good = s.correct({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, mut y, after)
+        let error = s.acnrm / s.tq[1]
+        if good && !(error > 1.0) {
+            s.nst += 1
+            s.hu = s.h
+            s.accept(error)
+            s.first = false
+            return .Good
+        }
+        s.tn = told
+        for back in 1..=s.nq { for i in (s.nq - back) * w..s.nq * w { s.yh[i] -= s.yh[i + w] } }
+        if !good {
+            unsolved += 1
+            s.etamax = 1.0
+            if std.f64.abs(s.h) <= s.hmin * 1.00001 || unsolved == 10 {
+                s.first = false
+                return .Unsolved
+            }
+            s.eta = s.at_least(0.25)
+            after = .Unsolved
+            s.rescale()
+            continue
+        }
+        failed += 1
+        after = .Rejected
+        if std.f64.abs(s.h) <= s.hmin * 1.00001 || failed == 7 {
+            s.first = false
+            return .Rejected
+        }
+        s.etamax = 1.0
+        if failed < 3 {
+            s.eta = std.f64.max(s.at_least(step_growth(error, 1.0 / s.l.to_f64(), 6.0)), 0.1)
+            if failed == 2 && s.eta > 0.2 { s.eta = 0.2 }
+            s.rescale()
+            continue
+        }
+        // the derivatives of higher order are taken for wrong
+        s.eta = s.at_least(0.1)
+        if s.nq == 1 {
+            s.h *= s.eta
+            s.hscal = s.h
+            s.tau[0] = s.h
+            f(s.tn, y, mut s.savf)
+            for i in 0..w { s.yh[w + i] = s.h * s.savf[i] }
+            s.nqwait = 10
+            continue
+        }
+        s.fit(false)
+        s.l = s.nq
+        s.nq -= 1
+        s.nqwait = s.l
+        s.rescale()
+    }
+    .Unsolved
+}
+/// Takes the step and chooses the order and the size of the next.
+priv fn Vode.accept(mut s: Vode, error: f64) {
+    let w = s.savf.len()
+    for back in 1..=s.nq { s.tau[s.l - back] = s.tau[s.l - back - 1] }
+    s.tau[0] = s.h
+    for j in 0..s.l { add_row(mut s.yh[j * w..(j + 1) * w], s.acor, s.el[j]) }
+    s.nqwait -= 1
+    let top = s.maxord * w
+    let highest = s.l == s.maxord + 1
+    if !highest && s.nqwait == 1 {
+        for i in 0..w { s.yh[top + i] = s.acor[i] }
+        s.conp = s.tq[4]
+    }
+    let grows = s.etamax != 1.0
+    s.newq = s.nq
+    if grows {
+        let q = s.l.to_f64()
+        s.eta = step_growth(error, 1.0 / q, 6.0)
+        if s.nqwait == 0 {
+            s.nqwait = 2
+            let (below, above): (f64, f64) = (0.0, 0.0)
+            if s.nq > 1 { below = step_growth(s.norm(s.yh[s.nq * w..s.l * w]) / s.tq[0], 1.0 / (q - 1.0), 6.0) }
+            if !highest {
+                let by = s.tq[4] / s.conp * std.f64.pow(s.h / s.tau[1], q)
+                for i in 0..w { s.savf[i] = s.acor[i] - by * s.yh[top + i] }
+                above = step_growth(s.norm(s.savf) / s.tq[2], 1.0 / (q + 1.0), 10.0)
+            }
+            if s.eta < above && above > below {
+                s.eta = above
+                s.newq = s.nq + 1
+                for i in 0..w { s.yh[top + i] = s.acor[i] }
+            } else if s.eta < above || s.eta < below {
+                s.eta = below
+                s.newq = s.nq - 1
+            }
+        }
+    } else if s.nqwait < 2 { s.nqwait = 2 }
+    s.changed = grows && !(s.eta < 1.5)
+    if s.changed {
+        s.eta = std.f64.min(s.eta, s.etamax)
+        s.eta /= std.f64.max(1.0, std.f64.abs(s.h) * s.hmxi * s.eta)
+    } else {
+        s.newq = s.nq
+        s.eta = 1.0
+    }
+    s.etamax = 10.0
+}

@@ -1,0 +1,178 @@
+namespace integrate
+
+pub struct OdeResult {
+    pub t: Vec<f64>
+    /// the unknowns at each of the times
+    pub y: Vec<Vec<f64>>
+    pub sol: Option<OdeSolution>
+    /// for each event the times at which it happened, and the unknowns then
+    pub t_events: Vec<Vec<f64>>
+    pub y_events: Vec<Vec<Vec<f64>>>
+    pub nfev: u64
+    pub njev: u64
+    pub nlu: u64
+    pub status: OdeStatus
+    pub message: str
+}
+pub fn OdeResult.success(r: OdeResult) -> bool { r.status != .Failed }
+
+/// Solves dy/dt = f(t, y), y(t0) = y0 for t from t_span.0 to t_span.1. `f(t, y, out)` writes the derivatives.
+pub fn solve_ivp(f: (f64, [f64], mut [f64]) -> () from { f }, t_span: (f64, f64), y0: [f64], o: Ivp = Ivp {}) -> OdeResult {
+    assert !(o.jac is .Given) && o.events.len() == 0
+    solve_ivp_with({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, { _, _, _ => 0.0 }, t_span, y0, o)
+}
+/// The same with the function `jac(t, y, out)` for the derivatives of f, which is used if `o.jac` is `.Given`, and `event(k, t, y)`, whose zeros are
+/// the k-th event of `o.events`.
+pub fn solve_ivp_with(f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, event: (u64, f64, [f64]) -> f64 from { event }, t_span: (f64, f64), y0: [f64], o: Ivp = Ivp {}) -> OdeResult {
+    let (t0, to) = t_span
+    let s = OdeSolver.start_with({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, t0, y0, to, o)
+    let up = to > t0
+    if o.t_eval is .Some(ts) {
+        for i in 0..ts.len() {
+            assert ts[i] >= std.f64.min(t0, to) && ts[i] <= std.f64.max(t0, to)
+            assert i == 0 || t0 == to || (if up { ts[i] > ts[i - 1] } else { ts[i] < ts[i - 1] })
+        }
+    }
+    let r = OdeResult { t: [], y: [], sol: .None, t_events: [], y_events: [], nfev: 0, njev: 0, nlu: 0, status: .Running, message: "" }
+    let pieces = Vec.new<DenseOutput>()
+    let ends: Vec<f64> = [t0]
+    if o.t_eval is .None {
+        r.t.push(t0)
+        r.y.push(y0.to_vec())
+    }
+    let given: u64 = 0
+    let signs = Vec.new<f64>()
+    let happened = std.Vec.filled(o.events.len(), 0u64)
+    for k in 0..o.events.len() {
+        signs.push(event(k, t0, y0))
+        r.t_events.push([])
+        r.y_events.push([])
+    }
+    while r.status == .Running {
+        s.step_with({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) })
+        r.status = s.status
+        if s.status == .Failed { break }
+        let (t, y) = (s.t, s.y.clone())
+        let active = Vec.new<u64>()
+        for k in 0..o.events.len() {
+            let g = event(k, t, y)
+            let (rises, falls) = (signs[k] <= 0.0 && g >= 0.0, signs[k] >= 0.0 && g <= 0.0)
+            let way = o.events[k].direction
+            if (rises && way >= 0.0) || (falls && way <= 0.0) { active.push(k) }
+            signs[k] = g
+        }
+        let due = if o.t_eval is .Some(ts) { given < ts.len() && s.direction * (ts[given] - t) <= 0.0 } else { false }
+        let piece: Option<DenseOutput> = if o.dense_output || active.len() > 0 || due { .Some(s.dense_output({ t, y, out => f(t, y, mut out) })) } else { .None }
+        for k in active { happened[k] += 1 }
+        let found = if piece is .Some(p) { times_of({ k, t, y => event(k, t, y) }, active, p) } else { [] }
+        let stops = false
+        for (_, k) in found { if o.events[k].terminal > 0 && happened[k] >= o.events[k].terminal { stops = true } }
+        if stops {
+            for i in 1..found.len() {
+                let j = i
+                while j > 0 && s.direction * found[j].0 < s.direction * found[j - 1].0 {
+                    found.swap(j, j - 1)
+                    j -= 1
+                }
+            }
+        }
+        for (at, k) in found {
+            r.t_events[k].push(at)
+            let there = if piece is .Some(p) { p.at(at) } else { y.clone() }
+            r.y_events[k].push(there.clone())
+            if stops && o.events[k].terminal > 0 && happened[k] >= o.events[k].terminal {
+                r.status = .Event
+                t = at
+                y = there
+                break
+            }
+        }
+        if o.t_eval is .Some(ts) {
+            while given < ts.len() && s.direction * (ts[given] - t) <= 0.0 {
+                if piece is .Some(p) {
+                    r.t.push(ts[given])
+                    r.y.push(p.at(ts[given]))
+                }
+                given += 1
+            }
+        }
+        // an event at the very beginning of a step adds no piece
+        let moved = o.t_eval is .Some(_) || !o.dense_output || r.t.len() < 2 || r.t[r.t.len() - 1] != t
+        if o.dense_output && moved {
+            ends.push(t)
+            if piece is .Some(p) { pieces.push(p.clone()) }
+        }
+        if o.t_eval is .None && moved {
+            r.t.push(t)
+            r.y.push(y)
+        }
+    }
+    r.message = match r.status {
+        .Failed => s.message,
+        .Event => "A termination event occurred.",
+        _ => "The solver successfully reached the end of the integration interval.",
+    }
+    if o.dense_output && pieces.len() > 0 { r.sol = .Some(OdeSolution.new(move ends, move pieces, o.method == .BDF || o.method == .LSODA)) }
+    r.nfev = s.nfev
+    r.njev = s.njev
+    r.nlu = s.nlu
+    r
+}
+/// When the events happened within a step.
+priv fn times_of(event: (u64, f64, [f64]) -> f64 from { event }, active: [u64], piece: DenseOutput) -> Vec<(f64, u64)> {
+    let out = Vec.new<(f64, u64)>()
+    for k in active { out.push((zero_between({ t => event(k, t, piece.at(t)) }, piece.t_old, piece.t), k)) }
+    out
+}
+/// A zero between a and b by the method of R. P. Brent, Algorithms for Minimization without Derivatives (1973), chapter 4, or the end nearer to zero
+/// if both have the same sign.
+fn zero_between(f: f64 -> f64 from { f }, a: f64, b: f64) -> f64 {
+    let (before, now) = (a, b)
+    let (f_before, f_now) = (f(a), f(b))
+    if f_before == 0.0 { return a }
+    if f_now == 0.0 { return b }
+    if (f_before < 0.0) == (f_now < 0.0) { return if std.f64.abs(f_before) < std.f64.abs(f_now) { a } else { b } }
+    let (other, f_other, step, last): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for _ in 0..100u64 {
+        if f_before != 0.0 && f_now != 0.0 && (f_before < 0.0) != (f_now < 0.0) {
+            other = before
+            f_other = f_before
+            step = now - before
+            last = step
+        }
+        if std.f64.abs(f_other) < std.f64.abs(f_now) {
+            before = now
+            now = other
+            other = before
+            f_before = f_now
+            f_now = f_other
+            f_other = f_before
+        }
+        let delta = (4.0 * EPS + 4.0 * EPS * std.f64.abs(now)) / 2.0
+        let half = (other - now) / 2.0
+        if f_now == 0.0 || std.f64.abs(half) < delta { return now }
+        if std.f64.abs(last) > delta && std.f64.abs(f_now) < std.f64.abs(f_before) {
+            let tried: f64 = 0.0
+            if before == other { tried = -f_now * (now - before) / (f_now - f_before) } else {
+                let one = (f_before - f_now) / (before - now)
+                let two = (f_other - f_now) / (other - now)
+                tried = -f_now * (f_other * two - f_before * one) / (two * one * (f_other - f_before))
+            }
+            if 2.0 * std.f64.abs(tried) < std.f64.min(std.f64.abs(last), 3.0 * std.f64.abs(half) - delta) {
+                last = step
+                step = tried
+            } else {
+                last = half
+                step = half
+            }
+        } else {
+            last = half
+            step = half
+        }
+        before = now
+        f_before = f_now
+        now += if std.f64.abs(step) > delta { step } else if half > 0.0 { delta } else { -delta }
+        f_now = f(now)
+    }
+    now
+}

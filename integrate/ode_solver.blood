@@ -1,0 +1,233 @@
+namespace integrate
+
+@derive(Copy, Eq)
+pub enum Method { RK23, RK45, DOP853, Radau, BDF, LSODA }
+@derive(Copy, Eq)
+pub enum OdeStatus { Running, Finished, Event, Failed }
+/// When an event is noted: at every sign change, or only at those from below (a positive direction) or from above (a negative one). The integration
+/// stops at the `terminal`-th time; 0 is never.
+@derive(Copy)
+pub struct Event { pub terminal: u64 = 0, pub direction: f64 = 0.0 }
+
+/// What `solve_ivp` and `OdeSolver` can be told. The last three are only for `solve_ivp`.
+pub struct Ivp {
+    pub method: Method = .RK45
+    /// The error of each unknown is kept below atol + rtol |y|. One number, or one for each unknown.
+    pub rtol: Vec<f64> = [1e-3]
+    pub atol: Vec<f64> = [1e-6]
+    pub first_step: Option<f64> = .None
+    pub max_step: f64 = std.f64.INFINITY
+    /// only for LSODA
+    pub min_step: f64 = 0.0
+    /// The unknowns are complex: a real part and an imaginary part in turn. Not for Radau and LSODA.
+    pub complex: bool = false
+    /// for Radau, BDF and LSODA
+    pub jac: Jac = .Differences
+    /// for Radau and BDF
+    pub jac_sparsity: Option<Sparsity> = .None
+    /// How many diagonals below and above the main one are not zero, for LSODA. The matrix is then given as `lband + uband + 1` rows, with
+    /// df_i / dy_j in row i - j + uband and column j.
+    pub lband: Option<u64> = .None
+    pub uband: Option<u64> = .None
+    pub t_eval: Option<Vec<f64>> = .None
+    pub dense_output: bool = false
+    pub events: Vec<Event> = []
+}
+
+/// A solution that goes on step by step. The function is given to every step anew.
+pub struct OdeSolver {
+    pub method: Method
+    pub t: f64
+    /// where the last step began
+    pub t_old: Option<f64> = .None
+    pub y: Vec<f64>
+    pub t_bound: f64
+    /// 1 or -1
+    pub direction: f64
+    pub status: OdeStatus = .Running
+    /// why it failed
+    pub message: str = ""
+    /// calls of the function, without those for the matrix of derivatives (LSODA counts them)
+    pub nfev: u64 = 0
+    pub njev: u64 = 0
+    pub nlu: u64 = 0
+    pub max_step: f64
+    /// the size of the next step to try
+    pub h_abs: f64 = 0.0
+    n: u64
+    complex: bool
+    rtol: Vec<f64>
+    atol: Vec<f64>
+    slope: Vec<f64> = []
+    y_old: Vec<f64> = []
+    /// RK23, RK45 and DOP853: the slopes at the stages of the last step
+    stages: Vec<f64> = []
+    newton: Newton = Newton {}
+    radau: RadauState = RadauState {}
+    bdf: BdfState = BdfState {}
+    lsoda: Lsoda = Lsoda {}
+}
+const TOO_SMALL: str = "Required step size is less than spacing between numbers."
+
+/// What Radau and BDF have in common: the matrix of derivatives and the limit of the iteration.
+struct Newton { kind: JacKind = .None, pattern: Option<Pattern> = .None, j: Matrix = Matrix { n: 0, complex: false, entries: [] }, steps: Vec<f64> = [], tol: f64 = 0.0 }
+@derive(Copy, Eq)
+enum JacKind { None, Differences, Constant, Given }
+
+/// Python's min and max of two numbers, which keep the first one if the other is nan.
+@inline fn lower(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline fn upper(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+/// The distance to the next number in a direction.
+fn spacing(t: f64, direction: f64) -> f64 {
+    if t == 0.0 { return std.f64.from_bits(1) }
+    let bits = std.f64.to_bits(std.f64.abs(t))
+    let away = (t > 0.0) == (direction > 0.0)
+    std.f64.abs(std.f64.from_bits(if away { bits + 1 } else { bits - 1 }) - std.f64.abs(t))
+}
+/// The root mean square of e / scale.
+fn mean_norm(e: [f64], scale: [f64], complex: bool) -> f64 {
+    let s: f64 = 0.0
+    let pair: u64 = if complex { 2 } else { 1 }
+    for i in 0..e.len() {
+        let v = e[i] / scale[i / pair]
+        s += v * v
+    }
+    std.f64.sqrt(s) / std.f64.sqrt(scale.len().to_f64())
+}
+fn OdeSolver.scale(s: OdeSolver, y: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(s.n)
+    for i in 0..s.n { out.push(s.atol[i] + size_at(y, i, s.complex) * s.rtol[i]) }
+    out
+}
+fn OdeSolver.scale_of_two(s: OdeSolver, a: [f64], b: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(s.n)
+    for i in 0..s.n { out.push(s.atol[i] + std.f64.max(size_at(a, i, s.complex), size_at(b, i, s.complex)) * s.rtol[i]) }
+    out
+}
+fn for_each(given: [f64], n: u64) -> Vec<f64> {
+    assert given.len() == 1 || given.len() == n
+    if given.len() == n { given.to_vec() } else { std.Vec.filled(n, given[0]) }
+}
+
+/// Starts at `t0` and goes to `t_bound`, which may be before it.
+pub fn OdeSolver.start(f: (f64, [f64], mut [f64]) -> () from { f }, t0: f64, y0: [f64], t_bound: f64, o: Ivp = Ivp {}) -> OdeSolver {
+    assert !(o.jac is .Given)
+    OdeSolver.start_with({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, t0, y0, t_bound, o)
+}
+pub fn OdeSolver.start_with(f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, t0: f64, y0: [f64], t_bound: f64, o: Ivp = Ivp {}) -> OdeSolver {
+    let n = if o.complex { y0.len() / 2 } else { y0.len() }
+    assert !o.complex || y0.len() % 2 == 0
+    assert !o.complex || (o.method != .Radau && o.method != .LSODA)
+    assert o.max_step > 0.0 && o.min_step >= 0.0
+    for v in y0 { assert std.f64.is_finite(v) }
+    let s = OdeSolver { method: o.method, t: t0, y: y0.to_vec(), t_bound, direction: if t_bound < t0 { -1.0 } else { 1.0 }, max_step: o.max_step, n, complex: o.complex, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n) }
+    for i in 0..n {
+        assert s.atol[i] >= 0.0
+        if s.rtol[i] < 100.0 * EPS { s.rtol[i] = 100.0 * EPS }
+    }
+    if o.first_step is .Some(h) { assert h > 0.0 && h <= std.f64.abs(t_bound - t0) }
+    if o.method == .LSODA {
+        s.lsoda = Lsoda.new(n, o)
+        s.lsoda.first_step = (o.first_step ?? 0.0) * s.direction
+        return s
+    }
+    s.slope = std.Vec.filled(y0.len(), 0.0f64)
+    s.nfev = 1
+    f(t0, y0, mut s.slope)
+    let order: f64 = match o.method { .RK23 => 2.0, .RK45 => 4.0, .DOP853 => 7.0, .Radau => 3.0, _ => 1.0 }
+    s.h_abs = if o.first_step is .Some(h) { h } else { s.first({ t, y, out => f(t, y, mut out) }, order) }
+    if o.method == .Radau || o.method == .BDF {
+        let least: f64 = std.f64.INFINITY
+        for r in s.rtol { least = std.f64.min(least, r) }
+        s.newton.tol = upper(10.0 * EPS / least, lower(0.03, std.f64.sqrt(least)))
+        if o.jac_sparsity is .Some(p) { s.newton.pattern = .Some(Pattern.of(Sparsity { rows: p.rows.clone(), cols: p.cols.clone() }, n)) }
+        if o.jac is .Constant(m) {
+            s.newton.j = arranged(m, n, s.newton.pattern, o.complex)
+            s.newton.kind = .Constant
+        } else {
+            s.newton.kind = if o.jac is .Given { .Given } else { .Differences }
+            let now = s.slope.clone()
+            if o.method == .BDF && s.newton.kind == .Differences { f(t0, y0, mut now) }
+            s.newton.j = s.derivatives({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, t0, y0, now)
+        }
+    }
+    if o.method == .BDF { s.bdf = BdfState.new(s) }
+    s
+}
+/// The first step after E. Hairer, S. P. Norsett and G. Wanner, Solving Ordinary Differential Equations I, section II.4.
+priv fn OdeSolver.first(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, order: f64) -> f64 {
+    if s.n == 0 { return std.f64.INFINITY }
+    let long = std.f64.abs(s.t_bound - s.t)
+    if long == 0.0 { return 0.0 }
+    let scale = s.scale(s.y)
+    let d0 = mean_norm(s.y, scale, s.complex)
+    let d1 = mean_norm(s.slope, scale, s.complex)
+    let h0 = lower(if d0 < 1e-5 || d1 < 1e-5 { 1e-6 } else { 0.01 * d0 / d1 }, long)
+    let there = Vec.with_capacity<f64>(s.y.len())
+    for i in 0..s.y.len() { there.push(s.y[i] + h0 * s.direction * s.slope[i]) }
+    let next = std.Vec.filled(s.y.len(), 0.0f64)
+    s.nfev += 1
+    f(s.t + h0 * s.direction, there, mut next)
+    for i in 0..next.len() { next[i] -= s.slope[i] }
+    let d2 = mean_norm(next, scale, s.complex) / h0
+    let h1 = if d1 <= 1e-15 && d2 <= 1e-15 { upper(1e-6, h0 * 1e-3) } else { std.f64.pow(0.01 / upper(d1, d2), 1.0 / (order + 1.0)) }
+    lower(lower(lower(100.0 * h0, h1), long), s.max_step)
+}
+/// The matrix of derivatives at a place where the function is `now`.
+fn OdeSolver.derivatives(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, t: f64, y: [f64], now: [f64]) -> Matrix {
+    s.njev += 1
+    if s.newton.kind == .Given {
+        let total = if s.newton.pattern is .Some(p) { p.rows.len() } else { s.n * s.n }
+        let given = std.Vec.filled(if s.complex { 2 * total } else { total }, 0.0f64)
+        jac(t, y, mut given)
+        return arranged(given, s.n, s.newton.pattern, s.complex)
+    }
+    num_jac({ t, y, out => f(t, y, mut out) }, t, y, now, s.atol, mut s.newton.steps, s.newton.pattern, s.complex)
+}
+fn all_finite(v: [f64]) -> bool {
+    for x in v { if !std.f64.is_finite(x) { return false } }
+    true
+}
+
+/// One step. Afterwards the status is `Finished` at the end of the interval, and `Failed` with a message if no step is small enough.
+pub fn OdeSolver.step(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }) {
+    assert s.newton.kind != .Given && !s.lsoda.given
+    s.step_with({ t, y, out => f(t, y, mut out) }, { _, _, _ => () })
+}
+pub fn OdeSolver.step_with(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }) {
+    assert s.status == .Running
+    if s.n == 0 || s.t == s.t_bound {
+        s.t_old = .Some(s.t)
+        s.t = s.t_bound
+        s.status = .Finished
+        return
+    }
+    let t = s.t
+    let good = match s.method {
+        .RK23 | .RK45 | .DOP853 => s.runge_step({ t, y, out => f(t, y, mut out) }),
+        .Radau => s.radau_step({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }),
+        .BDF => s.bdf_step({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }),
+        .LSODA => s.lsoda_step({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }),
+    }
+    if !good {
+        s.status = .Failed
+        s.message = if s.method == .LSODA { "Unexpected istate in LSODA." } else { TOO_SMALL }
+        return
+    }
+    s.t_old = .Some(t)
+    if s.direction * (s.t - s.t_bound) >= 0.0 { s.status = .Finished }
+}
+/// How long the last step was.
+pub fn OdeSolver.step_size(s: OdeSolver) -> Option<f64> { if s.t_old is .Some(old) { .Some(std.f64.abs(s.t - old)) } else { .None } }
+/// The solution over the last step. DOP853 calls the function three times for it.
+pub fn OdeSolver.dense_output(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }) -> DenseOutput {
+    let old = s.t_old ?? s.t
+    assert s.t_old is .Some(_)
+    if s.n == 0 || s.t == old { return DenseOutput { t_old: old, t: s.t, kind: .Constant, base: s.y.clone(), rows: [], h: 0.0 } }
+    match s.method {
+        .RK23 | .RK45 | .DOP853 => s.runge_dense({ t, y, out => f(t, y, mut out) }, old),
+        .Radau => s.radau.last.clone(),
+        .BDF => s.bdf_dense(old),
+        .LSODA => s.lsoda_dense(old),
+    }
+}

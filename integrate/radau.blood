@@ -1,0 +1,192 @@
+namespace integrate
+
+/// The implicit Runge-Kutta method Radau IIA of order 5: E. Hairer and G. Wanner, Solving Ordinary Differential Equations II: Stiff and
+/// Differential-Algebraic Problems (1996), section IV.8.
+priv const NODES: [f64; 3] = [0.15505102572168222, 0.6449489742783178, 1.0]
+priv const ERROR: [f64; 3] = [-10.048809399827414, 1.382142733160748, -0.3333333333333333]
+/// The eigenvalues of the inverse of the matrix of the method, and the vectors that part it into a real and a complex system.
+priv const REAL: f64 = 3.637834252744496
+priv const COMPLEX_RE: f64 = 2.6810828736277523
+priv const COMPLEX_IM: f64 = -3.050430199247411
+priv const T: [f64; 9] = [0.09443876248897524, -0.14125529502095421, 0.03002919410514742, 0.25021312296533332, 0.20412935229379994, -0.38294211275726192, 1.0, 1.0, 0.0]
+priv const T_INVERSE: [f64; 9] = [
+    4.17871859155190428, 0.32768282076106237, 0.52337644549944951, -4.17871859155190428, -0.32768282076106237, 0.47662355450055044,
+    0.50287263494578682, -2.57192694985560522, 0.59603920482822492
+]
+/// The dense output: a row for each stage with the powers of x.
+priv const DENSE: [f64; 9] = [
+    10.048809399827414, -25.62959144707664, 15.580782047249224, -1.382142733160748, 10.296258113743303, -8.914115380582556,
+    0.3333333333333333, -2.6666666666666665, 3.3333333333333335
+]
+priv const RADAU_ROUNDS: u64 = 6
+
+struct RadauState { h_old: Option<f64> = .None, error_old: Option<f64> = .None, current: bool = true, real: Option<Factors> = .None, wide: Option<Factors> = .None, stepped: bool = false, last: DenseOutput = DenseOutput { t_old: 0.0, t: 0.0, kind: .Constant, base: [], rows: [], h: 0.0 } }
+struct Collocation { good: bool, rounds: u64, z: Vec<f64>, rate: Option<f64> }
+
+/// Newton's method for the three stages. Z are the stages less y, and W is T_INVERSE Z.
+priv fn OdeSolver.collocation(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, h: f64, move z: Vec<f64>, scale: [f64], real: Factors, wide: Factors) -> Collocation {
+    let n = s.n
+    let w = mixed(T_INVERSE, z, n)
+    let slopes = std.Vec.filled(3 * n, 0.0f64)
+    let r = Collocation { good: false, rounds: 0, z, rate: .None }
+    let old: Option<f64> = .None
+    let there = std.Vec.filled(n, 0.0f64)
+    for k in 0..RADAU_ROUNDS {
+        r.rounds = k + 1
+        for i in 0..3u64 {
+            for j in 0..n { there[j] = s.y[j] + r.z[i * n + j] }
+            f(s.t + h * NODES[i], there, mut slopes[i * n..(i + 1) * n])
+        }
+        s.nfev += 3
+        if !all_finite(slopes) { break }
+        let g = mixed(T_INVERSE, slopes, n)
+        for j in 0..n { g[j] -= REAL / h * w[j] }
+        let pairs = Vec.with_capacity<f64>(2 * n)
+        for j in 0..n {
+            let (re, im) = (w[n + j], w[2 * n + j])
+            pairs.push(g[n + j] - (COMPLEX_RE / h * re - COMPLEX_IM / h * im))
+            pairs.push(g[2 * n + j] - (COMPLEX_RE / h * im + COMPLEX_IM / h * re))
+        }
+        let first = real.solve(s.newton.pattern, g[0..n])
+        let others = wide.solve(s.newton.pattern, pairs)
+        let sum: f64 = 0.0
+        for j in 0..n {
+            let (a, b, c) = (first[j] / scale[j], others[2 * j] / scale[j], others[2 * j + 1] / scale[j])
+            sum += a * a + b * b + c * c
+        }
+        let long = std.f64.sqrt(sum) / std.f64.sqrt(3.0 * n.to_f64())
+        if old is .Some(o) {
+            let rate = long / o
+            r.rate = .Some(rate)
+            if rate >= 1.0 || std.f64.pow(rate, (RADAU_ROUNDS - k).to_f64()) / (1.0 - rate) * long > s.newton.tol { break }
+        }
+        for j in 0..n {
+            w[j] += first[j]
+            w[n + j] += others[2 * j]
+            w[2 * n + j] += others[2 * j + 1]
+        }
+        r.z = mixed(T, w, n)
+        let settled = if r.rate is .Some(rate) { rate / (1.0 - rate) * long < s.newton.tol } else { false }
+        if long == 0.0 || settled {
+            r.good = true
+            break
+        }
+        old = .Some(long)
+    }
+    r
+}
+/// The product of a matrix of 3 rows with 3 vectors.
+priv fn mixed(m: [f64], v: [f64], n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(3 * n)
+    for i in 0..3u64 { for j in 0..n { out.push(m[3 * i] * v[j] + m[3 * i + 1] * v[n + j] + m[3 * i + 2] * v[2 * n + j]) } }
+    out
+}
+/// How much longer the next step may be: K. Gustafsson's controller, with the errors of two steps.
+priv fn predicted(h: f64, h_old: Option<f64>, error: f64, error_old: Option<f64>) -> f64 {
+    let more: f64 = 1.0
+    if error_old is .Some(e) { if h_old is .Some(o) { if error != 0.0 { more = h / o * std.f64.pow(e / error, 0.25) } } }
+    lower(1.0, more) * std.f64.pow(error, -0.25)
+}
+fn OdeSolver.radau_step(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }) -> bool {
+    let n = s.n
+    let least = 10.0 * spacing(s.t, s.direction)
+    let size = s.h_abs
+    let (h_old, error_old) = (s.radau.h_old, s.radau.error_old)
+    if size > s.max_step || size < least {
+        size = if size > s.max_step { s.max_step } else { least }
+        h_old = .None
+        error_old = .None
+    }
+    let rejected = false
+    let nought = fourier.complex(0.0, 0.0)
+    let scale = s.scale(s.y)
+    // what the loop below changes is put back into the solver only when a step is found, but a failed solver goes no further
+    while true {
+        if size < least { return false }
+        let to = s.t + size * s.direction
+        if s.direction * (to - s.t_bound) > 0.0 { to = s.t_bound }
+        let h = to - s.t
+        size = std.f64.abs(h)
+        let start = std.Vec.filled(3 * n, 0.0f64)
+        if s.radau.stepped {
+            for i in 0..3u64 {
+                let guess = s.radau.last.at(s.t + h * NODES[i])
+                for j in 0..n { start[i * n + j] = guess[j] - s.y[j] }
+            }
+        }
+        let r = Collocation { good: false, rounds: 0, z: [], rate: .None }
+        while !r.good {
+            if s.radau.real is .None || s.radau.wide is .None {
+                s.radau.real = .Some(factors(s.newton.j, s.newton.pattern, fourier.complex(REAL / h, 0.0), 1.0))
+                s.radau.wide = .Some(factors(s.newton.j, s.newton.pattern, fourier.complex(COMPLEX_RE / h, COMPLEX_IM / h), 1.0))
+                s.nlu += 2
+            }
+            if s.radau.real is .Some(real) { if s.radau.wide is .Some(wide) { r = s.collocation({ t, y, out => f(t, y, mut out) }, h, move start.clone(), scale, real, wide) } }
+            if !r.good {
+                if s.radau.current { break }
+                s.newton.j = s.derivatives({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, s.t, s.y, s.slope)
+                s.radau.current = true
+                s.radau.real = .None
+                s.radau.wide = .None
+            }
+        }
+        if !r.good {
+            size *= 0.5
+            s.radau.real = .None
+            s.radau.wide = .None
+            continue
+        }
+        let y = Vec.with_capacity<f64>(n)
+        let ends = Vec.with_capacity<f64>(n)
+        let right = Vec.with_capacity<f64>(n)
+        for j in 0..n {
+            y.push(s.y[j] + r.z[2 * n + j])
+            ends.push((r.z[j] * ERROR[0] + r.z[n + j] * ERROR[1] + r.z[2 * n + j] * ERROR[2]) / h)
+            right.push(s.slope[j] + ends[j])
+        }
+        let tried = s.scale_of_two(s.y, y)
+        let error = s.radau_solve(right)
+        let size_of = mean_norm(error, tried, false)
+        let safety = 0.9 * 13.0 / (12 + r.rounds).to_f64()
+        if rejected && size_of > 1.0 {
+            for j in 0..n { error[j] += s.y[j] }
+            f(s.t, error, mut right)
+            s.nfev += 1
+            for j in 0..n { right[j] += ends[j] }
+            size_of = mean_norm(s.radau_solve(right), tried, false)
+        }
+        if size_of > 1.0 {
+            size *= upper(0.2, safety * predicted(size, h_old, size_of, error_old))
+            s.radau.real = .None
+            s.radau.wide = .None
+            rejected = true
+            continue
+        }
+        let anew = s.newton.kind != .Constant && r.rounds > 2 && (r.rate ?? 0.0) > 1e-3
+        let factor = lower(10.0, safety * predicted(size, h_old, size_of, error_old))
+        if !anew && factor < 1.2 { factor = 1.0 } else {
+            s.radau.real = .None
+            s.radau.wide = .None
+        }
+        let slope = std.Vec.filled(n, 0.0f64)
+        f(to, y, mut slope)
+        s.nfev += 1
+        if anew {
+            s.newton.j = s.derivatives({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, to, y, slope)
+            s.radau.current = true
+        } else if s.newton.kind != .Constant { s.radau.current = false }
+        s.radau.h_old = .Some(s.h_abs)
+        s.radau.error_old = .Some(size_of)
+        s.h_abs = size * factor
+        let rows = std.Vec.filled(3 * n, 0.0f64)
+        for i in 0..3u64 { for c in 0..3u64 { add_row(mut rows[c * n..(c + 1) * n], r.z[i * n..(i + 1) * n], DENSE[3 * i + c]) } }
+        s.radau.last = DenseOutput { t_old: s.t, t: to, kind: .Powers, base: s.y.clone(), rows, h }
+        s.radau.stepped = true
+        s.t = to
+        s.y = y
+        s.slope = slope
+        return true
+    }
+    false
+}
+priv fn OdeSolver.radau_solve(s: OdeSolver, b: [f64]) -> Vec<f64> { if s.radau.real is .Some(f) { f.solve(s.newton.pattern, b) } else { b.to_vec() } }

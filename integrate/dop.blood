@@ -1,0 +1,128 @@
+namespace integrate
+
+/// The programs DOPRI5 and DOP853 of E. Hairer and G. Wanner (Solving Ordinary Differential Equations I, 1993), which choose the step from the
+/// errors of the last two and look for signs of stiffness.
+struct Dop {
+    eighth: bool = false
+    rtol: Vec<f64> = []
+    atol: Vec<f64> = []
+    nsteps: u64 = 500
+    max_step: f64 = 0.0
+    first_step: f64 = 0.0
+    safety: f64 = 0.9
+    /// how much longer and shorter a step may become
+    ifactor: f64 = 10.0
+    dfactor: f64 = 0.2
+    beta: f64 = 0.0
+}
+/// Goes from t to `to`, which may be before it. After each step, and at the beginning, `goes_on(t, y)` is asked. Gives the time reached and 1 at
+/// the end, 2 when `goes_on` said no, -2 after too many steps, -3 when the step became too small, and -4 when the problem looks stiff.
+fn Dop.run(s: Dop, f: (f64, [f64], mut [f64]) -> () from { f }, goes_on: (f64, [f64]) -> bool from { goes_on }, mut y: [f64], t: f64, to: f64) -> (f64, i64) {
+    let m = y.len()
+    let w = tableau(if s.eighth { .DOP853 } else { .RK45 })
+    let sign = std.f64.copysign(1.0, to - t)
+    let longest = std.f64.abs(if s.max_step == 0.0 { to - t } else { s.max_step })
+    // the slopes at the stages, and in the last row that at the end of the step
+    let k = std.Vec.filled((w.stages + 1) * m, 0.0f64)
+    let at = t
+    f(at, y, mut k[0..m])
+    let h = s.first_step
+    if h == 0.0 { h = s.first({ t, y, out => f(t, y, mut out) }, y, k[0..m], t, sign, longest) }
+    if !goes_on(at, y) { return (at, 2) }
+    let power = if s.eighth { 0.125 - s.beta * 0.2 } else { 0.2 - s.beta * 0.75 }
+    let limit = if s.eighth { 6.1 } else { 3.25 }
+    let (count, accepted, stiff, calm): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (before, lambda): (f64, f64) = (1e-4, 0.0)
+    let (last, rejected) = (false, false)
+    while true {
+        if count > s.nsteps { return (at, -2) }
+        if 0.1 * std.f64.abs(h) <= std.f64.abs(at) * EPS { return (at, -3) }
+        if (at + 1.01 * h - to) * sign > 0.0 {
+            h = to - at
+            last = true
+        }
+        count += 1
+        let row: u64 = 0
+        let there = Vec.new<f64>()
+        for i in 1..w.stages {
+            there = combined(y, h, w.a[row..row + i], k)
+            f(at + w.c[i] * h, there, mut k[i * m..(i + 1) * m])
+            row += i
+        }
+        let next = combined(y, h, w.b, k)
+        if !s.eighth { f(at + h, next, mut k[w.stages * m..(w.stages + 1) * m]) }
+        let error = s.error(w, y, next, k, h)
+        // Lund's stabilization with the error before
+        let scaled = std.f64.pow(error, power)
+        let by = std.f64.max(1.0 / s.ifactor, std.f64.min(1.0 / s.dfactor, scaled / std.f64.pow(before, s.beta) / s.safety))
+        if !(error <= 1.0) {
+            h /= std.f64.min(1.0 / s.dfactor, scaled / s.safety)
+            rejected = true
+            last = false
+            continue
+        }
+        before = std.f64.max(error, 1e-4)
+        accepted += 1
+        if s.eighth { f(at + h, next, mut k[w.stages * m..(w.stages + 1) * m]) }
+        if accepted % 1000 == 0 || stiff > 0 {
+            let (rise, run): (f64, f64) = (0.0, 0.0)
+            for i in 0..m {
+                let (a, b) = (k[w.stages * m + i] - k[(w.stages - 1) * m + i], next[i] - there[i])
+                rise += a * a
+                run += b * b
+            }
+            if run > 0.0 { lambda = (if s.eighth { std.f64.abs(h) } else { h }) * std.f64.sqrt(rise / run) }
+            if lambda > limit {
+                calm = 0
+                stiff += 1
+                if stiff == 15 { return (at, -4) }
+            } else {
+                calm += 1
+                if calm == 6 { stiff = 0 }
+            }
+        }
+        for i in 0..m {
+            k[i] = k[w.stages * m + i]
+            y[i] = next[i]
+        }
+        at += h
+        if !goes_on(at, y) { return (at, 2) }
+        if last { return (at, 1) }
+        let longer = h / by
+        if std.f64.abs(longer) > longest { longer = sign * longest }
+        if rejected { longer = sign * std.f64.min(std.f64.abs(longer), std.f64.abs(h)) }
+        rejected = false
+        h = longer
+    }
+    (at, -3)
+}
+priv fn Dop.error(s: Dop, w: Tableau, y: [f64], next: [f64], k: [f64], h: f64) -> f64 {
+    let m = y.len()
+    let scale = Vec.with_capacity<f64>(m)
+    for i in 0..m { scale.push(s.atol[i] + s.rtol[i] * std.f64.max(std.f64.abs(y[i]), std.f64.abs(next[i]))) }
+    let zero = std.Vec.filled(m, 0.0f64)
+    if !s.eighth { return mean_norm(combined(zero, h, w.e, k), scale, false) }
+    // the weight of the slope at the end of the step is 0 in both
+    let fifth = mean_norm(combined(zero, 1.0, DOP_E5[0..12], k), scale, false)
+    let third = mean_norm(combined(zero, 1.0, DOP_E3[0..12], k), scale, false)
+    let both = fifth * fifth + 0.01 * third * third
+    if both <= 0.0 { 0.0 } else { std.f64.abs(h) * fifth * fifth / std.f64.sqrt(both) }
+}
+priv fn Dop.first(s: Dop, f: (f64, [f64], mut [f64]) -> () from { f }, y: [f64], slope: [f64], t: f64, sign: f64, longest: f64) -> f64 {
+    let m = y.len()
+    let (ends, size, change): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let scale = Vec.with_capacity<f64>(m)
+    for i in 0..m {
+        scale.push(s.atol[i] + s.rtol[i] * std.f64.abs(y[i]))
+        ends += slope[i] / scale[i] * (slope[i] / scale[i])
+        size += y[i] / scale[i] * (y[i] / scale[i])
+    }
+    let h = std.f64.copysign(std.f64.min(if ends <= 1e-10 || size <= 1e-10 { 1e-6 } else { std.f64.sqrt(size / ends) * 0.01 }, longest), sign)
+    let (there, next) = (Vec.with_capacity<f64>(m), std.Vec.filled(m, 0.0f64))
+    for i in 0..m { there.push(y[i] + h * slope[i]) }
+    f(t + h, there, mut next)
+    for i in 0..m { change += (next[i] - slope[i]) / scale[i] * ((next[i] - slope[i]) / scale[i]) }
+    let most = std.f64.max(std.f64.abs(std.f64.sqrt(change) / h), std.f64.sqrt(ends))
+    let better = if most <= 1e-15 { std.f64.max(1e-6, std.f64.abs(h) * 1e-3) } else { std.f64.pow(0.01 / most, if s.eighth { 0.125 } else { 0.2 }) }
+    std.f64.copysign(std.f64.min(std.f64.min(100.0 * std.f64.abs(h), better), longest), sign)
+}
