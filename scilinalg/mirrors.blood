@@ -1,0 +1,173 @@
+namespace scilinalg
+
+// Householder's mirrors H = 1 - tau v v^H with v[0] = 1, signs and storage as LAPACK has them.
+
+/// The length of n numbers, without overflow on the way.
+priv fn length<T: Scalar + Copy>(x: [T], from: u64, step: u64, n: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += square(x[from + i * step]) }
+    if (sum > 1e-280 && sum < 1e280) || std.f64.is_nan(sum) { return std.f64.sqrt(sum) }
+    let top: f64 = 0.0
+    for i in 0..n { top = std.f64.max(top, std.f64.max(std.f64.abs(Scalar.re(x[from + i * step])), std.f64.abs(Scalar.im(x[from + i * step])))) }
+    if top == 0.0 || top == std.f64.INFINITY { return top }
+    sum = 0.0
+    for i in 0..n {
+        let a = Scalar.re(x[from + i * step]) / top
+        let b = Scalar.im(x[from + i * step]) / top
+        sum += a * a + b * b
+    }
+    top * std.f64.sqrt(sum)
+}
+/// Makes v (whose first number is the one that stays) the direction of a mirror with H^H v = (first, 0, ...).
+/// Gives the new first number and tau. LAPACK's larfg.
+priv fn mirror<T: Scalar + Copy>(mut v: [T]) -> (T, T) {
+    let n = v.len()
+    let first = Scalar.own(v[0])
+    let rest = length(v, 1, 1, n - 1)
+    v[0] = one()
+    if rest == 0.0 && Scalar.im(first) == 0.0 { return (first, zero()) }
+    let long = -std.f64.copysign(std.f64.hypot(std.f64.hypot(Scalar.re(first), Scalar.im(first)), rest), Scalar.re(first))
+    if std.f64.abs(long) < 1e-292 && long != 0.0 {
+        for i in 1..n { v[i] = Scalar.scaled(v[i], 1e292) }
+        v[0] = Scalar.scaled(first, 1e292)
+        let (kept, tau) = mirror(mut v)
+        return (Scalar.scaled(kept, 1e-292), tau)
+    }
+    let tau: T = Scalar.make((long - Scalar.re(first)) / long, -Scalar.im(first) / long)
+    let by = Scalar.over(one<T>(), Scalar.minus(first, real(long)))
+    for i in 1..n { v[i] = Scalar.times(v[i], by) }
+    (real(long), tau)
+}
+/// The rows from `top` on, between two columns: A -= tau v (v^H A).
+priv fn mirror_rows<T: Scalar + Copy>(mut a: [T], cols: u64, top: u64, left: u64, right: u64, v: [T], tau: T, mut work: Vec<T>) {
+    if is_zero(tau) || right <= left { return }
+    let wide = right - left
+    for j in 0..wide { work[j] = zero() }
+    for i in 0..v.len() { Scalar.add_from(mut work, 0, Scalar.conj(v[i]), a, (top + i) * cols + left, wide) }
+    for i in 0..v.len() { Scalar.add_from(mut a, (top + i) * cols + left, neg(Scalar.times(tau, v[i])), work, 0, wide) }
+}
+/// The columns from `left` on, between two rows: A -= tau (A v) v^H.
+priv fn mirror_cols<T: Scalar + Copy>(mut a: [T], cols: u64, top: u64, bottom: u64, left: u64, v: [T], tau: T) {
+    if is_zero(tau) { return }
+    let back = Vec.with_capacity<T>(v.len())
+    for x in v { back.push(Scalar.conj(x)) }
+    for i in top..bottom {
+        let s = Scalar.dot_run(a, i * cols + left, v, 0, v.len(), false)
+        Scalar.add_from(mut a, i * cols + left, neg(Scalar.times(tau, s)), back, 0, v.len())
+    }
+}
+/// The triangle T of H1 H2 ... = 1 - V T V^H; v is `rows` by `k`.
+priv fn block_triangle<T: Scalar + Copy>(v: [T], taus: [T], rows: u64, k: u64) -> Vec<T> {
+    let t = std.Vec.filled(k * k, zero<T>())
+    let g = mul_h(v, v, k, rows, k)
+    for i in 0..k {
+        t[i * k + i] = Scalar.own(taus[i])
+        for r in 0..i {
+            let s = zero<T>()
+            for q in r..i { s = Scalar.plus(s, Scalar.times(t[r * k + q], g[q * k + i])) }
+            t[r * k + i] = neg(Scalar.times(taus[i], s))
+        }
+    }
+    t
+}
+/// The mirrors of columns j0..j1 of a factored matrix as a full matrix from row j0 on.
+priv fn block_of<T: Scalar + Copy>(a: [T], m: u64, n: u64, j0: u64, j1: u64) -> Vec<T> {
+    let k = j1 - j0
+    let v = std.Vec.filled((m - j0) * k, zero<T>())
+    for i in j0..m { for j in j0..std.num.min(j1, i + 1) { v[(i - j0) * k + j - j0] = if i == j { one() } else { Scalar.own(a[i * n + j]) } } }
+    v
+}
+/// c[top.., left..left + wide] -= V T (V^H c), or T^H when `back`.
+priv fn block_apply<T: Scalar + Copy>(v: [T], t: [T], rows: u64, k: u64, back: bool, mut c: [T], cols: u64, top: u64, left: u64, wide: u64) {
+    if wide == 0 || rows == 0 { return }
+    let part = cut(c, cols, top, top + rows, left, left + wide)
+    let w = mul_h(v, part, k, rows, wide)
+    let x = std.Vec.filled(k * wide, zero<T>())
+    Scalar.add_product(mut x, 0, wide, one(), if back { at_h(t, 0, k) } else { at(t, 0, k) }, at(w, 0, wide), k, k, wide)
+    Scalar.add_product(mut c, top * cols + left, cols, real(-1.0), at(v, 0, k), at(x, 0, wide), rows, k, wide)
+}
+/// Overwrites A with R and, below its diagonal, the mirrors; gives their taus.
+priv fn factor_qr<T: Scalar + Copy>(mut a: [T], m: u64, n: u64) -> Vec<T> {
+    let few = std.num.min(m, n)
+    let taus = Vec.with_capacity<T>(few)
+    let work = std.Vec.filled(n, zero<T>())
+    let j0: u64 = 0
+    while j0 < few {
+        let j1 = if few - j0 <= 64 { few } else { j0 + 32 }
+        for j in j0..j1 {
+            let v = cut(a, n, j, m, j, j + 1)
+            let (kept, tau) = mirror(mut v)
+            mirror_rows(mut a, n, j, j + 1, if j1 == few { n } else { j1 }, v, Scalar.conj(tau), mut work)
+            a[j * n + j] = kept
+            for i in 1..v.len() { a[(j + i) * n + j] = Scalar.own(v[i]) }
+            taus.push(tau)
+        }
+        if j1 < few {
+            let v = block_of(a, m, n, j0, j1)
+            let t = block_triangle(v, taus[j0..j1], m - j0, j1 - j0)
+            block_apply(v, t, m - j0, j1 - j0, true, mut a, n, j0, j1, n - j1)
+        }
+        j0 = j1
+    }
+    taus
+}
+/// c = Q c, or Q^H c when `back`, for the mirrors that `factor_qr` left in a (m by n). c has m rows of `cols` numbers.
+priv fn apply_q<T: Scalar + Copy>(a: [T], taus: [T], m: u64, n: u64, back: bool, mut c: [T], cols: u64) {
+    let k = taus.len()
+    let blocks = (k + 31) / 32
+    for step in 0..blocks {
+        let j0 = 32 * (if back { step } else { blocks - 1 - step })
+        let j1 = std.num.min(k, j0 + 32)
+        let v = block_of(a, m, n, j0, j1)
+        let t = block_triangle(v, taus[j0..j1], m - j0, j1 - j0)
+        block_apply(v, t, m - j0, j1 - j0, back, mut c, cols, j0, 0, cols)
+    }
+}
+/// The first `wide` columns of Q.
+priv fn form_q<T: Scalar + Copy>(a: [T], taus: [T], m: u64, n: u64, wide: u64) -> Vec<T> {
+    let q = std.Vec.filled(m * wide, zero<T>())
+    for i in 0..std.num.min(m, wide) { q[i * wide + i] = one() }
+    apply_q(a, taus, m, n, false, mut q, wide)
+    q
+}
+/// The same with the longest column left taken next each time; gives the taus and the order of the columns. LAPACK's laqp2.
+priv fn factor_qr_pivoted<T: Scalar + Copy>(mut a: [T], m: u64, n: u64) -> (Vec<T>, Vec<u64>) {
+    let few = std.num.min(m, n)
+    let taus = Vec.with_capacity<T>(few)
+    let order = Vec.with_capacity<u64>(n)
+    let now = Vec.with_capacity<f64>(n)
+    for j in 0..n {
+        order.push(j)
+        now.push(length(a, j, n, m))
+    }
+    let sure = now.clone()
+    let work = std.Vec.filled(n, zero<T>())
+    for i in 0..few {
+        let p = i
+        for j in i + 1..n { if now[j] > now[p] { p = j } }
+        if p != i {
+            for r in 0..m { a.swap(r * n + p, r * n + i) }
+            order.swap(p, i)
+            now[p] = now[i]
+            sure[p] = sure[i]
+        }
+        let v = cut(a, n, i, m, i, i + 1)
+        let (kept, tau) = mirror(mut v)
+        mirror_rows(mut a, n, i, i + 1, n, v, Scalar.conj(tau), mut work)
+        a[i * n + i] = kept
+        for r in 1..v.len() { a[(i + r) * n + i] = Scalar.own(v[r]) }
+        taus.push(tau)
+        // the lengths without row i, worked out anew where too little is left of them
+        for j in i + 1..n {
+            if now[j] == 0.0 { continue }
+            let x = Scalar.size(a[i * n + j]) / now[j]
+            let left = std.f64.max(1.0 - x * x, 0.0)
+            let share = now[j] / sure[j]
+            if left * share * share <= 1.4901161193847656e-8 {
+                now[j] = if i + 1 < m { length(a, (i + 1) * n + j, n, m - i - 1) } else { 0.0 }
+                sure[j] = now[j]
+            } else { now[j] *= std.f64.sqrt(left) }
+        }
+    }
+    (taus, order)
+}
