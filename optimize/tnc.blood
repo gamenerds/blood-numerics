@@ -1,0 +1,578 @@
+namespace optimize
+
+// A truncated Newton method with bounds: S. G. Nash, "Newton-type minimization via the Lanczos method" (1984), after the C
+// code TNC by J.-S. Roy. The Newton step comes from a few conjugate gradients, products with the Hessian from differences
+// of the gradient.
+
+pub struct Tnc {
+    /// The step of the differences when there is no gradient.
+    pub eps: Vec<f64> = [1e-8f64]
+    /// Of each variable; the width between two bounds, or 1 + |x|, when empty. 0 holds a variable still.
+    pub scale: Vec<f64> = []
+    /// What is taken off each variable before scaling; the middle between two bounds, or x, when empty.
+    pub offset: Vec<f64> = []
+    /// Conjugate gradient steps in one iteration; from 1 to 50 by the number of variables when absent.
+    pub maxcgit: Option<u64> = .None
+    /// max(100, 10 n) when absent. Only the calls the method itself asks for count.
+    pub maxfun: Option<u64> = .None
+    /// How exact the line search is, from 0 to 1.
+    pub eta: f64 = 0.25
+    /// The longest step; may grow on the way.
+    pub stepmx: f64 = 10.0
+    /// Relative precision of the differences of the gradient.
+    pub accuracy: f64 = 1.4901161193847656e-8
+    /// An estimate of the least value.
+    pub minfev: f64 = 0.0
+    /// `accuracy` when absent
+    pub ftol: Option<f64> = .None
+    pub xtol: f64 = 1.4901161193847656e-8
+    /// 0.01 sqrt(accuracy) when absent
+    pub gtol: Option<f64> = .None
+    /// The function is scaled again when log10 of the gradient's length is larger than this.
+    pub rescale: f64 = 1.3
+    pub finite_diff_rel_step: Vec<f64> = []
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+}
+priv const LOCAL_MINIMUM: i64 = 0
+priv const F_CONVERGED: i64 = 1
+priv const X_CONVERGED: i64 = 2
+priv const TOO_MANY_CALLS: i64 = 3
+priv const LINE_FAILED: i64 = 4
+priv const NO_PROGRESS: i64 = 6
+priv fn tnc_message(status: i64) -> str {
+    match status {
+        0 => "Local minimum reached (|pg| ~= 0)",
+        1 => "Converged (|f_n-f_(n-1)| ~= 0)",
+        2 => "Converged (|x_n-x_(n-1)| ~= 0)",
+        3 => "Max. number of function evaluations reached",
+        4 => "Linear search failed",
+        _ => "Unable to progress",
+    }
+}
+
+/// The variables as the method sees them, and which of them sit at a bound.
+priv struct Frame {
+    by: Vec<f64>
+    off: Vec<f64>
+    low: Vec<f64>
+    high: Vec<f64>
+    /// -1 at the lower bound, 1 at the upper, 0 free, 2 never moves
+    pivot: Vec<i64>
+    fscale: f64 = 1.0
+    calls: u64 = 1
+}
+priv fn Frame.outside(s: Frame, x: [f64]) -> Vec<f64> {
+    let out = std.Vec.from_fn(x.len(), { i => x[i] * s.by[i] + s.off[i] })
+    into_bounds(mut out, s.low, s.high)
+    out
+}
+priv fn into_bounds(mut x: [f64], low: [f64], high: [f64]) {
+    for i in 0..x.len() { if x[i] < low[i] { x[i] = low[i] } else if x[i] > high[i] { x[i] = high[i] } }
+}
+/// The value and the gradient at a place of the frame, in the scale of the frame; the gradient as it is stays in `f.g`.
+priv fn Frame.ask(mut s: Frame, x: [f64], mut f: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> (f64, Vec<f64>) {
+    let at = s.outside(x)
+    let v = f.value(at, tell)
+    f.know_g(tell)
+    s.calls += 1
+    (v * s.fscale, s.inside_slope(f.g))
+}
+priv fn Frame.inside_slope(s: Frame, g: [f64]) -> Vec<f64> { std.Vec.from_fn(g.len(), { i => g[i] * (s.by[i] * s.fscale) }) }
+priv fn Frame.free_part(s: Frame, x: [f64]) -> Vec<f64> { std.Vec.from_fn(x.len(), { i => if s.pivot[i] != 0 { 0.0 } else { x[i] } }) }
+priv fn near_bound(b: f64) -> f64 { EPS * 10.0 * (std.f64.abs(b) + 1.0) }
+priv fn Frame.first_pivots(mut s: Frame, x: [f64], g: [f64]) {
+    for i in 0..x.len() {
+        let at = x[i] * s.by[i] + s.off[i]
+        let p: i64 = if s.by[i] == 0.0 { 2 } else if s.low[i] != std.f64.NEG_INFINITY && at - s.low[i] <= near_bound(s.low[i]) { -1 } else if s.high[i] != std.f64.INFINITY && at - s.high[i] >= near_bound(s.high[i]) { 1 } else { 0 }
+        s.pivot[i] = if -p.to_f64() * g[i] < 0.0 { 0 } else { p }
+    }
+}
+priv fn Frame.longest(s: Frame, move step: f64, x: [f64], p: [f64]) -> f64 {
+    for i in 0..x.len() {
+        if s.pivot[i] != 0 || p[i] == 0.0 { continue }
+        let t = ((if p[i] < 0.0 { s.low[i] } else { s.high[i] }) - s.off[i]) / s.by[i] - x[i]
+        if p[i] < 0.0 && t > step * p[i] || p[i] > 0.0 && t < step * p[i] { step = t / p[i] }
+    }
+    step
+}
+/// Holds the variables that have come to a bound; false when there is none.
+priv fn Frame.hold(mut s: Frame, mut x: [f64], p: [f64]) -> bool {
+    let any = false
+    for i in 0..x.len() {
+        if s.pivot[i] != 0 || p[i] == 0.0 { continue }
+        let at = x[i] * s.by[i] + s.off[i]
+        if p[i] < 0.0 && s.low[i] != std.f64.NEG_INFINITY {
+            if at - s.low[i] <= near_bound(s.low[i]) {
+                s.pivot[i] = -1
+                x[i] = (s.low[i] - s.off[i]) / s.by[i]
+                any = true
+            }
+        } else if s.high[i] != std.f64.INFINITY && s.high[i] - at <= near_bound(s.high[i]) {
+            s.pivot[i] = 1
+            x[i] = (s.high[i] - s.off[i]) / s.by[i]
+            any = true
+        }
+    }
+    any
+}
+/// Lets go of the variable that gains the most by leaving its bound.
+priv fn Frame.let_go(mut s: Frame, g: [f64]) -> bool {
+    let best: f64 = 0.0
+    let which: Option<u64> = .None
+    for i in 0..g.len() {
+        if s.pivot[i] == 2 { continue }
+        let t = -s.pivot[i].to_f64() * g[i]
+        if t < best {
+            best = t
+            which = .Some(i)
+        }
+    }
+    if which is .Some(i) { s.pivot[i] = 0 }
+    which.is_some()
+}
+
+/// What is known of the Hessian: a diagonal and two changes of the gradient, the last one and the sum since a new start.
+priv struct Known {
+    diag: Vec<f64>
+    only_diag: bool = true
+    fresh: bool = false
+    sk: Vec<f64>
+    yk: Vec<f64>
+    sr: Vec<f64>
+    yr: Vec<f64>
+    yksk: f64 = 0.0
+    yrsr: f64 = 0.0
+}
+/// One self-scaled BFGS change to a product with the inverse.
+priv fn changed(s: [f64], hv: [f64], hy: [f64], ys: f64, yhy: f64, vs: f64, vhy: f64) -> Vec<f64> {
+    let delta: f64 = 0.0
+    let beta: f64 = 0.0
+    if ys != 0.0 {
+        delta = (yhy / ys + 1.0) * vs / ys - vhy / ys
+        beta = -vs / ys
+    }
+    std.Vec.from_fn(s.len(), { i => hv[i] + delta * s[i] + beta * hy[i] })
+}
+priv fn Known.solve(k: Known, g: [f64]) -> Vec<f64> {
+    let n = g.len()
+    let hg = std.Vec.from_fn(n, { i => g[i] / k.diag[i] })
+    if k.only_diag { return hg }
+    let hyk = std.Vec.from_fn(n, { i => k.yk[i] / k.diag[i] })
+    if !k.fresh {
+        let hyr = std.Vec.from_fn(n, { i => k.yr[i] / k.diag[i] })
+        let yhy = dot(k.yr, hyr)
+        hg = changed(k.sr, hg, hyr, k.yrsr, yhy, dot(g, k.sr), dot(g, hyr))
+        hyk = changed(k.sr, hyk, hyr, k.yrsr, yhy, dot(k.yk, k.sr), dot(k.yk, hyr))
+    }
+    changed(k.sk, hg, hyk, k.yksk, dot(k.yk, hyk), dot(g, k.sk), dot(g, hyk))
+}
+priv fn not_zero(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
+/// The diagonal of the matrix with its changes put in.
+priv fn Known.diagonal(k: Known) -> Vec<f64> {
+    let n = k.diag.len()
+    let d = k.diag.clone()
+    if k.only_diag { return d }
+    if k.fresh {
+        let sds = not_zero(dot(k.sk, std.Vec.from_fn(n, { i => d[i] * k.sk[i] })))
+        let ys = not_zero(k.yksk)
+        return std.Vec.from_fn(n, { i => d[i] - d[i] * d[i] * k.sk[i] * k.sk[i] / sds + k.yk[i] * k.yk[i] / ys })
+    }
+    let bs = std.Vec.from_fn(n, { i => d[i] * k.sr[i] })
+    let sds = not_zero(dot(k.sr, bs))
+    let srds = dot(k.sk, bs)
+    let yrsk = dot(k.yr, k.sk)
+    let yrsr = not_zero(k.yrsr)
+    let bs = std.Vec.from_fn(n, { i => d[i] * k.sk[i] - bs[i] * srds / sds + k.yr[i] * yrsk / yrsr })
+    let sds2 = not_zero(dot(k.sk, bs))
+    let ys = not_zero(k.yksk)
+    std.Vec.from_fn(n, { i => d[i] - d[i] * d[i] * k.sr[i] * k.sr[i] / sds + k.yr[i] * k.yr[i] / yrsr - (bs[i] * bs[i] / sds2 + k.yk[i] * k.yk[i] / ys) })
+}
+
+/// The step: conjugate gradients on the Newton equation, stopped early.
+priv fn newton_step(mut s: Frame, mut k: Known, x: [f64], g: [f64], rounds: u64, maxfun: u64, accuracy: f64, gnorm: f64, xnorm: f64, mut f: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let n = x.len()
+    if rounds == 0 { return s.free_part(scaled(g, -1.0)) }
+    let tol: f64 = 1e-12
+    let diag = k.diagonal()
+    let r = scaled(g, -1.0)
+    let v = zeros(n)
+    let z = zeros(n)
+    let qold: f64 = 0.0
+    let rzold: f64 = 0.0
+    for round in 0..rounds {
+        r = s.free_part(r)
+        let zk = s.free_part(k.solve(r))
+        let rz = dot(r, zk)
+        if rz / gnorm < tol || s.calls >= maxfun - 1 {
+            if round == 0 { z = s.free_part(scaled(g, -1.0)) }
+            break
+        }
+        v = s.free_part(along(zk, if round == 0 { 0.0 } else { rz / rzold }, v))
+        let delta = accuracy * (xnorm + 1.0)
+        let (_, there) = s.ask(along(x, delta, v), mut f, tell)
+        let gv = s.free_part(std.Vec.from_fn(n, { i => (there[i] - g[i]) * (1.0 / delta) }))
+        let vgv = dot(v, gv)
+        if vgv / gnorm < tol {
+            if round == 0 { z = s.free_part(scaled(k.solve(g), -1.0)) }
+            break
+        }
+        let vr = 1.0 / dot(v, r)
+        for i in 0..n {
+            diag[i] += -r[i] * r[i] * vr + gv[i] * gv[i] * (1.0 / vgv)
+            if diag[i] <= 1e-6 { diag[i] = 1.0 }
+        }
+        let alpha = rz / vgv
+        z = along(z, alpha, v)
+        r = along(r, -alpha, gv)
+        let gtp = dot(z, g)
+        let qnew = (gtp + dot(r, z)) * 0.5
+        if (round + 1).to_f64() * (1.0 - qold / qnew) <= 0.5 { break }
+        if gtp > 0.0 {
+            z = along(z, -alpha, v)
+            break
+        }
+        qold = qnew
+        rzold = rz
+    }
+    k.diag = diag
+    z
+}
+
+@derive(Copy, Eq)
+priv enum Found { Done, More, Failed }
+/// The line search of P. E. Gill and W. Murray, "Safeguarded steplength algorithms for optimization using descent methods"
+/// (1974). Places are seen from the best one, `xmin`: a and b hold the minimum between them, w is the place before.
+priv struct Stretch {
+    reltol: f64
+    abstol: f64
+    tiny: f64
+    fpresn: f64
+    bound: f64
+    u: f64
+    xmin: f64 = 0.0
+    fmin: f64
+    gmin: f64
+    xw: f64 = 0.0
+    fw: f64
+    gw: f64
+    a: f64 = 0.0
+    b: f64 = 0.0
+    oldf: f64
+    b1: f64 = 0.0
+    /// the bound, as seen from the best place
+    ahead: f64
+    e: f64 = 0.0
+    step: f64
+    factor: f64 = 5.0
+    between: bool = false
+    gtest1: f64
+    gtest2: f64
+    tol: f64
+}
+priv fn Stretch.start(mut s: Stretch) -> Found {
+    if s.u <= 0.0 || s.bound <= s.tiny || s.gmin > 0.0 { return .Failed }
+    if s.bound < s.abstol { s.abstol = s.bound }
+    s.tol = s.abstol
+    s.b = s.ahead + s.reltol * std.f64.abs(s.ahead) + s.abstol
+    s.e = s.b + s.b
+    s.b1 = s.b
+    s.place()
+    .More
+}
+/// The next place to try, no closer than the tolerance and not past the bound.
+priv fn Stretch.place(mut s: Stretch) {
+    if s.step >= s.ahead {
+        s.step = s.ahead
+        s.ahead -= (s.reltol * std.f64.abs(s.bound) + s.abstol) / (1.0 + s.reltol)
+    }
+    s.u = s.step
+    if std.f64.abs(s.step) < s.tol { s.u = if s.step < 0.0 { -s.tol } else { s.tol } }
+}
+/// Takes in the value and the slope at xmin + u.
+priv fn Stretch.next(mut s: Stretch, move fu: f64, move gu: f64) -> Found {
+    let better = false
+    if fu <= s.fmin {
+        let chordu = s.oldf - (s.xmin + s.u) * s.gtest1
+        if fu > chordu {
+            // the value is too high for the slope at the start: an answer is made up that brings the search back
+            let chordm = s.oldf - s.xmin * s.gtest1
+            let denom = chordm - s.fmin
+            if std.f64.abs(denom) < 1e-15 { denom = if chordm - s.fmin < 0.0 { -1e-15 } else { 1e-15 } }
+            gu = if s.xmin != 0.0 { s.gmin * (chordu - fu) / denom } else { -s.gmin }
+            fu = 0.5 * s.u * (s.gmin + gu) + s.fmin
+            if fu < s.fmin { fu = s.fmin }
+        } else {
+            better = true
+            s.fw = s.fmin
+            s.fmin = fu
+            s.gw = s.gmin
+            s.gmin = gu
+            s.xmin += s.u
+            s.a -= s.u
+            s.b -= s.u
+            s.xw = -s.u
+            s.ahead -= s.u
+            if gu <= 0.0 { s.a = 0.0 } else {
+                s.b = 0.0
+                s.between = true
+            }
+            s.tol = std.f64.abs(s.xmin) * s.reltol + s.abstol
+        }
+    }
+    if !better {
+        if s.u < 0.0 { s.a = s.u } else {
+            s.b = s.u
+            s.between = true
+        }
+        s.xw = s.u
+        s.fw = fu
+        s.gw = gu
+    }
+    let twotol = s.tol + s.tol
+    let middle = 0.5 * (s.a + s.b)
+    if std.f64.abs(middle) <= twotol - 0.5 * (s.b - s.a) || std.f64.abs(s.gmin) <= s.gtest2 && s.fmin < s.oldf && (std.f64.abs(s.xmin - s.bound) > s.tol || !s.between) {
+        if s.xmin != 0.0 { return .Done }
+        if std.f64.abs(s.oldf - s.fw) <= s.fpresn { return .Failed }
+        s.tol = 0.1 * s.tol
+        if s.tol < s.tiny { return .Failed }
+        s.reltol = 0.1 * s.reltol
+        s.abstol = 0.1 * s.abstol
+        twotol = 0.1 * twotol
+    }
+    let (r, p, q) = s.cubic()
+    let a1 = s.a
+    s.b1 = s.b
+    s.step = middle
+    if !s.between || s.a == 0.0 && s.xw < 0.0 || s.b == 0.0 && s.xw > 0.0 {
+        if s.between {
+            let d2 = if s.a == 0.0 { s.b } else { s.a }
+            let u = -s.xw / d2
+            s.step = if u < 1.0 { 0.5 * d2 * std.f64.sqrt(u) } else { 5.0 * d2 * (0.1 + 1.0 / u) / 11.0 }
+        } else {
+            s.step = -s.factor * s.xw
+            if s.step > s.ahead { s.step = s.ahead }
+            if s.step != s.ahead { s.factor = 5.0 * s.factor }
+        }
+        if s.step <= 0.0 { a1 = s.step }
+        if s.step > 0.0 { s.b1 = s.step }
+    }
+    if std.f64.abs(p) <= std.f64.abs(0.5 * q * r) || p <= q * a1 || p >= q * s.b1 { s.e = s.b - s.a } else {
+        s.step = p / q
+        if s.step - s.a < twotol || s.b - s.step < twotol { s.step = if middle <= 0.0 { -s.tol } else { s.tol } }
+    }
+    s.place()
+    .More
+}
+/// The step p / q to the minimum of the cubic through the two places, and the step before the last.
+priv fn Stretch.cubic(mut s: Stretch) -> (f64, f64, f64) {
+    if !(std.f64.abs(s.e) > s.tol) { return (0.0, 0.0, 0.0) }
+    let r = 3.0 * (s.fmin - s.fw) / s.xw + s.gmin + s.gw
+    let q = std.f64.abs(r)
+    if s.gw != 0.0 && s.gmin != 0.0 {
+        let t = std.f64.sqrt(std.f64.abs(s.gmin)) * std.f64.sqrt(std.f64.abs(s.gw))
+        if s.gw / std.f64.abs(s.gw) * s.gmin > 0.0 {
+            if !(r >= t || r <= -t) { return (0.0, t, 0.0) }
+            q = std.f64.sqrt(std.f64.abs(r + t)) * std.f64.sqrt(std.f64.abs(r - t))
+        } else { q = std.f64.hypot(r, t) }
+    }
+    if s.xw < 0.0 { q = -q }
+    let p = s.xw * (s.gmin - r - q)
+    q = s.gw - s.gmin + q + q
+    if q > 0.0 { p = -p } else { q = -q }
+    let before = s.e
+    if s.b1 != s.step || s.between { s.e = s.step }
+    (before, p, q)
+}
+
+fn tnc(x0: [f64], jac: Jac, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, o: Tnc) -> OptimizeResult {
+    let n = x0.len()
+    assert (o.scale.len() == 0 || o.scale.len() == n) && (o.offset.len() == 0 || o.offset.len() == n)
+    let bounded = o.lb.len() > 0
+    let low = if bounded { o.lb.clone() } else { std.Vec.filled(n, std.f64.NEG_INFINITY) }
+    let high = if bounded { o.ub.clone() } else { std.Vec.filled(n, std.f64.INFINITY) }
+    let start = x0.to_vec()
+    into_bounds(mut start, low, high)
+    let f = Fun.new(start, jac, differences(jac, o.eps, o.finite_diff_rel_step, o.lb, o.ub), .Unknown, tell)
+    let s = Frame { by: zeros(n), off: zeros(n), low, high, pivot: std.Vec.filled(n, 0i64) }
+    for i in 0..n {
+        s.off[i] = start[i]
+        if o.scale.len() > 0 {
+            s.by[i] = std.f64.abs(o.scale[i])
+            if s.by[i] == 0.0 {
+                s.low[i] = start[i]
+                s.high[i] = start[i]
+            }
+        } else if s.low[i] != std.f64.NEG_INFINITY && s.high[i] != std.f64.INFINITY {
+            s.by[i] = s.high[i] - s.low[i]
+            s.off[i] = (s.high[i] + s.low[i]) * 0.5
+        } else { s.by[i] = 1.0 + std.f64.abs(start[i]) }
+        if o.offset.len() > 0 { s.off[i] = o.offset[i] }
+    }
+    let maxfun = o.maxfun ?? std.num.max(100, 10 * n)
+    let stepmx = if o.stepmx < 1.4901161193847656e-7 { 10.0 } else { o.stepmx }
+    let eta = if o.eta < 0.0 || o.eta >= 1.0 { 0.25 } else { o.eta }
+    let rounds = std.num.min(n, o.maxcgit ?? std.num.max(1, std.num.min(50, n / 2)))
+    let accuracy = if o.accuracy <= EPS { 1.4901161193847656e-8 } else { o.accuracy }
+    let ftol = o.ftol ?? accuracy
+    let gtol = o.gtol ?? 0.01 * std.f64.sqrt(accuracy)
+
+    let x = std.Vec.from_fn(n, { i => if s.by[i] > 0.0 { (start[i] - s.off[i]) / s.by[i] } else { start[i] } })
+    let fx = f.f
+    let full = s.inside_slope(f.g)
+    s.first_pivots(x, full)
+    let g = s.free_part(full)
+    let gnorm = norm2(g)
+    let last_constraint = fx
+    let last_reset = fx
+    let k = Known { diag: std.Vec.filled(n, 1.0f64), sk: zeros(n), yk: zeros(n), sr: zeros(n), yr: zeros(n) }
+    let nit: u64 = 0
+    let cycle = n.to_i64() - 1
+    let held_new = true
+    let alpha: f64 = 0.0
+    let change: f64 = 0.0
+    let least_change: f64 = 0.05
+    let status = LOCAL_MINIMUM
+    loop {
+        if norm2(g) <= gtol * s.fscale { break }
+        if s.calls >= maxfun {
+            status = TOO_MANY_CALLS
+            break
+        }
+        let long = norm2(g)
+        if long > EPS && std.f64.abs(std.f64.log10(long)) > o.rescale {
+            let by = 1.0 / long
+            fx *= by
+            s.fscale *= by
+            gnorm *= by
+            last_constraint *= by
+            last_reset *= by
+            change *= by
+            g = scaled(g, by)
+            full = scaled(full, by)
+            k.diag = std.Vec.filled(n, 1.0f64)
+            k.only_diag = true
+            cycle = n.to_i64() - 1
+            held_new = true
+        }
+        let before = s.calls
+        let p = newton_step(mut s, mut k, x, g, rounds, maxfun, accuracy, gnorm, norm2(s.free_part(x)), mut f, tell)
+        if !held_new {
+            if k.fresh {
+                k.sr = k.sk.clone()
+                k.yr = k.yk.clone()
+                last_reset = fx
+                cycle = 1
+            } else {
+                k.sr = plus(k.sr, k.sk)
+                k.yr = plus(k.yr, k.yk)
+                cycle += 1
+            }
+        }
+        let oldf = fx
+        let slope = dot(p, g)
+        let most = stepmx / (norm2(p) + EPS)
+        let room = s.longest(most, x, p)
+        held_new = true
+        if room > 0.0 {
+            let d = std.f64.abs(fx - o.minfev / s.fscale)
+            alpha = if d * 2.0 <= -slope && d >= EPS { d * -2.0 / slope } else { 1.0 }
+            if alpha >= room { alpha = room }
+            let pe = norm2(p) + EPS
+            let xnorm = norm2(s.free_part(x))
+            let gu = dot(full, p)
+            let abstol = -EPS * (1.0 + std.f64.abs(fx)) / (gu - EPS)
+            let q = Stretch {
+                reltol: 1.4901161193847656e-8 * (xnorm + 1.0) / pe,
+                abstol,
+                tiny: EPS * (xnorm + 1.0) / pe,
+                fpresn: ftol,
+                bound: room,
+                u: alpha,
+                step: alpha,
+                fmin: fx,
+                fw: fx,
+                oldf: fx,
+                gmin: gu,
+                gw: gu,
+                ahead: room,
+                gtest1: -1e-4 * gu,
+                gtest2: -eta * gu,
+                tol: abstol,
+            }
+            let turn = q.start()
+            let new_full = full.clone()
+            for _ in 0..64 {
+                if turn != .More || s.calls >= maxfun { break }
+                let there = q.xmin + q.u
+                let (fu, all) = s.ask(along(x, there, p), mut f, tell)
+                turn = q.next(fu, dot(all, p))
+                if q.xmin == there { new_full = all }
+            }
+            alpha = q.xmin
+            if turn == .Done {
+                fx = q.fmin
+                x = along(x, alpha, p)
+                full = new_full
+            } else if turn == .Failed || s.calls < maxfun {
+                status = LINE_FAILED
+                break
+            }
+            if alpha >= 0.9 * most { stepmx *= 100.0 }
+            if alpha - room < -EPS * 10.0 {
+                if turn != .Done {
+                    status = TOO_MANY_CALLS
+                    break
+                }
+                held_new = false
+            }
+        }
+        if held_new {
+            if !s.hold(mut x, p) && s.calls == before {
+                status = NO_PROGRESS
+                break
+            }
+            last_constraint = fx
+        }
+        nit += 1
+        let change_before = change
+        change = oldf - fx
+        if cycle == 1 {
+            if change > change_before * 2.0 { least_change += least_change }
+            if change < change_before * 0.5 { least_change *= 0.5 }
+        }
+        gnorm = norm2(s.free_part(full))
+        let gone = false
+        if !(last_constraint - fx <= slope * -0.5 && gnorm > gtol * s.fscale) { gone = s.let_go(full) }
+        if gone {
+            gnorm = norm2(s.free_part(full))
+            last_constraint = fx
+        }
+        if !gone && !held_new {
+            if std.f64.abs(change) <= ftol * s.fscale {
+                status = F_CONVERGED
+                break
+            }
+            if alpha * norm2(p) <= o.xtol {
+                status = X_CONVERGED
+                break
+            }
+        }
+        let old = g
+        g = s.free_part(full)
+        if !held_new {
+            k.yk = minus(g, old)
+            k.sk = scaled(p, alpha)
+            k.yksk = dot(k.yk, k.sk)
+            if cycle == n.to_i64() - 1 || change < least_change * (last_reset - fx) { k.fresh = true } else {
+                k.yrsr = dot(k.yr, k.sr)
+                k.fresh = k.yrsr <= 0.0
+            }
+            k.only_diag = false
+        }
+    }
+    let end = s.outside(x)
+    let last = f.value(end, tell)
+    f.know_g(tell)
+    OptimizeResult { x: end, fun: last, jac: f.g.clone(), nit, nfev: f.nfev, njev: f.ngev, status, message: tnc_message(status), success: status < 3 }
+}
