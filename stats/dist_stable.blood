@@ -1,0 +1,153 @@
+namespace stats
+
+/// How the place of a stable distribution is counted. The two differ by `beta tan(pi alpha / 2)` scales; with `S0` the density changes smoothly
+/// when alpha passes 1.
+@derive(Copy, Eq)
+pub enum Parameterization { S1, S0 }
+/// Levy stable with 0 < alpha <= 2 and -1 <= beta <= 1.
+pub fn levy_stable(alpha: f64, beta: f64, parameterization: Parameterization = .S1) -> Continuous {
+    Continuous { family: .LevyStable, shapes: [alpha, beta, if parameterization == .S0 { 1.0 } else { 0.0 }, 0.0] }
+}
+/// How far a scale other than 1 moves the standard distribution: with alpha 1 and `S1` the logarithm of the scale is a part of the place.
+fn stable_shift(s: [f64; 4], scale: f64) -> f64 { if s[0] == 1.0 && s[2] == 0.0 { 2.0 * s[1] * scale * std.f64.ln(scale) / std.f64.PI } else { 0.0 } }
+
+fn levy_stable_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    let alpha = s[0]
+    let beta = s[1]
+    // The mean of `S0` above that of `S1`.
+    let zeta = if alpha == 1.0 || alpha == 2.0 { 0.0 } else { -beta * std.f64.tan(std.f64.PI / 2.0 * alpha) }
+    let z = if s[2] == 1.0 { x - zeta } else { x }
+    .Some(match ask {
+        .Valid => truth(alpha > 0.0 && alpha <= 2.0 && std.f64.abs(beta) <= 1.0),
+        .Pdf => if z >= 0.0 { stable_pdf(alpha, beta, z) } else { stable_pdf(alpha, -beta, -z) },
+        .Cdf => if z >= 0.0 { stable_cdf(alpha, beta, z) } else { stable_sf(alpha, -beta, -z) },
+        .Sf => if z >= 0.0 { stable_sf(alpha, beta, z) } else { stable_cdf(alpha, -beta, -z) },
+        .Mean => if alpha > 1.0 { if s[2] == 1.0 { zeta } else { 0.0 } } else { std.f64.NAN },
+        .Var => if alpha == 2.0 { 2.0 } else { std.f64.INFINITY },
+        .Skew | .Kurtosis => if alpha == 2.0 { 0.0 } else { std.f64.NAN },
+        _ => return .None,
+    })
+}
+fn stable_pdf(alpha: f64, beta: f64, x: f64) -> f64 {
+    if alpha == 2.0 { return norm_pdf(x / std.f64.sqrt(2.0)) / std.f64.sqrt(2.0) }
+    if stable_far(alpha, beta, x) { return alpha * stable_tail(alpha, beta, x) / x }
+    if alpha == 1.0 {
+        if beta == 0.0 { return 1.0 / (1.0 + x * x) / std.f64.PI }
+        return if beta > 0.0 { stable_wave(1.0, beta, x).integral(.Pdf) } else { stable_wave(1.0, -beta, -x).integral(.Pdf) } / (2.0 * std.f64.abs(beta))
+    }
+    let xi = stable_xi(alpha, beta)
+    let zeta = beta * std.f64.tan(std.f64.PI / 2.0 * alpha)
+    if x == 0.0 { return if alpha < 1.0 && std.f64.abs(beta) == 1.0 { 0.0 } else { special.gamma(1.0 + 1.0 / alpha) * std.f64.cos(xi) / std.f64.PI / std.f64.pow(1.0 + zeta * zeta, 0.5 / alpha) } }
+    if xi <= -std.f64.PI / 2.0 { return 0.0 }
+    stable_wave(alpha, beta, x).integral(.Pdf) * alpha / std.f64.PI / std.f64.abs(alpha - 1.0) / x
+}
+fn stable_cdf(alpha: f64, beta: f64, x: f64) -> f64 {
+    if alpha == 2.0 { return special.ndtr(x / std.f64.sqrt(2.0)) }
+    if stable_far(alpha, beta, x) { return 1.0 }
+    if alpha == 1.0 {
+        if beta == 0.0 { return 0.5 + std.f64.atan(x) / std.f64.PI }
+        return if beta > 0.0 { stable_wave(1.0, beta, x).integral(.Cdf) / std.f64.PI } else { stable_wave(1.0, -beta, -x).integral(.Sf) / std.f64.PI }
+    }
+    let xi = stable_xi(alpha, beta)
+    if x == 0.0 || xi <= -std.f64.PI / 2.0 { return 0.5 - xi / std.f64.PI }
+    if alpha < 1.0 { 0.5 - xi / std.f64.PI + stable_wave(alpha, beta, x).integral(.Cdf) / std.f64.PI } else { 1.0 - stable_wave(alpha, beta, x).integral(.Cdf) / std.f64.PI }
+}
+fn stable_sf(alpha: f64, beta: f64, x: f64) -> f64 {
+    if alpha == 2.0 { return special.ndtr(-x / std.f64.sqrt(2.0)) }
+    if stable_far(alpha, beta, x) { return stable_tail(alpha, beta, x) }
+    if alpha == 1.0 {
+        if beta == 0.0 { return if x > 1.0 { std.f64.atan(1.0 / x) / std.f64.PI } else { 0.5 - std.f64.atan(x) / std.f64.PI } }
+        return if beta > 0.0 { stable_wave(1.0, beta, x).integral(.Sf) / std.f64.PI } else { stable_wave(1.0, -beta, -x).integral(.Cdf) / std.f64.PI }
+    }
+    let xi = stable_xi(alpha, beta)
+    if x == 0.0 || xi <= -std.f64.PI / 2.0 { return 0.5 + xi / std.f64.PI }
+    if alpha < 1.0 { stable_wave(alpha, beta, x).integral(.Sf) / std.f64.PI } else { stable_wave(alpha, beta, x).integral(.Cdf) / std.f64.PI }
+}
+/// Whether only the first term of the series in x^-alpha counts.
+fn stable_far(alpha: f64, beta: f64, x: f64) -> bool { x == std.f64.INFINITY || (x > 1.0 && std.f64.pow(x, -alpha) < 1e-20 * (1.0 + beta)) }
+fn stable_tail(alpha: f64, beta: f64, x: f64) -> f64 { std.f64.sin(std.f64.PI / 2.0 * alpha) * special.gamma(alpha) * (1.0 + beta) / std.f64.PI * std.f64.pow(x, -alpha) }
+/// Minus the angle at which the integrals begin.
+fn stable_xi(alpha: f64, beta: f64) -> f64 {
+    if alpha < 1.0 && std.f64.abs(beta) == 1.0 { std.f64.PI / 2.0 * beta } else { std.f64.atan(beta * std.f64.tan(std.f64.PI / 2.0 * alpha)) / alpha }
+}
+
+/// The function g of Nolan's integrals (Numerical calculation of stable densities and distribution functions, 1997) for x above 0 when alpha is
+/// not 1, and for beta above 0 when it is. The angle runs over `turn`. It is counted from both ends, because the integrands can live as near to
+/// one of them as 1e-100, and every sine is taken of the distance to its own 0.
+@derive(Copy)
+struct Wave {
+    alpha: f64
+    beta: f64
+    turn: f64
+    /// What is missing to a quarter turn at the first end, and to alpha half turns at the last.
+    near: f64
+    far: f64
+    /// The parts of ln g that do not depend on the angle.
+    front: f64
+}
+fn stable_wave(alpha: f64, beta: f64, x: f64) -> Wave {
+    if alpha == 1.0 { return Wave { alpha, beta, turn: std.f64.PI, near: 0.0, far: 0.0, front: -x * std.f64.PI / 2.0 / beta } }
+    let xi = stable_xi(alpha, beta)
+    let zeta = beta * std.f64.tan(std.f64.PI / 2.0 * alpha)
+    let turn = xi + std.f64.PI / 2.0
+    Wave {
+        alpha, beta, turn
+        near: std.f64.max(std.f64.PI / 2.0 - xi, 0.0)
+        far: if alpha > 1.0 && beta == -1.0 { 0.0 } else { std.f64.max(std.f64.PI - alpha * turn, 0.0) }
+        front: -std.f64.log1p(zeta * zeta) / (2.0 * (alpha - 1.0)) + alpha / (alpha - 1.0) * std.f64.ln(x)
+    }
+}
+/// ln g at the angle that lies `t` behind the first end and `u` before the last.
+fn Wave.log_g(w: Wave, t: f64, u: f64) -> f64 {
+    if w.alpha == 1.0 {
+        // The angle itself is t - pi/2.
+        let cosine = if u < std.f64.PI / 2.0 { std.f64.sin(u) } else { std.f64.sin(t) }
+        let tangent = if u < std.f64.PI / 2.0 { std.f64.cos(u) / std.f64.sin(u) } else { -std.f64.cos(t) / std.f64.sin(t) }
+        return std.f64.ln((1.0 - w.beta) + 2.0 * w.beta * t / std.f64.PI) + (std.f64.PI / 2.0 * (1.0 - w.beta) / w.beta + t) * tangent + w.front - std.f64.ln(cosine)
+    }
+    let a = w.alpha
+    let cosine = if u < std.f64.PI / 2.0 { std.f64.sin(u) } else { std.f64.sin(w.near + t) }
+    let below = if a * t < std.f64.PI / 2.0 { std.f64.sin(a * t) } else { std.f64.sin(w.far + a * u) }
+    let last = if a < 1.0 { std.f64.sin(w.near + (1.0 - a) * t) } else { std.f64.sin(w.far + (a - 1.0) * u) }
+    w.front + a / (a - 1.0) * (std.f64.ln(cosine) - std.f64.ln(below)) + std.f64.ln(last) - std.f64.ln(cosine)
+}
+/// The integral over the angle of g e^-g (`Pdf`), e^-g (`Cdf`) or 1 - e^-g (`Sf`). The variable is r with t = turn / (1 + e^-r), or its mirror
+/// image, so that g rises: both ends are far away, and the integrands fall like e^-|r| towards them.
+fn Wave.integral(w: Wave, ask: Ask) -> f64 {
+    let least = std.f64.exp(w.rising(-700.0))
+    if least > 740.0 && ask != .Sf { return 0.0 }
+    let middle = w.where_g(least + 1.0)
+    let first = std.f64.min(middle, 0.0) - 46.0
+    let last = std.f64.max(middle, 0.0) + 46.0
+    if ask != .Sf { last = std.f64.min(last, w.where_g(least + 800.0)) }
+    let points = Vec.new<f64>()
+    // When alpha is 1 or near it, g rises from nothing to very much within a thousandth of r: quad has to be shown where.
+    for r in [w.where_g(least * (1.0 + 1e-12) + 1e-14), w.where_g(least + 1e-6), w.where_g(least + 0.01), middle, w.where_g(least + 5.0), w.where_g(least + 40.0), 0.0] { if first < r && r < last { points.push(r) } }
+    let sum = integrate.quad({ r =>
+        let g = std.f64.exp(w.rising(r))
+        let e = std.f64.exp(-std.f64.abs(r))
+        let part = match ask {
+            .Pdf => if g < 1e300 { g * std.f64.exp(least - g) } else { 0.0 },
+            .Cdf => std.f64.exp(least - g),
+            _ => -std.f64.expm1(-g),
+        }
+        part * e / ((1.0 + e) * (1.0 + e))
+    }, first, last, integrate.Quad { epsabs: 0.0, epsrel: 1e-13, limit: 200, points }).value
+    w.turn * sum * (if ask == .Sf { 1.0 } else { std.f64.exp(-least) })
+}
+fn Wave.rising(w: Wave, r: f64) -> f64 {
+    let t = w.turn / (1.0 + std.f64.exp(-r))
+    let u = w.turn / (1.0 + std.f64.exp(r))
+    if w.alpha > 1.0 { w.log_g(u, t) } else { w.log_g(t, u) }
+}
+/// Where g passes a level.
+fn Wave.where_g(w: Wave, level: f64) -> f64 {
+    let low: f64 = -700.0
+    let high: f64 = 700.0
+    let aim = std.f64.ln(level)
+    for i in 0..50u64 {
+        let r = (low + high) / 2.0
+        if w.rising(r) < aim { low = r } else { high = r }
+    }
+    low
+}
