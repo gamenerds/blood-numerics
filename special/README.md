@@ -164,6 +164,6 @@ Of the 66 timings the slowest against scipy are `hyp1f1` with 2.3 to 2.8 times i
 - `errstate`, `geterr`, `seterr`, `SpecialFunctionWarning` and `SpecialFunctionError`
 - `float32` as a type of its own.
 - The second names of `roots_*`: `p_roots`, `t_roots` and so on.
-- Full digits everywhere. `hyp1f1` with b between two negative whole numbers can lose them for large parameters, as scipy's does: `hyp1f1(-83, -43.4695, 16.694)`. `hyp2f1` with parameters beyond 40 can too. `obl_rad2` near x = 1.5 has 4 digits for some orders, such as m = 4, n = 6, c = 0.5.
+- Full digits everywhere. `hyp1f1` with b between two negative whole numbers can lose them for large parameters, as scipy's does: `hyp1f1(-83, -43.4695, 16.694)`. `hyp2f1` with parameters beyond 40 can be wrong altogether, by any factor and without a warning: `hyp2f1(61.8, -79.22, -5.007, 0.816)`. That is rarer than in scipy, but not in the same places: of 9,200 calls that scipy gets right, 94 are off here. `obl_rad2` near x = 1.5 has 4 digits for some orders, such as m = 4, n = 6, c = 0.5.
 
 The code follows scipy, and with it Cephes, AMOS, Boost.Math, the Faddeeva package and others. Their licences are in [`LICENSE`](LICENSE).
