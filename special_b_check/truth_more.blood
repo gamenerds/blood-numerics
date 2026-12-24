@@ -1,0 +1,115 @@
+namespace special_b_check
+
+/// Both radial functions have the Wronskian 1 / (c (x^2 - 1)), prolate, or 1 / (c (x^2 + 1)), oblate.
+/// SciPy's function of the second kind misses it for small x, see BUGS.md.
+fn true_radial(c: replay.Case, got: replay.Val) -> bool {
+    match try {
+        let oblate = c.name == "obl_rad2" || c.name == "obl_rad2_cv"
+        let given = c.name == "obl_rad2_cv" || c.name == "pro_rad2_cv"
+        let m = c.num("x0", 0.0)?
+        let n = c.num("x1", 0.0)?
+        let k = c.num("x2", 0.0)?
+        let x = c.num(if given { "x4" } else { "x3" }, 0.0)?
+        let cv = if given { c.num("x3", 0.0)? } else { 0.0 }
+        let first = if oblate {
+            if given { special.obl_rad1_cv(m, n, k, cv, x) } else { special.obl_rad1(m, n, k, x) }
+        } else if given {
+            special.pro_rad1_cv(m, n, k, cv, x)
+        } else {
+            special.pro_rad1(m, n, k, x)
+        }
+        let scale = k * (if oblate { x * x + 1.0 } else { x * x - 1.0 })
+        (wronskian_off(first, got, scale)?, wronskian_off(first, c.want, scale)?)
+    } {
+        .Ok((ours, theirs)) => ours < 1e-6 && theirs > 1e-9 && theirs > 100.0 * ours,
+        .Err(_) => false,
+    }
+}
+priv fn wronskian_off(first: special.Slope, second: replay.Val, scale: f64) -> f64 fails { replay.Skip } {
+    let p = parts(second)?
+    std.f64.abs((first.y * p[1] - first.yp * p[0]) * scale - 1.0)
+}
+priv fn parts(v: replay.Val) -> Vec<f64> fails { replay.Skip } {
+    let out = Vec.new<f64>()
+    if v is .List(l) { for part in l { for x in part.f()?.data { out.push(x) } } } else { for x in v.f()?.data { out.push(x) } }
+    out
+}
+
+/// Legendre functions at z = 1 and z = -1 from the Taylor series of the polynomial there, P(n, 1 - t) = 2F1(-n, n + 1; 1; t / 2).
+/// SciPy has the ends as formulas for m <= 4, some of them wrong and none normalised, see BUGS.md.
+fn true_end(c: replay.Case, got: replay.Val) -> bool {
+    match try {
+        let z = c.num("x2", 0.0)?
+        if std.f64.abs(z) != 1.0 { return false }
+        let at_end = end_values(c.int("x0", 0)?, c.int("x1", 0)?, z, c.int("branch_cut", 2)? == 3, c.flag("norm", false)?)
+        let p = parts(got)?
+        (at_end, p)
+    } {
+        .Ok((want, p)) => {
+            for i in 0..p.len() { if want[i] != p[i] && !(std.f64.abs(want[i] - p[i]) <= 1e-9 * std.f64.abs(want[i])) { return false } }
+            true
+        }
+        .Err(_) => false,
+    }
+}
+priv fn end_values(n: i64, order: i64, z: f64, outer: bool, norm: bool) -> Vec<f64> {
+    let m = order.abs()
+    if m > n { return [0.0, 0.0, 0.0] }
+    // b0 + b1 t + b2 t^2 is the derivative of order m by z
+    let b: [f64; 3] = [0.0, 0.0, 0.0]
+    let a: f64 = if m % 2 == 0 { 1.0 } else { -1.0 }
+    for k in 0..=m + 2 {
+        if k > 0 { a *= (k - 1 - n).to_f64() * (n + k).to_f64() / (2.0 * (k * k).to_f64()) }
+        if k < m { continue }
+        let f = a
+        for j in k - m + 1..=k { f *= j.to_f64() }
+        b[(k - m).to_u64()] = f
+    }
+    let endless = std.f64.copysign(std.f64.INFINITY, b[0])
+    // by t the first derivative has the other sign; between the ends 1 - z^2 = 2 t (1 - t / 2), beyond them t < 0
+    let (v, d, e): (f64, f64, f64) = match m {
+        0 => (b[0], -b[1], 2.0 * b[2]),
+        1 => (0.0, endless, if outer { -endless } else { endless }),
+        2 => if outer { (0.0, 2.0 * b[0], 2.0 * b[0] - 4.0 * b[1]) } else { (0.0, -2.0 * b[0], 4.0 * b[1] - 2.0 * b[0]) },
+        3 => (0.0, 0.0, if outer { endless } else { -endless }),
+        4 => (0.0, 0.0, 8.0 * b[0]),
+        _ => (0.0, 0.0, 0.0),
+    }
+    // (n + m)! / (n - m)!
+    let ratio: f64 = 1.0
+    for j in n - m + 1..=n + m { ratio *= j.to_f64() }
+    let scale: f64 = if order < 0 { (if m % 2 == 1 && !outer { -1.0 } else { 1.0 }) / ratio } else { 1.0 }
+    if norm { scale *= std.f64.sqrt((n.to_f64() + 0.5) * (if order < 0 { ratio } else { 1.0 / ratio })) }
+    // P(-z) = (-1)^(n + m) P(z)
+    if z < 0.0 && (n + m) % 2 == 1 { scale = -scale }
+    [v * scale, d * scale * z, e * scale]
+}
+
+/// Q(n, x) for |x| > 1 from its series in 1 / x, DLMF 14.3.7, all of whose terms have one sign.
+/// SciPy's recurrence starts from the logarithm for x < -1.021 and loses every digit as n grows.
+fn true_lqn(c: replay.Case, got: replay.Val) -> bool {
+    match try { (c.int("n", 0)?, c.num("z", 0.0)?, parts(got)?) } {
+        .Ok((n, x, p)) => {
+            if !(x < -1.021) || p.len() != 2 * (n + 1).to_u64() { return false }
+            let first = 1.0 / x
+            for k in 0..=n {
+                let d = k.to_f64()
+                if k > 0 { first *= d / ((2.0 * d + 1.0) * x) }
+                let term = first
+                let y: f64 = 0.0
+                let yp: f64 = 0.0
+                for j in 0u64..4000 {
+                    let i = j.to_f64()
+                    y += term
+                    yp -= (d + 1.0 + 2.0 * i) * term / x
+                    if std.f64.abs(term) < 1e-18 * std.f64.abs(y) { break }
+                    term *= (d + 1.0 + 2.0 * i) * (d + 2.0 + 2.0 * i) / ((2.0 * d + 3.0 + 2.0 * i) * (2.0 * i + 2.0) * x * x)
+                }
+                let at = k.to_u64()
+                if std.f64.abs(p[at] - y) > 1e-9 * std.f64.abs(y) || std.f64.abs(p[at + n.to_u64() + 1] - yp) > 1e-9 * std.f64.abs(yp) { return false }
+            }
+            true
+        }
+        .Err(_) => false,
+    }
+}
