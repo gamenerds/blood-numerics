@@ -9,3 +9,253 @@ pub fn it2struve0(x: f64) -> f64 {
 }
 /// Integral of the modified Struve function L0 from 0 to |x|.
 pub fn itmodstruve0(x: f64) -> f64 { b_to_infinity(spec_itsl0(std.f64.abs(x))) }
+
+// The Struve functions, after Pauli Virtanen: of an asymptotic expansion (DLMF 11.6.1), the power series in doubled precision (11.2.1)
+// and a series of Bessel functions (11.4.19) the first one whose own estimate of its error is small.
+
+/// The Struve function H of order v.
+pub fn struve(v: f64, x: f64) -> f64 { b_struve(v, x, true) }
+/// The modified Struve function L of order v.
+pub fn modstruve(v: f64, x: f64) -> f64 { b_struve(v, x, false) }
+
+priv struct Estimate { value: f64, error: f64 }
+priv fn b_enough(e: Estimate) -> bool { e.error < 1e-12 * std.f64.abs(e.value) }
+priv const B_STRUVE_STEPS: u64 = 10000
+
+priv fn b_struve(v: f64, z: f64, h: bool) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_nan(z) { return std.f64.NAN }
+    if z < 0.0 {
+        if !b_whole(v) { return std.f64.NAN }
+        let y = b_struve(v, -z, h)
+        return if v % 2.0 == 0.0 { -y } else { y }
+    }
+    if z == 0.0 {
+        if v < -1.0 { return b_gammasgn(v + 1.5) * std.f64.INFINITY }
+        return if v == -1.0 { 2.0 / std.f64.sqrt(std.f64.PI) * b_rgamma(0.5) } else { 0.0 }
+    }
+    let n = -v - 0.5
+    if n > 0.0 && b_whole(n) { return if !h { cephes_iv(n + 0.5, z) } else if n % 2.0 == 0.0 { jv(n + 0.5, z) } else { -jv(n + 0.5, z) } }
+    let best = Estimate { value: std.f64.NAN, error: std.f64.INFINITY }
+    if z >= 0.7 * v + 12.0 {
+        best = b_struve_large(v, z, h)
+        if b_enough(best) { return best.value }
+    }
+    let power = b_struve_power(v, z, h)
+    if b_enough(power) { return power.value }
+    if power.error < best.error { best = power }
+    if z < std.f64.abs(v) + 20.0 {
+        let bessel = b_struve_bessel(v, z, h)
+        if b_enough(bessel) { return bessel.value }
+        if bessel.error < best.error { best = bessel }
+    }
+    if best.error < 1e-7 * std.f64.abs(best.value) || best.error < 1e-300 { return best.value }
+    let size = (v + 1.0) * std.f64.ln(z / 2.0) - b_lgam(v + 1.5)
+    if (if h { size } else { std.f64.abs(size) }) > 700.0 { std.f64.INFINITY * b_gammasgn(v + 1.5) } else { std.f64.NAN }
+}
+priv fn b_struve_large(v: f64, z: f64, h: bool) -> Estimate {
+    let s: f64 = if h { -1.0 } else { 1.0 }
+    let most = std.f64.min(z / 2.0, B_STRUVE_STEPS.to_f64()).to_u64()
+    if most == 0 || z < v { return Estimate { value: std.f64.NAN, error: std.f64.INFINITY } }
+    let term = -s / std.f64.sqrt(std.f64.PI) * std.f64.exp((v - 1.0) * std.f64.ln(z / 2.0) - b_lgam(v + 0.5)) * b_gammasgn(v + 0.5)
+    let sum = term
+    let largest: f64 = 0.0
+    for n in 0..most {
+        let k = 1.0 + 2.0 * n.to_f64()
+        term *= s * k * (k - 2.0 * v) / (z * z)
+        sum += term
+        largest = std.f64.max(largest, std.f64.abs(term))
+        if std.f64.abs(term) < 1e-16 * std.f64.abs(sum) || term == 0.0 || !std.f64.is_finite(sum) { break }
+    }
+    Estimate { value: sum + (if h { yv(v, z) } else { cephes_iv(v, z) }), error: std.f64.abs(term) + largest * 1e-16 }
+}
+priv fn b_struve_power(v: f64, z: f64, h: bool) -> Estimate {
+    let size = (v + 1.0) * std.f64.ln(z / 2.0) - b_lgam(v + 1.5)
+    // half of a large power is taken at the end
+    let later = if std.f64.abs(size) > 600.0 { size / 2.0 } else { 0.0 }
+    let start = 2.0 / std.f64.sqrt(std.f64.PI) * std.f64.exp(size - later) * b_gammasgn(v + 1.5)
+    let term = Double { hi: start, lo: 0.0 }
+    let sum = Double { hi: start, lo: 0.0 }
+    let square = Double { hi: if h { -z * z } else { z * z }, lo: 0.0 }
+    let largest: f64 = 0.0
+    for n in 0..B_STRUVE_STEPS {
+        let k = 3.0 + 2.0 * n.to_f64()
+        let under = b_dd_times(Double { hi: k, lo: 0.0 }, b_dd_plus(Double { hi: k, lo: 0.0 }, Double { hi: 2.0 * v, lo: 0.0 }))
+        term = b_dd_over(b_dd_times(term, square), under)
+        sum = b_dd_plus(sum, term)
+        largest = std.f64.max(largest, std.f64.abs(term.hi))
+        if std.f64.abs(term.hi) < 1e-100 * std.f64.abs(sum.hi) || term.hi == 0.0 || !std.f64.is_finite(sum.hi) { break }
+    }
+    if sum.hi == 0.0 && term.hi == 0.0 && v < 0.0 && !h { return Estimate { value: std.f64.NAN, error: std.f64.INFINITY } }
+    let k = std.f64.exp(later)
+    Estimate { value: sum.hi * k, error: (std.f64.abs(term.hi) + largest * 1e-22) * k }
+}
+priv fn b_struve_bessel(v: f64, z: f64, h: bool) -> Estimate {
+    if h && v < 0.0 { return Estimate { value: std.f64.NAN, error: std.f64.INFINITY } }
+    let sum: f64 = 0.0
+    let term: f64 = 0.0
+    let largest: f64 = 0.0
+    let c = std.f64.sqrt(z / (2.0 * std.f64.PI))
+    for i in 0..B_STRUVE_STEPS {
+        let n = i.to_f64()
+        term = c * (if h { jv(n + v + 0.5, z) } else { cephes_iv(n + v + 0.5, z) }) / (n + 0.5)
+        c *= (if h { z } else { -z }) / 2.0 / (n + 1.0)
+        sum += term
+        largest = std.f64.max(largest, std.f64.abs(term))
+        if std.f64.abs(term) < 1e-16 * std.f64.abs(sum) || term == 0.0 || !std.f64.is_finite(sum) { break }
+    }
+    Estimate { value: sum, error: std.f64.abs(term) + largest * 1e-16 + 1e-300 * std.f64.abs(c) }
+}
+
+// Numbers of doubled precision, hi + lo, after Hida, Li and Bailey's QD library.
+
+priv struct Double { hi: f64, lo: f64 }
+@inline priv fn b_dd_near(a: f64, b: f64) -> Double {
+    let s = a + b
+    Double { hi: s, lo: b - (s - a) }
+}
+@inline priv fn b_dd_plus(a: Double, b: Double) -> Double {
+    let (s, rest) = b_sum_exact(a.hi, b.hi)
+    let (t, last) = b_sum_exact(a.lo, b.lo)
+    let r = b_dd_near(s, rest + t)
+    b_dd_near(r.hi, r.lo + last)
+}
+@inline priv fn b_dd_times(a: Double, b: Double) -> Double {
+    let p = a.hi * b.hi
+    b_dd_near(p, std.f64.fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi))
+}
+priv fn b_dd_over(a: Double, b: Double) -> Double {
+    let q1 = a.hi / b.hi
+    let r = b_dd_plus(a, b_dd_times(b, Double { hi: -q1, lo: 0.0 }))
+    let q2 = r.hi / b.hi
+    let r = b_dd_plus(r, b_dd_times(b, Double { hi: -q2, lo: 0.0 }))
+    b_dd_plus(b_dd_near(q1, q2), Double { hi: r.hi / b.hi, lo: 0.0 })
+}
+
+// Integrals of the Struve functions of order 0, after Zhang and Jin, Computation of Special Functions (Wiley, 1996).
+
+priv fn spec_itsh0(x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let el: f64 = 0.57721566490153
+    let r: f64 = 1.0
+    let s: f64 = 0.0
+    let th0: f64 = 0.0
+    if x <= 30.0 {
+        s = 0.5
+        for k in 1i64..101 {
+            let rd: f64 = 1.0
+            if k == 1 { rd = 0.5 }
+            r = -r * rd * k.to_f64() / (k.to_f64() + 1.0) * b_square(x / (2.0 * k.to_f64() + 1.0))
+            s += r
+            if std.f64.abs(r) < std.f64.abs(s) * 1.0e-12 { break }
+        }
+        th0 = 2.0 / pi * x * x * s
+    } else {
+        s = 1.0
+        for k in 1..13 {
+            r = -r * k.to_f64() / (k.to_f64() + 1.0) * b_square((2.0 * k.to_f64() + 1.0) / x)
+            s += r
+            if std.f64.abs(r) < std.f64.abs(s) * 1.0e-12 { break }
+        }
+        let s0: f64 = s / (pi * x * x) + 2.0 / pi * (std.f64.ln(2.0 * x) + el)
+        let a0: f64 = 1.0
+        let a1: f64 = 5.0 / 8.0
+        let a: [f64; 25] = [0.0; 25]
+        a[0] = a1
+        for k in 1..21 {
+            let af: f64 = (1.5 * (k.to_f64() + 0.5) * (k.to_f64() + 5.0 / 6.0) * a1 - 0.5 * (k.to_f64() + 0.5) * (k.to_f64() + 0.5) * (k.to_f64() - 0.5) * a0) / (k.to_f64() + 1.0)
+            a[k] = af
+            a0 = a1
+            a1 = af
+        }
+        let bf: f64 = 1.0
+        r = 1.0
+        for k in 1i64..11 {
+            r = -r / (x * x)
+            bf += a[(2 * k - 1).to_u64()] * r
+        }
+        let bg: f64 = a[0] * x
+        r = 1.0 / x
+        for k in 1i64..10 {
+            r = -r / (x * x)
+            bg += a[(2 * k).to_u64()] * r
+        }
+        let xp: f64 = x + 0.25 * pi
+        let ty: f64 = std.f64.sqrt(2.0 / (pi * x)) * (bg * std.f64.cos(xp) - bf * std.f64.sin(xp))
+        th0 = ty + s0
+    }
+    th0
+}
+
+priv fn spec_itth0(x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let s: f64 = 1.0
+    let r: f64 = 1.0
+    let tth: f64 = 0.0
+    if x < 24.5 {
+        for k in 1..61 {
+            r = -r * x * x * (2.0 * k.to_f64() - 1.0) / std.f64.pow(2.0 * k.to_f64() + 1.0, 3.0)
+            s += r
+            if std.f64.abs(r) < std.f64.abs(s) * 1.0e-12 { break }
+        }
+        tth = pi / 2.0 - 2.0 / pi * x * s
+    } else {
+        for k in 1..11 {
+            r = -r * std.f64.pow(2.0 * k.to_f64() - 1.0, 3.0) / ((2.0 * k.to_f64() + 1.0) * x * x)
+            s += r
+            if std.f64.abs(r) < std.f64.abs(s) * 1.0e-12 { break }
+        }
+        tth = 2.0 / (pi * x) * s
+        let t: f64 = 8.0 / x
+        let xt: f64 = x + 0.25 * pi
+        let f0: f64 = (((((0.0018118 * t - 0.0091909) * t + 0.017033) * t - 0.0009394) * t - 0.051445) * t - 1.1e-6) * t + 0.7978846
+        let g0: f64 = (((((-0.0023731 * t + 0.0059842) * t + 0.0024437) * t - 0.0233178) * t + 5.95e-5) * t + 0.1620695) * t
+        let tty: f64 = (f0 * std.f64.sin(xt) - g0 * std.f64.cos(xt)) / (std.f64.sqrt(x) * x)
+        tth += tty
+    }
+    tth
+}
+
+priv fn spec_itsl0(x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let el: f64 = 0.57721566490153
+    let r: f64 = 1.0
+    let s: f64 = 0.0
+    let tl0: f64 = 0.0
+    if x <= 20.0 {
+        s = 0.5
+        for k in 1i64..101 {
+            let rd: f64 = 1.0
+            if k == 1 { rd = 0.5 }
+            r = r * rd * k.to_f64() / (k.to_f64() + 1.0) * b_square(x / (2.0 * k.to_f64() + 1.0))
+            s += r
+            if std.f64.abs(r / s) < 1.0e-12 { break }
+        }
+        tl0 = 2.0 / pi * x * x * s
+    } else {
+        s = 1.0
+        for k in 1..11 {
+            r = r * k.to_f64() / (k.to_f64() + 1.0) * b_square((2.0 * k.to_f64() + 1.0) / x)
+            s += r
+            if std.f64.abs(r / s) < 1.0e-12 { break }
+        }
+        let s0: f64 = -s / (pi * x * x) + 2.0 / pi * (std.f64.ln(2.0 * x) + el)
+        let a0: f64 = 1.0
+        let a1: f64 = 5.0 / 8.0
+        let a: [f64; 18] = [0.0; 18]
+        a[0] = a1
+        for k in 1..11 {
+            let af: f64 = (1.5 * (k.to_f64() + 0.5) * (k.to_f64() + 5.0 / 6.0) * a1 - 0.5 * b_square(k.to_f64() + 0.5) * (k.to_f64() - 0.5) * a0) / (k.to_f64() + 1.0)
+            a[k] = af
+            a0 = a1
+            a1 = af
+        }
+        let ti: f64 = 1.0
+        r = 1.0
+        for k in 1..11 {
+            r /= x
+            ti += a[k - 1] * r
+        }
+        tl0 = ti / std.f64.sqrt(2.0 * pi * x) * std.f64.exp(x) + s0
+    }
+    tl0
+}
