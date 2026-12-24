@@ -1,0 +1,81 @@
+namespace stats
+
+/// How p-values of independent tests become one: by the sum of their logarithms, of those of what is left to 1, of both, the least one, or the sum of
+/// their normal quantiles.
+@derive(Copy, Eq)
+pub enum CombineMethod { Fisher, Pearson, MudholkarGeorge, Tippett, Stouffer }
+pub struct CombinePvalues {
+    pub method: CombineMethod = .Fisher
+    /// for Stouffer's method
+    pub weights: Option<nd.Array<f64>> = .None
+    pub along: Along = Along {}
+}
+/// One p-value from several of independent tests of the same hypothesis.
+pub fn combine_pvalues(pvalues: nd.Array<f64>, o: CombinePvalues = CombinePvalues {}) -> SignificanceResult {
+    let samples = [pvalues.clone()].to_vec()
+    if o.weights is .Some(w) { samples.push(w.clone()) }
+    t_test(samples, o.along, Way { paired: true }, 1) { b =>
+        let n = b[0].len().to_f64()
+        let (logs, rests): (f64, f64) = (0.0, 0.0)
+        for p in b[0] {
+            logs += std.f64.ln(p)
+            rests += std.f64.log1p(-p)
+        }
+        match o.method {
+            .Fisher => (-2.0 * logs, t_p_chi2(-2.0 * logs, 2.0 * n)),
+            .Pearson => (2.0 * rests, special.chdtr(2.0 * n, -2.0 * rests)),
+            .MudholkarGeorge => {
+                let df = 5.0 * n + 4.0
+                let s = rests - logs
+                (s, t_p_student(s * (std.f64.sqrt(3.0 / n) / std.f64.PI) * std.f64.sqrt(df / (df - 2.0)), df, .Greater))
+            }
+            .Tippett => {
+                let least = b[0][0]
+                for p in b[0] { if p < least || p != p { least = p } }
+                (least, special.betainc(1.0, n, least))
+            }
+            .Stouffer => {
+                let (sum, squares): (f64, f64) = (0.0, 0.0)
+                for i in 0..b[0].len() {
+                    let w = if b.len() > 1 { b[1][i] } else { 1.0 }
+                    sum += w * -special.ndtri(b[0][i])
+                    squares += w * w
+                }
+                let s = sum / std.f64.sqrt(squares)
+                (s, t_p_normal(s, .Greater))
+            }
+        }
+    }
+}
+
+/// What may be assumed of the tests: independent or positively dependent (Benjamini and Hochberg, 1995), or nothing (Benjamini and Yekutieli, 2001).
+@derive(Copy, Eq)
+pub enum DiscoveryMethod { BH, BY }
+/// P-values adjusted so that turning down all hypotheses below a level keeps the share of wrongly turned down ones below it. `All` lays the array out flat.
+pub fn false_discovery_control(ps: nd.Array<f64>, method: DiscoveryMethod = .BH, axis: Axis = .At(0)) -> nd.Array<f64> {
+    for p in ps.data { assert p >= 0.0 && p <= 1.0 }
+    let flat = axis is .All
+    let a = if flat { nd.list(ps.data) } else { ps.clone() }
+    if a.shape.len() == 0 || a.data.len() == 0 { return a }
+    let at = if axis is .At(i) { i } else { 0 }
+    assert flat || axis is .At(_)
+    let t = a.moveaxis(at, -1)
+    let m = t.shape[t.shape.len() - 1]
+    if m <= 1 { return a }
+    let steps: f64 = 0.0
+    for i in 1..m + 1 { steps += 1.0 / i.to_f64() }
+    let out = t.data.clone()
+    for lane in 0..t.data.len() / m {
+        let x = t.data[lane * m..(lane + 1) * m].to_vec()
+        let order = nd.order_of(x)
+        let least: f64 = 1.0
+        let i = m
+        while i > 0 {
+            i -= 1
+            let p = x[order[i]] * (m.to_f64() / (i + 1).to_f64()) * (if method == .BY { steps } else { 1.0 })
+            least = std.f64.min(least, p)
+            out[lane * m + order[i]] = least
+        }
+    }
+    nd.of(t.shape, out).moveaxis(-1, at)
+}

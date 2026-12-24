@@ -1,0 +1,192 @@
+namespace stats
+
+pub struct ExactResult { pub statistic: f64, pub pvalue: f64 }
+
+/// The four counts of a table of two rows and two columns.
+priv fn t_two_by_two(table: nd.Array<f64>) -> Vec<f64> {
+    assert table.shape == [2, 2]
+    for x in table.data { assert x >= 0.0 && std.f64.floor(x) == x }
+    table.data.clone()
+}
+/// How many of `drawn` numbers are among the `marked` ones of `all`: the chance of k, of at most k, and of more than k.
+priv struct Drawing { marked: f64, drawn: f64, all: f64 }
+priv fn t_least(d: Drawing) -> f64 { std.f64.max(0.0, d.marked + d.drawn - d.all) }
+priv fn t_greatest(d: Drawing) -> f64 { std.f64.min(d.marked, d.drawn) }
+priv fn t_chance(d: Drawing, k: f64) -> f64 { if k < t_least(d) || k > t_greatest(d) { 0.0 } else { special.hypergeom_pmf(k, d.marked, d.drawn, d.all) } }
+priv fn t_chance_below(d: Drawing, k: f64) -> f64 { if k < t_least(d) { 0.0 } else if k >= t_greatest(d) { 1.0 } else { special.hypergeom_cdf(k, d.marked, d.drawn, d.all) } }
+priv fn t_chance_above(d: Drawing, k: f64) -> f64 { if k < t_least(d) { 1.0 } else if k >= t_greatest(d) { 0.0 } else { special.hypergeom_sf(k, d.marked, d.drawn, d.all) } }
+
+/// The last whole number from `low` to `high` for which `has` holds, when it holds up to some place and not after it; `low` - 1 for none.
+priv fn t_last(low: f64, high: f64, has: f64 -> bool) -> f64 {
+    let (a, b) = (low - 1.0, high)
+    while a < b {
+        let middle = b - std.f64.floor((b - a) / 2.0)
+        if has(middle) { a = middle } else { b = middle - 1.0 }
+    }
+    a
+}
+
+pub struct FisherExact {
+    /// for tables of two rows and columns, without `method`
+    pub alternative: Alternative = .TwoSided
+    /// other tables are always resampled, by a Monte Carlo test without `method`
+    pub method: Option<ResamplingMethod> = .None
+}
+/// Fisher's exact test of independence for a table of counts. The statistic is the odds ratio of a table of two rows and two columns; for others, and with a
+/// `method`, it is the chance of the table given its margins.
+pub fn fisher_exact(table: nd.Array<f64>, o: FisherExact = FisherExact {}) -> ExactResult {
+    if table.shape == [2, 2] && o.method is .None { return t_fisher(t_two_by_two(table), o.alternative) }
+    assert table.shape.len() == 2 && table.data.len() > 0 && o.alternative == .TwoSided
+    if table.shape[0] == 1 || table.shape[1] == 1 || t_total(table.data) == 0.0 { return ExactResult { statistic: 1.0, pvalue: 1.0 } }
+    let whole = -t_log_factorial(t_total(table.data))
+    for m in margins(table) { for x in m.data { whole += t_log_factorial(x) } }
+    let (statistic, pvalue) = t_table_resampled(table, o.method.clone() ?? .MonteCarlo(MonteCarloMethod {}), .Less) { t =>
+        let sum = whole
+        let inner: f64 = 0.0
+        for x in t { inner += t_log_factorial(x) }
+        std.f64.exp(sum - inner)
+    }
+    ExactResult { statistic: t_most_one(statistic), pvalue }
+}
+priv fn t_fisher(c: [f64], alternative: Alternative) -> ExactResult {
+    let (a, b) = (c[0], c[1])
+    let (rows, columns) = ([a + b, c[2] + c[3]], [a + c[2], b + c[3]])
+    if rows[0] == 0.0 || rows[1] == 0.0 || columns[0] == 0.0 || columns[1] == 0.0 { return ExactResult { statistic: std.f64.NAN, pvalue: 1.0 } }
+    let statistic = if c[2] > 0.0 && b > 0.0 { a * c[3] / (c[2] * b) } else { std.f64.INFINITY }
+    let all = rows[0] + rows[1]
+    let d = Drawing { marked: rows[0], drawn: columns[0], all }
+    let pvalue = match alternative {
+        .Less => t_chance_below(d, a),
+        .Greater => t_chance_above(d, a - 1.0),
+        .TwoSided => {
+            let mode = std.f64.floor((d.drawn + 1.0) * (d.marked + 1.0) / (all + 2.0))
+            let here = t_chance(d, a)
+            let top = t_chance(d, mode)
+            // equal chances may differ by rounding
+            let limit = here * (1.0 + 1e-14)
+            if std.f64.abs(here - top) / std.f64.max(here, top) <= 1e-14 { 1.0 } else if a < mode {
+                t_chance_below(d, a) + t_chance_above(d, t_last(mode, d.drawn) { x => t_chance(d, x) > limit })
+            } else { t_chance_above(d, a - 1.0) + t_chance_below(d, t_last(0.0, mode) { x => t_chance(d, x) <= limit }) }
+        }
+    }
+    ExactResult { statistic, pvalue: t_most_one(pvalue) }
+}
+
+pub struct BarnardExact {
+    pub alternative: Alternative = .TwoSided
+    /// one variance for both columns, as in Student's t-test
+    pub pooled: bool = true
+    /// how many steps of the unknown chance are looked at before the greatest p-values among them are refined
+    pub n: u64 = 128
+}
+/// Barnard's exact test of a table of two rows and two columns, whose column sums are fixed. The statistic is Wald's; the p-value is the greatest for any chance
+/// of the first row.
+pub fn barnard_exact(table: nd.Array<f64>, o: BarnardExact = BarnardExact {}) -> ExactResult requires o.n > 0 {
+    let c = t_two_by_two(table)
+    let (n1, n2) = (c[0] + c[2], c[1] + c[3])
+    if n1 == 0.0 || n2 == 0.0 { return ExactResult { statistic: std.f64.NAN, pvalue: 1.0 } }
+    let wald = t_wald(c[0], n1, c[1], n2, o.pooled)
+    let pvalue = t_worst_chance(n1, n2, o.n) { x, y =>
+        let w = t_wald(x, n1, y, n2, o.pooled)
+        match o.alternative {
+            .TwoSided => std.f64.abs(w) >= std.f64.abs(wald),
+            .Less => w <= wald,
+            .Greater => w >= wald,
+        }
+    }
+    ExactResult { statistic: wald, pvalue }
+}
+priv fn t_wald(x: f64, n1: f64, y: f64, n2: f64, pooled: bool) -> f64 {
+    let (p, q) = (x / n1, y / n2)
+    if p == q { return 0.0 }
+    let all = (x + y) / (n1 + n2)
+    (p - q) / std.f64.sqrt(if pooled { all * (1.0 - all) * (1.0 / n1 + 1.0 / n2) } else { p * (1.0 - p) / n1 + q * (1.0 - q) / n2 })
+}
+
+pub struct BoschlooExact {
+    pub alternative: Alternative = .TwoSided
+    /// as for `barnard_exact`
+    pub n: u64 = 128
+}
+/// Boschloo's exact test: Barnard's with the p-value of Fisher's exact test for the statistic. The two-sided p-value is twice the smaller one-sided one.
+pub fn boschloo_exact(table: nd.Array<f64>, o: BoschlooExact = BoschlooExact {}) -> ExactResult requires o.n > 0 {
+    if o.alternative == .TwoSided {
+        let less = boschloo_exact(table, BoschlooExact { alternative: .Less, n: o.n })
+        let greater = boschloo_exact(table, BoschlooExact { alternative: .Greater, n: o.n })
+        let r = if less.pvalue < greater.pvalue { less } else { greater }
+        return ExactResult { statistic: r.statistic, pvalue: t_most_one(2.0 * r.pvalue) }
+    }
+    let c = t_two_by_two(table)
+    let (n1, n2) = (c[0] + c[2], c[1] + c[3])
+    if n1 == 0.0 || n2 == 0.0 { return ExactResult { statistic: std.f64.NAN, pvalue: std.f64.NAN } }
+    let statistic = t_fisher_side(c[0], n1, c[1], n2, o.alternative)
+    let pvalue = t_worst_chance(n1, n2, o.n) { x, y => t_fisher_side(x, n1, y, n2, o.alternative) <= statistic * (1.0 + 1e-13) }
+    ExactResult { statistic, pvalue }
+}
+priv fn t_fisher_side(x: f64, n1: f64, y: f64, n2: f64, alternative: Alternative) -> f64 {
+    let (k, drawn) = if alternative == .Less { (x, n1) } else { (y, n2) }
+    t_chance_below(Drawing { marked: x + y, drawn, all: n1 + n2 }, k)
+}
+/// The greatest chance, over all p, that numbers x of n1 and y of n2 drawn with the chance p each are such that `extreme` holds. A polynomial in p, whose
+/// terms are gathered by x + y; its logarithm has its peaks where the chance has them.
+priv fn t_worst_chance(n1: f64, n2: f64, steps: u64, extreme: (f64, f64) -> bool) -> f64 {
+    let n = n1 + n2
+    let terms = Vec.filled<f64>(n.to_u64() + 1, 0.0)
+    for x in 0..n1.to_u64() + 1 {
+        for y in 0..n2.to_u64() + 1 {
+            let (a, b) = (x.to_f64(), y.to_f64())
+            // the share of the tables with x + y in the first row that have x of them in the first column
+            if extreme(a, b) { terms[x + y] = terms[x + y] + t_chance(Drawing { marked: a + b, drawn: n1, all: n }, a) }
+        }
+    }
+    let best: f64 = 0.0
+    let heights = Vec.with_capacity<f64>(steps + 1)
+    for i in 0..steps + 1 {
+        heights.push(t_mixture(terms, n, i.to_f64() / steps.to_f64()))
+        best = std.f64.max(best, heights[i])
+    }
+    for i in 0..steps + 1 {
+        let (low, high) = (if i == 0 { 0 } else { i - 1 }, std.num.min(i + 1, steps))
+        if heights[i] < heights[low] || heights[i] < heights[high] { continue }
+        let r = optimize.fminbound(low.to_f64() / steps.to_f64(), high.to_f64() / steps.to_f64(), { p => -t_mixture(terms, n, p) }, optimize.FminBound { xatol: 1e-10 })
+        best = std.f64.max(best, -r.fun)
+    }
+    t_most_one(best)
+}
+priv fn t_mixture(terms: [f64], n: f64, p: f64) -> f64 {
+    let sum: f64 = 0.0
+    for s in 0..terms.len() { if terms[s] > 0.0 { sum += terms[s] * special.binom_pmf(s.to_f64(), n, p) } }
+    sum
+}
+
+/// Are the rates of two Poisson counts, `k1` in a stretch `n1` and `k2` in `n2`, apart by `diff`? The E-test of K. Krishnamoorthy and J. Thomson, A more
+/// powerful test for comparing two Poisson means (2004).
+pub fn poisson_means_test(k1: u64, n1: f64, k2: u64, n2: f64, diff: f64 = 0.0, alternative: Alternative = .TwoSided) -> ExactResult {
+    assert n1 > 0.0 && n2 > 0.0 && diff >= 0.0
+    let (a, b) = (k1.to_f64(), k2.to_f64())
+    let rate = (a + b) / (n1 + n2) - diff * n1 / (n1 + n2)
+    if rate <= 0.0 { return ExactResult { statistic: 0.0, pvalue: 1.0 } }
+    let pivot = (a / n1 - b / n2 - diff) / std.f64.sqrt(a / (n1 * n1) + b / (n2 * n2))
+    let (first, second) = (poisson(n1 * (rate + diff)), poisson(n2 * rate))
+    // the tails beyond are left out
+    let (low1, high1) = (first.ppf(1e-10), first.ppf(1.0 - 1e-16))
+    let (low2, high2) = (second.ppf(1e-10), second.ppf(1.0 - 1e-16))
+    let chances = Vec.new<f64>()
+    for i in 0..(high2 - low2).to_u64() + 1 { chances.push(second.pmf(low2 + i.to_f64())) }
+    let sum: f64 = 0.0
+    for i in 0..(high1 - low1).to_u64() + 1 {
+        let x = low1 + i.to_f64()
+        let inner: f64 = 0.0
+        for j in 0..chances.len() {
+            let y = low2 + j.to_f64()
+            let t = (x / n1 - y / n2 - diff) / std.f64.sqrt(x / n1 / n1 + y / n2 / n2)
+            if match alternative {
+                .TwoSided => std.f64.abs(t) >= std.f64.abs(pivot),
+                .Less => t <= pivot,
+                .Greater => t >= pivot,
+            } { inner += chances[j] }
+        }
+        sum += inner * first.pmf(x)
+    }
+    ExactResult { statistic: pivot, pvalue: sum }
+}

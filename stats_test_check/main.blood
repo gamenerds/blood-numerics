@@ -9,6 +9,8 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
     match c.name {
         "quantile" | "estimated_cdf" | "iqr" | "median_abs_deviation" | "scoreatpercentile" | "percentileofscore" | "sigmaclip" | "trimboth" | "trim1" | "trim_mean" | "cumfreq" | "relfreq" | "obrientransform" | "rankdata" | "tiecorrect" | "circmean" | "circvar" | "circstd" | "directional_stats" | "entropy" | "differential_entropy" => spreads(c)?,
         "gmean" | "hmean" | "pmean" | "mode" | "tmean" | "tvar" | "tstd" | "tsem" | "tmin" | "tmax" | "moment" | "skew" | "kurtosis" | "describe" | "sem" | "variation" | "zscore" | "gzscore" | "zmap" | "gstd" | "kstat" | "kstatvar" | "lmoment" | "expectile" => sums(c)?,
+        "pearsonr" | "spearmanrho" | "pointbiserialr" | "spearmanr" | "chatterjeexi" | "kendalltau" | "weightedtau" | "somersd" | "linregress" | "theilslopes" | "siegelslopes" | "multiscale_graphcorr" => relations(c)?,
+        "power_divergence" | "chisquare" | "margins" | "expected_freq" | "crosstab" | "association" | "chi2_contingency" | "relative_risk" | "odds_ratio" | "fisher_exact" | "barnard_exact" | "boschloo_exact" | "poisson_means_test" | "combine_pvalues" | "false_discovery_control" | "median_test" | "binomtest" => exacts(c)?,
         _ => tests(c)?,
     }
 }
@@ -22,6 +24,10 @@ fn loose(name: str) -> replay.Loose {
         "circstd" => replay.Loose { abs: 3e-8 },
         // scipy counts the arrangements in numbers of 32 bits
         "ansari" => replay.Loose { rel: 3e-7 },
+        // scipy's chances for counts of millions are off by as much; exact sums agree with these
+        "fisher_exact" => replay.Loose { rel: 1e-8 },
+        // scipy gives 0 for chances that only a number with fewer digits can hold
+        "kendalltau" => replay.Loose { abs: 1e-300 },
         _ => replay.Loose {},
     }
 }
@@ -29,14 +35,39 @@ fn loose(name: str) -> replay.Loose {
 fn finite(v: replay.Val) -> replay.Val { if v is .Arr(a) { replay.vf(a.to_f64().map { x => if std.f64.is_finite(x) { x } else { std.f64.NAN } }) } else { v.clone() } }
 /// Lanes in the order of their numbers.
 fn sorted(v: replay.Val, axis: i64) -> replay.Val { if v is .Arr(a) { replay.vf(a.to_f64().sort(axis)) } else { v.clone() } }
+/// The values of a recorded result that have these names.
+fn named(want: replay.Val, names: [str]) -> replay.Val {
+    let l = Vec.new<replay.Val>()
+    for k in names { if under(want, k) is .Some(v) { l.push(v) } }
+    .List(l)
+}
 pub fn judge(c: replay.Case) -> replay.Verdict {
     let got = try { answer(c)? }
     let want = c.want.clone()
     // a result with names: the statistic and the p-value of it
-    if c.name == "alexandergovern" {
-        let l = Vec.new<replay.Val>()
-        for k in ["statistic", "pvalue"] { if under(want, k) is .Some(v) { l.push(v) } }
-        want = .List(l)
+    let names = match c.name {
+        "alexandergovern" | "barnard_exact" | "boschloo_exact" | "binomtest" => ["statistic", "pvalue"].to_vec(),
+        "relative_risk" => ["relative_risk"].to_vec(),
+        "odds_ratio" => ["statistic"].to_vec(),
+        "somersd" => ["statistic", "pvalue", "table"].to_vec(),
+        _ => [],
+    }
+    if names.len() > 0 { want = named(want, names) }
+    if want is .List(l) {
+        // a table of nothing but None, and lists of values that are lists of numbers there and arrays here
+        if c.name == "median_test" && l[3] is .None { want = .List(l[0..3].to_vec()) }
+        if c.name == "crosstab" && l[0] is .List(e) {
+            let values = Vec.new<replay.Val>()
+            for v in e { values.push(if (try { v.f()? }) is .Ok(a) { replay.vf(a) } else { v.clone() }) }
+            want = .List([.List(values), l[1].clone()])
+        }
+    }
+    if c.name == "multiscale_graphcorr" && want is .List(l) {
+        let flat = l[0..2].to_vec()
+        if named(l[2], ["mgc_map", "opt_scale", "null_dist"]) is .List(more) { for v in more { flat.push(if v is .List(l) { .Arr(.I64(nd.list([l[0].int() ?? 0, l[1].int() ?? 0]))) } else { v.clone() }) } }
+        // without a seed the random tables are anybody's
+        want = .List(if c.has("random_state") { flat } else { [flat[0].clone(), flat[2].clone(), flat[3].clone()] })
+        if !c.has("random_state") && got is .Ok(.List(g)) { got = .Ok(.List([g[0].clone(), g[2].clone(), g[3].clone()])) }
     }
     if got is .Ok(v) {
         match c.name {
@@ -54,7 +85,13 @@ pub fn judge(c: replay.Case) -> replay.Verdict {
             _ => {}
         }
     }
-    let v = replay.verdict(replay.Case { want, ..c.clone() }, got, loose(c.name))
+    let v = replay.verdict(replay.Case { want: want.clone(), ..c.clone() }, got, loose(c.name))
+    if v is .Differs(_, _) && c.name == "weightedtau" && want is .List(w) && got is .Ok(.List(g)) {
+        if (try { without_empty(w[0], c)? }) is .Ok(some) { if replay.matches(g[0], some) { return .Theirs("weightedtau of a sample of nans only") } }
+    }
+    if v is .Differs(_, _) && c.name == "spearmanr" && want is .List(w) && got is .Ok(.List(g)) && replay.matches(g[0], w[0]) && w[0] is .Arr(.F64(r)) && r.data.len() == 1 && std.f64.abs(r.data[0]) > 1.0 {
+        return .Theirs("the p-value of spearmanr for a correlation above 1")
+    }
     if v is .Differs(_, _) && c.name == "skew" && got is .Ok(g) && replay.matches(g, constant_to_nan(c), loose(c.name)) { return .Theirs("the skewness of equal numbers") }
     v
 }
@@ -70,5 +107,22 @@ fn constant_to_nan(c: replay.Case) -> replay.Val {
         }
     }
     c.want.clone()
+}
+/// The recorded weightedtau, with nan for the lanes where a sample has nothing but nans.
+fn without_empty(want: replay.Val, c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let out = want.f()?
+    let shape = nd.broadcast_shapes(c.f("x")?.shape, c.f("y")?.shape)
+    for name in ["x", "y"] {
+        let there: nd.Array<f64> = c.f(name)?.broadcast_to(shape).map { v => if v == v { 1.0 } else { 0.0 } }
+        let most: Vec<f64> = if out.shape.len() == 0 { [std.f64.min(1.0, t_sum(there.data))].to_vec() } else { there.max_axis(c.int("axis", 0)?).data.clone() }
+        if most.len() != out.data.len() { fail .Skip }
+        for i in 0..most.len() { if most[i] == 0.0 { out.data[i] = std.f64.NAN } }
+    }
+    replay.vf(out)
+}
+fn t_sum(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v }
+    sum
 }
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
