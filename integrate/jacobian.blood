@@ -1,0 +1,317 @@
+namespace integrate
+
+/// Where a matrix has its entries that are not zero.
+pub struct Sparsity { pub rows: Vec<u64>, pub cols: Vec<u64> }
+/// Where the matrix of derivatives comes from that Radau, BDF and LSODA need: df_i / dy_j in row i and column j.
+pub enum Jac {
+    /// from differences of `f`
+    Differences
+    /// a constant matrix, row after row; with a `jac_sparsity` only the entries it names, in its order
+    Constant(Vec<f64>)
+    /// from the function `jac`, which writes the same numbers
+    Given
+}
+/// The entries column after column: those of column j are from `starts[j]` on. `from` is the place of each in the caller's order.
+struct Pattern { n: u64, starts: Vec<u64>, rows: Vec<u64>, from: Vec<u64>, groups: Vec<u64>, count: u64, order: Vec<u64>, below: u64, above: u64 }
+fn Pattern.of(s: Sparsity, n: u64) -> Pattern {
+    assert s.rows.len() == s.cols.len()
+    let starts = std.Vec.filled(n + 1, 0u64)
+    for c in s.cols { starts[c + 1] += 1 }
+    for j in 0..n { starts[j + 1] += starts[j] }
+    let next = starts.clone()
+    let rows = std.Vec.filled(s.rows.len(), 0u64)
+    let from = std.Vec.filled(s.rows.len(), 0u64)
+    for k in 0..s.rows.len() {
+        let c = s.cols[k]
+        rows[next[c]] = s.rows[k]
+        from[next[c]] = k
+        next[c] += 1
+    }
+    let p = Pattern { n, starts, rows, from, groups: [], count: 0, order: [], below: 0, above: 0 }
+    p.group()
+    p.arrange()
+    p
+}
+/// Columns without a common row can be found with one call of the function: A. R. Curtis, M. J. D. Powell and J. K. Reid, IMA Journal of
+/// Applied Mathematics 13 (1974), 117-119.
+priv fn Pattern.group(mut p: Pattern) {
+    p.groups = std.Vec.filled(p.n, p.n)
+    for first in 0..p.n {
+        if p.groups[first] != p.n { continue }
+        let used = std.Vec.filled(p.n, false)
+        for j in first..p.n {
+            if p.groups[j] != p.n { continue }
+            let free = true
+            for k in p.starts[j]..p.starts[j + 1] { if used[p.rows[k]] { free = false } }
+            if !free { continue }
+            for k in p.starts[j]..p.starts[j + 1] { used[p.rows[k]] = true }
+            p.groups[j] = p.count
+        }
+        p.count += 1
+    }
+}
+/// Numbers the unknowns anew so that the entries lie near the main diagonal: E. Cuthill and J. McKee, Proceedings of the 24th National
+/// Conference of the ACM (1969), 157-172, turned round.
+priv fn Pattern.arrange(mut p: Pattern) {
+    let near = Vec.new<Vec<u64>>()
+    for _ in 0..p.n { near.push([]) }
+    for j in 0..p.n {
+        for k in p.starts[j]..p.starts[j + 1] {
+            let i = p.rows[k]
+            if i != j {
+                near[i].push(j)
+                near[j].push(i)
+            }
+        }
+    }
+    let place = std.Vec.filled(p.n, p.n)
+    let line = Vec.with_capacity<u64>(p.n)
+    while line.len() < p.n {
+        // each part begins with one of the fewest neighbours
+        let first = p.n
+        for i in 0..p.n { if place[i] == p.n && (first == p.n || near[i].len() < near[first].len()) { first = i } }
+        let head = line.len()
+        place[first] = head
+        line.push(first)
+        while head < line.len() {
+            let next = Vec.new<u64>()
+            for i in near[line[head]] {
+                if place[i] == p.n {
+                    place[i] = 0
+                    next.push(i)
+                }
+            }
+            for a in 1..next.len() {
+                let b = a
+                while b > 0 && near[next[b]].len() < near[next[b - 1]].len() {
+                    next.swap(b, b - 1)
+                    b -= 1
+                }
+            }
+            for i in next {
+                place[i] = line.len()
+                line.push(i)
+            }
+            head += 1
+        }
+    }
+    p.order = std.Vec.filled(p.n, 0u64)
+    for i in 0..p.n { p.order[i] = p.n - 1 - place[i] }
+    for j in 0..p.n {
+        for k in p.starts[j]..p.starts[j + 1] {
+            let (row, col) = (p.order[p.rows[k]], p.order[j])
+            if row > col { p.below = std.num.max(p.below, row - col) } else { p.above = std.num.max(p.above, col - row) }
+        }
+    }
+}
+
+/// A matrix, row after row or in the order of a pattern. Complex numbers are pairs.
+struct Matrix { n: u64, complex: bool, entries: Vec<f64> }
+/// The factors of a I - b J.
+enum Factors {
+    Whole(linalg.Lu)
+    Complex(BandLu<fourier.Complex>)
+    Band(BandLu<f64>)
+}
+fn factors(j: Matrix, pattern: Option<Pattern>, a: fourier.Complex, b: f64) -> Factors {
+    let n = j.n
+    if j.complex || a.im != 0.0 {
+        let m = if pattern is .Some(p) { BandLu.zeros<fourier.Complex>(n, p.below, p.above) } else { BandLu.zeros<fourier.Complex>(n, n - 1, n - 1) }
+        for i in 0..n { m.set(i, i, a) }
+        if pattern is .Some(p) {
+            for col in 0..n {
+                for k in p.starts[col]..p.starts[col + 1] {
+                    let row = p.rows[k]
+                    m.set(p.order[row], p.order[col], j.entry(k).scale(-b).add(if row == col { a } else { fourier.complex(0.0, 0.0) }))
+                }
+            }
+        } else {
+            for row in 0..n { for col in 0..n { m.set(row, col, j.entry(row * n + col).scale(-b).add(if row == col { a } else { fourier.complex(0.0, 0.0) })) } }
+        }
+        m.factor()
+        return .Complex(m)
+    }
+    if pattern is .Some(p) {
+        let m = BandLu.zeros<f64>(n, p.below, p.above)
+        for i in 0..n { m.set(i, i, a.re) }
+        for col in 0..n { for k in p.starts[col]..p.starts[col + 1] { m.set(p.order[p.rows[k]], p.order[col], (if p.rows[k] == col { a.re } else { 0.0 }) - b * j.entries[k]) } }
+        m.factor()
+        return .Band(m)
+    }
+    let whole = Vec.with_capacity<f64>(n * n)
+    for x in j.entries { whole.push(-b * x) }
+    for i in 0..n { whole[i * n + i] += a.re }
+    .Whole(linalg.lu(whole, n))
+}
+@inline
+priv fn Matrix.entry(m: Matrix, k: u64) -> fourier.Complex { if m.complex { fourier.complex(m.entries[2 * k], m.entries[2 * k + 1]) } else { fourier.complex(m.entries[k], 0.0) } }
+/// The solution for a real right side, or for pairs. A matrix without an inverse gives nan, which no iteration takes for an answer.
+fn Factors.solve(f: Factors, pattern: Option<Pattern>, b: [f64]) -> Vec<f64> {
+    match f {
+        .Whole(lu) => lu.solve(b, 1) ?? std.Vec.filled(b.len(), std.f64.NAN),
+        .Band(m) => {
+            if m.singular { return std.Vec.filled(b.len(), std.f64.NAN) }
+            let x = b.to_vec()
+            if pattern is .Some(p) { for i in 0..m.n { x[p.order[i]] = b[i] } }
+            m.solve(mut x)
+            let out = x.clone()
+            if pattern is .Some(p) { for i in 0..m.n { out[i] = x[p.order[i]] } }
+            out
+        }
+        .Complex(m) => {
+            if m.singular { return std.Vec.filled(b.len(), std.f64.NAN) }
+            let x = std.Vec.filled(m.n, fourier.complex(0.0, 0.0))
+            for i in 0..m.n { x[if pattern is .Some(p) { p.order[i] } else { i }] = fourier.complex(b[2 * i], b[2 * i + 1]) }
+            m.solve(mut x)
+            let out = Vec.with_capacity<f64>(b.len())
+            for i in 0..m.n {
+                let v = x[if pattern is .Some(p) { p.order[i] } else { i }]
+                out.push(v.re)
+                out.push(v.im)
+            }
+            out
+        }
+    }
+}
+
+/// |y_i| of a real number or of a pair.
+@inline
+fn size_at(y: [f64], i: u64, complex: bool) -> f64 { if complex { std.f64.hypot(y[2 * i], y[2 * i + 1]) } else { std.f64.abs(y[i]) } }
+
+/// Derivatives from differences, with a step for each unknown that is made larger or smaller as the differences come out: D. E. Salane, SAND86-1319,
+/// Sandia National Laboratories (1986). `factor` keeps the steps for the next time.
+fn num_jac(f: (f64, [f64], mut [f64]) -> () from { f }, t: f64, y: [f64], now: [f64], threshold: [f64], mut factor: Vec<f64>, pattern: Option<Pattern>, complex: bool) -> Matrix {
+    let pair: u64 = if complex { 2 } else { 1 }
+    let n = y.len() / pair
+    if factor.len() == 0 { factor = std.Vec.filled(n, std.f64.sqrt(EPS)) }
+    let scale = Vec.with_capacity<f64>(n)
+    let h = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let s = std.f64.max(threshold[i], size_at(y, i, complex)) * (if now[pair * i] >= 0.0 { 1.0 } else { -1.0 })
+        scale.push(s)
+        let x = y[pair * i]
+        let step = (x + factor[i] * s) - x
+        while step == 0.0 {
+            factor[i] *= 10.0
+            step = (x + factor[i] * s) - x
+        }
+        h.push(step)
+    }
+    let total = if pattern is .Some(p) { p.rows.len() } else { n * n }
+    let out = Matrix { n, complex, entries: std.Vec.filled(pair * total, 0.0f64) }
+    let largest = std.Vec.filled(n, 0.0f64)
+    let sizes = std.Vec.filled(n, 0.0f64)
+    let moved = y.to_vec()
+    let there = std.Vec.filled(y.len(), 0.0f64)
+    let d = std.Vec.filled(y.len(), 0.0f64)
+    // the second round is for columns whose differences are lost in rounding
+    let again = std.Vec.filled(n, false)
+    for round in 0..2u64 {
+        let groups = if pattern is .Some(p) { p.count } else { n }
+        for g in 0..groups {
+            let any = false
+            let from = if pattern is .Some(_) { 0 } else { g }
+            let to = if pattern is .Some(_) { n } else { g + 1 }
+            for j in from..to {
+                if pattern is .Some(p) { if p.groups[j] != g { continue } }
+                if round == 1 && !again[j] { continue }
+                any = true
+                let step = if round == 0 { h[j] } else { (y[pair * j] + 10.0 * factor[j] * scale[j]) - y[pair * j] }
+                moved[pair * j] = y[pair * j] + step
+            }
+            if !any { continue }
+            f(t, moved, mut there)
+            for i in 0..y.len() { d[i] = there[i] - now[i] }
+            for j in from..to {
+                if pattern is .Some(p) { if p.groups[j] != g { continue } }
+                moved[pair * j] = y[pair * j]
+                if round == 1 && !again[j] { continue }
+                let (at, most): (u64, f64) = (0, -1.0)
+                if pattern is .Some(p) {
+                    for k in p.starts[j]..p.starts[j + 1] {
+                        let w = size_at(d, p.rows[k], complex)
+                        if w > most || (w == most && p.rows[k] < at) {
+                            most = w
+                            at = p.rows[k]
+                        }
+                    }
+                    // without an entry that is not zero it is the first row
+                    if most <= 0.0 {
+                        most = 0.0
+                        at = 0
+                    }
+                } else {
+                    for i in 0..n {
+                        let w = size_at(d, i, complex)
+                        if w > most {
+                            most = w
+                            at = i
+                        }
+                    }
+                }
+                let size = std.f64.max(size_at(now, at, complex), size_at(there, at, complex))
+                if round == 1 {
+                    if !(largest[j] * size < most * sizes[j]) { continue }
+                    factor[j] *= 10.0
+                    h[j] = (y[pair * j] + factor[j] * scale[j]) - y[pair * j]
+                } else {
+                    again[j] = most < REJECT * size
+                }
+                largest[j] = most
+                sizes[j] = size
+                if pattern is .Some(p) {
+                    for k in p.starts[j]..p.starts[j + 1] { for c in 0..pair { out.entries[pair * k + c] = d[pair * p.rows[k] + c] / h[j] } }
+                } else {
+                    for i in 0..n { for c in 0..pair { out.entries[pair * (i * n + j) + c] = d[pair * i + c] / h[j] } }
+                }
+            }
+        }
+    }
+    for j in 0..n {
+        if largest[j] < SMALL * sizes[j] { factor[j] *= 10.0 }
+        if largest[j] > BIG * sizes[j] { factor[j] *= 0.1 }
+        factor[j] = std.f64.max(factor[j], 1e3 * EPS)
+    }
+    out
+}
+/// Powers 7/8, 3/4 and 1/4 of EPS: differences below the first are nothing but rounding, and those between the other two are good.
+priv const REJECT: f64 = 2.0097183471152322e-14
+priv const SMALL: f64 = 1.8189894035458565e-12
+priv const BIG: f64 = 1.220703125e-4
+/// The matrix from the numbers of the caller, who gives them in the order of the sparsity.
+fn arranged(given: [f64], n: u64, pattern: Option<Pattern>, complex: bool) -> Matrix {
+    let pair: u64 = if complex { 2 } else { 1 }
+    if pattern is .Some(p) {
+        assert given.len() == pair * p.rows.len()
+        let entries = Vec.with_capacity<f64>(given.len())
+        for k in p.from { for c in 0..pair { entries.push(given[pair * k + c]) } }
+        return Matrix { n, complex, entries }
+    }
+    assert given.len() == pair * n * n
+    Matrix { n, complex, entries: given.to_vec() }
+}
+fn Factors.singular(f: Factors) -> bool {
+    match f {
+        .Whole(lu) => lu.singular,
+        .Band(m) => m.singular,
+        .Complex(m) => m.singular,
+    }
+}
+/// The factors of I - b J for a matrix in packed form: rows of diagonals, the highest first.
+fn banded_factors(j: [f64], n: u64, ml: u64, mu: u64, b: f64, complex: bool) -> Factors {
+    if complex {
+        let m = BandLu.zeros<fourier.Complex>(n, ml, mu)
+        for i in 0..n {
+            for k in i - std.num.min(i, ml)..std.num.min(i + mu + 1, n) {
+                let at = 2 * ((i + mu - k) * n + k)
+                m.set(i, k, fourier.complex((if i == k { 1.0 } else { 0.0 }) - b * j[at], -b * j[at + 1]))
+            }
+        }
+        m.factor()
+        return .Complex(m)
+    }
+    let m = BandLu.zeros<f64>(n, ml, mu)
+    for i in 0..n { for k in i - std.num.min(i, ml)..std.num.min(i + mu + 1, n) { m.set(i, k, (if i == k { 1.0 } else { 0.0 }) - b * j[(i + mu - k) * n + k]) } }
+    m.factor()
+    .Band(m)
+}

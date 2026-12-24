@@ -1,0 +1,244 @@
+namespace integrate
+
+@derive(Copy, Eq)
+pub enum VecNorm { Two, Max }
+@derive(Copy, Eq)
+pub enum VecRule { Gk15, Gk21, Trapezoid }
+pub struct QuadVec {
+    pub epsabs: f64 = 1e-200
+    pub epsrel: f64 = 1e-8
+    pub norm: VecNorm = .Two
+    /// the most pieces
+    pub limit: u64 = 10000
+    /// where the interval is cut before the first step
+    pub points: Vec<f64> = []
+    /// without a choice, 21 points on a finite interval and 15 on an infinite one
+    pub rule: Option<VecRule> = .None
+    /// The values are complex: a real part and an imaginary part in turn.
+    pub complex: bool = false
+}
+@derive(Copy, Eq)
+pub enum QuadVecStatus { Converged, NotConverged, RoundingError, NotFinite }
+pub fn QuadVecStatus.message(s: QuadVecStatus) -> str {
+    match s {
+        .Converged => "Target precision reached.",
+        .NotConverged => "Target precision not reached.",
+        .RoundingError => "Target precision could not be reached due to rounding error.",
+        .NotFinite => "Non-finite values encountered.",
+    }
+}
+/// `intervals`, `integrals` and `errors` are of the pieces at the end. For an infinite interval the pieces are of the variable t it is
+/// mapped to: x = a + (1 - t) / t, or x = (1 - |t|) / t when both ends are infinite.
+pub struct QuadVecResult {
+    pub value: Vec<f64>
+    pub error: f64
+    pub neval: u64
+    pub status: QuadVecStatus
+    pub intervals: Vec<(f64, f64)>
+    pub integrals: Vec<Vec<f64>>
+    pub errors: Vec<f64>
+}
+pub fn QuadVecResult.success(r: QuadVecResult) -> bool { r.status == .Converged }
+
+/// The integral of a function with `n` values, which `f(x, out)` writes. The error is a norm over all of them.
+pub fn quad_vec(f: (f64, mut [f64]) -> () from { f }, n: u64, a: f64, b: f64, o: QuadVec = QuadVec {}) -> QuadVecResult {
+    quad_vec_by({ x, out => f(x, mut out) }, { v => vec_norm(v, o) }, n, a, b, o)
+}
+priv fn vec_norm(v: [f64], o: QuadVec) -> f64 {
+    let most: f64 = 0.0
+    let square: f64 = 0.0
+    let step: u64 = if o.complex { 2 } else { 1 }
+    for i in 0..v.len() / step {
+        let s = if o.complex { v[2 * i] * v[2 * i] + v[2 * i + 1] * v[2 * i + 1] } else { v[i] * v[i] }
+        square += s
+        if o.norm == .Max {
+            let m = if o.complex { std.f64.sqrt(s) } else { std.f64.abs(v[i]) }
+            // nan stays
+            if !(m <= most) { most = m }
+            if std.f64.is_nan(most) { return most }
+        }
+    }
+    if o.norm == .Max { most } else { std.f64.sqrt(square) }
+}
+/// The same with a norm of the caller's.
+pub fn quad_vec_by(f: (f64, mut [f64]) -> () from { f }, norm: [f64] -> f64 from { norm }, n: u64, a: f64, b: f64, o: QuadVec = QuadVec {}) -> QuadVecResult {
+    assert !std.f64.is_nan(a) && !std.f64.is_nan(b)
+    let least = std.f64.sqrt(TINY)
+    let points = Vec.new<f64>()
+    if std.f64.is_finite(a) && std.f64.is_finite(b) {
+        for p in o.points { points.push(p) }
+        return vec_adapt({ x, out => f(x, mut out) }, { v => norm(v) }, n, a, b, points, o.rule ?? .Gk21, o)
+    }
+    let both = !std.f64.is_finite(a) && !std.f64.is_finite(b)
+    let start = if std.f64.is_finite(a) { a } else { b }
+    let far = if std.f64.is_finite(a) { b } else { a }
+    let sign = if !both && far < 0.0 { -1.0 } else { 1.0 }
+    if both { points.push(0.0) }
+    for p in o.points {
+        let z = if both { (if p < 0.0 { -1.0 } else { 1.0 }) * (std.f64.abs(p) + 1.0) } else { sign * (p - start) + 1.0 }
+        points.push(if z == 0.0 { std.f64.INFINITY } else { 1.0 / z })
+    }
+    // the values are passed on as a slice, because the compiler takes the whole of `out` for read-only after the call
+    let r = vec_adapt({ t, out =>
+        let x = (1.0 - std.f64.abs(t)) / t
+        if !(std.f64.abs(t) < least) { f(if both { x } else { start + sign * x }, mut out[0..n]) }
+        slowed(mut out, t, sign, least)
+    }, { v => norm(v) }, n, if !both { 0.0 } else if a == b { 1.0 } else { -1.0 }, 1.0, points, o.rule ?? .Gk15, o)
+    if if both { b < a } else { !std.f64.is_finite(a) } { for i in 0..n { r.value[i] = -r.value[i] } }
+    r
+}
+
+/// The values times the speed of x in t, and 0 where x is too far away.
+priv fn slowed(mut v: [f64], t: f64, sign: f64, least: f64) {
+    for i in 0..v.len() { v[i] = if std.f64.abs(t) < least { 0.0 } else { sign * (v[i] / t) / t } }
+}
+struct VecSpace { values: Vec<f64>, gauss: Vec<f64>, size: Vec<f64>, half: Vec<f64> }
+/// Halves the worst pieces, many in one round: as many as may bring the error below an eighth of the goal, and at most 128.
+priv fn vec_adapt(f: (f64, mut [f64]) -> () from { f }, norm: [f64] -> f64 from { norm }, n: u64, a: f64, b: f64, points: [f64], rule: VecRule, o: QuadVec) -> QuadVecResult {
+    let cuts = nd.list(points).sort(0).data
+    let heap = Vec.new<Ranked>()
+    let store = Vec.new<Vec<f64>>()
+    let value = std.Vec.filled(n, 0.0f64)
+    let error: f64 = 0.0
+    let rounding: f64 = 0.0
+    let neval: u64 = 0
+    let space = VecSpace { values: std.Vec.filled(21 * n, 0.0f64), gauss: std.Vec.filled(n, 0.0f64), size: std.Vec.filled(n, 0.0f64), half: std.Vec.filled(n, 0.0f64) }
+    let from = a
+    for i in 0..=cuts.len() {
+        let to = if i < cuts.len() { cuts[i] } else { b }
+        if i < cuts.len() && (!(a < to && to < b) || to == from) { continue }
+        let s = std.Vec.filled(n, 0.0f64)
+        let (e, r, count) = vec_rule({ x, out => f(x, mut out) }, { v => norm(v) }, from, to, n, rule, o.complex, mut space, mut s, false)
+        neval += count
+        for j in 0..n { value[j] += s[j] }
+        error += e
+        rounding += r
+        heap.push(Ranked { error: e, a: from, b: to, at: store.len() })
+        store.push(move s)
+        from = to
+    }
+    let first = Vec.new<Ranked>()
+    for p in heap { heap_push(mut first, p) }
+    heap = move first
+    let status: QuadVecStatus = .NotConverged
+    while heap.len() < o.limit {
+        let goal = larger(o.epsabs, o.epsrel * norm(value))
+        let round = Vec.new<Ranked>()
+        let sum: f64 = 0.0
+        while heap.len() > 0 && round.len() < 128 {
+            if round.len() > 0 && sum > error - goal / 8.0 { break }
+            let p = heap_pop(mut heap)
+            sum += p.error
+            round.push(p)
+        }
+        for p in round {
+            let c = 0.5 * (p.a + p.b)
+            let left = std.Vec.filled(n, 0.0f64)
+            let right = std.Vec.filled(n, 0.0f64)
+            let (e1, r1, n1) = vec_rule({ x, out => f(x, mut out) }, { v => norm(v) }, p.a, c, n, rule, o.complex, mut space, mut left, false)
+            let (e2, r2, n2) = vec_rule({ x, out => f(x, mut out) }, { v => norm(v) }, c, p.b, n, rule, o.complex, mut space, mut right, true)
+            neval += n1 + n2
+            for j in 0..n { value[j] += left[j] + right[j] - store[p.at][j] }
+            error += e1 + e2 - p.error
+            rounding += r1 + r2
+            heap_push(mut heap, Ranked { error: e1, a: p.a, b: c, at: p.at })
+            heap_push(mut heap, Ranked { error: e2, a: c, b: p.b, at: store.len() })
+            store[p.at] = move left
+            store.push(move right)
+        }
+        if heap.len() >= 2 {
+            let goal = larger(o.epsabs, o.epsrel * norm(value))
+            if error < goal / 8.0 {
+                status = .Converged
+                break
+            }
+            if error < rounding {
+                status = .RoundingError
+                break
+            }
+        }
+        if !(std.f64.is_finite(error) && std.f64.is_finite(rounding)) {
+            status = .NotFinite
+            break
+        }
+    }
+    let r = QuadVecResult { value, error: error + rounding, neval, status, intervals: [], integrals: [], errors: [] }
+    for p in heap {
+        r.intervals.push((p.a, p.b))
+        r.integrals.push(store[p.at].clone())
+        r.errors.push(p.error)
+    }
+    r
+}
+/// The larger one, and `a` when `b` is not a number.
+priv fn larger(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// The integral over one piece into `out`, its error, the rounding error, and the number of calls. `shared` says that the value at `a` is
+/// the one that the piece before had at its end.
+priv fn vec_rule(f: (f64, mut [f64]) -> () from { f }, norm: [f64] -> f64 from { norm }, a: f64, b: f64, n: u64, rule: VecRule, complex: bool, mut w: VecSpace, mut out: [f64], shared: bool) -> (f64, f64, u64) {
+    if rule == .Trapezoid {
+        // the values at the ends and in the middle
+        if shared { for i in 0..n { w.values[i] = w.values[2 * n + i] } } else { f(a, mut w.values[0..n]) }
+        f(0.5 * (a + b), mut w.values[n..2 * n])
+        f(b, mut w.values[2 * n..3 * n])
+        let sizes = norm(w.values[0..n]) + 2.0 * norm(w.values[n..2 * n]) + norm(w.values[2 * n..3 * n])
+        for i in 0..n {
+            let ends = w.values[i] + w.values[2 * n + i]
+            out[i] = 0.25 * (b - a) * (ends + 2.0 * w.values[n + i])
+            w.half[i] = 0.5 * (b - a) * ends - out[i]
+        }
+        return (1.0 / 3.0 * norm(w.half), 0.25 * std.f64.abs(b - a) * sizes * 2e-16, if shared { 2 } else { 3 })
+    }
+    let last: u64 = if rule == .Gk21 { 10 } else { 7 }
+    let count = 2 * last + 1
+    let centre = 0.5 * (a + b)
+    let half = 0.5 * (b - a)
+    for i in 0..n {
+        out[i] = 0.0
+        w.gauss[i] = 0.0
+        w.size[i] = 0.0
+    }
+    for k in 0..count {
+        let j = std.num.min(k, 2 * last - k)
+        let node = if last == 10 { NODES21[j] } else { NODES15[j] }
+        let weight = if last == 10 { KRONROD21[j] } else { KRONROD15[j] }
+        f(centre + half * (if k <= last { node } else { -node }), mut w.values[k * n..(k + 1) * n])
+        for i in 0..n { out[i] += weight * w.values[k * n + i] }
+        add_sizes(w.values[k * n..(k + 1) * n], weight, complex, mut w.size)
+        if k % 2 == 1 {
+            let g = if last == 10 { GAUSS10[j / 2] } else { GAUSS7[j] }
+            for i in 0..n { w.gauss[i] += g * w.values[k * n + i] }
+        }
+    }
+    for i in 0..n { w.half[i] = 50.0 * EPS * half * w.size[i] }
+    let rounding = norm(w.half)
+    for i in 0..n {
+        w.half[i] = (out[i] - w.gauss[i]) * half
+        w.size[i] = 0.0
+    }
+    let error = norm(w.half)
+    for k in 0..count {
+        let j = std.num.min(k, 2 * last - k)
+        for i in 0..n { w.half[i] = w.values[k * n + i] - out[i] / 2.0 }
+        add_sizes(w.half, if last == 10 { KRONROD21[j] } else { KRONROD15[j] }, complex, mut w.size)
+    }
+    for i in 0..n {
+        w.half[i] = w.size[i] * half
+        out[i] *= half
+    }
+    let spread = norm(w.half)
+    if spread != 0.0 && error != 0.0 {
+        let share = std.f64.pow(200.0 * error / spread, 1.5)
+        error = spread * (if share < 1.0 { share } else { 1.0 })
+    }
+    if rounding > TINY { error = larger(error, rounding) }
+    (error, rounding, count)
+}
+/// Adds the absolute values; those of complex numbers go to the real part.
+priv fn add_sizes(v: [f64], weight: f64, complex: bool, mut size: [f64]) {
+    if complex {
+        for i in 0..v.len() / 2 { size[2 * i] += weight * std.f64.sqrt(v[2 * i] * v[2 * i] + v[2 * i + 1] * v[2 * i + 1]) }
+    } else {
+        for i in 0..v.len() { size[i] += weight * std.f64.abs(v[i]) }
+    }
+}

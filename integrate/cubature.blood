@@ -1,0 +1,250 @@
+namespace integrate
+
+pub enum CubatureKind {
+    /// products of the rule with 21 or 15 points on a line
+    Gk21
+    Gk15
+    /// for two dimensions and more
+    GenzMalik
+    Of(CubatureRule)
+}
+pub struct Cubature {
+    pub rule: CubatureKind = .Gk21
+    pub rtol: f64 = 1e-8
+    pub atol: f64 = 0.0
+    pub max_subdivisions: u64 = 10000
+    /// places where the region is cut in all directions before the first step
+    pub points: Vec<Vec<f64>> = []
+}
+@derive(Copy, Eq)
+pub enum CubatureStatus { Converged, NotConverged }
+/// Its corners are those of the variables that infinite sides are mapped to: x = a + (1 - t) / t, or x = (1 - |t|) / t.
+pub struct CubatureRegion { pub estimate: Vec<f64>, pub error: Vec<f64>, pub a: Vec<f64>, pub b: Vec<f64> }
+pub struct CubatureResult {
+    pub estimate: Vec<f64>
+    pub error: Vec<f64>
+    pub status: CubatureStatus
+    pub regions: Vec<CubatureRegion>
+    pub subdivisions: u64
+}
+/// How one variable goes over a side that has infinite ends.
+@derive(Copy)
+priv enum Side { Finite, Up(f64), Down(f64), Both }
+priv fn Side.of(a: f64, b: f64) -> Side {
+    let (low, high) = (a == -std.f64.INFINITY, b == std.f64.INFINITY)
+    if low && high { .Both } else if high { .Up(a) } else if low { .Down(b) } else { .Finite }
+}
+/// t for an x.
+priv fn Side.inverse(s: Side, x: f64) -> f64 {
+    match s {
+        .Finite => x,
+        .Up(a) => 1.0 / (x - a + 1.0),
+        .Down(b) => 1.0 / (b - x + 1.0),
+        .Both => if x == 0.0 { std.f64.INFINITY } else if x > 0.0 { 1.0 / (x + 1.0) } else { 1.0 / (x - 1.0) },
+    }
+}
+
+/// The integral over a box of a function with `n` values, which `f(x, out)` writes. The region with the largest error is halved in all
+/// directions until every value is good enough.
+pub fn cubature(f: ([f64], mut [f64]) -> () from { f }, n: u64, a: [f64], b: [f64], o: Cubature = Cubature {}) -> CubatureResult {
+    let dims = a.len()
+    assert dims > 0 && b.len() == dims
+    let own: CubatureRule = match o.rule {
+        .Gk21 => product(repeated(gauss_kronrod(21), dims)),
+        .Gk15 => product(repeated(gauss_kronrod(15), dims)),
+        .GenzMalik => genz_malik(dims),
+        .Of(r) => CubatureRule { dims: r.dims, nodes: r.nodes.clone(), weights: r.weights.clone(), lower: r.lower.clone() },
+    }
+    assert own.dims == dims
+    let low = Vec.new<f64>()
+    let high = Vec.new<f64>()
+    let sides = Vec.new<Side>()
+    let sign: f64 = 1.0
+    let infinite = false
+    for i in 0..dims {
+        if a[i] > b[i] { sign = -sign }
+        let (from, to) = (std.f64.min(a[i], b[i]), std.f64.max(a[i], b[i]))
+        let s = Side.of(from, to)
+        sides.push(s)
+        match s {
+            .Finite => {
+                low.push(from)
+                high.push(to)
+            }
+            _ => {
+                infinite = true
+                low.push(if s is .Both { -1.0 } else { 0.0 })
+                high.push(1.0)
+            }
+        }
+    }
+    let points = Vec.new<Vec<f64>>()
+    for p in o.points {
+        assert p.len() == dims
+        let q = Vec.new<f64>()
+        for i in 0..dims { q.push(sides[i].inverse(p[i])) }
+        points.push(move q)
+    }
+    if infinite { points.push(std.Vec.filled(dims, 0.0f64)) }
+    let x = std.Vec.filled(dims, 0.0f64)
+    adapt_regions({ t, out =>
+        let scale = placed(sides, t, mut x)
+        f(x, mut out[0..n])
+        scaled(mut out, 1.0 / scale)
+    }, n, low, high, points, own, sign, o)
+}
+/// The x of a t, and the square of the product of the t that go to infinity.
+priv fn placed(sides: [Side], t: [f64], mut x: [f64]) -> f64 {
+    let scale: f64 = 1.0
+    for i in 0..t.len() {
+        let s = sides[i]
+        x[i] = match s {
+            .Finite => t[i],
+            .Up(a) => a + (1.0 - t[i]) / t[i],
+            .Down(b) => b - (1.0 - t[i]) / t[i],
+            .Both => (1.0 - std.f64.abs(t[i])) / t[i],
+        }
+        if !(s is .Finite) { scale *= t[i] * t[i] }
+    }
+    scale
+}
+priv fn scaled(mut v: [f64], k: f64) { for i in 0..v.len() { v[i] *= k } }
+priv fn repeated(r: CubatureRule, times: u64) -> Vec<CubatureRule> {
+    let out = Vec.new<CubatureRule>()
+    for _ in 0..times { out.push(CubatureRule { dims: r.dims, nodes: r.nodes.clone(), weights: r.weights.clone(), lower: r.lower.clone() }) }
+    out
+}
+priv fn adapt_regions(f: ([f64], mut [f64]) -> () from { f }, n: u64, a: [f64], b: [f64], points: [Vec<f64>], rule: CubatureRule, sign: f64, o: Cubature) -> CubatureResult {
+    let dims = a.len()
+    let start: Vec<(Vec<f64>, Vec<f64>)> = [(a.to_vec(), b.to_vec())]
+    for p in points {
+        if p.any({ x => !std.f64.is_finite(x) }) { continue }
+        let next = Vec.new<(Vec<f64>, Vec<f64>)>()
+        for (lo, hi) in start {
+            if inside(lo, hi, p) {
+                for corner in 0..1u64 << dims {
+                    let (l, h) = part(lo, hi, p, corner)
+                    if wide(l, h) { next.push((l, h)) }
+                }
+            } else {
+                next.push((lo.clone(), hi.clone()))
+            }
+        }
+        start = move next
+    }
+    let r = CubatureResult { estimate: std.Vec.filled(n, 0.0f64), error: std.Vec.filled(n, 0.0f64), status: .Converged, regions: [], subdivisions: 0 }
+    // the regions between the points stay as they were cut; the heap puts them in order as it is worked on
+    let heap = Vec.new<Ranked>()
+    for (lo, hi) in start {
+        let g = measure({ x, out => f(x, mut out) }, n, lo, hi, rule)
+        for i in 0..n {
+            r.estimate[i] += g.estimate[i]
+            r.error[i] += g.error[i]
+        }
+        heap.push(Ranked { error: largest(g.error), at: r.regions.len() })
+        r.regions.push(move g)
+    }
+    while open(r, o) {
+        let at = heap_pop(mut heap).at
+        for i in 0..n {
+            r.estimate[i] -= r.regions[at].estimate[i]
+            r.error[i] -= r.regions[at].error[i]
+        }
+        let (lo, hi) = (r.regions[at].a.clone(), r.regions[at].b.clone())
+        let middle = Vec.with_capacity<f64>(dims)
+        for i in 0..dims { middle.push((lo[i] + hi[i]) / 2.0) }
+        for corner in 0..1u64 << dims {
+            let (l, h) = part(lo, hi, middle, corner)
+            let g = measure({ x, out => f(x, mut out) }, n, l, h, rule)
+            for i in 0..n {
+                r.estimate[i] += g.estimate[i]
+                r.error[i] += g.error[i]
+            }
+            let place = if corner == 0 { at } else { r.regions.len() }
+            heap_push(mut heap, Ranked { error: largest(g.error), at: place })
+            if corner == 0 { r.regions[at] = move g } else { r.regions.push(move g) }
+        }
+        r.subdivisions += 1
+        if r.subdivisions >= o.max_subdivisions {
+            r.status = .NotConverged
+            break
+        }
+    }
+    for i in 0..n { r.estimate[i] *= sign }
+    r
+}
+/// Whether a value is not yet good enough.
+priv fn open(r: CubatureResult, o: Cubature) -> bool {
+    for i in 0..r.error.len() { if r.error[i] > o.atol + o.rtol * std.f64.abs(r.estimate[i]) { return true } }
+    false
+}
+priv fn wide(a: [f64], b: [f64]) -> bool {
+    for i in 0..a.len() { if a[i] == b[i] { return false } }
+    true
+}
+/// In the region and on neither of its two extreme corners.
+priv fn inside(a: [f64], b: [f64], p: [f64]) -> bool {
+    let (at_a, at_b) = (true, true)
+    for i in 0..p.len() {
+        if !(a[i] <= p[i] && p[i] <= b[i]) { return false }
+        if p[i] != a[i] { at_a = false }
+        if p[i] != b[i] { at_b = false }
+    }
+    !at_a && !at_b
+}
+/// One of the 2^dims parts that a point cuts a region into; the first variable is the highest bit of `corner`.
+priv fn part(a: [f64], b: [f64], p: [f64], corner: u64) -> (Vec<f64>, Vec<f64>) {
+    let (low, high) = (Vec.with_capacity<f64>(a.len()), Vec.with_capacity<f64>(a.len()))
+    for i in 0..a.len() {
+        let upper = (corner >> (a.len() - 1 - i)) & 1 == 1
+        low.push(if upper { p[i] } else { a[i] })
+        high.push(if upper { b[i] } else { p[i] })
+    }
+    (low, high)
+}
+priv fn largest(e: [f64]) -> f64 {
+    let m: f64 = 0.0
+    for x in e { if !(x <= m) && !std.f64.is_nan(m) { m = x } }
+    m
+}
+priv fn measure(f: ([f64], mut [f64]) -> () from { f }, n: u64, a: [f64], b: [f64], rule: CubatureRule) -> CubatureRegion {
+    let (estimate, error) = apply({ x, out => f(x, mut out) }, n, a, b, rule)
+    if rule.lower.len() == 0 {
+        let middle = Vec.new<f64>()
+        for i in 0..a.len() { middle.push((a[i] + b[i]) / 2.0) }
+        for i in 0..n { error[i] = estimate[i] }
+        for corner in 0..1u64 << a.len() {
+            let (l, h) = part(a, b, middle, corner)
+            let (e, _) = apply({ x, out => f(x, mut out) }, n, l, h, rule)
+            for i in 0..n { error[i] -= e[i] }
+        }
+    }
+    for i in 0..n { error[i] = std.f64.abs(error[i]) }
+    CubatureRegion { estimate, error, a: a.to_vec(), b: b.to_vec() }
+}
+/// The integral by the rule and its difference to the lower rule.
+priv fn apply(f: ([f64], mut [f64]) -> () from { f }, n: u64, a: [f64], b: [f64], rule: CubatureRule) -> (Vec<f64>, Vec<f64>) {
+    let dims = a.len()
+    let scale: f64 = 1.0
+    for i in 0..dims { scale *= (b[i] - a[i]) / 2.0 }
+    let sum = std.Vec.filled(n, 0.0f64)
+    let difference = std.Vec.filled(n, 0.0f64)
+    let x = std.Vec.filled(dims, 0.0f64)
+    let out = std.Vec.filled(n, 0.0f64)
+    let two = rule.lower.len() > 0
+    for k in 0..rule.weights.len() {
+        for i in 0..dims { x[i] = (rule.nodes[k * dims + i] + 1.0) * ((b[i] - a[i]) * 0.5) + a[i] }
+        f(x, mut out)
+        let w = rule.weights[k]
+        let d = if two { w - rule.lower[k] } else { 0.0 }
+        for i in 0..n {
+            sum[i] += w * out[i]
+            difference[i] += d * out[i]
+        }
+    }
+    for i in 0..n {
+        sum[i] *= scale
+        difference[i] *= scale
+    }
+    (sum, difference)
+}

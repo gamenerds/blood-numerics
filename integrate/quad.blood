@@ -1,0 +1,112 @@
+namespace integrate
+
+/// f from `from` to infinity (`way` 1), from minus infinity (-1), or over the whole line (2): dqagie.
+fn adapt_infinite(from: f64, way: i64, o: Quad, f: f64 -> f64 from { f }) -> QuadResult {
+    let r = adapt(0.0, 1.0, o, true, { a, b => kronrod15_infinite(from, way, a, b, { x => f(x) }) })
+    r.neval = (30 * r.alist.len() - 15) * (if way == 2 { 2 } else { 1 })
+    r
+}
+@inline(never)
+/// The integral of `f` from `a` to `b`, either of which may be infinite. Trouble shows in `status` of the result.
+pub fn quad(f: f64 -> f64 from { f }, a: f64, b: f64, o: Quad = Quad {}) -> QuadResult {
+    assert o.limit >= 1
+    assert o.epsabs > 0.0 || o.epsrel >= 50.0 * EPS
+    if a == b { return QuadResult { value: 0.0, error: 0.0, status: .Fine, neval: 0, alist: [], blist: [], rlist: [], elist: [], order: [], cycles: [], moments: .None } }
+    let out = quad_up({ x => f(x) }, std.f64.min(a, b), std.f64.max(a, b), o)
+    if b < a { out.value = -out.value }
+    out
+}
+priv fn quad_up(f: f64 -> f64 from { f }, a: f64, b: f64, o: Quad) -> QuadResult {
+    let left = std.f64.is_finite(a)
+    let right = std.f64.is_finite(b)
+    let w = if o.weight is .Some(w) { w } else {
+        if o.points.len() > 0 {
+            assert left && right
+            let points = Vec.new<f64>()
+            for x in o.points { if a < x && x < b { points.push(x) } }
+            points.sort()
+            points.dedup()
+            return adapt_at(a, b, points, o, { p, q => kronrod21(p, q, { x => f(x) }) })
+        }
+        if left && right {
+            let r = adapt(a, b, o, false, { p, q => kronrod21(p, q, { x => f(x) }) })
+            r.neval = 42 * r.alist.len() - 21
+            return r
+        }
+        return adapt_infinite(if left { a } else if right { b } else { 0.0 }, if left { 1 } else if right { -1 } else { 2 }, o, { x => f(x) })
+    }
+    match w {
+        .Cos(omega) => wave(a, b, omega, false, o, { x => f(x) }),
+        .Sin(omega) => wave(a, b, omega, true, o, { x => f(x) }),
+        .Cauchy(c) => quad_cauchy(a, b, c, o, { x => f(x) }),
+        .Alg { alpha, beta } => ends_of(a, b, alpha, beta, false, false, o, { x => f(x) }),
+        .AlgLogA { alpha, beta } => ends_of(a, b, alpha, beta, true, false, o, { x => f(x) }),
+        .AlgLogB { alpha, beta } => ends_of(a, b, alpha, beta, false, true, o, { x => f(x) }),
+        .AlgLog { alpha, beta } => ends_of(a, b, alpha, beta, true, true, o, { x => f(x) }),
+    }
+}
+priv fn ends_of(a: f64, b: f64, alpha: f64, beta: f64, log_a: bool, log_b: bool, o: Quad, f: f64 -> f64 from { f }) -> QuadResult {
+    assert std.f64.is_finite(a) && std.f64.is_finite(b)
+    quad_ends(a, b, Ends { a, b, alpha, beta, log_a, log_b, m: end_moments(alpha, beta) }, o, { x => f(x) })
+}
+priv fn wave(a: f64, b: f64, omega: f64, sine: bool, o: Quad, f: f64 -> f64 from { f }) -> QuadResult {
+    assert o.maxp1 >= 1
+    if std.f64.is_finite(a) && std.f64.is_finite(b) {
+        let m = if o.moments is .Some(m) { m.clone() } else { Moments.empty(o.maxp1) }
+        assert m.maxp1 == o.maxp1
+        let r = quad_wave(a, b, omega, sine, o, mut m, { x => f(x) })
+        r.moments = .Some(move m)
+        return r
+    }
+    if std.f64.is_finite(a) { return quad_wave_infinite(a, omega, sine, o, { x => f(x) }) }
+    assert std.f64.is_finite(b)
+    quad_wave_infinite(-b, omega, sine, o, { x => if sine { -f(-x) } else { f(-x) } })
+}
+/// The integral of a function with complex values, as two real ones.
+pub struct ComplexQuad { pub value: fourier.Complex, pub error: fourier.Complex, pub real: QuadResult, pub imag: QuadResult }
+pub fn quad_complex(f: f64 -> fourier.Complex from { f }, a: f64, b: f64, o: Quad = Quad {}) -> ComplexQuad {
+    let real = quad({ x => f(x).re }, a, b, o)
+    let imag = quad({ x => f(x).im }, a, b, o)
+    ComplexQuad { value: fourier.complex(real.value, imag.value), error: fourier.complex(real.error, imag.error), real, imag }
+}
+
+pub struct NquadResult { pub value: f64, pub error: f64, pub neval: u64 }
+/// The integral of `f` over a region of several dimensions, one `quad` within another, the first variable innermost. `range` and `opts` get
+/// the number of a variable and the values of all of them, of which those after it are known.
+pub fn nquad(f: [f64] -> f64 from { f }, dims: u64, range: (u64, [f64]) -> (f64, f64) from { range }, opts: (u64, [f64]) -> Quad from { opts }) -> NquadResult {
+    assert dims > 0
+    let x = std.Vec.filled(dims, 0.0f64)
+    let out = NquadResult { value: 0.0, error: 0.0, neval: 0 }
+    out.value = nest(dims - 1, mut x, mut out, { x => f(x) }, { i, x => range(i, x) }, { i, x => opts(i, x) })
+    out
+}
+// Two functions that call each other, kept apart: the compiler refuses a function that calls itself from a closure it hands on.
+@inline(never)
+priv fn nest(i: u64, mut x: [f64], mut out: NquadResult, f: [f64] -> f64 from { f }, range: (u64, [f64]) -> (f64, f64) from { range }, opts: (u64, [f64]) -> Quad from { opts }) -> f64 {
+    let (low, high) = range(i, x)
+    let o = opts(i, x)
+    let r = quad({ t => nest_at(i, t, mut x, mut out, { x => f(x) }, { i, x => range(i, x) }, { i, x => opts(i, x) }) }, low, high, o)
+    if i == 0 { out.neval += r.neval }
+    out.error = std.f64.max(out.error, r.error)
+    r.value
+}
+@inline(never)
+priv fn nest_at(i: u64, t: f64, mut x: [f64], mut out: NquadResult, f: [f64] -> f64 from { f }, range: (u64, [f64]) -> (f64, f64) from { range }, opts: (u64, [f64]) -> Quad from { opts }) -> f64 {
+    x[i] = t
+    if i == 0 { f(x) } else { nest(i - 1, mut x, mut out, { x => f(x) }, { i, x => range(i, x) }, { i, x => opts(i, x) }) }
+}
+pub struct Accuracy { pub epsabs: f64 = 1.49e-8, pub epsrel: f64 = 1.49e-8 }
+/// The integral of `f(y, x)` for x from `a` to `b` and y from `low(x)` to `high(x)`.
+pub fn dblquad(f: (f64, f64) -> f64 from { f }, a: f64, b: f64, low: f64 -> f64 from { low }, high: f64 -> f64 from { high }, o: Accuracy = Accuracy {}) -> NquadResult {
+    nquad({ x => f(x[0], x[1]) }, 2, { i, x => if i == 0 { (low(x[1]), high(x[1])) } else { (a, b) } }, { _, _ => Quad { epsabs: o.epsabs, epsrel: o.epsrel } })
+}
+/// The integral of `f(z, y, x)` for x from `a` to `b`, y from `low(x)` to `high(x)` and z from `floor(x, y)` to `top(x, y)`.
+pub fn tplquad(f: (f64, f64, f64) -> f64 from { f }, a: f64, b: f64, low: f64 -> f64 from { low }, high: f64 -> f64 from { high }, floor: (f64, f64) -> f64 from { floor }, top: (f64, f64) -> f64 from { top }, o: Accuracy = Accuracy {}) -> NquadResult {
+    nquad({ x => f(x[0], x[1], x[2]) }, 3, { i, x =>
+        match i {
+            0 => (floor(x[2], x[1]), top(x[2], x[1])),
+            1 => (low(x[2]), high(x[2])),
+            _ => (a, b),
+        }
+    }, { _, _ => Quad { epsabs: o.epsabs, epsrel: o.epsrel } })
+}

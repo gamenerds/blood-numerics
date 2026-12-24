@@ -1,0 +1,86 @@
+namespace integrate_check
+
+fn numbers(c: replay.Case, name: str, usual: [f64]) -> Vec<f64> fails { replay.Skip } { if c.has(name) { c.f(name)?.data.clone() } else { usual.to_vec() } }
+fn width(c: replay.Case, name: str) -> Option<u64> fails { replay.Skip } { if c.has(name) { .Some(c.int(name, 0)?.to_u64()) } else { .None } }
+/// `ode` asked for one time after another: after each the time, the return code and the unknowns, and all that the function after the steps saw.
+fn asked(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.text("fn", "")?
+    let p = c.f("p")?.data.clone()
+    let y0 = c.f("y0")?.data.clone()
+    let with: integrate.Integrator = match c.text("with", "")? { "vode" => .Vode, "zvode" => .Zvode, "lsoda" => .Lsoda, "dopri5" => .Dopri5, "dop853" => .Dop853, _ => fail .Skip }
+    let given = c.flag("jac", false)?
+    let complex = c.flag("complex", false)?
+    let o = integrate.OdeOptions { integrator: with, complex, jac: given, rtol: numbers(c, "rtol", [1e-6])?, atol: numbers(c, "atol", [1e-12])?, nsteps: c.int("nsteps", 500)?.to_u64(), max_step: c.num("max_step", 0.0)?, min_step: c.num("min_step", 0.0)?, first_step: c.num("first_step", 0.0)?, method: if c.text("method", "adams")? == "bdf" { .Bdf } else { .Adams }, order: c.int("order", 12)?.to_u64(), with_jacobian: c.flag("with_jacobian", false)?, lband: width(c, "lband")?, uband: width(c, "uband")?, max_order_ns: c.int("max_order_ns", 12)?.to_u64(), max_order_s: c.int("max_order_s", 5)?.to_u64(), safety: c.num("safety", 0.9)?, beta: c.num("beta", 0.0)? }
+    if c.has("ifactor") { o.ifactor = .Some(c.num("ifactor", 0.0)?) }
+    if c.has("dfactor") { o.dfactor = .Some(c.num("dfactor", 0.0)?) }
+    let pair: u64 = if complex { 2 } else { 1 }
+    let n = y0.len() / pair
+    let banded = o.lband is .Some(_) || o.uband is .Some(_)
+    let (lo, up) = (o.lband ?? 0, o.uband ?? 0)
+    let s = integrate.Ode.start(y0, c.num("t0", 0.0)?, o)
+    let ways = u64s(c, "ways")?
+    let (ts, codes, ys, seen, there) = (Vec.new<f64>(), Vec.new<i64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    let stop = c.num("stop", std.f64.INFINITY)?
+    let k: u64 = 0
+    for to in c.f("to")?.data {
+        let y = if c.has("stop") {
+            s.integrate_while({ t, y, out => ode_of(name, p, t, y, mut out) }, { t, y =>
+                seen.push(t)
+                for v in y { there.push(v) }
+                t <= stop
+            }, to)
+        } else { asked_once(mut s, name, p, given, complex, n, banded, lo, up, ways[k], to) }
+        k += 1
+        ts.push(s.t)
+        codes.push(s.istate)
+        for v in y { ys.push(v) }
+        if !s.successful() { break }
+    }
+    let out: Vec<replay.Val> = [replay.vi(nd.list(codes)), vals(ts), vals(ys)]
+    if c.has("stop") {
+        out.push(vals(seen))
+        out.push(vals(there))
+    }
+    .List(out)
+}
+fn asked_once(mut s: integrate.Ode, name: str, p: [f64], given: bool, complex: bool, n: u64, banded: bool, lo: u64, up: u64, way: u64, to: f64) -> Vec<f64> {
+    if !given {
+        return match way {
+            0 => s.integrate({ t, y, out => ode_of(name, p, t, y, mut out) }, to),
+            1 => s.step({ t, y, out => ode_of(name, p, t, y, mut out) }, to),
+            _ => s.relax({ t, y, out => ode_of(name, p, t, y, mut out) }, to),
+        }
+    }
+    match way {
+        0 => s.integrate_with({ t, y, out => ode_of(name, p, t, y, mut out) }, { t, y, out => laid_out(ode_jac(name, p, t, y, complex), n, complex, banded, lo, up, mut out) }, to),
+        1 => s.step_with({ t, y, out => ode_of(name, p, t, y, mut out) }, { t, y, out => laid_out(ode_jac(name, p, t, y, complex), n, complex, banded, lo, up, mut out) }, to),
+        _ => s.relax_with({ t, y, out => ode_of(name, p, t, y, mut out) }, { t, y, out => laid_out(ode_jac(name, p, t, y, complex), n, complex, banded, lo, up, mut out) }, to),
+    }
+}
+fn laid_out(m: [f64], n: u64, complex: bool, banded: bool, lo: u64, up: u64, mut out: [f64]) { if banded { packed(m, n, lo, up, if complex { 2 } else { 1 }, mut out) } else { for k in 0..m.len() { out[k] = m[k] } } }
+fn tabled(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let name = c.text("fn", "")?
+    let p = c.f("p")?.data.clone()
+    let y0 = c.f("y0")?.data.clone()
+    let n = y0.len()
+    let o = integrate.Odeint { rtol: numbers(c, "rtol", [1.49012e-8])?, atol: numbers(c, "atol", [1.49012e-8])?, tcrit: numbers(c, "tcrit", [])?, ml: width(c, "ml")?, mu: width(c, "mu")?, col_deriv: c.flag("col_deriv", false)?, h0: c.num("h0", 0.0)?, hmax: c.num("hmax", 0.0)?, hmin: c.num("hmin", 0.0)?, mxstep: c.int("mxstep", 0)?.to_u64(), mxordn: c.int("mxordn", 12)?.to_u64(), mxords: c.int("mxords", 5)?.to_u64() }
+    let banded = o.ml is .Some(_) || o.mu is .Some(_)
+    let (lo, up) = (o.ml ?? 0, o.mu ?? 0)
+    let rows = if banded { lo + up + 1 } else { n }
+    let t = c.f("t")?.data.clone()
+    let r = if c.flag("jac", false)? {
+        integrate.odeint_with({ t, y, out => ode_of(name, p, t, y, mut out) }, { t, y, out =>
+            let m = std.Vec.filled(rows * n, 0.0f64)
+            laid_out(ode_jac(name, p, t, y, false), n, false, banded, lo, up, mut m)
+            for i in 0..rows { for j in 0..n { out[if o.col_deriv { j * rows + i } else { i * n + j }] = m[i * n + j] } }
+        }, y0, t, o)
+    } else { integrate.odeint({ t, y, out => ode_of(name, p, t, y, mut out) }, y0, t, o) }
+    let ys = Vec.new<f64>()
+    for y in r.y { for v in y { ys.push(v) } }
+    .List([.Text(r.message()), vals(ys), vals(r.info.hu), vals(r.info.tcur), vals(r.info.tolsf), vals(r.info.tsw), counted(r.info.nst), counted(r.info.nfe), counted(r.info.nje), counted(r.info.nqu), counted(r.info.mused)])
+}
+fn counted(v: [u64]) -> replay.Val {
+    let out = Vec.new<f64>()
+    for x in v { out.push(x.to_f64()) }
+    vals(out)
+}

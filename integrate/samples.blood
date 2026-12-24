@@ -1,0 +1,290 @@
+namespace integrate
+
+/// Where the samples lie: at `x`, a list or an array of the shape of `y`, or `dx` apart.
+pub struct Samples { pub x: Option<nd.Array<f64>> = .None, pub dx: f64 = 1.0, pub axis: i64 = -1 }
+
+/// The samples with the axis put last, so that every row is one integral, and the steps between them.
+struct Rows { y: nd.Array<f64>, n: u64, steps: Steps }
+enum Steps {
+    Even(f64)
+    /// the same for all rows
+    Shared(Vec<f64>)
+    Each(nd.Array<f64>)
+}
+fn rows_of(y: nd.Array<f64>, s: Samples) -> Rows {
+    let y = y.moveaxis(s.axis, -1)
+    let n = y.shape[y.shape.len() - 1]
+    let steps = if s.x is .Some(x) { steps_of(x, y.shape, s.axis) } else { Steps.Even(s.dx) }
+    Rows { y, n, steps }
+}
+priv fn steps_of(x: nd.Array<f64>, shape: [u64], axis: i64) -> Steps {
+    let n = shape[shape.len() - 1]
+    if x.shape.len() == 1 {
+        assert x.data.len() == n
+        let d = Vec.new<f64>()
+        for i in 1..n { d.push(x.data[i] - x.data[i - 1]) }
+        return .Shared(move d)
+    }
+    .Each(x.moveaxis(axis, -1).broadcast_to(shape).diff(1, -1))
+}
+fn Steps.step(s: Steps, row: u64, i: u64, n: u64) -> f64 {
+    match s {
+        .Even(d) => d,
+        .Shared(d) => d[i],
+        .Each(d) => d.data[row * (n - 1) + i],
+    }
+}
+fn Rows.count(r: Rows) -> u64 { nd.count(r.y.shape[0..r.y.shape.len() - 1]) }
+/// One number for each row.
+fn Rows.reduce(r: Rows, f: ([f64], u64) -> f64 from { f }) -> nd.Array<f64> {
+    let out = Vec.with_capacity<f64>(r.count())
+    let y: [f64] = r.y.data
+    for k in 0..r.count() { out.push(f(y[k * r.n..(k + 1) * r.n], k)) }
+    nd.of(r.y.shape[0..r.y.shape.len() - 1], move out)
+}
+
+pub fn trapezoid(y: nd.Array<f64>, s: Samples = Samples {}) -> nd.Array<f64> {
+    let r = rows_of(y, s)
+    let n = r.n
+    r.reduce { y, k =>
+        let sum: f64 = 0.0
+        for i in 1..n { sum += r.steps.step(k, i - 1, n) * (y[i - 1] + y[i]) / 2.0 }
+        sum
+    }
+}
+/// The integral up to each sample but the first, and before them 0 when `start` is given.
+pub fn cumulative_trapezoid(y: nd.Array<f64>, s: Samples = Samples {}, start: bool = false) -> nd.Array<f64> {
+    let r = rows_of(y, s)
+    let n = r.n
+    assert n > 0
+    let m = if start { n } else { n - 1 }
+    let out = Vec.with_capacity<f64>(r.count() * m)
+    let y: [f64] = r.y.data
+    for k in 0..r.count() {
+        if start { out.push(0.0) }
+        let sum: f64 = 0.0
+        for i in 1..n {
+            sum += r.steps.step(k, i - 1, n) * (y[k * n + i - 1] + y[k * n + i]) / 2.0
+            out.push(sum)
+        }
+    }
+    let shape = r.y.shape.clone()
+    shape[shape.len() - 1] = m
+    nd.of(shape, move out).moveaxis(-1, s.axis)
+}
+
+/// x / y, or 0 where y is 0.
+fn over(x: f64, y: f64) -> f64 { if y == 0.0 { 0.0 } else { x / y } }
+/// Parabolas through three samples each. With an even number of samples the last piece gets a parabola through the last three: L. K. Cartwright,
+/// Journal of Mathematical Sciences and Mathematics Education 11 (2016).
+pub fn simpson(y: nd.Array<f64>, s: Samples = Samples {}) -> nd.Array<f64> {
+    let r = rows_of(y, s)
+    assert r.n > 0
+    r.reduce { y, k => simpson_row(y, r.steps, k) }
+}
+priv fn simpson_row(y: [f64], s: Steps, k: u64) -> f64 {
+    let n = y.len()
+    if n == 2 { return 0.5 * s.step(k, 0, n) * (y[0] + y[1]) }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    if s is .Even(dx) {
+        while i + 2 < n {
+            sum += y[i] + 4.0 * y[i + 1] + y[i + 2]
+            i += 2
+        }
+        sum *= dx / 3.0
+    } else {
+        while i + 2 < n {
+            let h0 = s.step(k, i, n)
+            let h1 = s.step(k, i + 1, n)
+            let both = h0 + h1
+            let ratio = over(h0, h1)
+            sum += both / 6.0 * (y[i] * (2.0 - over(1.0, ratio)) + y[i + 1] * (both * over(both, h0 * h1)) + y[i + 2] * (2.0 - ratio))
+            i += 2
+        }
+    }
+    if n % 2 == 1 { return sum }
+    let h0 = s.step(k, n - 3, n)
+    let h1 = s.step(k, n - 2, n)
+    let alpha = over(2.0 * h1 * h1 + 3.0 * h0 * h1, 6.0 * (h1 + h0))
+    let beta = over(h1 * h1 + 3.0 * h0 * h1, 6.0 * h0)
+    let eta = over(h1 * h1 * h1, 6.0 * h0 * (h0 + h1))
+    sum + alpha * y[n - 1] + beta * y[n - 2] - eta * y[n - 3]
+}
+
+/// `dx` is a number or has the shape of `y` with one place along the axis, and so has `initial`, which is put before the integrals and added.
+pub struct CumulativeSimpson {
+    pub x: Option<nd.Array<f64>> = .None
+    pub dx: Option<nd.Array<f64>> = .None
+    pub axis: i64 = -1
+    pub initial: Option<nd.Array<f64>> = .None
+}
+/// The integral up to each sample but the first. Every piece takes the parabola through its ends and the next sample, or the last one's before.
+pub fn cumulative_simpson(y: nd.Array<f64>, o: CumulativeSimpson = CumulativeSimpson {}) -> nd.Array<f64> {
+    let y = y.moveaxis(o.axis, -1)
+    let n = y.shape[y.shape.len() - 1]
+    assert n > 0
+    let rows = nd.count(y.shape[0..y.shape.len() - 1])
+    let one = y.shape.clone()
+    one[one.len() - 1] = 1
+    let widths = if o.dx is .Some(d) { along(d, o.axis, one) } else { nd.ones(one) }
+    let steps: Steps = if o.x is .Some(x) { steps_of(x, y.shape, o.axis) } else { Steps.Even(1.0) }
+    let m = n - 1
+    let out = Vec.with_capacity<f64>(rows * n)
+    let before = if o.initial is .Some(i) { along(i, o.axis, one) } else { nd.zeros(one) }
+    let from: [f64] = y.data
+    for k in 0..rows {
+        let y = from[k * n..(k + 1) * n]
+        let even = steps is .Even(_)
+        let by = if even { widths.data[k] } else { 1.0 }
+        let sum = before.data[k]
+        if o.initial is .Some(_) { out.push(sum) }
+        for i in 0..m {
+            if n < 3 {
+                sum += by * steps.step(k, i, n) * (y[i] + y[i + 1]) / 2.0
+            } else {
+                // even pieces look ahead, odd ones back, and the last one has to look back
+                let ahead = i % 2 == 0 && i + 1 < m
+                let (f1, f2, f3) = if ahead { (y[i], y[i + 1], y[i + 2]) } else { (y[i + 1], y[i], y[i - 1]) }
+                if even {
+                    sum += by / 3.0 * (5.0 * f1 / 4.0 + 2.0 * f2 - f3 / 4.0)
+                } else {
+                    let h = steps.step(k, i, n)
+                    let g = steps.step(k, if ahead { i + 1 } else { i - 1 }, n)
+                    assert h > 0.0 && g > 0.0
+                    let p = h / (h + g)
+                    let q = p * (h / g)
+                    sum += h / 6.0 * ((3.0 - p) * f1 + (3.0 + q + p) * f2 - q * f3)
+                }
+            }
+            out.push(sum)
+        }
+    }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = if o.initial is .Some(_) { n } else { m }
+    nd.of(shape, move out).moveaxis(-1, o.axis)
+}
+priv fn along(a: nd.Array<f64>, axis: i64, shape: [u64]) -> nd.Array<f64> {
+    if a.data.len() == 1 { return nd.full(shape, a.data[0]) }
+    let out = a.moveaxis(axis, -1)
+    assert out.shape == shape
+    out
+}
+
+/// y[0] + y[step] + y[2 step] and so on. Eight sums side by side do not wait for each other.
+fn every(y: [f64], step: u64) -> f64 {
+    let sums = [0.0f64; 8]
+    let i: u64 = 0
+    while i + 7 * step < y.len() {
+        for k in 0..8u64 { sums[k] += y[i + k * step] }
+        i += 8 * step
+    }
+    while i < y.len() {
+        sums[0] += y[i]
+        i += step
+    }
+    let sum: f64 = 0.0
+    for v in sums { sum += v }
+    sum
+}
+/// Romberg's rule for 2^k + 1 samples `dx` apart.
+pub fn romb(y: nd.Array<f64>, dx: f64 = 1.0, axis: i64 = -1) -> nd.Array<f64> {
+    let r = rows_of(y, Samples { dx, axis })
+    let pieces = r.n - 1
+    assert pieces > 0 && (pieces & (pieces - 1)) == 0
+    r.reduce { y, _ =>
+        let h = pieces.to_f64() * dx
+        let row: Vec<f64> = [(y[0] + y[pieces]) / 2.0 * h]
+        let step = pieces
+        while step > 1 {
+            let now: Vec<f64> = [0.5 * (row[0] + h * every(y[step / 2..pieces], step))]
+            let by: f64 = 1.0
+            for j in 0..row.len() {
+                by *= 4.0
+                now.push(now[j] + (now[j] - row[j]) / (by - 1.0))
+            }
+            row = move now
+            h /= 2.0
+            step /= 2
+        }
+        row[row.len() - 1]
+    }
+}
+
+/// The weights of samples, and the coefficient of the error: it is that times dx^(n + 2) times a derivative of the function, or dx^(n + 3) for
+/// evenly spaced samples with an even n.
+pub struct NewtonCotes { pub weights: Vec<f64>, pub error: f64 }
+/// The weights for n + 1 samples at 0, 1, ... n.
+pub fn newton_cotes(n: u64) -> NewtonCotes fails { linalg.Error } {
+    assert n > 0
+    if n <= 14 {
+        let c = COTES[n - 1]
+        let weights = Vec.new<f64>()
+        for i in 0..=n { weights.push(c.by * COTES_WEIGHTS[c.from + std.num.min(i, n - i)] / c.over) }
+        return NewtonCotes { weights, error: c.error / c.error_over }
+    }
+    let at = Vec.new<f64>()
+    for i in 0..=n { at.push(i.to_f64()) }
+    cotes_at(at, true)?
+}
+/// The same for samples at `at`, which go from 0 to one less than their number.
+pub fn newton_cotes_at(at: [f64]) -> NewtonCotes fails { linalg.Error } {
+    let n = at.len() - 1
+    assert n > 0 && at[0] == 0.0 && at[n] == n.to_f64()
+    let even = true
+    for i in 1..=n { if at[i] - at[i - 1] != 1.0 { even = false } }
+    if even { newton_cotes(n)? } else { cotes_at(at, false)? }
+}
+/// From the condition that powers up to n are integrated exactly; the inverse is improved twice by Newton's step.
+priv fn cotes_at(at: [f64], even: bool) -> NewtonCotes fails { linalg.Error } {
+    let m = at.len()
+    let n = (m - 1).to_f64()
+    let c = Vec.with_capacity<f64>(m * m)
+    for i in 0..m { for x in at { c.push(std.f64.pow(2.0 * (x / n) - 1.0, i.to_f64())) } }
+    let inverse = linalg.inv(c, m)?
+    for _ in 0..2u64 {
+        let p = linalg.matmul(linalg.matmul(inverse, c, m, m, m), inverse, m, m, m)
+        for i in 0..p.len() { inverse[i] = 2.0 * inverse[i] - p[i] }
+    }
+    let weights = Vec.with_capacity<f64>(m)
+    for i in 0..m {
+        let s: f64 = 0.0
+        for j in 0..(m + 1) / 2 { s += inverse[i * m + 2 * j] * (2.0 / (2.0 * j.to_f64() + 1.0)) }
+        weights.push(s * (n / 2.0))
+    }
+    let power = if m % 2 == 1 && even { m + 1 } else { m }
+    let rest = n / (power + 1).to_f64()
+    let dot: f64 = 0.0
+    let log_factorial: f64 = 0.0
+    for i in 0..m { dot += std.f64.pow(at[i] / n, power.to_f64()) * weights[i] }
+    for i in 2..=power { log_factorial += std.f64.ln(i.to_f64()) }
+    NewtonCotes { weights, error: (rest - dot) * std.f64.exp(power.to_f64() * std.f64.ln(n) - log_factorial) }
+}
+/// Abramowitz and Stegun, 25.4.13 on: each weight is `by * w / over`, with the first half of the whole numbers w from `from` on.
+struct Cotes { by: f64, over: f64, from: u64, error: f64, error_over: f64 }
+const COTES: [Cotes; 14] = [
+    Cotes { by: 1.0, over: 2.0, from: 0, error: -1.0, error_over: 12.0 },
+    Cotes { by: 1.0, over: 3.0, from: 1, error: -1.0, error_over: 90.0 },
+    Cotes { by: 3.0, over: 8.0, from: 3, error: -3.0, error_over: 80.0 },
+    Cotes { by: 2.0, over: 45.0, from: 5, error: -8.0, error_over: 945.0 },
+    Cotes { by: 5.0, over: 288.0, from: 8, error: -275.0, error_over: 12096.0 },
+    Cotes { by: 1.0, over: 140.0, from: 11, error: -9.0, error_over: 1400.0 },
+    Cotes { by: 7.0, over: 17280.0, from: 15, error: -8183.0, error_over: 518400.0 },
+    Cotes { by: 4.0, over: 14175.0, from: 19, error: -2368.0, error_over: 467775.0 },
+    Cotes { by: 9.0, over: 89600.0, from: 24, error: -4671.0, error_over: 394240.0 },
+    Cotes { by: 5.0, over: 299376.0, from: 29, error: -673175.0, error_over: 163459296.0 },
+    Cotes { by: 11.0, over: 87091200.0, from: 35, error: -2224234463.0, error_over: 237758976000.0 },
+    Cotes { by: 1.0, over: 5255250.0, from: 41, error: -3012.0, error_over: 875875.0 },
+    Cotes { by: 13.0, over: 402361344000.0, from: 48, error: -2639651053.0, error_over: 344881152000.0 },
+    Cotes { by: 7.0, over: 2501928000.0, from: 55, error: -3740727473.0, error_over: 1275983280000.0 },
+]
+const COTES_WEIGHTS: [f64; 63] = [
+    1.0, 1.0, 4.0, 1.0, 3.0, 7.0, 32.0, 12.0,
+    19.0, 75.0, 50.0, 41.0, 216.0, 27.0, 272.0, 751.0,
+    3577.0, 1323.0, 2989.0, 989.0, 5888.0, -928.0, 10496.0, -4540.0,
+    2857.0, 15741.0, 1080.0, 19344.0, 5778.0, 16067.0, 106300.0, -48525.0,
+    272400.0, -260550.0, 427368.0, 2171465.0, 13486539.0, -3237113.0, 25226685.0, -9595542.0,
+    15493566.0, 1364651.0, 9903168.0, -7587864.0, 35725120.0, -51491295.0, 87516288.0, -87797136.0,
+    8181904909.0, 56280729661.0, -31268252574.0, 156074417954.0, -151659573325.0, 206683437987.0, -43111992612.0, 90241897.0,
+    710986864.0, -770720657.0, 3501442784.0, -6625093363.0, 12630121616.0, -16802270373.0, 19534438464.0,
+]
