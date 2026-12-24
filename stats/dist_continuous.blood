@@ -41,8 +41,8 @@ fn Continuous.law(d: Continuous, ask: Ask, x: f64) -> f64 {
         .Sf => 1.0 - d.law(.Cdf, x),
         .Logcdf => if x < d.law(.Ppf, 0.5) { std.f64.ln(d.law(.Cdf, x)) } else { std.f64.log1p(-d.law(.Sf, x)) },
         .Logsf => if x > d.law(.Ppf, 0.5) { std.f64.ln(d.law(.Sf, x)) } else { std.f64.log1p(-d.law(.Cdf, x)) },
-        .Ppf => d.search(x),
-        .Isf => d.law(.Ppf, 1.0 - x),
+        .Ppf => d.search(x, false),
+        .Isf => if x < 0.5 && (d.own(.Sf, 0.5) is .Some(_) || d.own(.Logsf, 0.5) is .Some(_)) { d.search(x, true) } else { d.law(.Ppf, 1.0 - x) },
         .Moment => d.moment_by_quad(x),
         .Entropy => d.entropy_by_quad(),
         .Mean | .Var | .Skew | .Kurtosis => d.by_moments(ask),
@@ -59,29 +59,33 @@ fn Continuous.slope(d: Continuous, x: f64) -> f64 {
     for k in 0..5u64 { sum += w[k] / 12.0 * d.law(.Cdf, x + (k.to_f64() - 2.0) * h) }
     sum / h
 }
-/// Where the cdf is q.
-fn Continuous.search(d: Continuous, q: f64) -> f64 {
+/// Where the cdf is q, or where the sf is, which finds the places far to the right by the small number itself.
+fn Continuous.search(d: Continuous, q: f64, above: bool) -> f64 {
     let left = d.low()
     let right = d.high()
     if left == -std.f64.INFINITY {
         left = std.f64.min(-10.0, right)
-        while d.held(.Cdf, left) - q > 0.0 {
+        while d.too_far(left, q, above) > 0.0 {
             right = left
             left *= 10.0
         }
     }
     if right == std.f64.INFINITY {
         right = std.f64.max(10.0, left)
-        while d.held(.Cdf, right) - q < 0.0 {
+        while d.too_far(right, q, above) < 0.0 {
             left = right
             right *= 10.0
         }
     }
-    root_between(left, right, { x => d.held(.Cdf, x) - q })
+    if std.f64.is_infinite(left) { return left }
+    if std.f64.is_infinite(right) { return right }
+    root_between(left, right, { x => d.too_far(x, q, above) })
 }
-/// The root by Brent's method, nan when there is no change of sign.
+/// Above 0 when x lies to the right of the place that is looked for.
+fn Continuous.too_far(d: Continuous, x: f64, q: f64, above: bool) -> f64 { if above { q - d.held(.Sf, x) } else { d.held(.Cdf, x) - q } }
+/// The root by Brent's method to the last digits, however close to 0 it lies; nan when there is no change of sign.
 fn root_between(a: f64, b: f64, f: f64 -> f64 from {}) -> f64 {
-    try { optimize.brentq(a, b, f, optimize.RootOptions { xtol: 1e-14 })?.root } catch { _ => std.f64.NAN }
+    try { optimize.brentq(a, b, f, optimize.RootOptions { xtol: std.f64.MIN_POSITIVE, maxiter: 3000 })?.root } catch { _ => std.f64.NAN }
 }
 fn Continuous.moment_by_quad(d: Continuous, order: f64) -> f64 {
     if d.family.by_density() { return integrate.quad({ x => std.f64.pow(x, order) * d.held(.Pdf, x) }, d.low(), d.high()).value }
@@ -170,33 +174,43 @@ pub fn Continuous.moment(d: Continuous, order: u64) -> f64 {
 fn Continuous.standard_moment(d: Continuous, order: u64) -> f64 {
     moment_by({ q => d.own(q, 0.0) }, order, { n => d.law(.Moment, n) })
 }
-/// The moment about 0 of a whole order: out of mean, variance, skewness and kurtosis where there are formulas for them.
+/// The moment about 0 of a whole order: by its own formula, or else out of mean, variance, skewness and kurtosis where there are formulas for them.
 fn moment_by(own: Ask -> Option<f64> from { own }, order: u64, moment: f64 -> f64 from { moment }) -> f64 {
+    let n = order.to_f64()
     if order == 0 { return 1.0 }
-    if order == 1 { return own(.Mean) ?? moment(1.0) }
-    if order > 4 { return moment(order.to_f64()) }
-    let .Some(mean) = own(.Mean) else { return moment(order.to_f64()) }
-    let .Some(var) = own(.Var) else { return moment(order.to_f64()) }
+    let .Some(mean) = own(.Mean) else { return moment(n) }
+    if order == 1 { return mean }
+    let .Some(var) = own(.Var) else { return moment(n) }
+    if var == 0.0 { return std.f64.pow(mean, n) }
+    if !std.f64.is_finite(var) && own(.Moment) is .Some(_) { return moment(n) }
+    if order > 4 {
+        // Where a low moment does not exist, no higher one is finite.
+        let kurtosis = own(.Kurtosis) ?? 0.0
+        return if std.f64.is_finite(var) && std.f64.is_finite(kurtosis) { moment(n) } else if mean == std.f64.INFINITY { mean } else { std.f64.NAN }
+    }
     if order == 2 { return moment_of_four(2, DistStats { mean, var, skew: 0.0, kurtosis: 0.0 }) }
-    let .Some(skew) = own(.Skew) else { return moment(order.to_f64()) }
+    let .Some(skew) = own(.Skew) else { return moment(n) }
     if order == 3 { return moment_of_four(3, DistStats { mean, var, skew, kurtosis: 0.0 }) }
-    let .Some(kurtosis) = own(.Kurtosis) else { return moment(order.to_f64()) }
+    let .Some(kurtosis) = own(.Kurtosis) else { return moment(n) }
     moment_of_four(4, DistStats { mean, var, skew, kurtosis })
 }
 /// The moment of `loc + scale X` out of those of X.
 fn moved_moment(order: u64, loc: f64, scale: f64, moment: u64 -> f64 from { moment }) -> f64 {
     let n = order.to_f64()
-    if loc == 0.0 { return std.f64.pow(scale, n) * moment(order) }
+    let last = moment(order)
+    if loc == 0.0 || std.f64.is_infinite(last) { return std.f64.pow(scale, n) * last }
     if std.f64.is_nan(loc) { return std.f64.NAN }
     let by = scale / loc
     let sum: f64 = 0.0
     for k in 0..order { sum += choose(order, k) * std.f64.pow(by, k.to_f64()) * moment(k) }
-    (sum + std.f64.pow(by, n) * moment(order)) * std.f64.pow(loc, n)
+    (sum + std.f64.pow(by, n) * last) * std.f64.pow(loc, n)
 }
 /// The mean of f(X), by quadrature over the lower tail, the body and the upper tail.
 pub fn Continuous.expect(d: Continuous, f: f64 -> f64 from { f }, o: Expect = Expect {}) -> f64 {
-    let lb = o.lb ?? d.loc + d.low() * d.scale
-    let ub = o.ub ?? d.loc + d.high() * d.scale
+    // The density of an angle goes on for ever; the mean is that over one turn.
+    let round = d.family is .Vonmises
+    let lb = o.lb ?? d.loc + (if round { -std.f64.PI } else { d.low() }) * d.scale
+    let ub = o.ub ?? d.loc + (if round { std.f64.PI } else { d.high() }) * d.scale
     let first = d.cdf(lb)
     let share = d.cdf(ub) - first
     let c = d.loc + d.law(.Ppf, first + share * 0.05) * d.scale
