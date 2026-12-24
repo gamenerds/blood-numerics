@@ -1,0 +1,213 @@
+namespace stats
+
+pub struct PowerDivergence {
+    /// the frequencies that the hypothesis expects, with the sums of the observed ones; the mean without them
+    pub f_exp: Option<nd.Array<f64>> = .None
+    /// how many degrees of freedom are fewer than the number of frequencies less one
+    pub ddof: f64 = 0.0
+    /// 1: Pearson's chi-squared; 0: log-likelihood ratio, the G-test; -1/2: Freeman-Tukey; -1: modified log-likelihood ratio; -2: Neyman; 2/3: Cressie-Read
+    pub lambda: f64 = 1.0
+    pub along: Along = Along {}
+}
+/// Do observed frequencies fit expected ones? The power divergences of N. Cressie and T. Read (1984). Fails when the sums differ.
+pub fn power_divergence(f_obs: nd.Array<f64>, o: PowerDivergence = PowerDivergence {}) -> SignificanceResult fails { DataError } { t_divergence_test(f_obs, o, true)? }
+
+pub struct Chisquare {
+    pub f_exp: Option<nd.Array<f64>> = .None
+    pub ddof: f64 = 0.0
+    /// fail when the sums of observed and expected frequencies differ
+    pub sum_check: bool = true
+    pub along: Along = Along {}
+}
+/// Pearson's chi-squared test of observed against expected frequencies.
+pub fn chisquare(f_obs: nd.Array<f64>, o: Chisquare = Chisquare {}) -> SignificanceResult fails { DataError } {
+    t_divergence_test(f_obs, PowerDivergence { f_exp: o.f_exp.clone(), ddof: o.ddof, along: o.along.clone() }, o.sum_check)?
+}
+priv fn t_divergence_test(f_obs: nd.Array<f64>, o: PowerDivergence, check: bool) -> SignificanceResult fails { DataError } {
+    let samples = [f_obs.clone()].to_vec()
+    if o.f_exp is .Some(e) { samples.push(e.clone()) }
+    let differs = false
+    let r = t_test(samples, o.along, Way { paired: true }, 0) { b =>
+        let expected = if b.len() > 1 { b[1].clone() } else { Vec.filled<f64>(b[0].len(), nd.mean_of(b[0])) }
+        if b.len() > 1 && check {
+            let (s, e) = (t_total(b[0]), t_total(expected))
+            if std.f64.abs(s - e) / std.f64.min(s, e) > std.f64.sqrt(std.f64.EPSILON) { differs = true }
+        }
+        let stat = t_divergence(b[0], expected, o.lambda)
+        (stat, t_p_chi2(stat, b[0].len().to_f64() - 1.0 - o.ddof))
+    }
+    if differs { fail .Sums }
+    r
+}
+priv fn t_divergence(observed: [f64], expected: [f64], lambda: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..observed.len() {
+        let (f, e) = (observed[i], expected[i])
+        sum += if lambda == 1.0 { (f - e) * (f - e) / e } else if lambda == 0.0 { 2.0 * t_xlogy(f, f / e) } else if lambda == -1.0 { 2.0 * t_xlogy(e, e / f) } else {
+            f * (std.f64.pow(f / e, lambda) - 1.0) / (0.5 * lambda * (lambda + 1.0))
+        }
+    }
+    sum
+}
+
+/// The sums of a table over all dimensions but one, for each of them; as many dimensions as the table, of length 1 but for one.
+pub fn margins(a: nd.Array<f64>) -> Vec<nd.Array<f64>> {
+    let k = a.shape.len()
+    let out = Vec.with_capacity<nd.Array<f64>>(k)
+    for d in 0..k {
+        let shape = Vec.filled<u64>(k, 1)
+        shape[d] = a.shape[d]
+        let sums = Vec.filled<f64>(a.shape[d], 0.0)
+        let step: u64 = 1
+        for j in d + 1..k { step *= a.shape[j] }
+        for i in 0..a.data.len() { sums[i / step % a.shape[d]] += a.data[i] }
+        out.push(nd.of(shape, sums))
+    }
+    out
+}
+/// The frequencies of a table with the same margins whose dimensions are independent.
+pub fn expected_freq(observed: nd.Array<f64>) -> nd.Array<f64> requires observed.shape.len() > 0 {
+    let sums = margins(observed)
+    let all = nd.full(observed.shape, 1.0)
+    for m in sums { all = all.zip(m.broadcast_to(observed.shape)) { a, b => a * b } }
+    let total = std.f64.pow(t_total(observed.data), observed.shape.len().to_f64() - 1.0)
+    all.map { x => x / total }
+}
+pub struct Chi2Contingency {
+    /// Yates' correction for one degree of freedom: each frequency moves up to 1/2 towards the expected one
+    pub correction: bool = true
+    /// as for `power_divergence`
+    pub lambda: f64 = 1.0
+    /// random tables with the same margins in place of the chi-squared distribution, for two dimensions and Pearson's statistic without correction
+    pub method: Option<ResamplingMethod> = .None
+}
+/// `dof` is nan for a resampling method.
+pub struct Chi2ContingencyResult { pub statistic: f64, pub pvalue: f64, pub dof: f64, pub expected_freq: nd.Array<f64> }
+/// Are the dimensions of a table of frequencies independent? Fails where the margins leave an expected frequency of zero.
+pub fn chi2_contingency(observed: nd.Array<f64>, o: Chi2Contingency = Chi2Contingency {}) -> Chi2ContingencyResult fails { DataError } {
+    assert observed.data.len() > 0
+    for x in observed.data { assert !(x < 0.0) }
+    let expected = expected_freq(observed)
+    for e in expected.data { if e == 0.0 { fail .ZeroExpected } }
+    if o.method is .Some(m) {
+        assert observed.shape.len() == 2 && !o.correction && o.lambda == 1.0
+        let (statistic, pvalue) = t_table_resampled(observed, m, .Greater) { t => t_divergence_plain(t, expected.data) }
+        return Chi2ContingencyResult { statistic, pvalue, dof: std.f64.NAN, expected_freq: expected }
+    }
+    let dof = expected.data.len().to_f64() + expected.shape.len().to_f64() - 1.0
+    for d in expected.shape { dof -= d.to_f64() }
+    if dof == 0.0 { return Chi2ContingencyResult { statistic: 0.0, pvalue: 1.0, dof, expected_freq: expected } }
+    let table = observed.data.clone()
+    if dof == 1.0 && o.correction {
+        for i in 0..table.len() {
+            let off = expected.data[i] - table[i]
+            table[i] += std.f64.max(-0.5, std.f64.min(0.5, off))
+        }
+    }
+    let statistic = t_divergence(table, expected.data, o.lambda)
+    Chi2ContingencyResult { statistic, pvalue: t_p_chi2(statistic, dof), dof, expected_freq: expected }
+}
+priv fn t_divergence_plain(observed: [f64], expected: [f64]) -> f64 { t_divergence(observed, expected, 1.0) }
+
+@derive(Copy, Eq)
+pub enum AssociationMethod { Cramer, Tschuprow, Pearson }
+pub struct Association { pub method: AssociationMethod = .Cramer, pub correction: bool = false, pub lambda: f64 = 1.0 }
+/// How strongly the two dimensions of a table depend on each other, from 0 to 1: Cramer's V, Tschuprow's T or Pearson's C.
+pub fn association(observed: nd.Array<f64>, o: Association = Association {}) -> f64 fails { DataError } {
+    assert observed.shape.len() == 2
+    let share = chi2_contingency(observed, Chi2Contingency { correction: o.correction, lambda: o.lambda })?.statistic / t_total(observed.data)
+    let (h, w) = (observed.shape[0].to_f64() - 1.0, observed.shape[1].to_f64() - 1.0)
+    std.f64.sqrt(match o.method {
+        .Cramer => share / std.f64.min(h, w),
+        .Tschuprow => share / std.f64.sqrt(h * w),
+        .Pearson => share / (1.0 + share),
+    })
+}
+
+pub struct CrosstabResult { pub elements: Vec<Vec<f64>>, pub count: nd.Array<f64> }
+/// How often each combination of values occurs in lists of equal length. `levels`: for each list the values to count, or none for all that
+/// occur; combinations with other values are left out.
+pub fn crosstab(lists: [Vec<f64>], levels: Vec<Option<Vec<f64>>> = []) -> CrosstabResult {
+    assert lists.len() > 0 && (levels.len() == 0 || levels.len() == lists.len())
+    let n = lists[0].len()
+    let elements = Vec.new<Vec<f64>>()
+    let shape = Vec.new<u64>()
+    // the place of each combination in the table; none for a value that is not counted
+    let at: Vec<Option<u64>> = Vec.filled<Option<u64>>(n, .Some(0))
+    for k in 0..lists.len() {
+        assert lists[k].len() == n
+        let values = if levels.len() > 0 && levels[k] is .Some(l) { l.clone() } else { t_distinct(lists[k]) }
+        let order = nd.order_of(values)
+        let ordered = Vec.with_capacity<f64>(values.len())
+        for i in order { ordered.push(values[i]) }
+        for i in 0..n {
+            let j = nd.search(ordered, lists[k][i], false)
+            at[i] = if at[i] is .Some(a) && j < ordered.len() && ordered[j] == lists[k][i] { .Some(a * values.len() + order[j]) } else { .None }
+        }
+        shape.push(values.len())
+        elements.push(values)
+    }
+    let count: nd.Array<f64> = nd.full(shape, 0.0)
+    for a in at { if a is .Some(i) { count.data[i] = count.data[i] + 1.0 } }
+    CrosstabResult { elements, count }
+}
+priv fn t_distinct(x: [f64]) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for v in nd.sorted(x) { if out.len() == 0 || out[out.len() - 1] != v { out.push(v) } }
+    out
+}
+
+/// Somers' D, of `y` given `x`, and the table of how often each pair of values occurs.
+pub struct SomersDResult { pub statistic: f64, pub pvalue: f64, pub table: nd.Array<f64> }
+/// How well the order of `x` foretells that of `y`. R. H. Somers, A new asymmetric measure of association for ordinal variables (1962).
+pub fn somersd(x: [f64], y: [f64], alternative: Alternative = .TwoSided) -> SomersDResult requires x.len() == y.len() { somersd_table(crosstab([x.to_vec(), y.to_vec()]).count, alternative) }
+/// `somersd` from a table of whole counts, with a row for each value of x and a column for each value of y.
+pub fn somersd_table(table: nd.Array<f64>, alternative: Alternative = .TwoSided) -> SomersDResult {
+    assert table.shape.len() == 2
+    let (h, w) = (table.shape[0], table.shape[1])
+    if h <= 1 || w <= 1 { return SomersDResult { statistic: std.f64.NAN, pvalue: std.f64.NAN, table: table.clone() } }
+    let nonzero: u64 = 0
+    for x in table.data {
+        assert x >= 0.0 && std.f64.floor(x) == x
+        if x > 0.0 { nonzero += 1 }
+    }
+    assert nonzero > 1
+    // sums over the corner above and left of each place
+    let corner = Vec.filled<f64>((h + 1) * (w + 1), 0.0)
+    for i in 0..h { for j in 0..w { corner[(i + 1) * (w + 1) + j + 1] = table.data[i * w + j] + corner[i * (w + 1) + j + 1] + corner[(i + 1) * (w + 1) + j] - corner[i * (w + 1) + j] } }
+    let (excess, squares, rows): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..h {
+        let row: f64 = 0.0
+        for j in 0..w {
+            let with = t_block(corner, w, 0, i, 0, j) + t_block(corner, w, i + 1, h, j + 1, w)
+            let against = t_block(corner, w, i + 1, h, 0, j) + t_block(corner, w, 0, i, j + 1, w)
+            let x = table.data[i * w + j]
+            excess += x * (with - against)
+            squares += x * (with - against) * (with - against)
+            row += x
+        }
+        rows += row * row
+    }
+    let n = t_total(table.data)
+    let z = excess / std.f64.sqrt(4.0 * (squares - excess * excess / n))
+    SomersDResult { statistic: excess / (n * n - rows), pvalue: t_p_normal(z, alternative), table: table.clone() }
+}
+
+/// The sum over rows i0..i1 and columns j0..j1 of a table with `w` columns, from the sums over its corners.
+priv fn t_block(corner: [f64], w: u64, i0: u64, i1: u64, j0: u64, j1: u64) -> f64 { corner[i1 * (w + 1) + j1] - corner[i0 * (w + 1) + j1] - corner[i1 * (w + 1) + j0] + corner[i0 * (w + 1) + j0] }
+
+pub struct RelativeRiskResult { pub relative_risk: f64, pub exposed_cases: u64, pub exposed_total: u64, pub control_cases: u64, pub control_total: u64 }
+/// The risk of the exposed group over that of the control group.
+pub fn relative_risk(exposed_cases: u64, exposed_total: u64, control_cases: u64, control_total: u64) -> RelativeRiskResult {
+    assert exposed_total > 0 && control_total > 0 && exposed_cases <= exposed_total && control_cases <= control_total
+    let risk = exposed_cases.to_f64() / exposed_total.to_f64() / (control_cases.to_f64() / control_total.to_f64())
+    RelativeRiskResult { relative_risk: risk, exposed_cases, exposed_total, control_cases, control_total }
+}
+/// An interval by the Katz method, normal for the logarithm of the risk. An end without cases to tell of it is nan.
+pub fn RelativeRiskResult.confidence_interval(r: RelativeRiskResult, confidence_level: f64 = 0.95) -> (f64, f64) requires confidence_level >= 0.0 && confidence_level <= 1.0 {
+    if r.exposed_cases == 0 { return (if r.control_cases == 0 { std.f64.NAN } else { 0.0 }, std.f64.NAN) }
+    if r.control_cases == 0 { return (std.f64.NAN, std.f64.INFINITY) }
+    let z = special.ndtri(1.0 - (1.0 - confidence_level) / 2.0)
+    let step = z * std.f64.sqrt(1.0 / r.exposed_cases.to_f64() - 1.0 / r.exposed_total.to_f64() + 1.0 / r.control_cases.to_f64() - 1.0 / r.control_total.to_f64())
+    (r.relative_risk * std.f64.exp(-step), r.relative_risk * std.f64.exp(step))
+}

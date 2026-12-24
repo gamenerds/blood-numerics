@@ -1,0 +1,139 @@
+namespace stats
+
+/// The statistic of a table and its p-value among other tables with the same margins; `f` takes the table row by row.
+priv fn t_table_resampled(table: nd.Array<f64>, method: ResamplingMethod, alternative: Alternative, f: [f64] -> f64 from {}) -> (f64, f64) {
+    let (h, w) = (table.shape[0], table.shape[1])
+    let (rows, columns) = (Vec.filled<u64>(h, 0), Vec.filled<u64>(w, 0))
+    let (x, y) = (Vec.new<f64>(), Vec.new<u64>())
+    for i in 0..h {
+        for j in 0..w {
+            let k = table.data[i * w + j]
+            assert std.f64.floor(k) == k
+            rows[i] += k.to_u64()
+            columns[j] += k.to_u64()
+            for _ in 0..k.to_u64() {
+                x.push(i.to_f64())
+                y.push(j)
+            }
+        }
+    }
+    let stat = f(table.data)
+    match method {
+        .Permutation(m) => {
+            let p = t_permuted([x], .Pairings, alternative, m) { b =>
+                let t = Vec.filled<f64>(h * w, 0.0)
+                for i in 0..y.len() { t[b[0][i].to_u64() * w + y[i]] += 1.0 }
+                f(t)
+            }
+            (stat, p)
+        }
+        .MonteCarlo(m) => {
+            let g = t_rng(m.rng)
+            let null = Vec.with_capacity<f64>(m.n_resamples)
+            // Boyett's way takes time with the count, Patefield's with the size of the table
+            let many = y.len().to_f64() > std.f64.ln(y.len().to_f64() + 1.0) * (h * w).to_f64()
+            let deck = Vec.with_capacity<u64>(y.len())
+            for j in 0..w { for _ in 0..columns[j] { deck.push(j) } }
+            for _ in 0..m.n_resamples { null.push(f(if many { t_patefield(rows, columns, mut g) } else { t_boyett(rows, w, mut deck, mut g) })) }
+            (stat, t_null_share(null, stat, alternative, 1.0))
+        }
+    }
+}
+/// A random number up to `most`, drawn as the generators of numpy that are older than its class Generator draw it.
+priv fn t_interval(mut g: nprand.Generator, most: u64) -> u64 {
+    if most == 0 { return 0 }
+    let mask = most
+    for s in [1u64, 2, 4, 8, 16, 32] { mask = mask | (mask >> s) }
+    loop {
+        let v = if most <= 0xffffffff { g.next_u32().to_u64() & mask } else { g.next_u64() & mask }
+        if v <= most { return v }
+    }
+}
+/// A random table by shuffling: J. M. Boyett, algorithm AS 144 (1979). `deck` has the column of each observation and stays shuffled.
+priv fn t_boyett(rows: [u64], w: u64, mut deck: Vec<u64>, mut g: nprand.Generator) -> Vec<f64> {
+    let out = Vec.filled<f64>(rows.len() * w, 0.0)
+    let i = deck.len()
+    while i > 1 {
+        i -= 1
+        deck.swap(t_interval(mut g, i), i)
+    }
+    let at: u64 = 0
+    for r in 0..rows.len() {
+        for _ in 0..rows[r] {
+            out[r * w + deck[at]] += 1.0
+            at += 1
+        }
+    }
+    out
+}
+/// A random table entry by entry from the conditional distribution of each: W. M. Patefield, algorithm AS 159 (1981).
+priv fn t_patefield(rows: [u64], columns: [u64], mut g: nprand.Generator) -> Vec<f64> {
+    let (h, w) = (rows.len(), columns.len())
+    let out = Vec.filled<f64>(h * w, 0.0)
+    let left = Vec.with_capacity<f64>(w)
+    let below: f64 = 0.0
+    for c in columns {
+        left.push(c.to_f64())
+        below += c.to_f64()
+    }
+    for r in 0..h - 1 {
+        // what the row, the columns from here on, and those in the rows from here on still need
+        let ia = rows[r].to_f64()
+        if ia == 0.0 { continue }
+        let ic = below
+        below -= ia
+        for c in 0..w - 1 {
+            let id = left[c]
+            let ie = ic
+            ic -= id
+            if columns[c] == 0 { continue }
+            if ie == 0.0 {
+                ia = 0.0
+                break
+            }
+            let k = t_table_entry(ia, id, ie, mut g)
+            out[r * w + c] = k
+            ia -= k
+            left[c] -= k
+        }
+        out[r * w + w - 1] = ia
+        left[w - 1] -= ia
+    }
+    for c in 0..w { out[(h - 1) * w + c] = left[c] }
+    out
+}
+/// How many of `row` observations are among the `column` marked ones of `all`: the sum of chances from the most likely number to both sides, up to a random one.
+priv fn t_table_entry(row: f64, column: f64, all: f64, mut g: nprand.Generator) -> f64 {
+    let outside = all - row - column
+    let z = g.random()
+    let start = std.f64.floor(row * column / all + 0.5)
+    let first = std.f64.exp(t_log_factorial(row) + t_log_factorial(all - row) + t_log_factorial(all - column) + t_log_factorial(column) - t_log_factorial(all) - t_log_factorial(start) - t_log_factorial(column - start) - t_log_factorial(row - start) - t_log_factorial(outside + start))
+    loop {
+        if first >= z { return start }
+        let (sum, up, down) = (first, first, first)
+        let (high, low) = (start, start)
+        let (open_up, open_down) = (true, true)
+        while open_up || open_down {
+            if open_up {
+                let j = (column - high) * (row - high)
+                if j == 0.0 { open_up = false } else {
+                    high += 1.0
+                    up *= j / (high * (outside + high))
+                    sum += up
+                    if sum >= z { return high }
+                }
+            }
+            if open_down {
+                let j = low * (outside + low)
+                if j == 0.0 { open_down = false } else {
+                    low -= 1.0
+                    down *= j / ((column - low) * (row - low))
+                    sum += down
+                    if sum >= z { return low }
+                }
+            }
+        }
+        z = g.random() * sum
+    }
+}
+priv fn t_log_factorial(k: f64) -> f64 { special.gammaln(k + 1.0) }
