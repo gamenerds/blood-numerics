@@ -1,0 +1,141 @@
+namespace interpolate_check
+
+/// Points as rows, or places: an array, or a list with an array for each coordinate.
+fn spots(v: replay.Val, unknowns: Option<u64>) -> nd.Array<f64> fails { replay.Skip } {
+    if v is .List(l) {
+        if l.len() == 1 { return spots(l[0], unknowns)? }
+        if l.len() > 0 { if l[0] is .Text(_) { return field(v, "points")?.f()? } }
+        let parts = Vec.new<nd.Array<f64>>()
+        for x in l { parts.push(x.f()?) }
+        return interpolate.coordinates(parts)
+    }
+    let a = v.f()?
+    if a.shape.len() < 2 { a.reshape([-1, (unknowns ?? 1).to_i64()]) } else { a }
+}
+fn lone_fill<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> T fails { replay.Skip } {
+    if c.has("fill_value") { Shown.seen<T>(c.get("fill_value")?)?.data[0].clone() } else { nd.Field.join(std.f64.NAN, 0.0) }
+}
+fn scattered<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.name == "griddata" {
+        let points = spots(c.get("points")?, .None)?
+        let m = points.shape[1]
+        let xi = if m > 1 { spots(c.get("xi")?, .Some(m))? } else { match c.get("xi")? {
+            .List(l) => l[0].f()?,
+            v => v.f()?,
+        } }
+        let method: interpolate.ScatterMethod = match c.text("method", "linear")? {
+            "nearest" => .Nearest,
+            "linear" => .Linear,
+            _ => .Cubic,
+        }
+        return Shown.shown(interpolate.griddata(points, Shown.seen<T>(c.get("values")?)?, xi, method: method, fill_value: lone_fill<T>(c)?, rescale: c.flag("rescale", false)?, simplex_tolerance: c.num("simplex_tolerance", 1.0)?) ?? return refused())
+    }
+    let m = makers(c)
+    let nearest = c.name.starts_with("Nearest")
+    let points = spots(m.get(if nearest { "x" } else { "points" })?, .None)?
+    let values = Shown.seen<T>(m.get(if nearest { "y" } else { "values" })?)?
+    let x = spots(c.get("*")?, .Some(points.shape[1]))?
+    let rescale = m.flag("rescale", false)?
+    if nearest {
+        let build = spatial.Build {}
+        if m.has("tree_options") {
+            let l = m.get("tree_options")?
+            if l is .List(items) { for i in 0..items.len() / 2 { if items[2 * i] is .Text(t) { match t {
+                "balanced_tree" => build.balanced_tree = items[2 * i + 1].num()? != 0.0,
+                "compact_nodes" => build.compact_nodes = items[2 * i + 1].num()? != 0.0,
+                "leafsize" => build.leafsize = items[2 * i + 1].int()?.to_u64(),
+                _ => fail .Skip,
+            } } } }
+        }
+        let near = spatial.Near { eps: c.num("eps", 0.0)?, p: c.num("p", 2.0)?, distance_upper_bound: c.num("distance_upper_bound", std.f64.INFINITY)? }
+        return Shown.shown((interpolate.NearestNDInterpolator.new(points, values, rescale, build) ?? return refused()).at(x, near) ?? return refused())
+    }
+    let tolerance = c.num("simplex_tolerance", 1.0)?
+    if c.name.starts_with("Linear") { return Shown.shown((interpolate.LinearNDInterpolator.new(points, values, fill_value: lone_fill<T>(m)?, rescale: rescale) ?? return refused()).at(x, tolerance)) }
+    Shown.shown((interpolate.CloughTocher2DInterpolator.new(points, values, fill_value: lone_fill<T>(m)?, rescale: rescale, tol: m.num("tol", 1e-6)?, maxiter: m.int("maxiter", 400)?.to_u64()) ?? return refused()).at(x, tolerance))
+}
+
+fn metric_of(name: str) -> spatial.Metric fails { replay.Skip } {
+    match name {
+        "euclidean" => .Euclidean,
+        "cityblock" => .Cityblock,
+        "chebyshev" => .Chebyshev,
+        "sqeuclidean" => .Sqeuclidean,
+        _ => fail .Skip,
+    }
+}
+fn rbfs<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let m = makers(c)
+    let all = m.get("*")?
+    let at = c.get("*")?
+    if all is .List(l) { if at is .List(places) {
+        let several = m.text("mode", "1-D")? == "N-D"
+        let parts = Vec.new<nd.Array<f64>>()
+        for x in l[0..l.len() - 1] { parts.push(x.f()?.reshape([-1])) }
+        let d = Shown.seen<T>(l[l.len() - 1])?
+        let xs = Vec.new<nd.Array<f64>>()
+        for x in places { xs.push(x.f()?) }
+        let o = interpolate.RbfOptions { epsilon: some_number(m, "epsilon")?, smooth: m.num("smooth", 0.0)?, norm: metric_of(m.text("norm", "euclidean")?)? }
+        let points = interpolate.coordinates(parts)
+        let values = if several { d } else { d.reshape([-1]) }
+        let name = m.text("function", "multiquadric")?
+        o.function = match name {
+            "multiquadric" => .Multiquadric,
+            "inverse multiquadric" | "inverse_multiquadric" | "inverse" => .InverseMultiquadric,
+            "gaussian" => .Gaussian,
+            "linear" => .Linear,
+            "cubic" => .Cubic,
+            "quintic" => .Quintic,
+            "thin-plate" | "thin_plate" => .ThinPlate,
+            "fn:bump" => .Own,
+            _ => fail .Skip,
+        }
+        if o.function == .Own {
+            let q = interpolate.Rbf.by(points, values, { r => 1.0 / (1.0 + r) }, o) ?? return refused()
+            return Shown.shown(q.at_by(interpolate.coordinates(xs), { r => 1.0 / (1.0 + r) }))
+        }
+        return Shown.shown((interpolate.Rbf.new(points, values, o) ?? return refused()).at(interpolate.coordinates(xs)))
+    } }
+    fail .Skip
+}
+fn radial<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let m = makers(c)
+    let kernel: interpolate.Kernel = match m.text("kernel", "thin_plate_spline")? {
+        "linear" => .Linear,
+        "thin_plate_spline" => .ThinPlateSpline,
+        "cubic" => .Cubic,
+        "quintic" => .Quintic,
+        "multiquadric" => .Multiquadric,
+        "inverse_multiquadric" => .InverseMultiquadric,
+        "inverse_quadratic" => .InverseQuadratic,
+        _ => .Gaussian,
+    }
+    let degree: Option<i64> = if m.has("degree") { .Some(m.int("degree", 0)?) } else { .None }
+    let near: Option<u64> = if m.has("neighbors") { .Some(m.int("neighbors", 1)?.to_u64()) } else { .None }
+    let smoothing: Vec<f64> = if m.has("smoothing") { m.f("smoothing")?.data.clone() } else { [] }
+    let q = interpolate.RBFInterpolator.new(m.f("y")?, Shown.seen<T>(m.get("d")?)?, kernel: kernel, epsilon: some_number(m, "epsilon")?, degree: degree, smoothing: smoothing, neighbors: near) ?? return refused()
+    Shown.shown(q.at(c.f("x")?) ?? return refused())
+}
+
+/// None when the package refuses the points.
+fn rational_of<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> Option<interpolate.Rational<T>> fails { replay.Skip } {
+    let m = makers(c)
+    // 32 bits a number
+    for a in m.args { if a.kind == "f4" { fail .Skip } }
+    if c.name.starts_with("AAA") { return .Some(interpolate.AAA(Shown.seen<T>(m.get("x")?)?.data, Shown.seen<T>(m.get("y")?)?.data, rtol: some_number(m, "rtol")?, max_terms: m.int("max_terms", 100)?.to_u64(), clean_up: m.flag("clean_up", true)?, clean_up_tol: m.num("clean_up_tol", 1e-13)?) ?? return .None) }
+    .Some(interpolate.FloaterHormannInterpolator(Shown.seen<T>(m.get("points")?)?.data, Shown.seen<T>(m.get("values")?)?, d: m.int("d", 3)?.to_u64(), axis: m.int("axis", 0)?) ?? return .None)
+}
+fn rational<T: nd.Num + nd.Field + Shown + Copy>(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let q = rational_of<T>(c)? ?? return refused()
+    match method_of(c) {
+        "" | "clean_up" => {
+            if method_of(c) == "clean_up" { let _ = q.clean_up(c.num("cleanup_tol", 1e-13)?) ?? return refused() }
+            .List([.Text("points"), Shown.shown(nd.list(q.support_points)), .Text("values"), Shown.shown(q.support_values), .Text("weights"), Shown.shown(nd.list(q.weights))])
+        }
+        "__call__" => Shown.shown(q.at(Shown.seen<T>(c.get("z")?)?)),
+        "poles" => replay.vc(nd.list(q.poles() ?? return refused())),
+        "roots" => replay.vc(nd.list(q.roots() ?? return refused())),
+        "residues" => replay.vc(nd.list(q.residues() ?? return refused())),
+        _ => fail .Skip,
+    }
+}

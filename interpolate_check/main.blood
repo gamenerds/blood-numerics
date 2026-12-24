@@ -53,6 +53,10 @@ fn how_text(e: interpolate.Extrapolate) -> replay.Val {
         .Periodic => .Text("periodic"),
     }
 }
+fn any_complex(c: replay.Case) -> bool {
+    for a in c.args { if number_within(a.val) { return true } }
+    false
+}
 /// The answer of the package to a recorded call; fails with Skip where it has none.
 fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
     let name = c.name
@@ -76,6 +80,10 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
         "UnivariateSpline" | "InterpolatedUnivariateSpline" | "LSQUnivariateSpline" => univariates(c)?,
         "bisplrep" | "bisplev" | "SmoothBivariateSpline" | "LSQBivariateSpline" | "RectBivariateSpline" => surfaces(c)?,
         "SmoothSphereBivariateSpline" | "LSQSphereBivariateSpline" | "RectSphereBivariateSpline" => spheres(c)?,
+        "griddata" | "NearestNDInterpolator" | "LinearNDInterpolator" | "CloughTocher2DInterpolator" => if any_complex(c) { scattered<fourier.Complex>(c)? } else { scattered<f64>(c)? },
+        "Rbf" => if any_complex(c) { rbfs<fourier.Complex>(c)? } else { rbfs<f64>(c)? },
+        "RBFInterpolator" => if any_complex(c) { radial<fourier.Complex>(c)? } else { radial<f64>(c)? },
+        "AAA" | "FloaterHormannInterpolator" => if any_complex(c) { rational<fourier.Complex>(c)? } else { rational<f64>(c)? },
         "BSpline" | "make_interp_spline" | "make_lsq_spline" => splines(c)?,
         _ => fail .Skip,
     }
@@ -90,71 +98,5 @@ fn makers(c: replay.Case) -> replay.Case {
 fn method_of(c: replay.Case) -> str {
     let words = c.name.split(".")
     if words.len() > 1 { words[1].clone() } else { "" }
-}
-fn largest(v: replay.Val) -> f64 {
-    let size: f64 = 0.0
-    if v is .List(l) { for x in l { size = std.f64.max(size, largest(x)) } }
-    for z in (v.c() ?? nd.of([0], Vec.new<fourier.Complex>())).data { size = std.f64.max(size, nd.c_abs(z)) }
-    size
-}
-/// The mean distance of knots that differ.
-fn mean_span(t: [f64]) -> f64 {
-    let n: f64 = 0.0
-    for i in 1..t.len() { if t[i] != t[i - 1] { n += 1.0 } }
-    (t[t.len() - 1] - t[0]) / std.f64.max(n, 1.0)
-}
-/// The values of a curve lose what the size of its numbers takes from them, however small they are themselves. A derivative of a
-/// spline loses as much again by dividing by the distance of its knots.
-fn loose(c: replay.Case) -> replay.Loose {
-    // the search for lam ends where the validation, which is flat there, is least but for rounding: with the last digit of the points
-    // changed SciPy's own coefficients move as much
-    if c.name == "make_smoothing_spline" && !c.has("lam") { return replay.Loose { rel: 1e-5, scale: 1e-5 } }
-    // SciPy finds the coefficients of these splines by steps that stop when the equations hold to 1e-5 or 1e-6
-    if c.name == "interpn" || c.name == "RegularGridInterpolator.__call__" {
-        for name in ["method", "self.method"] { for how in ["slinear", "cubic", "quintic"] { if (c.text(name, "") ?? "") == how { return replay.Loose { rel: 1e-5, scale: 1e-5 } } } }
-        return replay.Loose { abs: 1e-14 * std.f64.max(largest(c.get("values") ?? replay.Val.None), largest(c.get("self.values") ?? replay.Val.None)) }
-    }
-    // coefficients that would be 0 are what rounding the points leaves
-    if c.name == "make_splrep" || c.name == "make_splprep" || c.name == "splrep" || c.name == "splprep" { return replay.Loose { abs: 1e-14 * largest(c.get("y") ?? c.get("x") ?? replay.Val.None) } }
-    if c.name == "splev" || c.name == "splint" || c.name == "spalde" {
-        let tck = tck_in(c.get("tck") ?? replay.Val.None) ?? return replay.Loose {}
-        let size = largest(replay.vf(tck.c))
-        if c.name == "splint" { return replay.Loose { abs: 1e-14 * size * std.f64.max(1.0, tck.t[tck.t.len() - 1] - tck.t[0]) } }
-        let der = if c.name == "spalde" { tck.k.to_f64() } else { (c.int("der", 0) ?? 0).to_f64() }
-        let out = false
-        for v in (c.f("x") ?? nd.list([0.0])).data { out = out || v < tck.t[0] || v > tck.t[tck.t.len() - 1] }
-        // the first piece runs on for a thousand times its length in some cases, and its terms cancel: SciPy misses
-        // the exact value by as much
-        return replay.Loose { abs: 1e-14 * size * std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(tck.t)), der), scale: if out { 1e-7 } else { 1e-12 } }
-    }
-    // what is left of points that a surface goes through is what rounding leaves
-    if c.name.contains("variateSpline") || c.name == "bisplrep" {
-        let size: f64 = 0.0
-        for name in ["y", "z", "r", "self.y", "self.z", "self.r", "state.c"] { size = std.f64.max(size, largest(c.get(name) ?? replay.Val.None)) }
-        return replay.Loose { abs: 1e-14 * size }
-    }
-    if !c.name.ends_with(".__call__") { return replay.Loose {} }
-    let size: f64 = 0.0
-    for a in c.args { if a.name == "self.y" || a.name == "self.yi" || c.name == "BSpline.__call__" && a.name == "state.c" { size = std.f64.max(size, largest(a.val)) } }
-    if c.name == "BSpline.__call__" {
-        let nu = c.int("nu", 0) ?? 0
-        let t = (c.f("state.t") ?? nd.list([0.0, 1.0])).data
-        size *= std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(t)), nu.to_f64())
-    }
-    replay.Loose { abs: 1e-14 * size }
-}
-/// Where rounding settles which of two equal spans is split, SciPy's answers for points that differ in the last digit are
-/// recorded as well; one of them has to be ours.
-pub fn judge(c: replay.Case) -> replay.Verdict {
-    let l = loose(c)
-    let got = try { answer(c)? }
-    let also = c.get("also") ?? replay.Val.None
-    if got is .Ok(v) { if also is .List(others) {
-        if replay.matches(v, c.want, l) { return .Agrees }
-        for w in others { if replay.matches(v, w, l) { return .Theirs("the last digits of the points settle which knots it takes") } }
-    } }
-    // SciPy answers these points, which do not rise, with coefficients that are all 0
-    if c.name == "InterpolatedUnivariateSpline" && (c.f("x") ?? nd.list([0.0])).shape.len() == 2 { return .Theirs("0 everywhere for points in two dimensions") }
-    replay.verdict(c, got, l)
 }
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
