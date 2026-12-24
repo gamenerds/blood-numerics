@@ -1,0 +1,253 @@
+namespace sciio
+
+// Harwell-Boeing files: the kind that scipy reads and writes, a real or whole unsymmetric matrix without right-hand sides.
+
+/// How numbers stand on a line, such as `(10I8)` or `(3E25.16)`.
+priv struct Layout80 { whole: bool, repeat: u64, width: u64, places: u64 }
+priv fn Layout80.name(l: Layout80) -> str { if l.whole { "(${l.repeat}I${l.width})" } else { "(${l.repeat}E${l.width}.${l.places})" } }
+priv fn Layout80.lines(l: Layout80, n: u64) -> u64 { (n + l.repeat - 1) / l.repeat }
+priv fn digits_at(b: [u8], mut at: u64) -> Option<u64> {
+    let from = at
+    while at < b.len() && is_digit(b[at]) { at += 1 }
+    if at == from || at - from > 9 { return .None }
+    match try { whole(b[from..at])? } {
+        .Ok(x) => .Some(x.to_u64()),
+        .Err(_) => .None,
+    }
+}
+priv fn layout(b: [u8]) -> Layout80 fails { Error } {
+    let bad: Error = .Bad("a format of numbers that is not known")
+    if b.len() < 4 || b[0] != 40 || b[b.len() - 1] != 41 { fail bad }
+    let at: u64 = 1
+    let repeat = digits_at(b, mut at) ?? fail .Bad("a format without a count of numbers")
+    let letter = b[at]
+    at += 1
+    let width = digits_at(b, mut at) ?? fail .Bad("a format without a width")
+    // What follows says how a number is filled up, which does not matter for reading.
+    let places: u64 = 0
+    let rest = b[at..b.len() - 1]
+    if letter == 69 || rest.len() > 0 {
+        if rest.len() < 2 || rest[0] != 46 { fail bad }
+        at = 1
+        places = digits_at(rest, mut at) ?? fail .Bad("a format without digits")
+        if at < rest.len() && letter == 69 && rest[at] == 69 {
+            at += 1
+            let _ = digits_at(rest, mut at) ?? fail bad
+        }
+        if at < rest.len() { fail bad }
+    }
+    if letter != 73 && letter != 69 { fail bad }
+    Layout80 { whole: letter == 73, repeat, width, places }
+}
+
+/// The lines of one of the three lists.
+priv fn block(b: [u8], mut at: u64, l: Layout80, lines: i64) -> [u8] from { b } fails { Error } {
+    let from = at
+    if lines <= 0 { at = b.len() } else {
+        let full = std.u64.saturating_mul(l.repeat * l.width + 1, lines.to_u64() - 1)
+        at = if full > b.len() - at { b.len() } else { at + full }
+        let _ = line(b, mut at)
+    }
+    b[from..at]
+}
+/// The end of the number that begins at `at`, or `at` where there is none.
+priv fn number_end(b: [u8], from: u64, whole: bool) -> u64 {
+    let at = from
+    if at < b.len() && (b[at] == 43 || b[at] == 45) { at += 1 }
+    if whole { while at > from && at < b.len() && is_space(b[at]) { at += 1 } }
+    let digits = at
+    while at < b.len() && is_digit(b[at]) { at += 1 }
+    let n = at - digits
+    if whole { return if n > 0 { at } else { from } }
+    if n == 0 && at + 3 <= b.len() {
+        let word = [b[at] | 32, b[at + 1] | 32, b[at + 2] | 32]
+        if (word[0] == 110 && word[1] == 97 && word[2] == 110) || (word[0] == 105 && word[1] == 110 && word[2] == 102) { return at + 3 }
+    }
+    if at < b.len() && b[at] == 46 {
+        at += 1
+        let more = at
+        while at < b.len() && is_digit(b[at]) { at += 1 }
+        n += at - more
+    }
+    if n == 0 { return from }
+    if at < b.len() && (b[at] | 32) == 101 {
+        let e = at + 1
+        if e < b.len() && (b[e] == 43 || b[e] == 45) { e += 1 }
+        if e < b.len() && is_digit(b[e]) {
+            while e < b.len() && is_digit(b[e]) { e += 1 }
+            at = e
+        }
+    }
+    at
+}
+/// Numbers with or without spaces between them.
+priv fn list_of<T: Copy>(b: [u8], whole_ones: bool, read: |[u8]| -> Option<T> from {}) -> Vec<T> fails { Error } {
+    let out = Vec.new<T>()
+    let at: u64 = 0
+    loop {
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        let end = number_end(b, at, whole_ones)
+        if at == b.len() { break }
+        if end == at { fail .Bad("not a number") }
+        if read(b[at..end]) is .Some(x) { out.push(x) } else { fail .Bad("a number that is too large") }
+        at = end
+    }
+    out
+}
+priv fn wholes(b: [u8]) -> Vec<i64> fails { Error } {
+    list_of(b, true) { t =>
+        // Fortran does not look at spaces between a sign and its digits.
+        let bare = trimmed(if is_digit(t[0]) { t } else { t[1..] })
+        match try { whole(bare)? } {
+            .Ok(x) => .Some(if t[0] == 45 { -x } else { x }),
+            .Err(_) => .None,
+        }
+    }?
+}
+/// `decimal` for a number that may begin with a plus.
+fn decimal_signed(b: [u8]) -> f64 fails { Error } {
+    if b.len() > 1 && b[0] == 43 && b[1] != 43 && b[1] != 45 { decimal(b[1..])? } else { decimal(b)? }
+}
+
+/// Reads a matrix. Its entries are column by column, in the order of the file.
+pub fn hb_read(file: [u8]) -> Coo fails { Error } {
+    let b = plain_lines(file)
+    let at: u64 = 0
+    if line(b, mut at).len() <= 72 { fail .Bad("a first line without a key") }
+    let sizes = line(b, mut at)
+    let used = sizes.len()
+    while used > 0 && is_space(sizes[used - 1]) { used -= 1 }
+    if used < 56 { fail .Bad("a second line that is too short") }
+    let _ = whole(sizes[0..14])?
+    let pointer_lines = whole(sizes[14..28])?
+    let index_lines = whole(sizes[28..42])?
+    let value_lines = whole(sizes[42..56])?
+    let last = trimmed(sizes[56..if sizes.len() < 72 { sizes.len() } else { 72 }])
+    if last.len() > 0 && whole(last)? != 0 { fail .Unsupported("right-hand sides") }
+    let third = line(b, mut at)
+    if third.len() < 70 { fail .Bad("a third line that is too short") }
+    let kind = third[0] & 0xdf
+    if kind != 82 && kind != 73 { fail .Unsupported("a matrix that is neither real nor whole") }
+    if (third[1] & 0xdf) != 85 { fail .Unsupported("a matrix that is not unsymmetric") }
+    if (third[2] & 0xdf) != 65 { fail .Unsupported("a matrix that is not assembled") }
+    for c in third[3..14] { if c != 32 { fail .Bad("the third line") } }
+    let rows = whole(third[14..28])?
+    let cols = whole(third[28..42])?
+    let _ = whole(third[42..56])?
+    if whole(third[56..70])? != 0 { fail .Bad("elements in an assembled matrix") }
+    if rows < 0 || cols < 0 { fail .Bad("a negative size") }
+    let layouts = Vec.new<Layout80>()
+    let words = line(b, mut at)
+    let i: u64 = 0
+    loop {
+        while i < words.len() && is_space(words[i]) { i += 1 }
+        if i == words.len() { break }
+        let from = i
+        while i < words.len() && !is_space(words[i]) { i += 1 }
+        let one = layout(words[from..i])?
+        layouts.push(one)
+    }
+    if layouts.len() != 3 || !layouts[0].whole || !layouts[1].whole || layouts[2].whole != (kind == 73) { fail .Bad("formats that do not go with the matrix") }
+    let starts = wholes(block(b, mut at, layouts[0], pointer_lines)?)?
+    let row = wholes(block(b, mut at, layouts[1], index_lines)?)?
+    let rest = block(b, mut at, layouts[2], value_lines)?
+    let real = Vec.new<f64>()
+    let int = Vec.new<i64>()
+    if kind == 73 { int = wholes(rest)? } else {
+        real = list_of(rest, false) { t =>
+            match try { decimal_signed(t)? } {
+                .Ok(x) => .Some(x),
+                .Err(_) => .None,
+            }
+        }?
+    }
+    let found = if kind == 73 { int.len() } else { real.len() }
+    if starts.len() != cols.to_u64() + 1 || row.len() != found || starts[0] != 1 { fail .Bad("lists that do not go together") }
+    let n = starts[cols.to_u64()] - 1
+    if n < 0 || n.to_u64() > found { fail .Bad("columns without entries") }
+    let col = Vec.with_capacity<i64>(found)
+    for j in 0..cols.to_u64() {
+        if starts[j + 1] < starts[j] || starts[j + 1] > n + 1 { fail .Bad("columns that go backwards") }
+        for _ in starts[j]..starts[j + 1] { col.push(j.to_i64()) }
+    }
+    row.truncate(n.to_u64())
+    real.truncate(n.to_u64())
+    int.truncate(n.to_u64())
+    for k in 0..row.len() {
+        if row[k] < 1 || row[k] > rows { fail .Bad("an entry outside the matrix") }
+        row[k] -= 1
+    }
+    let data = if kind == 73 { Numbers { kind: .I64, a: .I64(nd.of([n.to_u64()], int)) } } else { Numbers { kind: .F64, a: .F64(nd.of([n.to_u64()], real)) } }
+    Coo { shape: (rows.to_u64(), cols.to_u64()), row, col, data }
+}
+
+pub struct HbWrite {
+    pub title: str = "Default title"
+    pub key: str = "0"
+}
+/// Digits of a whole number.
+priv fn width_of(x: u64) -> u64 { std.text.len("$x") }
+priv fn padded(t: str, n: u64) -> str { if std.text.len(t) < n { "$t${std.text.repeat(" ", n - std.text.len(t))}" } else { t.clone() } }
+priv fn right(t: str, n: u64) -> str { if std.text.len(t) < n { "${std.text.repeat(" ", n - std.text.len(t))}$t" } else { t.clone() } }
+priv fn layout_of(largest: u64) -> Layout80 { Layout80 { whole: true, repeat: 80 / (width_of(largest) + 1), width: width_of(largest) + 1, places: 0 } }
+priv fn put_list(mut out: Vec<u8>, l: Layout80, n: u64, text: |u64| -> str from {}) {
+    for i in 0..n {
+        put_text(mut out, right(text(i), if l.whole { l.width } else { l.width - 1 }))
+        if (i + 1) % l.repeat == 0 || i + 1 == n { out.push(10) }
+    }
+}
+/// The matrix as text of a file, column by column. Its numbers are signed whole or real ones.
+pub fn hb_write(a: Coo, o: HbWrite = HbWrite {}) -> Vec<u8> fails { Error } {
+    assert a.row.len() == a.col.len() && a.data.len() == a.row.len() && a.data.fits()
+    if std.text.len(o.title) > 72 { fail .Bad("a title of more than 72 characters") }
+    let (rows, cols) = a.shape
+    let n = a.row.len()
+    let order = Vec.with_capacity<u64>(n)
+    let starts = Vec.filled(cols + 1, 1u64)
+    let deepest: u64 = 1
+    for k in 0..n {
+        order.push(k)
+        starts[a.col[k].to_u64() + 1] += 1
+        if a.row[k].to_u64() + 1 > deepest { deepest = a.row[k].to_u64() + 1 }
+    }
+    for j in 0..cols { starts[j + 1] += starts[j] - 1 }
+    std.sort.sort_by_key(mut order) { k => a.col[k] }
+    let pointers = layout_of(n + 1)
+    let places = layout_of(deepest)
+    let values: Layout80 = match a.data.a {
+        .I64(v) => {
+            if a.data.kind.name().starts_with("u") { fail .Unsupported("numbers without a sign") }
+            let largest: u64 = 1
+            for x in v.data { if std.i64.unsigned_abs(x) > largest { largest = std.i64.unsigned_abs(x) } }
+            let width = width_of(largest) + 2
+            Layout80 { whole: true, repeat: 80 / width, width, places: 0 }
+        }
+        .F64(v) => {
+            let single = a.data.kind is .F32
+            let nans = false
+            for x in v.data { if std.f64.is_nan(x) { nans = true } }
+            // A sign, a digit, a point, the digits after it, and a power of `E+` and as many digits as the powers of two have.
+            let digits: u64 = if single { 7 } else { 16 }
+            let width = digits + (if single { 8 } else { 9 }) - (if nans { 1 } else { 0 })
+            Layout80 { whole: false, repeat: 80 / width, width, places: digits }
+        }
+        _ => fail .Unsupported("numbers that are neither real nor whole"),
+    }
+    let lines = [pointers.lines(cols + 1), places.lines(n), values.lines(n)]
+    let out = Vec.new<u8>()
+    put_text(mut out, "${padded(o.title, 72)}${padded(o.key, 8)}\n")
+    for x in [lines[0] + lines[1] + lines[2], lines[0], lines[1], lines[2]] { put_text(mut out, right("$x", 14)) }
+    put_text(mut out, if values.whole { "\nIUA           " } else { "\nRUA           " })
+    for x in [rows, cols, n, 0u64] { put_text(mut out, right("$x", 14)) }
+    put_text(mut out, "\n${padded(pointers.name(), 16)}${padded(places.name(), 16)}${padded(values.name(), 20)}\n")
+    put_list(mut out, pointers, cols + 1) { i => "${starts[i]}" }
+    put_list(mut out, places, n) { i => "${a.row[order[i]] + 1}" }
+    match a.data.a {
+        .I64(v) => put_list(mut out, values, n) { i => "${v.data[order[i]]}" },
+        .F64(v) => put_list(mut out, values, n) { i => plain(v.data[order[i]], values.places) },
+        _ => {}
+    }
+    out
+}
+/// `%.*E` of C.
+priv fn plain(x: f64, places: u64) -> str { if std.f64.is_nan(x) { "NAN" } else if std.f64.is_finite(x) { scientific(x, places).replace("e", "E") } else if x < 0.0 { "-INF" } else { "INF" } }
