@@ -35,6 +35,7 @@ All 110 continuous and 21 discrete distributions of scipy are there, under its n
 - `fit` belongs to the family. The first shapes are fixed with `f0` to `f3`, and the search is one of four, `optimizer: .Powell`, not a function of your own. Data that cannot be fitted fail with a `FitError`.
 - `levy_stable(alpha, beta, .S0)` chooses the parameterization, and there is one way to compute it, the integral of Nolan. With `alpha` 1 the scale moves all methods alike.
 - `expect` takes `Expect { lb, ub, conditional, epsrel, limit }`. The error it aims at is 1e-12 of the mean. The other options of `quad`, and `maxcount`, `tolerance` and `chunksize` of the discrete distributions, are not there.
+- `expect` of a function that itself leaves the range of `f64` where the distribution still has weight, such as x^5 of `lognorm(6)`, is `inf`. `moment` has the formula.
 - A mean or moment without an end is `inf` or `-inf`, and one that does not exist is nan. For most of these scipy has a finite number or nan.
 - `irwinhall.fit` and the conditional `expect` of `poisson_binom` run, where scipy raises an error. So does `truncnorm.fit_censored` where scipy runs out of stack, but the end of that search can leave data outside of the support.
 
@@ -51,9 +52,9 @@ scipy 1.18.1's own tests ran with a recorder around the methods. The own cases a
 | | Calls | Same | scipy is wrong | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 20,722 | 20,483 | 239 | 0 | 0 |
-| Own cases | 33,493 | 30,843 | 2,650 | 0 | 0 |
+| Own cases | 33,493 | 30,836 | 2,657 | 0 | 0 |
 
-An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 352 of its numbers, of 120 distributions, are kept as a test of the package and of them.
+An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
 Four kinds of answer are judged with the package's own functions:
 
@@ -69,8 +70,8 @@ What scipy has wrong:
 | `moment`, `expect` | 1,690 | Numbers or nan for moments without an end; an infinite density or a heavy tail that `quad` misses; `rv_histogram`; sums that stop after 1000 terms |
 | `mean`, `var`, `skew`, `kurtosis` | 174 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
 | `entropy` | 43 | The same integrals and sums |
-| `ppf`, `isf` | 387 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
-| `pdf`, `cdf`, `sf` and their logarithms | 580 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
+| `ppf`, `isf` | 392 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
+| `pdf`, `cdf`, `sf` and their logarithms | 582 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
 | `fit`, `rvs` | 15 | They follow from the ones above |
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
