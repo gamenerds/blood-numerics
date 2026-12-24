@@ -1,0 +1,136 @@
+namespace sciio_check
+
+// Values of MAT files as they stand in the recordings.
+
+/// With `plain`, single numbers have the kinds of Python: a squeezed matrix of one number is one in scipy.
+fn mat_val(m: sciio.Mat, plain: bool) -> replay.Val {
+    match m {
+        .Numbers(x) => {
+            if !plain || x.shape().len() > 0 { return val(x) }
+            let kind: sciio.Kind = if x.a is .F64(_) { .F64 } else if x.a is .Complex(_) { .C128 } else { .I64 }
+            val(sciio.Numbers { kind, a: x.a.clone() })
+        }
+        .Sparse(c) => coo_val(c),
+        .Chars(c) => {
+            let out: Vec<replay.Val> = [.Text("chars"), shape_val(c.shape)]
+            for t in c.texts { out.push(.Text(t.clone())) }
+            .List(out)
+        }
+        .Cell(c) => {
+            let out: Vec<replay.Val> = [.Text("cell"), shape_val(c.shape)]
+            for x in c.items { out.push(mat_val(x, plain)) }
+            .List(out)
+        }
+        .Struct(s) => struct_val(s, plain),
+        .Object(x) => .List([.Text("object"), .Text(x.class.clone()), struct_val(x.fields, plain)]),
+        .Function(x) => .List([.Text("function"), mat_val(x.view(), plain)]),
+        .Opaque(x) => .List([.Text("opaque"), .Text(x.type_system.clone()), .Text(x.class.clone()), mat_val(x.metadata.view(), plain)]),
+    }
+}
+fn struct_val(s: sciio.MatStruct, plain: bool) -> replay.Val {
+    let n = nd.count(s.shape)
+    // Structures without fields are an array without values in scipy, which cannot be told from an empty cell.
+    if s.names.len() == 0 && n == 0 { return .List([.Text("cell"), shape_val(s.shape)]) }
+    let out: Vec<replay.Val> = [.Text("struct"), shape_val(s.shape), texts(s.names)]
+    for k in 0..n {
+        let row = Vec.new<replay.Val>()
+        if s.names.len() > 0 { for x in s.rows[k] { row.push(mat_val(x, plain)) } }
+        out.push(.List(row))
+    }
+    .List(out)
+}
+fn matfile_val(f: sciio.MatFile, plain: bool) -> replay.Val {
+    let out: Vec<replay.Val> = [.Text(f.header.clone()), .Text(f.version.clone()), texts(f.globals)]
+    for v in f.variables {
+        out.push(.Text(v.name.clone()))
+        out.push(mat_val(v.value, plain))
+    }
+    .List(out)
+}
+/// The same without the imaginary parts.
+fn reals(v: replay.Val) -> replay.Val {
+    if v is .List(p) {
+        if p.len() == 2 && p[0] is .Text(kind) && (kind == "complex128" || kind == "complex64") && (try { p[1].c()? }) is .Ok(a) {
+            return .List([.Text(if kind == "complex128" { "float64" } else { "float32" }), replay.vf(nd.Array { shape: a.shape.clone(), data: a.data.map({ z => z.re }) })])
+        }
+        let out = Vec.new<replay.Val>()
+        for x in p { out.push(reals(x)) }
+        return .List(out)
+    }
+    v.clone()
+}
+fn mat(v: replay.Val) -> sciio.Mat fails { replay.Skip } {
+    let p = list(v)?
+    match text(p[0])? {
+        "coo" => .Sparse(coo(v)?),
+        "chars" => {
+            let all = Vec.new<str>()
+            for x in p[2..] { all.push(text(x)?) }
+            .Chars(sciio.MatChars { shape: p[1].shape()?, texts: all })
+        }
+        "cell" => {
+            let items = Vec.new<sciio.Mat>()
+            for x in p[2..] { items.push(mat(x)?) }
+            .Cell(sciio.MatCell { shape: p[1].shape()?, items })
+        }
+        "struct" => {
+            let names = Vec.new<str>()
+            for x in list(p[2])? { names.push(text(x)?) }
+            let rows = Vec.new<Vec<sciio.Mat>>()
+            for y in p[3..] {
+                let row = Vec.new<sciio.Mat>()
+                for x in list(y)? { row.push(mat(x)?) }
+                rows.push(row)
+            }
+            .Struct(sciio.MatStruct { shape: p[1].shape()?, names, rows })
+        }
+        "object" => {
+            if mat(p[2])? is .Struct(fields) { .Object(sciio.MatObject { class: text(p[1])?, fields: fields.clone() }) } else { fail .Skip }
+        }
+        "function" => .Function(Box.new(mat(p[1])?)),
+        "opaque" => .Opaque(sciio.MatOpaque { type_system: text(p[1])?, class: text(p[2])?, metadata: Box.new(mat(p[3])?) }),
+        _ => .Numbers(numbers(v)?),
+    }
+}
+fn load_options(c: replay.Case) -> sciio.LoadMat fails { replay.Skip } {
+    let names: Option<Vec<str>> = if c.has("variable_names") {
+        let out = Vec.new<str>()
+        for x in list(c.get("variable_names")?)? { out.push(text(x)?) }
+        .Some(out)
+    } else { .None }
+    sciio.LoadMat {
+        big: if c.has("big") { .Some(c.flag("big", false)?) } else { .None }
+        mat_dtype: c.flag("mat_dtype", false)?
+        squeeze_me: c.flag("squeeze_me", false)?
+        chars_as_strings: c.flag("chars_as_strings", true)?
+        verify_compressed_data_integrity: c.flag("verify_compressed_data_integrity", true)?
+        uint16_codec: match c.text("uint16_codec", "utf-8")? {
+            "utf-8" => .Utf8,
+            "utf-16" => .Utf16,
+            "latin1" => .Latin1,
+            _ => fail .Skip,
+        }
+        variable_names: names
+    }
+}
+fn variables(v: replay.Val) -> Vec<sciio.MatVariable> fails { replay.Skip } {
+    let p = list(v)?
+    let out = Vec.new<sciio.MatVariable>()
+    for i in 0..p.len() / 2 { out.push(sciio.MatVariable { name: text(p[2 * i])?, value: mat(p[2 * i + 1])? }) }
+    out
+}
+/// A file of version 5 with its packed parts unpacked, for packers do not agree on the bytes.
+fn expanded(b: [u8]) -> Vec<u8> {
+    let out = b[0..if b.len() < 128 { b.len() } else { 128 }].to_vec()
+    let at: u64 = 128
+    while at + 8 <= b.len() {
+        let n = b[at + 4].to_u64() | (b[at + 5].to_u64() << 8) | (b[at + 6].to_u64() << 16) | (b[at + 7].to_u64() << 24)
+        let part = b[at + 8..at + 8 + n]
+        match move try { std.compress.deflate.inflate_zlib(part, std.compress.deflate.Options {})? } {
+            .Ok(x) => out.push_bytes(x),
+            .Err(_) => out.push_bytes(part),
+        }
+        at += 8 + n
+    }
+    out
+}

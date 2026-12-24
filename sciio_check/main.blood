@@ -117,6 +117,39 @@ fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
                 .List(out)
             }
         }
+        "loadmat" => {
+            let b = bytes(c, "b")?
+            let o = load_options(c)?
+            let plain = o.squeeze_me
+            told(move try { sciio.loadmat(b, o)? }) { f => matfile_val(f, plain) }
+        }
+        "whosmat" => {
+            let b = bytes(c, "b")?
+            let o = load_options(c)?
+            told(move try { sciio.whosmat(b, o)? }) { infos =>
+                let out = Vec.new<replay.Val>()
+                for i in infos { out.push(.List([.Text(i.name.clone()), shape_val(i.shape), .Text(i.class.clone())])) }
+                .List(out)
+            }
+        }
+        "matfile_version" => {
+            let b = bytes(c, "b")?
+            told(move try { sciio.matfile_version(b)? }) { v => shape_val([v.0, v.1]) }
+        }
+        "varmats_from_mat" => {
+            let b = bytes(c, "b")?
+            told(move try { sciio.varmats_from_mat(b)? }) { list =>
+                let out = Vec.new<replay.Val>()
+                for v in list { out.push(.List([.Text(v.0.clone()), file(v.1)])) }
+                .List(out)
+            }
+        }
+        "savemat" => {
+            let list = variables(c.get("list")?)?
+            let packed = c.flag("do_compression", false)?
+            let o = sciio.SaveMat { format: if c.text("format", "5")? == "4" { .V4 } else { .V5 }, long_field_names: c.flag("long_field_names", false)?, do_compression: packed, oned_as_column: c.text("oned_as", "row")? == "column", header: c.text("header", "")? }
+            told(move try { sciio.savemat(list, o)? }) { b => file(if packed { expanded(b) } else { b.clone() }) }
+        }
         "read_record" | "write_record" => records(c)?,
         _ => fail .Skip,
     }
@@ -149,12 +182,45 @@ fn has_single_number(c: replay.Case) -> bool fails { replay.Skip } {
     }
     records && single
 }
+fn has_opaque(c: replay.Case) -> bool fails { replay.Skip } {
+    let (b, o) = (bytes(c, "b")?, load_options(c)?)
+    if (try { sciio.whosmat(b, o)? }) is .Ok(list) { for i in list { if i.class == "opaque" { return true } } }
+    false
+}
+/// Whether a damaged file has a matrix with a negative length, or a name with one.
+fn has_negative(c: replay.Case) -> bool fails { replay.Skip } {
+    let b = bytes(c, "b")?
+    if b.len() >= 20 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 { return b[19] >= 128 }
+    for i in 128..b.len() {
+        if i + 20 <= b.len() && b[i..i + 4] == [5u8, 0, 0, 0] && b[i + 4] <= 12 && b[i + 5] == 0 && b[i + 6] == 0 && b[i + 7] == 0 {
+            for k in 0..(b[i + 4] / 4).to_u64() { if b[i + 11 + 4 * k] >= 128 { return true } }
+        }
+    }
+    false
+}
+fn has_empty_text(c: replay.Case) -> bool fails { replay.Skip } {
+    if c.text("format", "5")? == "4" { for v in variables(c.get("list")?)? { if v.value is .Chars(t) && t.texts.len() == 1 && t.texts[0] == "" { return true } } }
+    false
+}
+/// Packed files are the same when what is packed is.
+fn same_packed(c: replay.Case) -> replay.Verdict {
+    if (try { answer(c)? }) is .Ok(got) && (try { c.want.ints()? }) is .Ok(a) {
+        let want = file(expanded(small(a.data)))
+        return if replay.matches(got, want, replay.Loose { rel: 0.0, scale: 0.0 }) { .Agrees } else { .Differs(replay.difference(got, want), "") }
+    }
+    .NotOffered
+}
 /// What is in a file is there bit by bit.
 pub fn judge(c: replay.Case) -> replay.Verdict {
+    if c.name == "savemat" && (try { c.flag("do_compression", false)? }) is .Ok(true) && !(c.want is .Text(_)) { return same_packed(c) }
     let v = replay.verdict(c, try { answer(c)? }, rel: 0.0, scale: 0.0)
     if v is .Differs(_, _) && c.name == "hb_read" && c.want is .Text(_) && (try { has_touching(c)? }) is .Ok(true) { return .Theirs("scipy cannot read numbers that touch, which hb_write writes for negative numbers in single precision") }
     if v is .Differs(_, _) && c.name == "netcdf_write" && (try { has_empty_records(c)? }) is .Ok(true) { return .Theirs("scipy writes one byte too many for an empty character that is a record") }
     if v is .Differs(_, _) && c.name == "netcdf_write" && (try { has_single_number(c)? }) is .Ok(true) { return .Theirs("scipy puts a number without axes behind the first record, over the second one") }
+    if v is .Differs(_, _) && c.want is .Text(_) && c.name == "whosmat" && (try { has_opaque(c)? }) is .Ok(true) { return .Theirs("scipy cannot list a file with an object of Matlab's own classes, for it has no shape") }
+    if v is .Differs(_, _) && c.want is .Text(_) && c.name == "savemat" && (try { has_empty_text(c)? }) is .Ok(true) { return .Theirs("scipy cannot write an empty text in version 4") }
+    if v is .Differs(_, _) && c.name == "loadmat" && (try { c.flag("mat_dtype", false)? }) is .Ok(true) && (try { answer(c)? }) is .Ok(got) && replay.matches(reals(got), c.want, replay.Loose { rel: 0.0, scale: 0.0 }) { return .Theirs("scipy throws the imaginary parts away with mat_dtype") }
+    if v is .Differs(a, _) && a == "'error'" && (c.name == "loadmat" || c.name == "whosmat") && (try { has_negative(c)? }) is .Ok(true) { return .Theirs("scipy takes a negative length in a damaged file for all there is") }
     v
 }
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
