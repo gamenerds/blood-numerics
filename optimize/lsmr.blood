@@ -1,0 +1,130 @@
+namespace optimize
+
+/// What stops LSMR: how exact the matrix and the right side are, how badly scaled the matrix may be, how many steps.
+@derive(Copy)
+pub struct Lsmr {
+    pub damp: f64 = 0.0
+    pub atol: f64 = 1e-6
+    pub btol: f64 = 1e-6
+    pub conlim: f64 = 1e8
+    pub maxiter: Option<u64> = .None
+}
+pub struct LsmrResult { pub x: Vec<f64>, pub istop: u64, pub itn: u64, pub normr: f64, pub normar: f64, pub norma: f64, pub conda: f64, pub normx: f64 }
+/// The turn (c, s, r) that sends (a, b) to (r, 0), as the paper's authors have it.
+priv fn turned_to(a: f64, b: f64) -> (f64, f64, f64) {
+    if b == 0.0 { return (sign(a), 0.0, std.f64.abs(a)) }
+    if a == 0.0 { return (0.0, sign(b), std.f64.abs(b)) }
+    if std.f64.abs(b) > std.f64.abs(a) {
+        let tau = a / b
+        let s = sign(b) / std.f64.sqrt(1.0 + tau * tau)
+        return (s * tau, s, b / s)
+    }
+    let tau = b / a
+    let c = sign(a) / std.f64.sqrt(1.0 + tau * tau)
+    (c, c * tau, a / c)
+}
+/// Least squares for a matrix with `n` columns that is known by its products alone: `product(false, v)` is a v and
+/// `product(true, u)` is the transposed a times u. Fong and Saunders, "LSMR: An iterative algorithm for sparse least-squares problems",
+/// SIAM J. Sci. Comput. 33 (2011).
+fn lsmr(b: [f64], n: u64, product: (bool, [f64]) -> Vec<f64> from {}, o: Lsmr) -> LsmrResult {
+    let maxiter = o.maxiter ?? std.num.min(b.len(), n)
+    let normb = norm2(b)
+    let beta = normb
+    let u = b.to_vec()
+    let v = zeros(n)
+    let alpha: f64 = 0.0
+    let x = zeros(n)
+    if beta > 0.0 {
+        u = scaled(u, 1.0 / beta)
+        v = product(true, u)
+        alpha = norm2(v)
+    }
+    if alpha > 0.0 { v = scaled(v, 1.0 / alpha) }
+    let zetabar = alpha * beta
+    let alphabar = alpha
+    let rho: f64 = 1.0
+    let rhobar: f64 = 1.0
+    let cbar: f64 = 1.0
+    let sbar: f64 = 0.0
+    let h = v.clone()
+    let hbar = zeros(n)
+    let betadd = beta
+    let betad: f64 = 0.0
+    let rhodold: f64 = 1.0
+    let tautildeold: f64 = 0.0
+    let thetatilde: f64 = 0.0
+    let zeta: f64 = 0.0
+    let d: f64 = 0.0
+    let norma2 = alpha * alpha
+    let maxrbar: f64 = 0.0
+    let minrbar: f64 = 1e100
+    let ctol = if o.conlim > 0.0 { 1.0 / o.conlim } else { 0.0 }
+    let out = LsmrResult { x, istop: 0, itn: 0, normr: beta, normar: alpha * beta, norma: std.f64.sqrt(norma2), conda: 1.0, normx: 0.0 }
+    if out.normar == 0.0 || normb == 0.0 { return out }
+    while out.itn < maxiter {
+        out.itn += 1
+        let au = product(false, v)
+        for i in 0..u.len() { u[i] = u[i] * -alpha + au[i] }
+        beta = norm2(u)
+        if beta > 0.0 {
+            for i in 0..u.len() { u[i] *= 1.0 / beta }
+            let av = product(true, u)
+            for i in 0..n { v[i] = v[i] * -beta + av[i] }
+            alpha = norm2(v)
+            if alpha > 0.0 { for i in 0..n { v[i] *= 1.0 / alpha } }
+        }
+        let (chat, shat, alphahat) = turned_to(alphabar, o.damp)
+        let rhoold = rho
+        let (c, s, r) = turned_to(alphahat, beta)
+        rho = r
+        let thetanew = s * alpha
+        alphabar = c * alpha
+        let rhobarold = rhobar
+        let zetaold = zeta
+        let thetabar = sbar * rho
+        let rhotemp = cbar * rho
+        let bar = turned_to(cbar * rho, thetanew)
+        cbar = bar.0
+        sbar = bar.1
+        rhobar = bar.2
+        zeta = cbar * zetabar
+        zetabar = -sbar * zetabar
+        let back = -(thetabar * rho / (rhoold * rhobarold))
+        let on = zeta / (rho * rhobar)
+        let next = -(thetanew / rho)
+        for i in 0..n {
+            hbar[i] = hbar[i] * back + h[i]
+            out.x[i] += on * hbar[i]
+            h[i] = h[i] * next + v[i]
+        }
+        let betaacute = chat * betadd
+        let betacheck = -shat * betadd
+        let betahat = c * betaacute
+        betadd = -s * betaacute
+        let thetatildeold = thetatilde
+        let (ctildeold, stildeold, rhotildeold) = turned_to(rhodold, thetabar)
+        thetatilde = stildeold * rhobar
+        rhodold = ctildeold * rhobar
+        betad = -stildeold * betad + ctildeold * betahat
+        tautildeold = (zetaold - thetatildeold * tautildeold) / rhotildeold
+        let taud = (zeta - thetatilde * tautildeold) / rhodold
+        d += betacheck * betacheck
+        out.normr = std.f64.sqrt(d + (betad - taud) * (betad - taud) + betadd * betadd)
+        norma2 += beta * beta
+        out.norma = std.f64.sqrt(norma2)
+        norma2 += alpha * alpha
+        maxrbar = std.f64.max(maxrbar, rhobarold)
+        if out.itn > 1 { minrbar = std.f64.min(minrbar, rhobarold) }
+        out.conda = std.f64.max(maxrbar, rhotemp) / std.f64.min(minrbar, rhotemp)
+        out.normar = std.f64.abs(zetabar)
+        out.normx = norm2(out.x)
+        let test1 = out.normr / normb
+        let test2 = if out.norma * out.normr != 0.0 { out.normar / (out.norma * out.normr) } else { std.f64.INFINITY }
+        let test3 = 1.0 / out.conda
+        let t1 = test1 / (1.0 + out.norma * out.normx / normb)
+        let rtol = o.btol + o.atol * out.norma * out.normx / normb
+        out.istop = if test1 <= rtol { 1 } else if test2 <= o.atol { 2 } else if test3 <= ctol { 3 } else if 1.0 + t1 <= 1.0 { 4 } else if 1.0 + test2 <= 1.0 { 5 } else if 1.0 + test3 <= 1.0 { 6 } else if out.itn >= maxiter { 7 } else { 0 }
+        if out.istop > 0 { break }
+    }
+    out
+}

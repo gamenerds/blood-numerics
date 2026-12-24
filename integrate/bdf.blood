@@ -1,0 +1,184 @@
+namespace integrate
+
+/// Backward differentiation formulas of orders 1 to 5 with a step that is constant for a while: L. F. Shampine and M. W. Reichelt, The MATLAB ODE
+/// suite, SIAM Journal on Scientific Computing 18 (1997), 1-22, after G. D. Byrne and A. C. Hindmarsh, A polyalgorithm for the numerical solution
+/// of ordinary differential equations, ACM Transactions on Mathematical Software 1 (1975), 71-96.
+priv const MOST_ORDER: u64 = 5
+priv const BDF_ROUNDS: u64 = 4
+/// What the numerical differentiation formulas add to the backward ones.
+priv const KAPPA: [f64; 6] = [0.0, -0.185, -0.1111111111111111, -0.0823, -0.0415, 0.0]
+/// `d` has the differences of the solution, a row for each order. `held` are the factors for the last step size.
+struct BdfState { d: Vec<f64> = [], order: u64 = 1, equal: u64 = 0, held: Option<Factors> = .None }
+fn BdfState.new(s: OdeSolver) -> BdfState {
+    let d = std.Vec.filled((MOST_ORDER + 3) * s.y.len(), 0.0f64)
+    for i in 0..s.y.len() {
+        d[i] = s.y[i]
+        d[s.y.len() + i] = s.slope[i] * s.h_abs * s.direction
+    }
+    BdfState { d }
+}
+/// 1 + 1/2 + ... + 1/k
+priv fn harmonic(k: u64) -> f64 {
+    let s: f64 = 0.0
+    for i in 1..=k { s += 1.0 / i.to_f64() }
+    s
+}
+priv fn leading(k: u64) -> f64 { (1.0 - KAPPA[k]) * harmonic(k) }
+priv fn error_part(k: u64) -> f64 { KAPPA[k] * harmonic(k) + 1.0 / (k + 1).to_f64() }
+/// The matrix that takes differences at one step size to those at `factor` times it, times that for a factor of 1.
+priv fn change(order: u64, factor: f64) -> Vec<f64> {
+    let w = order + 1
+    let m = std.Vec.filled(w * w, 0.0f64)
+    for j in 0..w { m[j] = 1.0 }
+    for i in 1..w { for j in 1..w { m[i * w + j] = m[(i - 1) * w + j] * ((i.to_f64() - 1.0 - factor * j.to_f64()) / i.to_f64()) } }
+    m
+}
+priv fn BdfState.stretch(mut b: BdfState, n: u64, factor: f64) {
+    let w = b.order + 1
+    let (r, u) = (change(b.order, factor), change(b.order, 1.0))
+    let out = std.Vec.filled(w * n, 0.0f64)
+    for i in 0..w {
+        for j in 0..w {
+            let sum: f64 = 0.0
+            for k in 0..w { sum += r[i * w + k] * u[k * w + j] }
+            if sum != 0.0 { add_row(mut out[j * n..(j + 1) * n], b.d[i * n..(i + 1) * n], sum) }
+        }
+    }
+    for i in 0..w * n { b.d[i] = out[i] }
+    b.equal = 0
+}
+struct Corrected { good: bool, rounds: u64, y: Vec<f64>, d: Vec<f64> }
+priv fn OdeSolver.correct(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, t: f64, move y: Vec<f64>, c: f64, psi: [f64], scale: [f64], held: Factors) -> Corrected {
+    let m = y.len()
+    let r = Corrected { good: false, rounds: 0, y, d: std.Vec.filled(m, 0.0f64) }
+    let old: Option<f64> = .None
+    let g = std.Vec.filled(m, 0.0f64)
+    for k in 0..BDF_ROUNDS {
+        r.rounds = k + 1
+        f(t, r.y, mut g)
+        s.nfev += 1
+        if !all_finite(g) { break }
+        for i in 0..m { g[i] = c * g[i] - psi[i] - r.d[i] }
+        let by = held.solve(s.newton.pattern, g)
+        let long = mean_norm(by, scale, s.complex)
+        let settled = false
+        if old is .Some(o) {
+            let rate = long / o
+            if rate >= 1.0 || std.f64.pow(rate, (BDF_ROUNDS - k).to_f64()) / (1.0 - rate) * long > s.newton.tol { break }
+            settled = rate / (1.0 - rate) * long < s.newton.tol
+        }
+        for i in 0..m {
+            r.y[i] += by[i]
+            r.d[i] += by[i]
+        }
+        if long == 0.0 || settled {
+            r.good = true
+            break
+        }
+        old = .Some(long)
+    }
+    r
+}
+fn OdeSolver.bdf_step(mut s: OdeSolver, f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }) -> bool {
+    let m = s.y.len()
+    let least = 10.0 * spacing(s.t, s.direction)
+    let size = s.h_abs
+    if size > s.max_step || size < least {
+        let to = if size > s.max_step { s.max_step } else { least }
+        s.bdf.stretch(m, to / size)
+        size = to
+    }
+    let order = s.bdf.order
+    let current = s.newton.kind == .Constant
+    while true {
+        if size < least { return false }
+        let to = s.t + size * s.direction
+        if s.direction * (to - s.t_bound) > 0.0 {
+            to = s.t_bound
+            s.bdf.stretch(m, std.f64.abs(to - s.t) / size)
+            s.bdf.held = .None
+        }
+        let h = to - s.t
+        size = std.f64.abs(h)
+        let guess = std.Vec.filled(m, 0.0f64)
+        let psi = std.Vec.filled(m, 0.0f64)
+        for k in 0..=order {
+            add_row(mut guess, s.bdf.d[k * m..(k + 1) * m], 1.0)
+            if k > 0 { add_row(mut psi, s.bdf.d[k * m..(k + 1) * m], harmonic(k)) }
+        }
+        for i in 0..m { psi[i] /= leading(order) }
+        let scale = s.scale(guess)
+        let c = h / leading(order)
+        let r = Corrected { good: false, rounds: 0, y: [], d: [] }
+        while !r.good {
+            if s.bdf.held is .None {
+                s.bdf.held = .Some(factors(s.newton.j, s.newton.pattern, fourier.complex(1.0, 0.0), c))
+                s.nlu += 1
+            }
+            if s.bdf.held is .Some(held) { r = s.correct({ t, y, out => f(t, y, mut out) }, to, move guess.clone(), c, psi, scale, held) }
+            if !r.good {
+                if current { break }
+                let now = std.Vec.filled(m, 0.0f64)
+                if s.newton.kind == .Differences { f(to, guess, mut now) }
+                s.newton.j = s.derivatives({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, to, guess, now)
+                s.bdf.held = .None
+                current = true
+            }
+        }
+        if !r.good {
+            size *= 0.5
+            s.bdf.stretch(m, 0.5)
+            s.bdf.held = .None
+            continue
+        }
+        let safety = 0.9 * 9.0 / (8 + r.rounds).to_f64()
+        let end_scale = s.scale(r.y)
+        let error = mean_norm(r.d, end_scale, s.complex) * std.f64.abs(error_part(order))
+        if error > 1.0 {
+            let factor = upper(0.2, safety * std.f64.pow(error, -1.0 / (order + 1).to_f64()))
+            size *= factor
+            s.bdf.stretch(m, factor)
+            // the factors stay: with the smaller step the iteration still converges
+            continue
+        }
+        s.bdf.equal += 1
+        s.t = to
+        s.y = r.y
+        s.h_abs = size
+        for i in 0..m {
+            s.bdf.d[(order + 2) * m + i] = r.d[i] - s.bdf.d[(order + 1) * m + i]
+            s.bdf.d[(order + 1) * m + i] = r.d[i]
+        }
+        for back in 0..=order {
+            let k = order - back
+            for i in 0..m { s.bdf.d[k * m + i] += s.bdf.d[(k + 1) * m + i] }
+        }
+        if s.bdf.equal < order + 1 { return true }
+        // the order whose error lets the step grow the most
+        let below = if order > 1 { std.f64.abs(error_part(order - 1)) * mean_norm(s.bdf.d[order * m..(order + 1) * m], end_scale, s.complex) } else { std.f64.INFINITY }
+        let above = if order < MOST_ORDER { std.f64.abs(error_part(order + 1)) * mean_norm(s.bdf.d[(order + 2) * m..(order + 3) * m], end_scale, s.complex) } else { std.f64.INFINITY }
+        let best = std.f64.pow(below, -1.0 / order.to_f64())
+        let same = std.f64.pow(error, -1.0 / (order + 1).to_f64())
+        let higher = std.f64.pow(above, -1.0 / (order + 2).to_f64())
+        let next = order - 1
+        if same > best {
+            best = same
+            next = order
+        }
+        if higher > best {
+            best = higher
+            next = order + 1
+        }
+        s.bdf.order = next
+        let factor = lower(10.0, safety * best)
+        s.h_abs *= factor
+        s.bdf.stretch(m, factor)
+        s.bdf.held = .None
+        return true
+    }
+    false
+}
+fn OdeSolver.bdf_dense(s: OdeSolver, old: f64) -> DenseOutput {
+    let m = s.y.len()
+    DenseOutput { t_old: old, t: s.t, kind: .Backward, base: s.bdf.d[0..m].to_vec(), rows: s.bdf.d[m..(s.bdf.order + 1) * m].to_vec(), h: s.h_abs * s.direction }
+}

@@ -1,0 +1,132 @@
+namespace optimize
+
+// Powell's dogleg in a trust region that is a box: Voglis and Lagaris, "A Rectangular Trust Region Dogleg Approach for Unconstrained and
+// Bound Constrained Nonlinear Optimization" (2004). Variables at a bound that the gradient keeps there rest until it lets them go.
+
+/// The way to the box's edge along the dogleg, the bounds of the problem it meets, and whether it meets the trust region's.
+priv fn dogleg_step(x: [f64], newton: [f64], g: [f64], a: f64, b: f64, box: [f64], lb: [f64], ub: [f64]) -> (Vec<f64>, Vec<i64>, bool) {
+    let n = x.len()
+    let low = std.Vec.from_fn(n, { i => std.f64.max(lb[i] - x[i], -box[i]) })
+    let high = std.Vec.from_fn(n, { i => std.f64.min(ub[i] - x[i], box[i]) })
+    if in_bounds(newton, low, high) { return (newton.to_vec(), std.Vec.filled(n, 0), false) }
+    let down = scaled(g, -1.0)
+    let far = step_size_to_bound(zeros(n), down, low, high).0
+    let cauchy = scaled(g, -minimize_quadratic_1d(a, b, 0.0, far, 0.0).0)
+    let rest = minus(newton, cauchy)
+    let (t, hits) = step_size_to_bound(cauchy, rest, low, high)
+    let at_box = false
+    let met = std.Vec.from_fn(n, { i =>
+        if hits[i] == 0 { 0 } else {
+            let edge = if hits[i] < 0 { low[i] } else { high[i] }
+            if std.f64.abs(edge) == box[i] { at_box = true }
+            if edge == (if hits[i] < 0 { lb[i] } else { ub[i] }) - x[i] { hits[i] } else { 0 }
+        }
+    })
+    (along(cauchy, t, rest), met, at_box)
+}
+/// The step of Gauss and Newton for the free variables, and the quadratic along the gradient.
+priv fn newton_exact(j: Matrix, f: [f64], g: [f64]) -> (Vec<f64>, f64, f64) fails { Error } {
+    if !all_finite(j.a) { fail .NotFinite }
+    let newton = shortest(j.a, scaled(f, -1.0), j.m, j.n, 0.5 * EPS)?
+    let (a, b) = quadratic_1d(j, g, scaled(g, -1.0), [], { (w, x, mut out: Vec<f64>) -> () => {} })
+    (newton, a, b)
+}
+priv fn newton_lsmr(j: Matrix, f: [f64], g: [f64], free: [u64], scale: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: Lsmr) -> (Vec<f64>, f64, f64) {
+    let n = g.len()
+    let rest = std.Vec.filled(n, true)
+    for i in free { rest[i] = false }
+    let t = lsmr(f, n, { (back: bool, v: [f64]) -> Vec<f64> =>
+        if !back { return j.dot(times(v, scale), tell) }
+        let out = times(scale, j.tdot(v, tell))
+        for i in 0..n { if rest[i] { out[i] = 0.0 } }
+        out
+    }, o).x
+    let (a, b) = quadratic_1d(j, g, scaled(g, -1.0), [], tell)
+    (std.Vec.from_fn(free.len(), { k => -t[free[k]] * scale[free[k]] }), a, b)
+}
+fn dogbox(x0: [f64], f0: [f64], s: Residuals, lb: [f64], ub: [f64], x_scale: [f64], tell: (Want, [f64], mut Vec<f64>) -> () from {}, o: LeastSquares) -> LeastSquaresResult fails { Error } {
+    let n = x0.len()
+    let x = x0.to_vec()
+    let f = f0.to_vec()
+    let j = s.jacobian(x, f, tell)
+    let exact = if o.tr_solver is .Some(t) { t == .Exact } else { j.kind == .Dense }
+    assert !exact || j.kind == .Dense
+    let f_true = f.clone()
+    let cost = s.cost(f, tell)
+    s.weigh(mut f, mut j, tell)
+    let g = j.tdot(f, tell)
+    let by_jac = x_scale.len() == 0
+    let inv = if by_jac { column_scale(j, []) } else { std.Vec.from_fn(n, { i => 1.0 / x_scale[i] }) }
+    let scale = if by_jac { std.Vec.from_fn(n, { i => 1.0 / inv[i] }) } else { x_scale.to_vec() }
+    let delta = norm_inf(times(x, inv))
+    if delta == 0.0 { delta = 1.0 }
+    let on_bound: Vec<i64> = std.Vec.from_fn(n, { i => if x[i] == ub[i] { 1 } else if x[i] == lb[i] { -1 } else { 0 } })
+    let nfev: u64 = 1
+    let njev: u64 = 1
+    let max_nfev = o.max_nfev ?? 100 * n
+    let status: i64 = 0
+    let g_norm: f64 = 0.0
+    loop {
+        let free = Vec.new<u64>()
+        for i in 0..n { if !(on_bound[i].to_f64() * g[i] < 0.0) { free.push(i) } }
+        let held = zeros(n)
+        for i in free { held[i] = g[i] }
+        g_norm = norm_inf(held)
+        if g_norm < o.gtol { status = 1 }
+        if status != 0 || nfev == max_nfev { break }
+        let k = free.len()
+        let gf = picked(g, free)
+        let step_scale = picked(scale, free)
+        let jf = if exact { j.columns(free) } else { j.clone() }
+        let (newton, a, b) = if exact { newton_exact(jf, f, gf)? } else { newton_lsmr(j, f, held, free, scale, tell, o.lsmr) }
+        let xf = picked(x, free)
+        let lf = picked(lb, free)
+        let uf = picked(ub, free)
+        let gained: f64 = -1.0
+        let x_new = x.clone()
+        let f_new = f.clone()
+        let cost_new = cost
+        let met = Vec.new<i64>()
+        while gained <= 0.0 && nfev < max_nfev {
+            let r = dogleg_step(xf, newton, gf, a, b, scaled(step_scale, delta), lf, uf)
+            met = r.1.clone()
+            let step = zeros(n)
+            for i in 0..k { step[free[i]] = r.0[i] }
+            let promised = if exact { -evaluate_quadratic(jf, gf, r.0, [], tell) } else { -evaluate_quadratic(j, held, step, [], tell) }
+            x_new = plus(x, step)
+            clip_to(mut x_new, lb, ub)
+            f_new = s.values(x_new, tell)
+            nfev += 1
+            let long = norm_inf(times(step, inv))
+            if !all_finite(f_new) {
+                delta = 0.25 * long
+                continue
+            }
+            cost_new = s.cost(f_new, tell)
+            gained = cost - cost_new
+            let (delta_new, ratio) = update_tr_radius(delta, gained, promised, long, r.2)
+            delta = delta_new
+            status = check_termination(gained, cost, norm2(step), norm2(x), ratio, o.ftol, o.xtol)
+            if status != 0 { break }
+        }
+        if gained > 0.0 {
+            x = x_new
+            for i in 0..k { on_bound[free[i]] = met[i] }
+            for i in 0..n { if on_bound[i] != 0 { x[i] = if on_bound[i] < 0 { lb[i] } else { ub[i] } } }
+            f = f_new
+            f_true = f.clone()
+            cost = cost_new
+            j = s.jacobian(x, f, tell)
+            njev += 1
+            s.weigh(mut f, mut j, tell)
+            g = j.tdot(f, tell)
+            if by_jac {
+                inv = column_scale(j, inv)
+                for i in 0..n { scale[i] = 1.0 / inv[i] }
+            }
+        } else {
+            g = held
+        }
+    }
+    told(x, cost, f_true, j, g, g_norm, on_bound, nfev, njev, status)
+}

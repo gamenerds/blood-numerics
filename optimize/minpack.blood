@@ -1,0 +1,353 @@
+namespace optimize
+
+// MINPACK's methods of Moré, Garbow and Hillstrom: Levenberg and Marquardt for least squares, and Powell's hybrid method for as many
+// equations as unknowns. Matrices are held column after column.
+
+/// The length of a vector, with care for very large and very small numbers.
+@overflow(wrap)
+fn enorm(x: [f64]) -> f64 {
+    let giant: f64 = 1.3043817825332783e19
+    let dwarf = 0.5 / giant
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let large: f64 = 0.0
+    let small: f64 = 0.0
+    let agiant = giant / x.len().to_f64()
+    for v in x {
+        let a = std.f64.abs(v)
+        if a > dwarf && a < agiant || std.f64.is_nan(a) {
+            s2 += a * a
+        } else if a > dwarf {
+            if a > large {
+                s1 = 1.0 + s1 * (large / a) * (large / a)
+                large = a
+            } else {
+                s1 += (a / large) * (a / large)
+            }
+        } else if a > small {
+            s3 = 1.0 + s3 * (small / a) * (small / a)
+            small = a
+        } else if a != 0.0 {
+            s3 += (a / small) * (a / small)
+        }
+    }
+    if s1 != 0.0 { return large * std.f64.sqrt(s1 + s2 / large / large) }
+    if s2 != 0.0 { return if s2 >= small { std.f64.sqrt(s2 * (1.0 + small / s2 * (small * s3))) } else { std.f64.sqrt(small * (s2 / small + small * s3)) } }
+    small * std.f64.sqrt(s3)
+}
+struct Triangle {
+    /// what is left of the numbers on the diagonal
+    rdiag: Vec<f64>
+    /// the lengths of the columns before
+    acnorm: Vec<f64>
+    ipvt: Vec<u64>
+}
+/// The mirrors that make `a` a triangle, left in its lower part with the diagonal, and R above it. With `pivot` the longest
+/// column that is left goes first.
+@overflow(wrap)
+fn qrfac(mut a: [f64], m: u64, n: u64, pivot: bool) -> Triangle {
+    let acnorm = std.Vec.from_fn(n, { j => enorm(a[j * m..(j + 1) * m]) })
+    let rdiag = acnorm.clone()
+    let wa = acnorm.clone()
+    let ipvt = std.Vec.from_fn(n, { j => j })
+    for j in 0..std.num.min(m, n) {
+        if pivot {
+            let kmax = j
+            for k in j..n { if rdiag[k] > rdiag[kmax] { kmax = k } }
+            if kmax != j {
+                for i in 0..m {
+                    let t = a[i + m * j]
+                    a[i + m * j] = a[i + m * kmax]
+                    a[i + m * kmax] = t
+                }
+                rdiag[kmax] = rdiag[j]
+                wa[kmax] = wa[j]
+                let t = ipvt[j]
+                ipvt[j] = ipvt[kmax]
+                ipvt[kmax] = t
+            }
+        }
+        let jj = j + m * j
+        let long = enorm(a[jj..(j + 1) * m])
+        if long == 0.0 {
+            rdiag[j] = 0.0
+            continue
+        }
+        if a[jj] < 0.0 { long = -long }
+        for i in j..m { a[i + m * j] /= long }
+        a[jj] += 1.0
+        for k in j + 1..n {
+            let sum: f64 = 0.0
+            for i in j..m { sum += a[i + j * m] * a[i + k * m] }
+            let t = sum / a[jj]
+            for i in j..m { a[i + k * m] -= t * a[i + j * m] }
+            if pivot && rdiag[k] != 0.0 {
+                let t = a[j + m * k] / rdiag[k]
+                rdiag[k] *= std.f64.sqrt(std.f64.max(0.0, 1.0 - t * t))
+                if 0.05 * (rdiag[k] / wa[k]) * (rdiag[k] / wa[k]) <= EPS {
+                    rdiag[k] = enorm(a[j + 1 + m * k..(k + 1) * m])
+                    wa[k] = rdiag[k]
+                }
+            }
+        }
+        rdiag[j] = -long
+    }
+    Triangle { rdiag, acnorm, ipvt }
+}
+/// The mirrors of `qrfac` put to use on v.
+@overflow(wrap)
+fn qr_apply(a: [f64], m: u64, n: u64, mut v: [f64]) {
+    for j in 0..std.num.min(m, n) {
+        let jj = j + m * j
+        if a[jj] == 0.0 { continue }
+        let sum: f64 = 0.0
+        for i in j..m { sum += a[i + m * j] * v[i] }
+        let t = -sum / a[jj]
+        for i in j..m { v[i] += a[i + m * j] * t }
+    }
+}
+/// The turn that sends (f, g) to (r, 0): (cos, sin), with no overflow.
+@inline fn turn_of(f: f64, g: f64) -> (f64, f64) {
+    if std.f64.abs(f) < std.f64.abs(g) {
+        let cotan = f / g
+        let s = 0.5 / std.f64.sqrt(0.25 + 0.25 * (cotan * cotan))
+        return (s * cotan, s)
+    }
+    let tan = g / f
+    let c = 0.5 / std.f64.sqrt(0.25 + 0.25 * (tan * tan))
+    (c, c * tan)
+}
+/// Solves the least squares problem of R with the diagonal D under it. `r` keeps its upper part and gets the new triangle, turned over,
+/// below the diagonal, whose own diagonal is given in `sdiag`.
+@overflow(wrap)
+priv fn qrsolv(mut r: [f64], ldr: u64, n: u64, ipvt: [u64], diag: [f64], qtb: [f64], mut x: [f64], mut sdiag: [f64]) {
+    let wa = qtb[0..n].to_vec()
+    for j in 0..n {
+        for i in j..n { r[i + j * ldr] = r[j + i * ldr] }
+        x[j] = r[j + j * ldr]
+    }
+    for j in 0..n {
+        let l = ipvt[j]
+        if diag[l] != 0.0 {
+            for k in j..n { sdiag[k] = 0.0 }
+            sdiag[j] = diag[l]
+            let rest: f64 = 0.0
+            for k in j..n {
+                if sdiag[k] == 0.0 { continue }
+                let kk = k + ldr * k
+                let (c, s) = turn_of(r[kk], sdiag[k])
+                r[kk] = r[kk] * c + s * sdiag[k]
+                let t = c * wa[k] + s * rest
+                rest = -s * wa[k] + c * rest
+                wa[k] = t
+                for i in k + 1..n {
+                    let t = c * r[i + ldr * k] + s * sdiag[i]
+                    sdiag[i] = -s * r[i + ldr * k] + c * sdiag[i]
+                    r[i + ldr * k] = t
+                }
+            }
+        }
+        sdiag[j] = r[j + ldr * j]
+        r[j + ldr * j] = x[j]
+    }
+    let nsing = n
+    for j in 0..n {
+        if sdiag[j] == 0.0 && nsing == n { nsing = j }
+        if nsing < n { wa[j] = 0.0 }
+    }
+    let j = nsing
+    while j > 0 {
+        j -= 1
+        let sum: f64 = 0.0
+        for i in j + 1..nsing { sum += r[i + j * ldr] * wa[i] }
+        wa[j] = (wa[j] - sum) / sdiag[j]
+    }
+    for j in 0..n { x[ipvt[j]] = wa[j] }
+}
+/// The multiplier for which the step is about `delta` long; the step is left in x.
+@overflow(wrap)
+fn lmpar(mut r: [f64], ldr: u64, n: u64, ipvt: [u64], diag: [f64], qtb: [f64], delta: f64, guess: f64, mut x: [f64]) -> f64 {
+    let dwarf: f64 = 2.2250738585072014e-308
+    let sdiag = zeros(n)
+    let wa1 = zeros(n)
+    let nsing = n
+    for j in 0..n {
+        wa1[j] = qtb[j]
+        if r[j + j * ldr] == 0.0 && nsing == n { nsing = j }
+        if nsing < n { wa1[j] = 0.0 }
+    }
+    let j = nsing
+    while j > 0 {
+        j -= 1
+        wa1[j] /= r[j + j * ldr]
+        let t = wa1[j]
+        for i in 0..j { wa1[i] -= r[i + j * ldr] * t }
+    }
+    for j in 0..n { x[ipvt[j]] = wa1[j] }
+    let wa2 = std.Vec.from_fn(n, { j => diag[j] * x[j] })
+    let long = enorm(wa2)
+    let fp = long - delta
+    if fp <= 0.1 * delta { return 0.0 }
+    let parl: f64 = 0.0
+    if nsing == n {
+        for j in 0..n {
+            let l = ipvt[j]
+            wa1[j] = diag[l] * (wa2[l] / long)
+        }
+        for j in 0..n {
+            let sum: f64 = 0.0
+            for i in 0..j { sum += r[i + j * ldr] * wa1[i] }
+            wa1[j] = (wa1[j] - sum) / r[j + j * ldr]
+        }
+        let t = enorm(wa1)
+        parl = fp / delta / t / t
+    }
+    for j in 0..n {
+        let sum: f64 = 0.0
+        for i in 0..j + 1 { sum += r[i + j * ldr] * qtb[i] }
+        wa1[j] = sum / diag[ipvt[j]]
+    }
+    let gnorm = enorm(wa1)
+    let paru = gnorm / delta
+    if paru == 0.0 { paru = dwarf / std.f64.min(delta, 0.1) }
+    let par = std.f64.min(std.f64.max(guess, parl), paru)
+    if par == 0.0 { par = gnorm / long }
+    let iter: u64 = 0
+    loop {
+        iter += 1
+        if par == 0.0 { par = std.f64.max(dwarf, paru * 0.001) }
+        let t = std.f64.sqrt(par)
+        qrsolv(mut r, ldr, n, ipvt, scaled(diag, t), qtb, mut x, mut sdiag)
+        for j in 0..n { wa2[j] = diag[j] * x[j] }
+        long = enorm(wa2)
+        let before = fp
+        fp = long - delta
+        if std.f64.abs(fp) <= 0.1 * delta || parl == 0.0 && fp <= before && before < 0.0 || iter == 10 { return par }
+        for j in 0..n {
+            let l = ipvt[j]
+            wa1[j] = diag[l] * (wa2[l] / long)
+        }
+        for j in 0..n {
+            wa1[j] /= sdiag[j]
+            let t = wa1[j]
+            for i in j + 1..n { wa1[i] -= r[i + j * ldr] * t }
+        }
+        let t = enorm(wa1)
+        let parc = fp / delta / t / t
+        if fp > 0.0 { parl = std.f64.max(parl, par) }
+        if fp < 0.0 { paru = std.f64.min(paru, par) }
+        par = std.f64.max(parl, par + parc)
+    }
+}
+
+struct Marquardt { ftol: f64, xtol: f64, gtol: f64, maxfev: u64, factor: f64, diag: Vec<f64> }
+/// What the search leaves: `fjac` holds the triangle in the upper part of its first n rows, for the columns in the order `ipvt`.
+struct MarquardtEnd { x: Vec<f64>, fvec: Vec<f64>, fjac: Vec<f64>, ipvt: Vec<u64>, qtf: Vec<f64>, info: u64, nfev: u64, njev: u64 }
+/// MINPACK's lmder and lmdif. `tell(false, x, out)` writes the residuals to `out`; `tell(true, x, out)` finds the residuals at x there
+/// and leaves the Jacobian, column after column. `jac_calls` is what a Jacobian adds to the count of calls.
+fn marquardt(x0: [f64], jac_calls: u64, tell: (bool, [f64], mut Vec<f64>) -> () from {}, o: Marquardt) -> MarquardtEnd {
+    let n = x0.len()
+    let fvec = Vec.new<f64>()
+    tell(false, x0, mut fvec)
+    let m = fvec.len()
+    let s = MarquardtEnd { x: x0.to_vec(), fvec, fjac: zeros(m * n), ipvt: std.Vec.filled(n, 0), qtf: zeros(n), info: 0, nfev: 1, njev: 0 }
+    let given = o.diag.len() > 0
+    let bad = n == 0 || m < n || o.ftol < 0.0 || o.xtol < 0.0 || o.gtol < 0.0 || o.maxfev == 0 || o.factor <= 0.0
+    for d in o.diag { if d <= 0.0 { bad = true } }
+    if bad { return s }
+    let diag = if given { o.diag.clone() } else { zeros(n) }
+    let fnorm = enorm(s.fvec)
+    let par: f64 = 0.0
+    let delta: f64 = 0.0
+    let xnorm: f64 = 0.0
+    let first = true
+    loop {
+        let j = s.fvec.clone()
+        tell(true, s.x, mut j)
+        assert j.len() == m * n
+        s.njev += 1
+        s.nfev += jac_calls
+        let t = qrfac(mut j, m, n, true)
+        if first {
+            if !given { for i in 0..n { diag[i] = if t.acnorm[i] == 0.0 { 1.0 } else { t.acnorm[i] } } }
+            xnorm = enorm(times(diag, s.x))
+            delta = o.factor * xnorm
+            if delta == 0.0 { delta = o.factor }
+        }
+        let w = s.fvec.clone()
+        qr_apply(j, m, n, mut w)
+        for i in 0..n {
+            j[i + m * i] = t.rdiag[i]
+            s.qtf[i] = w[i]
+        }
+        let gnorm: f64 = 0.0
+        if fnorm != 0.0 {
+            for c in 0..n {
+                let long = t.acnorm[t.ipvt[c]]
+                if long == 0.0 { continue }
+                let sum: f64 = 0.0
+                for i in 0..c + 1 { sum += j[i + m * c] * (s.qtf[i] / fnorm) }
+                gnorm = std.f64.max(gnorm, std.f64.abs(sum / long))
+            }
+        }
+        if gnorm <= o.gtol { s.info = 4 }
+        if s.info == 0 {
+            if !given { for i in 0..n { diag[i] = std.f64.max(diag[i], t.acnorm[i]) } }
+            loop {
+                let step = zeros(n)
+                par = lmpar(mut j, m, n, t.ipvt, diag, s.qtf, delta, par, mut step)
+                for i in 0..n { step[i] = -step[i] }
+                let x = plus(s.x, step)
+                let pnorm = enorm(times(diag, step))
+                if first { delta = std.f64.min(delta, pnorm) }
+                let f = Vec.new<f64>()
+                tell(false, x, mut f)
+                assert f.len() == m
+                s.nfev += 1
+                let fnorm1 = enorm(f)
+                let actred = if 0.1 * fnorm1 < fnorm { 1.0 - fnorm1 / fnorm * (fnorm1 / fnorm) } else { -1.0 }
+                let w = zeros(n)
+                for c in 0..n {
+                    let v = step[t.ipvt[c]]
+                    for i in 0..c + 1 { w[i] += j[i + m * c] * v }
+                }
+                let t1 = enorm(w) / fnorm
+                let t2 = std.f64.sqrt(par) * pnorm / fnorm
+                let prered = t1 * t1 + t2 * t2 / 0.5
+                let slope = -(t1 * t1 + t2 * t2)
+                let ratio = if prered != 0.0 { actred / prered } else { 0.0 }
+                if ratio <= 0.25 {
+                    let by = if actred < 0.0 { 0.5 * slope / (slope + 0.5 * actred) } else { 0.5 }
+                    if 0.1 * fnorm1 >= fnorm || by < 0.1 { by = 0.1 }
+                    delta = by * std.f64.min(delta, pnorm / 0.1)
+                    par /= by
+                } else if par == 0.0 || ratio >= 0.75 {
+                    delta = pnorm / 0.5
+                    par *= 0.5
+                }
+                if ratio >= 0.0001 {
+                    s.x = x
+                    s.fvec = f
+                    xnorm = enorm(times(diag, s.x))
+                    fnorm = fnorm1
+                    first = false
+                }
+                let least = if 0.5 * ratio <= 1.0 { std.f64.maximum(std.f64.abs(actred), prered) } else { std.f64.INFINITY }
+                if least <= o.ftol { s.info = 1 }
+                if delta <= o.xtol * xnorm { s.info = if least <= o.ftol { 3 } else { 2 } }
+                if s.info != 0 { break }
+                if s.nfev >= o.maxfev { s.info = 5 }
+                if least <= EPS { s.info = 6 }
+                if delta <= EPS * xnorm { s.info = 7 }
+                if gnorm <= EPS { s.info = 8 }
+                if s.info != 0 || ratio >= 0.0001 { break }
+            }
+        }
+        if s.info != 0 {
+            s.fjac = j
+            s.ipvt = t.ipvt.clone()
+            return s
+        }
+    }
+}

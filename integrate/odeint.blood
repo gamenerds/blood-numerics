@@ -1,0 +1,112 @@
+namespace integrate
+
+pub struct Odeint {
+    /// The error of each unknown is kept below atol + rtol |y|. One number, or one for each unknown.
+    pub rtol: Vec<f64> = [1.49012e-8]
+    pub atol: Vec<f64> = [1.49012e-8]
+    /// times that no step may pass, because the function is not smooth there
+    pub tcrit: Vec<f64> = []
+    /// How many diagonals below and above the main one of the matrix of derivatives are not zero. `jac` then writes `ml + mu + 1` rows, with
+    /// df_i / dy_j in row i - j + mu and column j.
+    pub ml: Option<u64> = .None
+    pub mu: Option<u64> = .None
+    /// `jac` writes the matrix column after column.
+    pub col_deriv: bool = false
+    /// 0 is the solver's own choice for all of these
+    pub h0: f64 = 0.0
+    pub hmax: f64 = 0.0
+    pub hmin: f64 = 0.0
+    /// the most steps between two times; 0 means 500
+    pub mxstep: u64 = 0
+    /// the highest orders for problems that are not stiff and for those that are
+    pub mxordn: u64 = 12
+    pub mxords: u64 = 5
+}
+/// What the solver did, with a number for each of the times after the first.
+pub struct OdeintInfo {
+    /// the last step
+    pub hu: Vec<f64> = []
+    /// how far the solver went
+    pub tcur: Vec<f64> = []
+    /// by how much the tolerances have to grow, when they were too small
+    pub tolsf: Vec<f64> = []
+    /// where the method was changed last
+    pub tsw: Vec<f64> = []
+    /// steps, calls of the function, matrices of derivatives
+    pub nst: Vec<u64> = []
+    pub nfe: Vec<u64> = []
+    pub nje: Vec<u64> = []
+    /// the order of the last step
+    pub nqu: Vec<u64> = []
+    /// 1 for Adams, 2 for backward differentiation
+    pub mused: Vec<u64> = []
+    /// the unknown with the largest error, when a step failed
+    pub imxer: Option<u64> = .None
+}
+/// `y` has the unknowns at each of the times that were reached. `istate` is 2 if all went well, and negative otherwise.
+pub struct OdeintResult { pub y: Vec<Vec<f64>>, pub info: OdeintInfo, pub istate: i64 }
+pub fn OdeintResult.success(r: OdeintResult) -> bool { r.istate > 0 }
+pub fn OdeintResult.message(r: OdeintResult) -> str {
+    match r.istate {
+        2 => "Integration successful.",
+        1 => "Nothing was done; the integration time was 0.",
+        -1 => "Excess work done on this call (perhaps wrong Dfun type).",
+        -2 => "Excess accuracy requested (tolerances too small).",
+        -3 => "Illegal input detected (internal error).",
+        -4 => "Repeated error test failures (internal error).",
+        -5 => "Repeated convergence failures (perhaps bad Jacobian or tolerances).",
+        -6 => "Error weight became zero during problem.",
+        _ => "Run terminated (internal error).",
+    }
+}
+
+/// Solves dy/dt = f(t, y) with LSODA and gives y at the times `t`, which go up or down. The first of them is where y is `y0`.
+pub fn odeint(f: (f64, [f64], mut [f64]) -> () from { f }, y0: [f64], t: [f64], o: Odeint = Odeint {}) -> OdeintResult { odeint_by({ t, y, out => f(t, y, mut out) }, { _, _, _ => () }, false, y0, t, o) }
+/// The same with the function `jac(t, y, out)` for the matrix of derivatives.
+pub fn odeint_with(f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, y0: [f64], t: [f64], o: Odeint = Odeint {}) -> OdeintResult { odeint_by({ t, y, out => f(t, y, mut out) }, { t, y, out => jac(t, y, mut out) }, true, y0, t, o) }
+priv fn odeint_by(f: (f64, [f64], mut [f64]) -> () from { f }, jac: (f64, [f64], mut [f64]) -> () from { jac }, given: bool, y0: [f64], t: [f64], o: Odeint) -> OdeintResult {
+    let n = y0.len()
+    assert n > 0 && o.hmax >= 0.0 && o.hmin >= 0.0
+    for i in 1..t.len() { assert (t[i] - t[i - 1]) * (t[t.len() - 1] - t[0]) >= 0.0 }
+    let s = Lsoda { n, rtol: for_each(o.rtol, n), atol: for_each(o.atol, n), given, first_step: o.h0, hmxi: if o.hmax > 0.0 { 1.0 / o.hmax } else { 0.0 }, hmin: o.hmin, mxstep: if o.mxstep == 0 { 500 } else { o.mxstep }, mxordn: highest_order(o.mxordn, 12), mxords: highest_order(o.mxords, 5) }
+    s.bands(o.ml, o.mu)
+    let rows = if s.banded { s.ml + s.mu + 1 } else { n }
+    let r = OdeintResult { y: [], info: OdeintInfo {}, istate: 1 }
+    if t.len() == 0 { return r }
+    let y = y0.to_vec()
+    let at = t[0]
+    let crit: u64 = 0
+    for to in t {
+        if !s.begun && to == t[0] {
+            r.y.push(y0.to_vec())
+            continue
+        }
+        while crit < o.tcrit.len() && to > o.tcrit[crit] { crit += 1 }
+        let bounded = crit < o.tcrit.len()
+        let (reached, state) = s.run({ t, y, out => f(t, y, mut out) }, { t, y, out =>
+            if o.col_deriv {
+                let turned = std.Vec.filled(rows * n, 0.0f64)
+                jac(t, y, mut turned)
+                for i in 0..rows { for j in 0..n { out[i * n + j] = turned[j * rows + i] } }
+            } else { jac(t, y, mut out[0..rows * n]) }
+        }, mut y, at, to, if bounded { .AtBefore } else { .At }, if bounded { o.tcrit[crit] } else { 0.0 })
+        at = reached
+        r.istate = state
+        r.info.hu.push(s.hu)
+        r.info.tcur.push(s.tn)
+        r.info.tolsf.push(s.tolsf)
+        r.info.tsw.push(s.tsw)
+        r.info.nst.push(s.nst)
+        r.info.nfe.push(s.nfe)
+        r.info.nje.push(s.nje)
+        r.info.nqu.push(s.nqu)
+        r.info.mused.push(s.mused)
+        r.y.push(y.clone())
+        if state < 0 {
+            if state == -4 || state == -5 { r.info.imxer = .Some(s.imxer) }
+            break
+        }
+    }
+    r
+}
+fn highest_order(asked: u64, most: u64) -> u64 { if asked == 0 { most } else { std.num.min(asked, most) } }

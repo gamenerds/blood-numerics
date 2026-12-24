@@ -1,0 +1,351 @@
+namespace optimize
+
+@derive(Copy, Eq, Show)
+pub enum LsqLinearMethod {
+    /// Trust region reflective, as in `least_squares`.
+    Trf
+    /// The active set method of Stark and Parker, "Bounded-Variable Least-Squares: an Algorithm and Applications" (1995). For a full matrix only.
+    Bvls
+}
+/// How closely LSMR solves the problems on the way: `To` a tolerance, `Auto` closer as the end comes near, `Usual` a hundredth of `tol`.
+@derive(Copy, Show)
+pub enum LsmrTol { Usual, Auto, To(f64) }
+pub struct LsqLinear {
+    /// One number for all variables or one for each, infinite where there is no bound; empty without bounds.
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+    pub method: LsqLinearMethod = .Trf
+    /// The search ends when the cost falls by less than this share, or when the gradient is smaller.
+    pub tol: f64 = 1e-10
+    /// Without one: `Exact` for a full matrix, `Lsmr` for a sparse one.
+    pub lsq_solver: Option<TrustSolver> = .None
+    pub lsmr_tol: LsmrTol = .Usual
+    pub lsmr_maxiter: Option<u64> = .None
+    /// Without one 100 for `Trf` and one for each variable for `Bvls`.
+    pub max_iter: Option<u64> = .None
+}
+pub struct LsqLinearResult {
+    pub x: Vec<f64>
+    /// a x - b
+    pub fun: Vec<f64>
+    /// Half the sum of its squares.
+    pub cost: f64
+    pub optimality: f64
+    pub active_mask: Vec<i64>
+    /// The x with no regard to the bounds.
+    pub unbounded_sol: Vec<f64>
+    pub nit: u64
+    /// 1: the gradient is small; 2: the cost no longer falls; 3: the solution lies inside the bounds; 0: out of iterations; -1: no progress.
+    pub status: i64
+    pub message: str
+    pub success: bool
+}
+/// The x between the bounds for which a x - b is shortest.
+pub fn lsq_linear(a: nd.Array<f64>, b: [f64], o: LsqLinear = LsqLinear {}) -> LsqLinearResult fails { Error } {
+    assert a.shape.len() == 2
+    solve_linear(full(a.shape[0], a.shape[1], a.data), b, o)?
+}
+pub fn lsq_linear_sparse(a: SparseRows, b: [f64], o: LsqLinear = LsqLinear {}) -> LsqLinearResult fails { Error } { solve_linear(a.matrix(), b, o)? }
+priv fn solve_linear(a: Matrix, b: [f64], o: LsqLinear) -> LsqLinearResult fails { Error } {
+    let (m, n) = (a.m, a.n)
+    assert b.len() == m
+    let lb = spread_out(o.lb, n, std.f64.NEG_INFINITY)
+    let ub = spread_out(o.ub, n, std.f64.INFINITY)
+    for i in 0..n { assert lb[i] < ub[i] }
+    let exact = if o.lsq_solver is .Some(s) { s == .Exact } else { a.kind == .Dense }
+    assert a.kind == .Dense || !exact && o.method == .Trf
+    if !all_finite(a.a) || !all_finite(b) { fail .NotFinite }
+    let free = Vec.new<f64>()
+    if exact {
+        free = shortest(a.a, b, m, n, EPS * std.num.max(m, n).to_f64())?
+    } else {
+        let tol = match o.lsmr_tol {
+            .To(t) => t,
+            _ => 0.01 * o.tol,
+        }
+        free = lsmr(b, n, { (back: bool, v: [f64]) -> Vec<f64> => if back { a.tdot(v, { (w, x, mut out: Vec<f64>) -> () => {} }) } else { a.dot(v, { (w, x, mut out: Vec<f64>) -> () => {} }) } }, Lsmr { maxiter: o.lsmr_maxiter, atol: tol, btol: tol }).x
+    }
+    let r = LsqLinearResult { x: free.clone(), fun: [], cost: 0.0, optimality: 0.0, active_mask: std.Vec.filled(n, 0), unbounded_sol: free.clone(), nit: 0, status: 3, message: "", success: true }
+    if in_bounds(free, lb, ub) {
+        r.fun = left_over(a, free, b)
+        r.cost = 0.5 * dot(r.fun, r.fun)
+        r.optimality = norm_inf(transposed_dot(a, r.fun))
+    } else if o.method == .Trf {
+        trf_linear(mut r, a, b, lb, ub, exact, o)
+    } else {
+        bvls(mut r, a, b, lb, ub, o)?
+    }
+    r.success = r.status > 0
+    r.message = match r.status {
+        -1 => "The algorithm was not able to make progress on the last iteration.",
+        0 => "The maximum number of iterations is exceeded.",
+        1 => "The first-order optimality measure is less than `tol`.",
+        2 => "The relative change of the cost function is less than `tol`.",
+        _ => "The unconstrained solution is optimal.",
+    }
+    r
+}
+/// The least squares solution of a x = b that is itself shortest.
+fn shortest(a: [f64], b: [f64], m: u64, n: u64, rcond: f64) -> Vec<f64> fails { Error } {
+    let r = try { linalg.lstsq(a, b, m, n, 1, rcond)? }
+    if r is .Ok(t) { t.x.clone() } else { fail .NoConvergence }
+}
+priv fn left_over(a: Matrix, x: [f64], b: [f64]) -> Vec<f64> { minus(a.dot(x, { (w, x, mut out: Vec<f64>) -> () => {} }), b) }
+priv fn transposed_dot(a: Matrix, x: [f64]) -> Vec<f64> { a.tdot(x, { (w, x, mut out: Vec<f64>) -> () => {} }) }
+
+/// The largest part of the gradient that a step could still use.
+priv fn kkt(g: [f64], on: [i64]) -> f64 {
+    let out = std.f64.NEG_INFINITY
+    for i in 0..g.len() { out = std.f64.maximum(out, if on[i] == 0 { std.f64.abs(g[i]) } else { g[i] * on[i].to_f64() }) }
+    out
+}
+priv fn at_bounds(on: [i64], x: [f64]) -> Vec<f64> { std.Vec.from_fn(x.len(), { i => if on[i] == 0 { 0.0 } else { x[i] } }) }
+priv fn bvls(mut r: LsqLinearResult, a: Matrix, b: [f64], lb: [f64], ub: [f64], o: LsqLinear) fails { Error } {
+    let n = a.n
+    let rcond = EPS * std.num.max(a.m, n).to_f64()
+    let x = r.x.clone()
+    let on = std.Vec.filled(n, 0i64)
+    for i in 0..n {
+        if x[i] <= lb[i] {
+            x[i] = lb[i]
+            on[i] = -1
+        }
+        if x[i] >= ub[i] {
+            x[i] = ub[i]
+            on[i] = 1
+        }
+    }
+    let f = left_over(a, x, b)
+    let cost = 0.5 * dot(f, f)
+    let g = transposed_dot(a, f)
+    let steps: u64 = 0
+    // first the variables outside go to their bounds, all at once, until none is outside
+    loop {
+        let free = Vec.new<u64>()
+        for i in 0..n { if on[i] == 0 { free.push(i) } }
+        if free.len() == 0 { break }
+        steps += 1
+        let z = shortest(a.columns(free).a, minus(b, a_dot(a, at_bounds(on, x))), a.m, free.len(), rcond)?
+        let out = false
+        for k in 0..free.len() {
+            let i = free[k]
+            if z[k] < lb[i] {
+                x[i] = lb[i]
+                on[i] = -1
+                out = true
+            } else if z[k] > ub[i] {
+                x[i] = ub[i]
+                on[i] = 1
+                out = true
+            } else {
+                x[i] = z[k]
+            }
+        }
+        f = left_over(a, x, b)
+        cost = 0.5 * dot(f, f)
+        g = transposed_dot(a, f)
+        if !out { break }
+    }
+    let last = (o.max_iter ?? n) + steps
+    let status: i64 = 0
+    let optimality = kkt(g, on)
+    let nit = steps + 1
+    for iteration in steps..last {
+        nit = iteration + 1
+        if optimality < o.tol { status = 1 }
+        if status != 0 { break }
+        let best = 0
+        for i in 1..n { if g[i] * on[i].to_f64() > g[best] * on[best].to_f64() { best = i } }
+        on[best] = 0
+        loop {
+            let free = Vec.new<u64>()
+            for i in 0..n { if on[i] == 0 { free.push(i) } }
+            let z = shortest(a.columns(free).a, minus(b, a_dot(a, at_bounds(on, x))), a.m, free.len(), rcond)?
+            // the first bound on the way to z
+            let share = std.f64.INFINITY
+            let which = n
+            let side: i64 = 0
+            for up in 0..2 {
+                for k in 0..free.len() {
+                    let i = free[k]
+                    let edge = if up == 0 { lb[i] } else { ub[i] }
+                    if !(if up == 0 { z[k] < edge } else { z[k] > edge }) { continue }
+                    let t = (edge - x[i]) / (z[k] - x[i])
+                    if t < share {
+                        share = t
+                        which = i
+                        side = if up == 0 { -1 } else { 1 }
+                    }
+                }
+            }
+            for k in 0..free.len() { x[free[k]] = if which == n { z[k] } else { x[free[k]] * (1.0 - share) + share * z[k] } }
+            if which == n { break }
+            on[which] = side
+        }
+        f = left_over(a, x, b)
+        let cost_new = 0.5 * dot(f, f)
+        if cost - cost_new < o.tol * cost { status = 2 }
+        cost = cost_new
+        g = transposed_dot(a, f)
+        optimality = kkt(g, on)
+    }
+    r.x = x
+    r.fun = f
+    r.cost = cost
+    r.optimality = optimality
+    r.active_mask = on
+    r.nit = nit
+    r.status = status
+}
+priv fn a_dot(a: Matrix, x: [f64]) -> Vec<f64> { a.dot(x, { (w, x, mut out: Vec<f64>) -> () => {} }) }
+
+priv fn trf_linear(mut r: LsqLinearResult, a: Matrix, b: [f64], lb: [f64], ub: [f64], exact: bool, o: LsqLinear) {
+    let (m, n) = (a.m, a.n)
+    let x = make_strictly_feasible(reflected(r.x, lb, ub), lb, ub, 0.1)
+    let q = if exact { linalg.transposed(a.a, m, n) } else { [] }
+    let t = if exact { qrfac(mut q, m, n, true) } else { Triangle { rdiag: [], acnorm: [], ipvt: [] } }
+    let f = left_over(a, x, b)
+    let g = transposed_dot(a, f)
+    let cost = 0.5 * dot(f, f)
+    let status: i64 = 0
+    let tol = match o.lsmr_tol {
+        .To(t) => t,
+        _ => 0.01 * o.tol,
+    }
+    let max_iter = o.max_iter ?? 100
+    let nit: u64 = 0
+    let g_norm: f64 = 0.0
+    while nit < max_iter {
+        nit += 1
+        let (v, dv) = scaling_vector(x, g, lb, ub)
+        g_norm = norm_inf(times(g, v))
+        if g_norm < o.tol { status = 1 }
+        if status != 0 { break }
+        let diag = times(g, dv)
+        let root = std.Vec.from_fn(n, { i => std.f64.sqrt(diag[i]) })
+        let d = std.Vec.from_fn(n, { i => std.f64.sqrt(v[i]) })
+        let gh = times(d, g)
+        let ah = a.scaled(d)
+        let ph = Vec.new<f64>()
+        if exact {
+            let w = f.clone()
+            qr_apply(q, m, n, mut w)
+            ph = scaled(with_turns(q, t, m, n, w, d, root), -1.0)
+        } else {
+            if o.lsmr_tol is .Auto { tol = std.f64.max(EPS, std.f64.min(0.1, 0.01 * std.f64.min(0.5, g_norm) * g_norm)) }
+            ph = scaled(with_diagonal(ah, f, root, { (w, x, mut out: Vec<f64>) -> () => {} }, Lsmr { maxiter: o.lsmr_maxiter, atol: tol, btol: tol }), -1.0)
+        }
+        let p = times(d, ph)
+        let slope = dot(p, g)
+        if slope > 0.0 { status = -1 }
+        let theta = 1.0 - std.f64.min(0.005, g_norm)
+        let step = linear_step(x, ah, gh, diag, mut p, mut ph, d, lb, ub, theta)
+        let gained = -worth(a, g, step, [])
+        if gained < 0.0 {
+            // back along p until it gains a tenth of what its slope promises
+            let share: f64 = 1.0
+            let there = x.clone()
+            loop {
+                there = reflected(along(x, share, p), lb, ub)
+                gained = -worth(a, g, minus(there, x), [])
+                // a step too small to change x can gain no more
+                if gained > -0.1 * share * slope || same(there, x) { break }
+                share *= 0.5
+            }
+            let met = false
+            for k in find_active_constraints(there, lb, ub, 1e-10) { if k != 0 { met = true } }
+            if met {
+                there = make_strictly_feasible(reflected(along(x, theta * share, p), lb, ub), lb, ub, 0.0)
+                gained = -worth(a, g, minus(there, x), [])
+            }
+            x = there
+        } else {
+            x = make_strictly_feasible(plus(x, step), lb, ub, 0.0)
+        }
+        f = left_over(a, x, b)
+        g = transposed_dot(a, f)
+        if gained < o.tol * cost { status = 2 }
+        cost = 0.5 * dot(f, f)
+    }
+    r.x = x
+    r.fun = f
+    r.cost = cost
+    r.optimality = g_norm
+    r.active_mask = find_active_constraints(r.x, lb, ub, o.tol)
+    r.nit = nit
+    r.status = status
+}
+priv fn worth(j: Matrix, g: [f64], s: [f64], diag: [f64]) -> f64 { evaluate_quadratic(j, g, s, diag, { (w, x, mut out: Vec<f64>) -> () => {} }) }
+/// The least squares solution for the matrix with the QR decomposition q, its columns times `d`, and with the diagonal `root` under it.
+priv fn with_turns(q: [f64], t: Triangle, m: u64, n: u64, w: [f64], d: [f64], root: [f64]) -> Vec<f64> {
+    let k = std.num.min(m, n)
+    // R, row after row
+    let r = zeros(n * n)
+    let v = zeros(n)
+    for i in 0..k {
+        v[i] = w[i]
+        for j in i..n { r[i * n + j] = (if i == j { t.rdiag[i] } else { q[i + m * j] }) * d[t.ipvt[j]] }
+    }
+    for i in 0..n {
+        if root[t.ipvt[i]] == 0.0 { continue }
+        let row = zeros(n)
+        row[i] = root[t.ipvt[i]]
+        let u: f64 = 0.0
+        for j in i..n {
+            if row[j] == 0.0 { continue }
+            let (c, s) = turn_of(r[j * n + j], row[j])
+            for l in j..n {
+                let up = r[j * n + l]
+                r[j * n + l] = c * up + s * row[l]
+                row[l] = c * row[l] - s * up
+            }
+            let up = v[j]
+            v[j] = c * up + s * u
+            u = c * u - s * up
+        }
+    }
+    let largest: f64 = 0.0
+    for i in 0..n { largest = std.f64.max(largest, std.f64.abs(r[i * n + i])) }
+    let out = zeros(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !(std.f64.abs(r[i * n + i]) > EPS * std.num.max(m, n).to_f64() * largest) { continue }
+        let sum = v[i]
+        for j in i + 1..n { sum -= r[i * n + j] * out[t.ipvt[j]] }
+        out[t.ipvt[i]] = sum / r[i * n + i]
+    }
+    out
+}
+/// As `select_step` of `least_squares`, with no trust region.
+priv fn linear_step(x: [f64], j: Matrix, g: [f64], diag: [f64], mut p: Vec<f64>, mut ph: Vec<f64>, d: [f64], lb: [f64], ub: [f64], theta: f64) -> Vec<f64> {
+    let n = x.len()
+    if in_bounds(plus(x, p), lb, ub) { return p.clone() }
+    let (stride, hits) = step_size_to_bound(x, p, lb, ub)
+    let rh = std.Vec.from_fn(n, { i => if hits[i] != 0 { -ph[i] } else { ph[i] } })
+    let r = times(d, rh)
+    for i in 0..n {
+        p[i] *= stride
+        ph[i] *= stride
+    }
+    let far = step_size_to_bound(plus(x, p), r, lb, ub).0
+    let r_value = std.f64.INFINITY
+    if theta * far > 0.0 {
+        let (a, b, c) = quadratic_1d_from(j, g, rh, diag, ph, { (w, x, mut out: Vec<f64>) -> () => {} })
+        let (t, value) = minimize_quadratic_1d(a, b, (1.0 - theta) * far, theta * far, c)
+        r_value = value
+        for i in 0..n { r[i] = d[i] * (ph[i] + rh[i] * t) }
+    }
+    for i in 0..n {
+        p[i] *= theta
+        ph[i] *= theta
+    }
+    let p_value = worth(j, g, ph, diag)
+    let ah = scaled(g, -1.0)
+    let ag = times(d, ah)
+    let (a, b) = quadratic_1d(j, g, ah, diag, { (w, x, mut out: Vec<f64>) -> () => {} })
+    let (t, ag_value) = minimize_quadratic_1d(a, b, 0.0, theta * step_size_to_bound(x, ag, lb, ub).0, 0.0)
+    if p_value < r_value && p_value < ag_value { return p.clone() }
+    if r_value < p_value && r_value < ag_value { return r }
+    scaled(ag, t)
+}
