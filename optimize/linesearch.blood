@@ -1,0 +1,357 @@
+namespace optimize
+
+// Steps along a line that satisfy the strong conditions of Wolfe: the search of Moré and Thuente (MINPACK-2), and the one of
+// Nocedal and Wright, "Numerical Optimization", algorithms 3.5 and 3.6.
+
+// Python's max and min: the first argument stays when either is not a number.
+@inline fn larger(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+@inline fn smaller(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+/// Between lo and hi; what is not a number stays.
+@inline fn held(x: f64, lo: f64, hi: f64) -> f64 { std.f64.minimum(std.f64.maximum(x, lo), hi) }
+
+/// One end of the interval that holds the step: the place, the value and the slope.
+@derive(Copy)
+struct Edge { x: f64, f: f64, d: f64 }
+@derive(Copy, Eq)
+enum Search { More, Found, Stuck }
+/// The search of Moré and Thuente. `next` takes the value and slope at the last step and gives the step to try.
+struct Dcsrch {
+    ftol: f64
+    gtol: f64
+    xtol: f64
+    stpmin: f64
+    stpmax: f64
+    brackt: bool = false
+    stage: u64 = 1
+    finit: f64 = 0.0
+    ginit: f64 = 0.0
+    best: Edge = Edge { x: 0.0, f: 0.0, d: 0.0 }
+    other: Edge = Edge { x: 0.0, f: 0.0, d: 0.0 }
+    low: f64 = 0.0
+    high: f64 = 0.0
+    width: f64 = 0.0
+    width1: f64 = 0.0
+}
+/// Whether the search can begin with the step `stp` from the value f and the slope g.
+fn Dcsrch.start(mut s: Dcsrch, stp: f64, f: f64, g: f64) -> bool {
+    if stp < s.stpmin || stp > s.stpmax || g >= 0.0 || s.stpmax < s.stpmin { return false }
+    s.brackt = false
+    s.stage = 1
+    s.finit = f
+    s.ginit = g
+    s.width = s.stpmax - s.stpmin
+    s.width1 = s.width / 0.5
+    s.best = Edge { x: 0.0, f, d: g }
+    s.other = s.best
+    s.low = 0.0
+    s.high = stp + 4.0 * stp
+    true
+}
+fn Dcsrch.next(mut s: Dcsrch, mut stp: f64, f: f64, g: f64) -> Search {
+    let gtest = s.ftol * s.ginit
+    let ftest = s.finit + stp * gtest
+    if s.stage == 1 && f <= ftest && g >= 0.0 { s.stage = 2 }
+    if f <= ftest && std.f64.abs(g) <= s.gtol * -s.ginit { return .Found }
+    if s.brackt && (stp <= s.low || stp >= s.high) { return .Stuck }
+    if s.brackt && s.high - s.low <= s.xtol * s.high { return .Stuck }
+    if stp == s.stpmax && f <= ftest && g <= gtest { return .Stuck }
+    if stp == s.stpmin && (f > ftest || g >= gtest) { return .Stuck }
+    if s.stage == 1 && f <= s.best.f && f > ftest {
+        // while the value is not low enough, the function less its allowed rise leads the way
+        let a = Edge { x: s.best.x, f: s.best.f - s.best.x * gtest, d: s.best.d - gtest }
+        let b = Edge { x: s.other.x, f: s.other.f - s.other.x * gtest, d: s.other.d - gtest }
+        let at = Edge { x: stp, f: f - stp * gtest, d: g - gtest }
+        stp = dcstep(mut a, mut b, at, mut s.brackt, s.low, s.high)
+        s.best = Edge { x: a.x, f: a.f + a.x * gtest, d: a.d + gtest }
+        s.other = Edge { x: b.x, f: b.f + b.x * gtest, d: b.d + gtest }
+    } else {
+        stp = dcstep(mut s.best, mut s.other, Edge { x: stp, f, d: g }, mut s.brackt, s.low, s.high)
+    }
+    if s.brackt {
+        if std.f64.abs(s.other.x - s.best.x) >= 0.66 * s.width1 { stp = s.best.x + 0.5 * (s.other.x - s.best.x) }
+        s.width1 = s.width
+        s.width = std.f64.abs(s.other.x - s.best.x)
+        s.low = smaller(s.best.x, s.other.x)
+        s.high = larger(s.best.x, s.other.x)
+    } else {
+        s.low = stp + 1.1 * (stp - s.best.x)
+        s.high = stp + 4.0 * (stp - s.best.x)
+    }
+    stp = held(stp, s.stpmin, s.stpmax)
+    if s.brackt && (stp <= s.low || stp >= s.high || s.high - s.low <= s.xtol * s.high) { stp = s.best.x }
+    .More
+}
+priv fn largest3(a: f64, b: f64, c: f64) -> f64 { larger(larger(std.f64.abs(a), std.f64.abs(b)), std.f64.abs(c)) }
+/// A safeguarded step by cubics and parabolas, and the interval that goes with it.
+fn dcstep(mut a: Edge, mut b: Edge, at: Edge, mut brackt: bool, stpmin: f64, stpmax: f64) -> f64 {
+    let stp = at.x
+    let across = sign(at.d) * sign(a.d)
+    let step: f64 = 0.0
+    if at.f > a.f {
+        let theta = 3.0 * (a.f - at.f) / (stp - a.x) + a.d + at.d
+        let s = largest3(theta, a.d, at.d)
+        let gamma = s * std.f64.sqrt((theta / s) * (theta / s) - a.d / s * (at.d / s))
+        if stp < a.x { gamma = -gamma }
+        let r = (gamma - a.d + theta) / (gamma - a.d + gamma + at.d)
+        let cubic = a.x + r * (stp - a.x)
+        let square = a.x + a.d / ((a.f - at.f) / (stp - a.x) + a.d) / 2.0 * (stp - a.x)
+        step = if std.f64.abs(cubic - a.x) <= std.f64.abs(square - a.x) { cubic } else { cubic + (square - cubic) / 2.0 }
+        brackt = true
+    } else if across < 0.0 {
+        let theta = 3.0 * (a.f - at.f) / (stp - a.x) + a.d + at.d
+        let s = largest3(theta, a.d, at.d)
+        let gamma = s * std.f64.sqrt((theta / s) * (theta / s) - a.d / s * (at.d / s))
+        if stp > a.x { gamma = -gamma }
+        let r = (gamma - at.d + theta) / (gamma - at.d + gamma + a.d)
+        let cubic = stp + r * (a.x - stp)
+        let line = stp + at.d / (at.d - a.d) * (a.x - stp)
+        step = if std.f64.abs(cubic - stp) > std.f64.abs(line - stp) { cubic } else { line }
+        brackt = true
+    } else if std.f64.abs(at.d) < std.f64.abs(a.d) {
+        let theta = 3.0 * (a.f - at.f) / (stp - a.x) + a.d + at.d
+        let s = largest3(theta, a.d, at.d)
+        // gamma is 0 only when the cubic does not go down to minus infinity along the step
+        let gamma = s * std.f64.sqrt(larger(0.0, (theta / s) * (theta / s) - a.d / s * (at.d / s)))
+        if stp > a.x { gamma = -gamma }
+        let r = (gamma - at.d + theta) / (gamma + (a.d - at.d) + gamma)
+        let cubic = if r < 0.0 && gamma != 0.0 { stp + r * (a.x - stp) } else if stp > a.x { stpmax } else { stpmin }
+        let line = stp + at.d / (at.d - a.d) * (a.x - stp)
+        if brackt {
+            step = if std.f64.abs(cubic - stp) < std.f64.abs(line - stp) { cubic } else { line }
+            let end = stp + 0.66 * (b.x - stp)
+            step = if stp > a.x { smaller(end, step) } else { larger(end, step) }
+        } else {
+            step = held(if std.f64.abs(cubic - stp) > std.f64.abs(line - stp) { cubic } else { line }, stpmin, stpmax)
+        }
+    } else if brackt {
+        let theta = 3.0 * (at.f - b.f) / (b.x - stp) + b.d + at.d
+        let s = largest3(theta, b.d, at.d)
+        let gamma = s * std.f64.sqrt((theta / s) * (theta / s) - b.d / s * (at.d / s))
+        if stp > b.x { gamma = -gamma }
+        let r = (gamma - at.d + theta) / (gamma - at.d + gamma + b.d)
+        step = stp + r * (b.x - stp)
+    } else {
+        step = if stp > a.x { stpmax } else { stpmin }
+    }
+    if at.f > a.f {
+        b = at
+    } else {
+        if across < 0.0 { b = a }
+        a = at
+    }
+    step
+}
+
+/// What a search along a line asks: the value or the slope at a step, or whether a step with this value will do.
+@derive(Copy)
+enum OnLine { Value, Slope, Accept(f64) }
+@derive(Copy)
+struct Line {
+    alpha: Option<f64>
+    /// the value at the step
+    value: f64
+    /// the value before, or the one before that when the search failed at the start
+    before: f64
+    /// whether the last slope asked for is the one at the step
+    known: bool
+}
+fn first_step(phi0: f64, old_phi0: Option<f64>, slope: f64) -> f64 {
+    let out: f64 = 1.0
+    if old_phi0 is .Some(old) { if slope != 0.0 { out = smaller(1.0, 1.01 * 2.0 * (phi0 - old) / slope) } }
+    if out < 0.0 { 1.0 } else { out }
+}
+fn wolfe1(phi0: f64, old_phi0: Option<f64>, slope: f64, c1: f64, c2: f64, amin: f64, amax: f64, xtol: f64, tell: (OnLine, f64) -> f64 from {}) -> Line {
+    assert 0.0 < c1 && c1 < c2 && c2 < 1.0
+    let stp = first_step(phi0, old_phi0, slope)
+    let s = Dcsrch { ftol: c1, gtol: c2, xtol, stpmin: amin, stpmax: amax }
+    let phi = phi0
+    if !s.start(stp, phi0, slope) || !std.f64.is_finite(stp) { return Line { alpha: .None, value: phi0, before: phi0, known: false } }
+    phi = tell(.Value, stp)
+    let d = tell(.Slope, stp)
+    for _ in 1..100 {
+        let how = s.next(mut stp, phi, d)
+        if !std.f64.is_finite(stp) || how == .Stuck { break }
+        if how == .Found { return Line { alpha: .Some(stp), value: phi, before: phi0, known: true } }
+        phi = tell(.Value, stp)
+        d = tell(.Slope, stp)
+    }
+    Line { alpha: .None, value: phi, before: phi0, known: false }
+}
+fn wolfe2(phi0: f64, old_phi0: Option<f64>, slope: f64, c1: f64, c2: f64, amax: Option<f64>, maxiter: u64, tell: (OnLine, f64) -> f64 from {}) -> Line {
+    assert 0.0 < c1 && c1 < c2 && c2 < 1.0
+    let a0: f64 = 0.0
+    let a1 = first_step(phi0, old_phi0, slope)
+    if amax is .Some(most) { a1 = smaller(a1, most) }
+    let f1 = tell(.Value, a1)
+    let f0 = phi0
+    let d0 = slope
+    for i in 0..maxiter {
+        if a1 == 0.0 || (if amax is .Some(most) { a0 > most } else { false }) { return Line { alpha: .None, value: phi0, before: old_phi0 ?? std.f64.NAN, known: false } }
+        if f1 > phi0 + c1 * a1 * slope || (f1 >= f0 && i > 0) { return zoom(a0, a1, f0, f1, d0, phi0, slope, c1, c2, tell) }
+        let d1 = tell(.Slope, a1)
+        if std.f64.abs(d1) <= -c2 * slope { if tell(.Accept(f1), a1) != 0.0 { return Line { alpha: .Some(a1), value: f1, before: phi0, known: true } } }
+        if d1 >= 0.0 { return zoom(a1, a0, f1, f0, d1, phi0, slope, c1, c2, tell) }
+        let a2 = 2.0 * a1
+        if amax is .Some(most) { a2 = smaller(a2, most) }
+        a0 = a1
+        a1 = a2
+        f0 = f1
+        f1 = tell(.Value, a1)
+        d0 = d1
+    }
+    Line { alpha: .Some(a1), value: f1, before: phi0, known: false }
+}
+/// The least place of the cubic through three points with the slope at the first.
+priv fn cubic_min(a: f64, fa: f64, fpa: f64, b: f64, fb: f64, c: f64, fc: f64) -> f64 {
+    let db = b - a
+    let dc = c - a
+    let denom = (db * dc) * (db * dc) * (db - dc)
+    let p = fb - fa - fpa * db
+    let q = fc - fa - fpa * dc
+    let x = (dc * dc * p - db * db * q) / denom
+    let y = (-(dc * dc * dc) * p + db * db * db * q) / denom
+    a + (-y + std.f64.sqrt(y * y - 3.0 * x * fpa)) / (3.0 * x)
+}
+priv fn square_min(a: f64, fa: f64, fpa: f64, b: f64, fb: f64) -> f64 {
+    let db = b - a
+    let k = (fb - fa - fpa * db) / (db * db)
+    a - fpa / (2.0 * k)
+}
+/// Narrows an interval that holds a good step. The value at `a_lo` is the lower one.
+priv fn zoom(lo: f64, hi: f64, f_lo: f64, f_hi: f64, d_lo: f64, phi0: f64, slope: f64, c1: f64, c2: f64, tell: (OnLine, f64) -> f64 from {}) -> Line {
+    let a_lo = lo
+    let a_hi = hi
+    let phi_lo = f_lo
+    let phi_hi = f_hi
+    let der_lo = d_lo
+    let a_rec: f64 = 0.0
+    let phi_rec = phi0
+    for i in 0..11 {
+        let gap = a_hi - a_lo
+        let a = if gap < 0.0 { a_hi } else { a_lo }
+        let b = if gap < 0.0 { a_lo } else { a_hi }
+        let at = std.f64.NAN
+        if i > 0 {
+            at = cubic_min(a_lo, phi_lo, der_lo, a_hi, phi_hi, a_rec, phi_rec)
+            let edge = 0.2 * gap
+            if !std.f64.is_finite(at) || at > b - edge || at < a + edge { at = std.f64.NAN }
+        }
+        if std.f64.is_nan(at) {
+            at = square_min(a_lo, phi_lo, der_lo, a_hi, phi_hi)
+            let edge = 0.1 * gap
+            if !std.f64.is_finite(at) || at > b - edge || at < a + edge { at = a_lo + 0.5 * gap }
+        }
+        let phi = tell(.Value, at)
+        if phi > phi0 + c1 * at * slope || phi >= phi_lo {
+            phi_rec = phi_hi
+            a_rec = a_hi
+            a_hi = at
+            phi_hi = phi
+            continue
+        }
+        let d = tell(.Slope, at)
+        if std.f64.abs(d) <= -c2 * slope { if tell(.Accept(phi), at) != 0.0 { return Line { alpha: .Some(at), value: phi, before: phi0, known: true } } }
+        if d * (a_hi - a_lo) >= 0.0 {
+            phi_rec = phi_hi
+            a_rec = a_hi
+            a_hi = a_lo
+            phi_hi = phi_lo
+        } else {
+            phi_rec = phi_lo
+            a_rec = a_lo
+        }
+        a_lo = at
+        phi_lo = phi
+        der_lo = d
+    }
+    Line { alpha: .None, value: std.f64.NAN, before: phi0, known: false }
+}
+
+pub struct LineSearch {
+    pub gfk: Option<Vec<f64>> = .None
+    pub old_fval: Option<f64> = .None
+    pub old_old_fval: Option<f64> = .None
+    pub c1: f64 = 1e-4
+    pub c2: f64 = 0.9
+    pub amax: Option<f64> = .None
+    pub maxiter: u64 = 10
+}
+/// `alpha` is absent when no step was found, `new_slope` when the search ended before its conditions held.
+pub struct LineFound { pub alpha: Option<f64>, pub fc: u64, pub gc: u64, pub new_fval: f64, pub old_fval: f64, pub new_slope: Option<Vec<f64>> }
+/// A step from `xk` along `pk` that satisfies the strong conditions of Wolfe.
+pub fn line_search(xk: [f64], pk: [f64], f: [f64] -> f64 from {}, fprime: [f64] -> Vec<f64> from {}, o: LineSearch = LineSearch {}) -> LineFound {
+    line_search_if(xk, pk, f, fprime, { (a: f64, x: [f64], v: f64, g: [f64]) -> bool => true }, o)
+}
+/// The same with a condition of your own on the step, the place, the value and the gradient.
+pub fn line_search_if(xk: [f64], pk: [f64], f: [f64] -> f64 from {}, fprime: [f64] -> Vec<f64> from {}, accept: (f64, [f64], f64, [f64]) -> bool from {}, o: LineSearch = LineSearch {}) -> LineFound {
+    let fc: u64 = 0
+    let gc: u64 = 0
+    let g = if o.gfk is .Some(v) { v.clone() } else { fprime(xk) }
+    let slope = dot(g, pk)
+    let phi0 = if o.old_fval is .Some(v) { v } else {
+        fc += 1
+        f(xk)
+    }
+    let last = std.f64.NAN
+    let r = wolfe2(phi0, o.old_old_fval, slope, o.c1, o.c2, o.amax, o.maxiter, { (ask: OnLine, a: f64) -> f64 =>
+        let x = along(xk, a, pk)
+        match ask {
+            .Value => {
+                fc += 1
+                f(x)
+            }
+            .Slope => {
+                gc += 1
+                g = fprime(x)
+                last = a
+                dot(g, pk)
+            }
+            .Accept(v) => {
+                if last != a {
+                    gc += 1
+                    g = fprime(x)
+                    last = a
+                }
+                if accept(a, x, v, g) { 1.0 } else { 0.0 }
+            }
+        }
+    })
+    LineFound { alpha: r.alpha, fc, gc, new_fval: r.value, old_fval: r.before, new_slope: if r.known { .Some(g) } else { .None } }
+}
+
+/// The step that the quasi-Newton methods take: the first search, and when it fails or its step is not accepted, the second.
+/// `g` is the gradient at the step when `known`.
+fn search_step(mut fun: Fun, xk: [f64], pk: [f64], mut g: Vec<f64>, fval: f64, old_fval: Option<f64>, w: Wolfe, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, accept: (f64, [f64], [f64]) -> bool from {}) -> Line {
+    let start = g.clone()
+    let slope = dot(g, pk)
+    let x = zeros(xk.len())
+    let r = wolfe1(fval, old_fval, slope, w.c1, w.c2, w.amin, w.amax ?? 50.0, 1e-14, { (ask: OnLine, a: f64) -> f64 =>
+        for i in 0..x.len() { x[i] = xk[i] + a * pk[i] }
+        if ask is .Value { return fun.value(x, tell) }
+        fun.grad(x, tell)
+        copy_to(mut g, fun.g)
+        dot(g, pk)
+    })
+    if r.alpha.is_some() {
+        let a = r.alpha ?? 0.0
+        for i in 0..x.len() { x[i] = xk[i] + a * pk[i] }
+        let at = x.clone()
+        let slope = g.clone()
+        if accept(a, at, slope) { return r }
+    }
+    copy_to(mut g, start)
+    let last = std.f64.NAN
+    wolfe2(fval, old_fval, slope, w.c1, w.c2, w.amax, 10, { (ask: OnLine, a: f64) -> f64 =>
+        for i in 0..x.len() { x[i] = xk[i] + a * pk[i] }
+        if ask is .Value { return fun.value(x, tell) }
+        if last != a {
+            fun.grad(x, tell)
+            copy_to(mut g, fun.g)
+            last = a
+        }
+        if ask is .Accept(_) { return if accept(a, x, g) { 1.0 } else { 0.0 } }
+        dot(g, pk)
+    })
+}
+@derive(Copy)
+struct Wolfe { c1: f64, c2: f64, amin: f64 = 1e-8, amax: Option<f64> = .None }

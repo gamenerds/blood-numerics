@@ -1,0 +1,151 @@
+namespace optimize
+
+/// The simplex method of Nelder and Mead (Computer Journal 7, 1965), which needs no gradient. With `adaptive` its steps
+/// depend on the number of variables (Gao and Han, 2012).
+pub struct NelderMead {
+    pub maxiter: Option<u64> = .None
+    pub maxfev: Option<u64> = .None
+    pub xatol: f64 = 1e-4
+    pub fatol: f64 = 1e-4
+    pub adaptive: bool = false
+    /// A row for each of the n + 1 corners.
+    pub initial_simplex: Option<nd.Array<f64>> = .None
+    pub lb: Vec<f64> = []
+    pub ub: Vec<f64> = []
+    pub return_all: bool = false
+}
+/// The corners from the lowest value to the highest; those of equal value keep their order.
+priv fn sort_corners(mut sim: Vec<Vec<f64>>, mut f: Vec<f64>) {
+    for i in 1..f.len() {
+        let k: u64 = i
+        while k > 0 {
+            if !(f[k] < f[k - 1] || (std.f64.is_nan(f[k - 1]) && !std.f64.is_nan(f[k]))) { break }
+            f.swap(k, k - 1)
+            sim.swap(k, k - 1)
+            k -= 1
+        }
+    }
+}
+priv struct Budget { calls: u64 = 0, most: u64 }
+/// Puts the value at x into `y`, unless all calls are used.
+priv fn Budget.spend(mut b: Budget, x: [f64], mut y: f64, f: [f64] -> f64 from {}) -> bool {
+    if b.calls >= b.most { return false }
+    b.calls += 1
+    y = f(x)
+    true
+}
+/// out = (1 + by) * middle - by * last, within the bounds.
+priv fn mirrored(mut out: [f64], by: f64, middle: [f64], last: [f64], o: NelderMead) {
+    for i in 0..out.len() { out[i] = (1.0 + by) * middle[i] - by * last[i] }
+    if o.lb.len() > 0 { clip_to(mut out, o.lb, o.ub) }
+}
+/// One round of the method. Gives false when the calls ran out in the middle.
+priv fn nm_round(mut sim: Vec<Vec<f64>>, mut fsim: Vec<f64>, mut b: Budget, chi: f64, psi: f64, sigma: f64, mut xbar: Vec<f64>, mut xr: Vec<f64>, mut xt: Vec<f64>, o: NelderMead, f: [f64] -> f64 from {}) -> bool {
+    let n = xbar.len()
+    for i in 0..n { xbar[i] = 0.0 }
+    for k in 0..n { for i in 0..n { xbar[i] += sim[k][i] } }
+    for i in 0..n { xbar[i] = xbar[i] / n.to_f64() }
+    mirrored(mut xr, 1.0, xbar, sim[n], o)
+    let fxr: f64 = 0.0
+    let ft: f64 = 0.0
+    if !b.spend(xr, mut fxr, f) { return false }
+    if fxr < fsim[0] {
+        mirrored(mut xt, chi, xbar, sim[n], o)
+        if !b.spend(xt, mut ft, f) { return false }
+        if ft < fxr {
+            copy_to(mut sim[n], xt)
+            fsim[n] = ft
+        } else {
+            copy_to(mut sim[n], xr)
+            fsim[n] = fxr
+        }
+        return true
+    }
+    if fxr < fsim[n - 1] {
+        copy_to(mut sim[n], xr)
+        fsim[n] = fxr
+        return true
+    }
+    // a corner between the middle and the better of the last corner and its mirror image
+    let outside = fxr < fsim[n]
+    mirrored(mut xt, if outside { psi } else { -psi }, xbar, sim[n], o)
+    if !b.spend(xt, mut ft, f) { return false }
+    if (outside && ft <= fxr) || (!outside && ft < fsim[n]) {
+        copy_to(mut sim[n], xt)
+        fsim[n] = ft
+        return true
+    }
+    let first = sim[0].clone()
+    for j in 1..n + 1 {
+        for i in 0..n { sim[j][i] = first[i] + sigma * (sim[j][i] - first[i]) }
+        if o.lb.len() > 0 { clip_to(mut sim[j], o.lb, o.ub) }
+        let y: f64 = 0.0
+        if !b.spend(sim[j], mut y, f) { return false }
+        fsim[j] = y
+    }
+    true
+}
+pub fn nelder_mead(x0: [f64], f: [f64] -> f64 from {}, o: NelderMead = NelderMead {}) -> OptimizeResult {
+    let n = x0.len()
+    assert n > 0
+    let bounded = o.lb.len() > 0
+    if bounded { for i in 0..n { assert !(o.lb[i] > o.ub[i]) } }
+    let dim = n.to_f64()
+    let chi = if o.adaptive { 1.0 + 2.0 / dim } else { 2.0 }
+    let psi = if o.adaptive { 0.75 - 1.0 / (2.0 * dim) } else { 0.5 }
+    let sigma = if o.adaptive { 1.0 - 1.0 / dim } else { 0.5 }
+    let sim = Vec.with_capacity<Vec<f64>>(n + 1)
+    if o.initial_simplex is .Some(s) {
+        assert s.shape == [n + 1, n]
+        for k in 0..n + 1 { sim.push(s.data[k * n..(k + 1) * n].to_vec()) }
+    } else {
+        let start = x0.to_vec()
+        if bounded { clip_to(mut start, o.lb, o.ub) }
+        sim.push(start.clone())
+        for k in 0..n {
+            let y = start.clone()
+            y[k] = if y[k] != 0.0 { 1.05 * y[k] } else { 0.00025 }
+            sim.push(move y)
+        }
+    }
+    if bounded {
+        // corners beyond an upper bound are mirrored inwards, so that they do not fall together on it
+        for k in 0..n + 1 {
+            for i in 0..n { if sim[k][i] > o.ub[i] { sim[k][i] = 2.0 * o.ub[i] - sim[k][i] } }
+            clip_to(mut sim[k], o.lb, o.ub)
+        }
+    }
+    let all = Vec.new<Vec<f64>>()
+    if o.return_all { all.push(sim[0].clone()) }
+    let (maxiter, maxfev) = limits(o.maxiter, o.maxfev, n * 200)
+    let fsim = std.Vec.filled(n + 1, std.f64.INFINITY)
+    let b = Budget { most: maxfev }
+    for k in 0..n + 1 {
+        let y: f64 = 0.0
+        if !b.spend(sim[k], mut y, f) { break }
+        fsim[k] = y
+    }
+    sort_corners(mut sim, mut fsim)
+    let xbar = zeros(n)
+    let xr = zeros(n)
+    let xt = zeros(n)
+    let iterations: u64 = 1
+    while b.calls < maxfev && iterations < maxiter {
+        let wide: f64 = 0.0
+        let high: f64 = 0.0
+        for k in 1..n + 1 {
+            for i in 0..n { wide = std.f64.maximum(wide, std.f64.abs(sim[k][i] - sim[0][i])) }
+            high = std.f64.maximum(high, std.f64.abs(fsim[0] - fsim[k]))
+        }
+        if wide <= o.xatol && high <= o.fatol { break }
+        if nm_round(mut sim, mut fsim, mut b, chi, psi, sigma, mut xbar, mut xr, mut xt, o, f) { iterations += 1 }
+        sort_corners(mut sim, mut fsim)
+        if o.return_all { all.push(sim[0].clone()) }
+    }
+    let fun = std.f64.INFINITY
+    for y in fsim { fun = std.f64.minimum(fun, y) }
+    let (status, message): (i64, str) = if b.calls >= maxfev { (1, MAXFEV.clone()) } else if iterations >= maxiter { (2, MAXITER.clone()) } else { (0, DONE.clone()) }
+    let corners = Vec.with_capacity<f64>((n + 1) * n)
+    for row in sim { for v in row { corners.push(v) } }
+    OptimizeResult { x: sim[0].clone(), fun, nit: iterations, nfev: b.calls, success: status == 0, status, message, allvecs: all, final_simplex: .Some((nd.of([n + 1, n], corners), fsim)) }
+}

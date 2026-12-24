@@ -1,0 +1,197 @@
+namespace optimize
+
+/// What a solver wants to know at a place x. The closure answers a `Value` by what it returns and all else in `out`:
+/// a gradient, a matrix row after row, or the values of a constraint.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    Value
+    Grad
+    Hess
+    /// The Hessian times the vector that `out` holds; the product takes its place.
+    HessProd
+    /// The values of the constraint with this number.
+    Con(u64)
+    ConJac(u64)
+    /// The sum of the Hessians of the constraint's values, each by its number in `out`; the matrix takes their place.
+    ConHess(u64)
+}
+/// Where a gradient or a Jacobian comes from.
+@derive(Copy, Eq, Show)
+pub enum Jac {
+    /// The closure gives it.
+    Given
+    /// Two points with the fixed step `eps`.
+    Absolute
+    /// Steps by the size of x.
+    TwoPoint
+    ThreePoint
+}
+/// Where a matrix of second derivatives comes from.
+pub enum Hess {
+    Given
+    /// The closure gives its products with vectors.
+    Product
+    /// Differences of the gradient.
+    TwoPoint
+    ThreePoint
+    /// Built up from the gradients on the way.
+    Update(HessianUpdate)
+    Unknown
+}
+
+@derive(Copy, Eq)
+enum HessFrom { Given, Product, TwoPoint, ThreePoint, Update, Unknown }
+fn Hess.kind(h: Hess) -> HessFrom {
+    match h {
+        .Given => .Given,
+        .Product => .Product,
+        .TwoPoint => .TwoPoint,
+        .ThreePoint => .ThreePoint,
+        .Update(_) => .Update,
+        .Unknown => .Unknown,
+    }
+}
+/// The strategy to begin with for n variables; an idle one when the Hessian comes from elsewhere.
+fn Hess.strategy(h: Hess, n: u64) -> HessianUpdate {
+    if h is .Update(u) {
+        let own = u.clone()
+        own.initialize(n)
+        return own
+    }
+    HessianUpdate {}
+}
+
+/// A function with its gradient and Hessian at the last place asked for, and how often each was worked out.
+struct Fun {
+    x: Vec<f64>
+    f: f64 = 0.0
+    g: Vec<f64>
+    /// the Hessian row after row, when the closure gives one
+    h: Vec<f64>
+    has_f: bool = false
+    has_g: bool = false
+    has_h: bool = false
+    nfev: u64 = 0
+    ngev: u64 = 0
+    nhev: u64 = 0
+    given: bool
+    diff: Difference
+    hess: HessFrom
+    update: HessianUpdate
+    out: Vec<f64>
+}
+/// The way of differences for a source of derivatives.
+fn differences(jac: Jac, eps: Vec<f64>, rel_step: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> Difference {
+    match jac {
+        .ThreePoint => Difference { method: .ThreePoint, rel_step: rel_step.clone(), lb: lb.clone(), ub: ub.clone() },
+        .TwoPoint => Difference { method: .TwoPoint, rel_step: rel_step.clone(), lb: lb.clone(), ub: ub.clone() },
+        _ => Difference { method: .TwoPoint, abs_step: eps.clone(), lb: lb.clone(), ub: ub.clone() },
+    }
+}
+/// The value and the gradient at `x0` are worked out at once.
+fn Fun.new(x0: [f64], jac: Jac, move diff: Difference, hess: Hess, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Fun {
+    let s = Fun { x: x0.to_vec(), g: Vec.new<f64>(), h: Vec.new<f64>(), given: jac == .Given, diff, hess: hess.kind(), update: hess.strategy(x0.len()), out: Vec.new<f64>() }
+    s.know_f(tell)
+    s.know_g(tell)
+    if s.hess == .Given { s.know_h(tell) }
+    s
+}
+fn Fun.know_f(mut s: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if s.has_f { return }
+    s.f = tell(.Value, s.x, mut s.out)
+    s.nfev += 1
+    s.has_f = true
+}
+fn Fun.know_g(mut s: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if s.has_g { return }
+    if s.given {
+        s.g.clear()
+        tell(.Grad, s.x, mut s.g)
+        assert s.g.len() == s.x.len()
+    } else {
+        s.know_f(tell)
+        let steps = s.diff.steps(s.x)
+        let g = zeros(s.x.len())
+        let at = s.x.clone()
+        let none = Vec.new<f64>()
+        slopes(mut at, s.f, steps, s.diff.method, mut g, { x => tell(.Value, x, mut none) })
+        s.g = move g
+        s.nfev += s.x.len() * s.diff.method.calls()
+    }
+    s.ngev += 1
+    s.has_g = true
+}
+fn Fun.know_h(mut s: Fun, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if s.has_h { return }
+    s.h.clear()
+    tell(.Hess, s.x, mut s.h)
+    assert s.h.len() == s.x.len() * s.x.len()
+    s.nhev += 1
+    s.has_h = true
+}
+fn Fun.move_to(mut s: Fun, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    if same(x, s.x) { return }
+    let before: Option<(Vec<f64>, Vec<f64>)> = .None
+    if s.hess == .Update {
+        s.know_g(tell)
+        before = .Some((s.x.clone(), s.g.clone()))
+    }
+    copy_to(mut s.x, x)
+    s.has_f = false
+    s.has_g = false
+    s.has_h = false
+    if before is .Some(b) {
+        s.know_g(tell)
+        let dx = minus(s.x, b.0)
+        let dg = minus(s.g, b.1)
+        s.update.update(dx, dg)
+    }
+}
+fn Fun.value(mut s: Fun, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> f64 {
+    s.move_to(x, tell)
+    s.know_f(tell)
+    s.f
+}
+/// Works out the gradient at `x`, which is then in `s.g`.
+fn Fun.grad(mut s: Fun, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    s.move_to(x, tell)
+    s.know_g(tell)
+}
+/// Makes the Hessian at `x` ready for `product`.
+fn Fun.hessian(mut s: Fun, x: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) {
+    s.move_to(x, tell)
+    if s.hess == .Given { s.know_h(tell) } else { s.know_g(tell) }
+}
+/// The Hessian at the last place times `p`.
+fn Fun.product(mut s: Fun, p: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    let n = p.len()
+    match s.hess {
+        .Given => linalg.matvec(s.h, p, n, n),
+        .Product => {
+            let out = p.to_vec()
+            tell(.HessProd, s.x, mut out)
+            assert out.len() == n
+            s.nhev += 1
+            out
+        }
+        .Update => s.update.dot(p),
+        .TwoPoint => s.gradient_change(p, .TwoPoint, tell),
+        .ThreePoint => s.gradient_change(p, .ThreePoint, tell),
+        .Unknown => {
+            assert false
+            Vec.new<f64>()
+        }
+    }
+}
+priv fn Fun.gradient_change(mut s: Fun, p: [f64], how: Scheme, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> Vec<f64> {
+    assert s.given
+    let calls: u64 = 0
+    let out = approx_product(s.x, s.g, p, { x =>
+        let g = Vec.new<f64>()
+        tell(.Grad, x, mut g)
+        calls += 1
+        g
+    }, how, if s.diff.rel_step.len() == 1 { .Some(s.diff.rel_step[0]) } else { .None })
+    s.ngev += calls
+    out
+}
