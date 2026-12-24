@@ -1,0 +1,148 @@
+namespace sparse
+
+// A graph is a square `Csr`: a number at row i and column j is an edge from node i to node j of that weight, and a stored zero is an edge
+// of weight 0. The graph functions stand in the files graph, paths, yen, walks, trees, matching, flow and laplacian.
+
+/// Stands in a list of predecessors where there is none.
+pub const NO_NODE: i64 = -9999
+
+pub struct NoEdge {
+    /// This number in a full matrix means that there is no edge; also what is within 1e-8 + 1e-5 of its size.
+    pub null_value: Option<f64> = .Some(0.0)
+    pub nan_null: bool = true
+    pub infinity_null: bool = true
+}
+/// The edges of a full matrix.
+pub fn csgraph_from_dense(graph: nd.Array<f64>, o: NoEdge = NoEdge {}) -> Csr<f64> {
+    assert graph.shape.len() == 2 && graph.shape[0] == graph.shape[1]
+    let n = graph.shape[0]
+    let nan_null = o.nan_null
+    let infinity_null = o.infinity_null
+    let null = std.f64.NAN
+    if o.null_value is .Some(v) {
+        if std.f64.is_nan(v) { nan_null = true } else if is_inf(v) { infinity_null = true } else { null = v }
+    }
+    let near = 1e-8 + 1e-5 * std.f64.abs(null)
+    let out: Csr<f64> = empty_csr(n, n)
+    for i in 0..n {
+        for j in 0..n {
+            let x = graph.data[i * n + j]
+            if std.f64.abs(x - null) <= near || (nan_null && std.f64.is_nan(x)) || (infinity_null && is_inf(x)) { continue }
+            out.indices.push(j)
+            out.data.push(x)
+        }
+        out.indptr[i + 1] = out.data.len()
+    }
+    out
+}
+/// The weights as a full matrix, with `null_value` where there is no edge. Of several edges between the same nodes the lightest counts.
+pub fn csgraph_to_dense(csgraph: Csr<f64>, null_value: f64) -> nd.Array<f64> {
+    let n = nodes(csgraph)
+    let out = std.Vec.filled(n * n, null_value)
+    let has = std.Vec.filled(n, 0u64)
+    for i in 0..n {
+        for k in csgraph.indptr[i]..csgraph.indptr[i + 1] {
+            let j = csgraph.indices[k]
+            // a weight that is not a number leaves the edge without an end
+            let x = if std.f64.is_nan(csgraph.data[k]) { std.f64.INFINITY } else { csgraph.data[k] }
+            if has[j] != i + 1 || x < out[i * n + j] { out[i * n + j] = x }
+            has[j] = i + 1
+        }
+    }
+    nd.of([n, n], out)
+}
+@inline priv fn is_inf(x: f64) -> bool { std.f64.abs(x) == std.f64.INFINITY }
+/// How many nodes a graph has.
+priv fn nodes<T>(g: Csr<T>) -> u64 {
+    assert g.rows == g.cols
+    g.rows
+}
+/// Every edge in both directions: at each node the edges that leave it come first and those that reach it follow.
+priv fn both_ways<T: Copy>(g: Csr<T>) -> Csr<T> {
+    let back = g.t()
+    let n = nodes(g)
+    let indptr = Vec.with_capacity<u64>(n + 1)
+    let indices = Vec.with_capacity<u64>(2 * g.data.len())
+    let data = Vec.with_capacity<T>(2 * g.data.len())
+    indptr.push(0)
+    for i in 0..n {
+        for k in g.indptr[i]..g.indptr[i + 1] {
+            indices.push(g.indices[k])
+            data.push(g.data[k].clone())
+        }
+        for k in back.indptr[i]..back.indptr[i + 1] {
+            indices.push(back.indices[k])
+            data.push(back.data[k].clone())
+        }
+        indptr.push(data.len())
+    }
+    Csr { rows: n, cols: n, indptr, indices, data }
+}
+/// The weight of the edge, 0 where there is none; several edges between the same nodes are added up.
+priv fn weight(g: Csr<f64>, from: u64, to: u64) -> f64 {
+    let s = 0.0
+    for k in g.indptr[from]..g.indptr[from + 1] { if g.indices[k] == to { s += g.data[k] } }
+    s
+}
+/// The tree that a list of predecessors describes, with the weights of the graph. Without `directed`, an edge weighs the lesser of its two
+/// directions.
+pub fn reconstruct_path(csgraph: Csr<f64>, predecessors: [i64], directed: bool) -> Csr<f64> {
+    let n = nodes(csgraph)
+    assert predecessors.len() == n
+    let indptr = std.Vec.filled(n + 1, 0u64)
+    for p in predecessors { if p >= 0 { indptr[p.to_u64() + 1] += 1 } }
+    for i in 0..n { indptr[i + 1] += indptr[i] }
+    let next = indptr.clone()
+    let indices = std.Vec.filled(indptr[n], 0u64)
+    let data = std.Vec.filled(indptr[n], 0.0f64)
+    for j in 0..n {
+        if predecessors[j] < 0 { continue }
+        let p = predecessors[j].to_u64()
+        let w = weight(csgraph, p, j)
+        if !directed {
+            let back = weight(csgraph, j, p)
+            if w == 0.0 { w = std.f64.INFINITY }
+            if back != 0.0 && back < w { w = back }
+        }
+        indices[next[p]] = j
+        data[next[p]] = w
+        next[p] += 1
+    }
+    Csr { rows: n, cols: n, indptr, indices, data }
+}
+/// The lengths of the paths that a matrix of predecessors describes, as `shortest_path` gives one; `null_value` where there is no path.
+pub fn construct_dist_matrix(graph: Csr<f64>, predecessors: nd.Array<i64>, directed: bool, null_value: f64) -> nd.Array<f64> {
+    let n = nodes(graph)
+    assert predecessors.shape == [n, n]
+    let w = csgraph_to_dense(graph, std.f64.INFINITY).data
+    if !directed {
+        for k in 0..w.len() { if w[k] == 0.0 { w[k] = std.f64.INFINITY } }
+        lighter_way(mut w, n)
+    }
+    let out = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        for j in 0..n {
+            let at = j
+            let found = false
+            while at != i {
+                let p = predecessors.data[i * n + at]
+                if p < 0 { break }
+                out[i * n + j] += w[p.to_u64() * n + at]
+                found = true
+                at = p.to_u64()
+            }
+            if !found && i != j { out[i * n + j] = null_value }
+        }
+    }
+    nd.of([n, n], out)
+}
+/// Gives an edge the lesser weight of its two directions.
+priv fn lighter_way(mut w: Vec<f64>, n: u64) {
+    for i in 0..n {
+        for j in i + 1..n {
+            let x = if w[j * n + i] <= w[i * n + j] { w[j * n + i] } else { w[i * n + j] }
+            w[i * n + j] = x
+            w[j * n + i] = x
+        }
+    }
+}
