@@ -26,6 +26,6 @@ let d = g.sample(100, 5)            // five different numbers below 100
 | `multinomial`, `multivariate_hypergeometric`, `dirichlet` | the same names |
 | `SeedSequence.new`, `words`, `spawn` | `SeedSequence(entropy)`, `generate_state`, `spawn` |
 
-`RandomState` has `random`, `uniform`, `standard_normal`, `normal`, `exponential`, `gamma`, `randint`, `shuffle`, `permutation` and `sample`.
+`RandomState` has `random`, `uniform`, `randint`, `shuffle`, `permutation`, `sample`, `standard_normal`, `normal`, `standard_exponential`, `exponential`, `standard_gamma`, `gamma`, `beta`, `chisquare`, `noncentral_chisquare`, `f`, `noncentral_f`, `standard_t`, `laplace`, `logistic`, `triangular`, `wald`, `vonmises`, `poisson`, `binomial`, `negative_binomial`, `geometric`, `logseries`, `zipf` and `hypergeometric`.
 
 Not here: `multivariate_normal`, `method="count"` of the multivariate hypergeometric, and the bit generators Philox and SFC64. Not for secrets.
