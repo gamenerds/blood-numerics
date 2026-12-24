@@ -51,8 +51,8 @@ scipy 1.18.1's own tests ran with a recorder around the methods. The own cases a
 
 | | Calls | Same | scipy is wrong | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
-| scipy's tests | 20,722 | 20,483 | 239 | 0 | 0 |
-| Own cases | 33,493 | 30,836 | 2,657 | 0 | 0 |
+| scipy's tests | 20,722 | 20,475 | 247 | 0 | 0 |
+| Own cases | 33,493 | 30,801 | 2,692 | 0 | 0 |
 
 An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
@@ -68,10 +68,10 @@ What scipy has wrong:
 | | Calls | |
 | --- | --- | --- |
 | `moment`, `expect` | 1,690 | Numbers or nan for moments without an end; an infinite density or a heavy tail that `quad` misses; `rv_histogram`; sums that stop after 1000 terms |
-| `mean`, `var`, `skew`, `kurtosis` | 174 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
+| `mean`, `var`, `skew`, `kurtosis` | 206 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
 | `entropy` | 43 | The same integrals and sums |
-| `ppf`, `isf` | 392 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
-| `pdf`, `cdf`, `sf` and their logarithms | 582 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
+| `ppf`, `isf` | 393 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
+| `pdf`, `cdf`, `sf` and their logarithms | 592 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
 | `fit`, `rvs` | 15 | They follow from the ones above |
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
