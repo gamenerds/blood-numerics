@@ -1,13 +1,26 @@
 namespace signal_check
 
 /// The answer of the package to a recorded call; fails with Skip where it has none.
-fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+fn answer(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
     try { return windows(c)? } catch { replay.Skip.Skip => () }
     try { return convolutions(c)? } catch { replay.Skip.Skip => () }
     try { return filters(c)? } catch { replay.Skip.Skip => () }
     try { return rates(c)? } catch { replay.Skip.Skip => () }
     try { return analytic(c)? } catch { replay.Skip.Skip => () }
-    fail .Skip
+    try { return forms(c)? } catch {
+        replay.Skip.Skip => ()
+        _ => ?
+    }
+    fail replay.Skip.Skip
+}
+/// A call that fails here is one that differs: only those are recorded for which scipy had an answer.
+fn answered(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    try { answer(c)? } catch {
+        linalg.Error.Singular => .Text("Singular"),
+        linalg.Error.NotPositiveDefinite => .Text("NotPositiveDefinite"),
+        linalg.Error.NotConverged => .Text("NotConverged"),
+        _ => ?
+    }
 }
 /// The largest number that goes in.
 fn largest(c: replay.Case, names: [str]) -> f64 {
@@ -53,6 +66,16 @@ fn loose(c: replay.Case) -> replay.Loose {
         "filtfilt" => .{ abs: 1e-11 * largest(c, ["x"]) },
         // scipy solves with the powers of up to 15 as they are; from degree 9 on that costs it 1e-5
         "savgol_coeffs" => if (c.num("polyorder", 0.0) ?? 0.0) >= 9.0 { .{ rel: 1e-5, scale: 1e-7 } } else { .{} },
+        "freqz" => .{ abs: 4.0 * (freqz_noise(c) ?? 0.0) },
+        // the parameter m of an elliptic filter comes so close to 1 at high orders that 1 - m has half of its digits: one rounding in
+        // K moves scipy's own gain by 2e-10 at order 16 and by 2e-8 at order 21
+        "ellip" | "iirfilter" => {
+            let n = if c.name == "ellip" || (c.text("ftype", "") ?? "") == "ellip" { c.num("N", 0.0) ?? 0.0 } else { 0.0 }
+            if n >= 20.0 { .{ rel: 1e-6, scale: 1e-8 } } else if n >= 16.0 { .{ rel: 1e-7, scale: 1e-9 } } else { .{} }
+        }
+        "group_delay" => .{ abs: 4.0 * (delay_noise(c) ?? 0.0) },
+        // the edges of a band-stop are where a function is least, looked for to 1e-5
+        "buttord" | "cheb1ord" | "cheb2ord" | "ellipord" => .{ rel: 1e-6 },
         _ => .{},
     }
 }
@@ -64,14 +87,28 @@ fn theirs(c: replay.Case) -> str {
     }
     ""
 }
+/// Both answers brought to one form that says all there is to compare.
+fn in_form(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "group_delay" => known_delays(c, v)?,
+        "vectorstrength" => arrow(v),
+        _ => rebuilt(v)?,
+    }
+}
+fn both_as_form(c: replay.Case, got: Result<replay.Val, replay.Skip>) -> replay.Verdict {
+    let .Ok(v) = got else { return .NotOffered }
+    let want = in_form(c, c.want) ?? return .Differs("the recorded answer has no such form", "")
+    replay.verdict(replay.Case { name: c.name.clone(), args: c.args.clone(), want }, .Ok(in_form(c, v) ?? v.clone()), loose(c))
+}
 pub fn judge(c: replay.Case) -> replay.Verdict {
     // whole numbers of few bits go round in scipy's sums, and there are none here
     let folds = kind_in(c.name, ["convolve", "correlate", "fftconvolve", "convolve2d", "correlate2d"])
     if folds && kind_in(c.to, ["u1", "u2", "u4", "u8", "i1", "i2"]) { return .NotOffered }
-    let got: Result<replay.Val, replay.Skip> = try { answer(c)? }
-    if c.name == "vectorstrength" { return replay.verdict(replay.Case { name: c.name.clone(), args: c.args.clone(), want: arrow(c.want) }, got, loose(c)) }
+    let got: Result<replay.Val, replay.Skip> = try { answered(c)? }
+    if kind_in(c.name, ["vectorstrength", "group_delay"]) { return both_as_form(c, got) }
     let v = replay.verdict(c, got, loose(c))
     if !(v is .Differs(_, _)) { return v }
+    if kind_in(c.name, ["tf2zpk", "sos2zpk"]) { return both_as_form(c, got) }
     let why = theirs(c)
     if why != "" { return .Theirs(why) }
     // a transform of float32 is done in float32, whatever it is multiplied with then

@@ -65,47 +65,9 @@ pub fn cheb2ap(n: u64, rs: f64) -> Zpk {
     Zpk { z, p, k, analog: true }
 }
 
-/// The complete elliptic integral of the first kind of the parameter 1 - m1, by the mean of Gauss.
-priv fn ellipkm1(m1: f64) -> f64 {
-    if m1 == 0.0 { return std.f64.INFINITY }
-    let a: f64 = 1.0
-    let g = std.f64.sqrt(m1)
-    while std.f64.abs(a - g) > 1e-15 * a {
-        let next = 0.5 * (a + g)
-        g = std.f64.sqrt(a * g)
-        a = next
-    }
-    std.f64.PI / (a + g)
-}
-priv fn ellipk(m: f64) -> f64 { ellipkm1(1.0 - m) }
-/// The elliptic functions sn, cn and dn of the parameter m, by descending Landen steps (Abramowitz and Stegun, 16.4).
-priv fn ellipj(u: f64, m: f64) -> (f64, f64, f64) {
-    let a: Vec<f64> = [1.0]
-    let s: Vec<f64> = [std.f64.sqrt(m)]
-    let g = std.f64.sqrt(1.0 - m)
-    let n: u64 = 0
-    while std.f64.abs(s[n] / a[n]) > std.f64.EPSILON && n < 12 {
-        let last = a[n]
-        a.push(0.5 * (last + g))
-        s.push(0.5 * (last - g))
-        g = std.f64.sqrt(last * g)
-        n += 1
-    }
-    let phi = std.f64.exp2(n.to_f64()) * a[n] * u
-    let before = phi
-    while n > 0 {
-        before = phi
-        phi = 0.5 * (std.f64.asin(s[n] * std.f64.sin(phi) / a[n]) + phi)
-        n -= 1
-    }
-    let sn = std.f64.sin(phi)
-    let cn = std.f64.cos(phi)
-    let d = std.f64.cos(phi - before)
-    (sn, cn, if std.f64.abs(d) < 0.1 { std.f64.sqrt(1.0 - m * sn * sn) } else { cn / d })
-}
 /// The parameter m with n K(1 - m) / K(m) = K(1 - m1) / K(m1), by nomes (S. J. Orfanidis, "Lecture Notes on Elliptic Filter Design").
 priv fn ellipdeg(n: u64, m1: f64) -> f64 {
-    let q = std.f64.exp(-std.f64.PI * ellipkm1(m1) / ellipk(m1) / n.to_f64())
+    let q = std.f64.pow(std.f64.exp(-std.f64.PI * special.ellipkm1(m1) / special.ellipk(m1)), 1.0 / n.to_f64())
     let num: f64 = 0.0
     let den: f64 = 1.0
     for i in 0..8 {
@@ -141,17 +103,17 @@ pub fn ellipap(n: u64, rp: f64, rs: f64) -> Zpk fails { linalg.Error } {
     let ck = eps2 / pow10m1(0.1 * rs)
     if ck == 0.0 { fail .NotConverged }
     let m = ellipdeg(n, ck)
-    let capk = ellipk(m)
-    let v0 = capk * arc_jac_sc1(1.0 / std.f64.sqrt(eps2), ck) / (n.to_f64() * ellipk(ck))
-    let (sv, cv, dv) = ellipj(v0, 1.0 - m)
+    let capk = special.ellipk(m)
+    let v0 = capk * arc_jac_sc1(1.0 / std.f64.sqrt(eps2), ck) / (n.to_f64() * special.ellipk(ck))
+    let v = special.ellipj(v0, 1.0 - m)
     let z = Vec.new<fourier.Complex>()
     let p = Vec.new<fourier.Complex>()
     let j = 1 - n % 2
     while j < n {
-        let (s, cn, d) = ellipj(j.to_f64() * capk / n.to_f64(), m)
-        if std.f64.abs(s) > 2e-16 { z.push(c(0.0, 1.0 / (std.f64.sqrt(m) * s))) }
-        let low = 1.0 - d * sv * (d * sv)
-        p.push(c(-(cn * d * sv * cv) / low, -(s * dv) / low))
+        let u = special.ellipj(j.to_f64() * capk / n.to_f64(), m)
+        if std.f64.abs(u.sn) > 2e-16 { z.push(c(0.0, 1.0 / (std.f64.sqrt(m) * u.sn))) }
+        let low = 1.0 - u.dn * v.sn * (u.dn * v.sn)
+        p.push(c(-(u.cn * u.dn * v.sn * v.cn) / low, -(u.sn * v.dn) / low))
         j += 2
     }
     let half = z.len()
@@ -217,23 +179,13 @@ priv fn half_power(p: [fourier.Complex], k: f64) -> f64 fails { linalg.Error } {
     }
     0.5 * (low + high)
 }
-/// The Bessel polynomial y_n(x) and its derivative, by the recurrence y_n = (2n - 1) x y_(n-1) + y_(n-2), both divided by one number.
-priv fn bessel_poly(n: u64, x: fourier.Complex) -> (fourier.Complex, fourier.Complex) {
-    let a = c(1.0, 0.0)
-    let da = c(0.0, 0.0)
-    let b = x.add(a)
-    let db = c(1.0, 0.0)
-    for k in 2..n + 1 {
-        let by = 2.0 * k.to_f64() - 1.0
-        let next = x.mul(b).scale(by).add(a)
-        let dnext = x.mul(db).add(b).scale(by).add(da)
-        let size = 1.0 / nd.c_abs(next)
-        a = b.scale(size)
-        da = db.scale(size)
-        b = next.scale(size)
-        db = dnext.scale(size)
-    }
-    (b, db)
+/// The step of Newton at x for the zeros of the Bessel polynomial y_n(x), which is a factor times K_(n + 1/2)(1 / x).
+priv fn bessel_step(n: f64, x: fourier.Complex) -> fourier.Complex {
+    let at = nd.c_div(c(1.0, 0.0), x)
+    let y = special.kve_complex(n + 0.5, at)
+    // the slope without its factor 1 / x^2
+    let slope = special.kve_complex(n - 0.5, at).add(special.kve_complex(n + 1.5, at)).scale(0.5).sub(y)
+    nd.c_div(y.mul(x).mul(x), slope).scale(-1.0)
 }
 priv fn rising(p: [f64], x: f64) -> f64 {
     let y: f64 = 0.0
@@ -262,8 +214,7 @@ priv fn bessel_zeros(n: u64) -> Vec<fourier.Complex> fails { linalg.Error } {
         let steps = Vec.with_capacity<fourier.Complex>(n)
         done = true
         for k in 0..n {
-            let (y, dy) = bessel_poly(n, x[k])
-            let alpha = nd.c_div(y, dy).scale(-1.0)
+            let alpha = bessel_step(f, x[k])
             let beta = c(0.0, 0.0)
             for j in 0..n { if j != k { beta = beta.add(nd.c_div(c(1.0, 0.0), x[k].sub(x[j]))) } }
             if nd.c_abs(alpha) > 1e-15 { done = false }
@@ -275,6 +226,7 @@ priv fn bessel_zeros(n: u64) -> Vec<fourier.Complex> fails { linalg.Error } {
         }
         if done { break }
     }
+    for z in mut x { for _ in 0..3 { z = z.add(bessel_step(f, z)) } }
     // they lie in pairs
     let out = Vec.with_capacity<fourier.Complex>(n)
     for i in 0..n { out.push(x[i].add(conj(x[n - 1 - i])).scale(0.5)) }
