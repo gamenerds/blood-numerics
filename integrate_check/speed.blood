@@ -1,0 +1,98 @@
+namespace integrate_check
+
+/// The best time of some runs in milliseconds.
+@inline
+fn timed(name: str, size: u64, runs: u64, f: || -> f64 from {}) needs { std.sys.Stdio } {
+    let best: f64 = std.f64.INFINITY
+    for _ in 0..runs {
+        let start = std.perf.now_ns()
+        let v: f64 = f()
+        let took = (std.perf.now_ns() - start).to_f64() / 1e6
+        if took < best { best = took }
+        v.black_box()
+    }
+    std.sys.Stdio.eprintln("$name $size $best")
+}
+/// The equation of heat on n points, with the ends held at sin t and 0.
+fn warmth(t: f64, y: [f64], mut out: [f64]) {
+    let n = y.len()
+    for i in 0..n {
+        let before = if i == 0 { sin(t) } else { y[i - 1] }
+        let after = if i + 1 == n { 0.0 } else { y[i + 1] }
+        out[i] = 50.0 * (before - 2.0 * y[i] + after) + y[i] * (1.0 - y[i])
+    }
+}
+fn warmed(n: u64, o: integrate.Ivp) -> f64 {
+    let y0 = std.Vec.filled(n, 0.5f64)
+    let r = integrate.solve_ivp({ t, y, out => warmth(t, y, mut out) }, (0.0, 1.0), y0, o)
+    r.y[r.y.len() - 1][n / 2] + r.nfev.to_f64()
+}
+fn three(n: u64) -> integrate.Sparsity {
+    let (rows, cols) = (Vec.new<u64>(), Vec.new<u64>())
+    for j in 0..n {
+        for i in (if j == 0 { 0 } else { j - 1 })..(if j + 2 < n { j + 2 } else { n }) {
+            rows.push(i)
+            cols.push(j)
+        }
+    }
+    integrate.Sparsity { rows, cols }
+}
+fn by_vode(n: u64) -> f64 {
+    let s = integrate.Ode.start(std.Vec.filled(n, 0.5f64), 0.0, integrate.OdeOptions { method: .Bdf, with_jacobian: true, nsteps: 100000 })
+    s.integrate({ t, y, out => warmth(t, y, mut out) }, 1.0)[0]
+}
+/// Bratu's problem, y'' + exp y = 0
+fn hot(x: [f64], y: [Vec<f64>]) -> f64 {
+    integrate.solve_bvp({ _, y, _, out =>
+        out[0] = y[1]
+        out[1] = -exp(y[0])
+    }, { a, b, _, out =>
+        out[0] = a[0]
+        out[1] = b[0]
+    }, x, y, integrate.Bvp { max_nodes: 100000 }).y[1][0]
+}
+fn speed() needs { std.sys.Stdio } {
+    let sizes: Vec<u64> = [1000, 30000, 1000000]
+    for n in sizes {
+        let v = Vec.with_capacity<f64>(n + 1)
+        let m: u64 = if n == 1000 { 1025 } else if n == 30000 { 32769 } else { 1048577 }
+        for i in 0..m { v.push(sin(i.to_f64() * 0.001)) }
+        let y = nd.list(v)
+        timed("trapezoid", n, 9, { || integrate.trapezoid(y).data[0] })
+        timed("cumulative_trapezoid", n, 9, { || integrate.cumulative_trapezoid(y).data[5] })
+        timed("simpson", n, 9, { || integrate.simpson(y).data[0] })
+        timed("cumulative_simpson", n, 9, { || integrate.cumulative_simpson(y).data[5] })
+        timed("romb", n, 9, { || integrate.romb(y).data[0] })
+    }
+    let grids: Vec<u64> = [1, 100, 10000]
+    for n in grids {
+        timed("quad_vec", n, 9, { || integrate.quad_vec({ x, out => for i in 0..out.len() { out[i] = 1.0 / (1.0 + (i + 1).to_f64() * x * x) } }, n, 0.0, 1.0).value[0] })
+        timed("cubature", n, 9, { || integrate.cubature({ x, out => for i in 0..out.len() { out[i] = 1.0 / (1.0 + (i % 5 + 1).to_f64() * x[0] * x[0] * x[1]) } }, n, [0.0, 0.0], [1.0, 1.0]).estimate[0] })
+    }
+    timed("quad", 1, 99, { || integrate.quad({ x => exp(-x * x) }, -std.f64.INFINITY, std.f64.INFINITY).value })
+    timed("dblquad", 1, 20, { || integrate.dblquad({ y, x => exp(-x * y) }, 0.0, 2.0, { _ => 0.0 }, { x => x }).value })
+    timed("tanhsinh", 1, 99, { || integrate.tanhsinh({ x => exp(-x * x) }, -std.f64.INFINITY, std.f64.INFINITY).integral })
+    timed("nsum", 1, 99, { || integrate.nsum({ k => 1.0 / (k * k) }, 1.0, std.f64.INFINITY).sum })
+    let orders: Vec<u64> = [3, 41, 131]
+    for n in orders { timed("lebedev_rule", n, 9, { || (integrate.lebedev_rule(n) ?? return 0.0).weights.data[0] }) }
+    let points: Vec<u64> = [10, 100, 1000]
+    for n in points {
+        let runs: u64 = if n == 1000 { 2 } else { 5 }
+        timed("RK45", n, runs, { || warmed(n, integrate.Ivp {}) })
+        timed("DOP853", n, runs, { || warmed(n, integrate.Ivp { method: .DOP853 }) })
+        timed("Radau", n, runs, { || warmed(n, integrate.Ivp { method: .Radau }) })
+        timed("BDF", n, runs, { || warmed(n, integrate.Ivp { method: .BDF }) })
+        timed("LSODA", n, runs, { || warmed(n, integrate.Ivp { method: .LSODA }) })
+        timed("Radau_sparse", n, runs, { || warmed(n, integrate.Ivp { method: .Radau, jac_sparsity: .Some(three(n)) }) })
+        timed("BDF_sparse", n, runs, { || warmed(n, integrate.Ivp { method: .BDF, jac_sparsity: .Some(three(n)) }) })
+        timed("LSODA_banded", n, runs, { || warmed(n, integrate.Ivp { method: .LSODA, lband: .Some(1), uband: .Some(1) }) })
+        timed("odeint", n, runs, { || integrate.odeint({ t, y, out => warmth(t, y, mut out) }, std.Vec.filled(n, 0.5f64), [0.0, 1.0]).y[1][0] })
+        timed("vode_bdf", n, runs, { || by_vode(n) })
+        let (x, y) = (Vec.new<f64>(), Vec.new<Vec<f64>>())
+        for i in 0..n {
+            x.push(i.to_f64() / (n - 1).to_f64())
+            y.push([0.0, 0.0])
+        }
+        timed("solve_bvp", n, runs, { || hot(x, y) })
+    }
+}

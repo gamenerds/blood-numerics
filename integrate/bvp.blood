@@ -1,0 +1,504 @@
+namespace integrate
+
+pub struct Bvp {
+    /// The first guess for the parameters, when the problem has unknown ones.
+    pub p: Vec<f64> = []
+    /// The residual of the solution, relative to 1 + |f|, is kept below this in every interval.
+    pub tol: f64 = 1e-3
+    /// how far the boundary conditions may be off; as `tol` without a choice
+    pub bc_tol: Option<f64> = .None
+    pub max_nodes: u64 = 1000
+    /// The matrix S of a term S y / (x - a), where a is the first of the x, row after row.
+    pub s: Option<Vec<f64>> = .None
+    /// The functions `fun_jac` and `bc_jac` give the derivatives; without them they come from differences.
+    pub fun_jac: bool = false
+    pub bc_jac: bool = false
+    /// All unknowns, parameters, conditions and matrices are complex: a real part and an imaginary part in turn.
+    pub complex: bool = false
+}
+@derive(Copy, Eq)
+pub enum BvpStatus { Converged, TooManyNodes, Singular, BoundaryNotMet }
+/// `y` and `yp` have the unknowns and their slopes at each of the `x`, `rms_residuals` has a number for each interval, and `sol` is the solution between.
+pub struct BvpResult { pub sol: BvpSolution, pub p: Vec<f64>, pub x: Vec<f64>, pub y: Vec<Vec<f64>>, pub yp: Vec<Vec<f64>>, pub rms_residuals: Vec<f64>, pub niter: u64, pub status: BvpStatus }
+pub fn BvpResult.success(r: BvpResult) -> bool { r.status == .Converged }
+pub fn BvpResult.message(r: BvpResult) -> str {
+    match r.status {
+        .Converged => "The algorithm converged to the desired accuracy.",
+        .TooManyNodes => "The maximum number of mesh nodes is exceeded.",
+        .Singular => "A singular Jacobian encountered when solving the collocation system.",
+        .BoundaryNotMet => "The solver was unable to satisfy boundary conditions tolerance on iteration 10.",
+    }
+}
+/// A cubic in each interval, with a continuous slope.
+pub struct BvpSolution { pub x: Vec<f64>, n: u64, y: Vec<f64>, yp: Vec<f64> }
+/// The unknowns at x, or their derivative of the order `nu`. Outside the interval the nearest cubic goes on.
+pub fn BvpSolution.at(s: BvpSolution, x: f64, nu: u64 = 0) -> Vec<f64> {
+    let (low, high): (u64, u64) = (0, s.x.len() - 1)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if x >= s.x[middle] { low = middle } else { high = middle }
+    }
+    let (h, d, n) = (s.x[low + 1] - s.x[low], x - s.x[low], s.n)
+    let out = Vec.with_capacity<f64>(n)
+    for i in low * n..(low + 1) * n {
+        let slope = (s.y[i + n] - s.y[i]) / h
+        let t = (s.yp[i] + s.yp[i + n] - 2.0 * slope) / h
+        let (c0, c1, c2) = (t / h, (slope - s.yp[i]) / h - t, s.yp[i])
+        out.push(match nu {
+            0 => s.y[i] + d * (c2 + d * (c1 + d * c0)),
+            1 => c2 + d * (2.0 * c1 + d * 3.0 * c0),
+            2 => 2.0 * c1 + 6.0 * c0 * d,
+            3 => 6.0 * c0,
+            _ => 0.0,
+        })
+    }
+    out
+}
+
+/// Solves dy/dx = f(x, y, p) on an interval with the conditions bc(y(a), y(b), p) = 0, of which there are as many as unknowns and parameters together.
+/// `x` are the first nodes, `y` has a guess of the unknowns for each of them, and `p` one of the parameters, or nothing.
+///
+/// Collocation of the fourth order with control of the residual: J. Kierzenka and L. F. Shampine, A BVP solver based on residual control and the Matlab
+/// PSE, ACM Transactions on Mathematical Software 27 (2001), 299-316.
+pub fn solve_bvp(f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, x: [f64], y: [Vec<f64>], o: Bvp = Bvp {}) -> BvpResult {
+    assert !o.fun_jac && !o.bc_jac
+    solve_bvp_with({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, { _, _, _, _ => () }, { _, _, _, _ => () }, x, y, o)
+}
+/// The same with functions for the derivatives. `fun_jac(x, y, p, out)` writes a row for each equation, with the derivatives by the unknowns and then by the
+/// parameters. `bc_jac(ya, yb, p, out)` writes a row for each condition, with those by the first unknowns, by the last ones and by the parameters.
+/// The one of them that `o` does not name is not called.
+pub fn solve_bvp_with(f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, fun_jac: (f64, [f64], [f64], mut [f64]) -> () from { fun_jac }, bc_jac: ([f64], [f64], [f64], mut [f64]) -> () from { bc_jac }, x: [f64], y: [Vec<f64>], o: Bvp = Bvp {}) -> BvpResult {
+    assert x.len() > 1 && y.len() == x.len()
+    for i in 1..x.len() { assert x[i] > x[i - 1] }
+    let n = y[0].len()
+    let p = o.p.clone()
+    assert n > 0 && (!o.complex || (n % 2 == 0 && p.len() % 2 == 0))
+    let q = Problem { n, k: p.len(), a: x[0], complex: o.complex }
+    let flat = Vec.with_capacity<f64>(n * x.len())
+    for row in y {
+        assert row.len() == n
+        for v in row { flat.push(v) }
+    }
+    if o.s is .Some(s) { q.singular_term(s, mut flat) }
+    let tol = std.f64.max(o.tol, 100.0 * EPS)
+    let bc_tol = o.bc_tol ?? tol
+    q.search({ x, y, p, out => q.slope({ x, y, p, out => f(x, y, p, mut out) }, x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, { x, y, p, out => fun_jac(x, y, p, mut out) }, { a, b, p, out => bc_jac(a, b, p, mut out) }, x, flat, p, o, tol, bc_tol)
+}
+
+/// Everything is real inside: a complex unknown is two of them, and its derivative a + b i the block a, -b, b, a.
+struct Problem {
+    n: u64
+    k: u64
+    a: f64
+    complex: bool
+    /// With a term S y / (x - a): S, what takes the first unknowns to where S y = 0, and the inverse of I - S.
+    s: Vec<f64> = []
+    b: Vec<f64> = []
+    d: Vec<f64> = []
+}
+priv fn times(a: [f64], x: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out = Vec.with_capacity<f64>(a.len() / n)
+    for i in 0..a.len() / n {
+        let sum: f64 = 0.0
+        for j in 0..n { sum += a[i * n + j] * x[j] }
+        out.push(sum)
+    }
+    out
+}
+priv fn inverse_of(a: [f64], n: u64) -> Vec<f64> { linalg.pinv(a, n, n, 1e-15) ?? std.Vec.filled(n * n, std.f64.NAN) }
+priv fn Problem.singular_term(mut q: Problem, s: [f64], mut y: [f64]) {
+    let n = q.n
+    q.s = std.Vec.filled(n * n, 0.0f64)
+    q.widen(s, n, mut q.s)
+    let back = inverse_of(q.s, n)
+    q.b = std.Vec.filled(n * n, 0.0f64)
+    let rest = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        for j in 0..n {
+            let one = if i == j { 1.0 } else { 0.0 }
+            let sum: f64 = 0.0
+            for l in 0..n { sum += back[i * n + l] * q.s[l * n + j] }
+            q.b[i * n + j] = one - sum
+            rest[i * n + j] = one - q.s[i * n + j]
+        }
+    }
+    q.d = inverse_of(rest, n)
+    q.hold_first(mut y)
+}
+priv fn Problem.hold_first(q: Problem, mut y: [f64]) {
+    if q.b.len() == 0 { return }
+    let first = times(q.b, y[0..q.n])
+    for i in 0..q.n { y[i] = first[i] }
+}
+/// Copies a matrix of `cols` real columns, or makes the blocks from pairs.
+priv fn Problem.widen(q: Problem, m: [f64], cols: u64, mut out: [f64]) {
+    if !q.complex {
+        for i in 0..m.len() { out[i] = m[i] }
+        return
+    }
+    for i in 0..m.len() / 2 {
+        let at = 2 * (i / (cols / 2)) * cols + 2 * (i % (cols / 2))
+        out[at] = m[2 * i]
+        out[at + 1] = -m[2 * i + 1]
+        out[at + cols] = m[2 * i + 1]
+        out[at + cols + 1] = m[2 * i]
+    }
+}
+/// f with the singular term.
+priv fn Problem.slope(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, x: f64, y: [f64], p: [f64], mut out: [f64]) {
+    f(x, y, p, mut out[0..q.n])
+    if q.s.len() == 0 { return }
+    if x == q.a {
+        let first = times(q.d, out)
+        for i in 0..q.n { out[i] = first[i] }
+    } else { add_row(mut out[0..q.n], times(q.s, y), 1.0 / (x - q.a)) }
+}
+/// Writes the derivatives of `f` by the numbers of `v`, from differences, into the columns from `at` on.
+priv fn Problem.differences(q: Problem, f: ([f64], mut [f64]) -> () from { f }, v: [f64], f0: [f64], mut out: [f64], at: u64) {
+    let cols = out.len() / f0.len()
+    let pair: u64 = if q.complex { 2 } else { 1 }
+    let moved = v.to_vec()
+    let there = std.Vec.filled(f0.len(), 0.0f64)
+    for j in 0..v.len() / pair {
+        moved[pair * j] = v[pair * j] + std.f64.sqrt(EPS) * (1.0 + size_at(v, j, q.complex))
+        let h = moved[pair * j] - v[pair * j]
+        f(moved, mut there)
+        moved[pair * j] = v[pair * j]
+        let c = at + pair * j
+        for i in 0..f0.len() { out[i * cols + c] = (there[i] - f0[i]) / h }
+        if q.complex {
+            for i in 0..f0.len() / 2 {
+                out[2 * i * cols + c + 1] = -out[(2 * i + 1) * cols + c]
+                out[(2 * i + 1) * cols + c + 1] = out[2 * i * cols + c]
+            }
+        }
+    }
+}
+/// The derivatives of the slope at a point by the unknowns and then by the parameters.
+priv fn Problem.derivatives(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, fun_jac: (f64, [f64], [f64], mut [f64]) -> () from { fun_jac }, given: bool, x: f64, y: [f64], p: [f64], f0: [f64], mut out: [f64]) {
+    let (n, cols) = (q.n, q.n + q.k)
+    if !given {
+        q.differences({ v, out => f(x, v, p, mut out) }, y, f0, mut out[0..n * cols], 0)
+        q.differences({ v, out => f(x, y, v, mut out) }, p, f0, mut out[0..n * cols], n)
+        return
+    }
+    let m = std.Vec.filled(if q.complex { n * cols / 2 } else { n * cols }, 0.0f64)
+    fun_jac(x, y, p, mut m)
+    q.widen(m, cols, mut out[0..n * cols])
+    if q.s.len() == 0 { return }
+    if x == q.a {
+        let first = matrix_product(q.d, n, out, cols)
+        for i in 0..n * cols { out[i] = first[i] }
+    } else { for i in 0..n { add_row(mut out[i * cols..i * cols + n], q.s[i * n..(i + 1) * n], 1.0 / (x - q.a)) } }
+}
+/// The product of the first columns of `a`, which has `wide` of them, and of `b`, which has `cols`.
+priv fn matrix_product(a: [f64], wide: u64, b: [f64], cols: u64) -> Vec<f64> {
+    let n = b.len() / cols
+    let out = std.Vec.filled(n * cols, 0.0f64)
+    for i in 0..n { for l in 0..n { if a[i * wide + l] != 0.0 { add_row(mut out[i * cols..(i + 1) * cols], b[l * cols..(l + 1) * cols], a[i * wide + l]) } } }
+    out
+}
+
+/// The slopes at the nodes and in the middle of the intervals, and how far each cubic is from having them.
+priv struct Collocated { f: Vec<f64>, middle: Vec<f64>, f_middle: Vec<f64>, res: Vec<f64>, bc: Vec<f64> }
+priv fn Problem.collocated(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, x: [f64], y: [f64], p: [f64]) -> Collocated {
+    let (n, m) = (q.n, x.len())
+    let c = Collocated { f: std.Vec.filled(m * n, 0.0f64), middle: Vec.with_capacity<f64>((m - 1) * n), f_middle: std.Vec.filled((m - 1) * n, 0.0f64), res: Vec.with_capacity<f64>((m - 1) * n), bc: std.Vec.filled(n + q.k, 0.0f64) }
+    for i in 0..m { f(x[i], y[i * n..(i + 1) * n], p, mut c.f[i * n..(i + 1) * n]) }
+    for i in 0..m - 1 {
+        let h = x[i + 1] - x[i]
+        for j in i * n..(i + 1) * n { c.middle.push(0.5 * (y[j + n] + y[j]) - 0.125 * h * (c.f[j + n] - c.f[j])) }
+        f(x[i] + 0.5 * h, c.middle[i * n..(i + 1) * n], p, mut c.f_middle[i * n..(i + 1) * n])
+        for j in i * n..(i + 1) * n { c.res.push(y[j + n] - y[j] - h / 6.0 * (c.f[j] + c.f[j + n] + 4.0 * c.f_middle[j])) }
+    }
+    bc(y[0..n], y[(m - 1) * n..m * n], p, mut c.bc)
+    c
+}
+
+/// The factors of the matrix of the collocation equations. Those of an interval have only the unknowns at its two ends and the parameters, so the
+/// unknowns at the inner nodes go one node after another, with pivots from the equations of both intervals; what stays are the first and the
+/// last ones with the parameters.
+priv struct Eliminated {
+    n: u64
+    k: u64
+    /// For each inner node 2 n rows of 3 n + k numbers: factors by its unknowns, by the first ones, by those of the next node and by the parameters.
+    /// The multipliers are below the diagonal.
+    rows: Vec<f64> = []
+    swaps: Vec<u64> = []
+    last: Vec<f64> = []
+    last_swaps: Vec<u64> = []
+}
+/// Gaussian elimination of the first `count` columns with row pivots; false if a pivot is 0.
+priv fn eliminate(mut a: [f64], rows: u64, cols: u64, count: u64, mut swaps: Vec<u64>) -> bool {
+    for j in 0..count {
+        let best = j
+        for i in j + 1..rows { if std.f64.abs(a[i * cols + j]) > std.f64.abs(a[best * cols + j]) { best = i } }
+        swaps.push(best)
+        if a[best * cols + j] == 0.0 { return false }
+        if best != j {
+            for l in 0..cols {
+                let kept = a[j * cols + l]
+                a[j * cols + l] = a[best * cols + l]
+                a[best * cols + l] = kept
+            }
+        }
+        for i in j + 1..rows {
+            let by = a[i * cols + j] / a[j * cols + j]
+            a[i * cols + j] = by
+            if by != 0.0 { for l in j + 1..cols { a[i * cols + l] -= by * a[j * cols + l] } }
+        }
+    }
+    true
+}
+/// Does to the right side what `eliminate` did to the rows.
+priv fn forward(a: [f64], cols: u64, swaps: [u64], mut b: [f64]) {
+    for j in 0..swaps.len() {
+        let kept = b[j]
+        b[j] = b[swaps[j]]
+        b[swaps[j]] = kept
+    }
+    for j in 0..swaps.len() {
+        for i in j + 1..b.len() { b[i] -= a[i * cols + j] * b[j] }
+    }
+}
+/// `left`, `right` and `by_p` have the n by n and n by k blocks of all intervals; `ends` has the n + k rows of the conditions by the first unknowns, the last
+/// ones and the parameters.
+priv fn Eliminated.new(n: u64, k: u64, left: [f64], right: [f64], by_p: [f64], ends: [f64]) -> Option<Eliminated> {
+    let e = Eliminated { n, k }
+    let intervals = left.len() / (n * n)
+    let (wide, width) = (3 * n + k, 2 * n + k)
+    // the equations that are left of the intervals so far, by the first unknowns, the ones at the node that is next, and the parameters
+    let rest = Vec.with_capacity<f64>(n * width)
+    for i in 0..n {
+        for v in left[i * n..(i + 1) * n] { rest.push(v) }
+        for v in right[i * n..(i + 1) * n] { rest.push(v) }
+        for v in by_p[i * k..(i + 1) * k] { rest.push(v) }
+    }
+    for g in 1..intervals {
+        let a = std.Vec.filled(2 * n * wide, 0.0f64)
+        for i in 0..n {
+            for j in 0..n {
+                a[i * wide + j] = rest[i * width + n + j]
+                a[i * wide + n + j] = rest[i * width + j]
+                a[(n + i) * wide + j] = left[(g * n + i) * n + j]
+                a[(n + i) * wide + 2 * n + j] = right[(g * n + i) * n + j]
+            }
+            for j in 0..k {
+                a[i * wide + 3 * n + j] = rest[i * width + 2 * n + j]
+                a[(n + i) * wide + 3 * n + j] = by_p[(g * n + i) * k + j]
+            }
+        }
+        if !eliminate(mut a, 2 * n, wide, n, mut e.swaps) { return .None }
+        for i in 0..n { for j in 0..width { rest[i * width + j] = a[(n + i) * wide + n + j] } }
+        for v in a { e.rows.push(v) }
+    }
+    e.last = rest
+    for v in ends { e.last.push(v) }
+    if !eliminate(mut e.last, width, width, width, mut e.last_swaps) { return .None }
+    .Some(e)
+}
+/// The unknowns of all nodes and then the parameters, for the right sides of the intervals and then of the conditions.
+priv fn Eliminated.solve(e: Eliminated, b: [f64]) -> Vec<f64> {
+    let (n, k) = (e.n, e.k)
+    let (wide, width) = (3 * n + k, 2 * n + k)
+    let nodes = (b.len() - k) / n
+    let x = std.Vec.filled(b.len(), 0.0f64)
+    let rest = b[0..n].to_vec()
+    // the right sides of the rows with the pivots
+    let kept = Vec.with_capacity<f64>(b.len())
+    for g in 1..nodes - 1 {
+        for v in b[g * n..(g + 1) * n] { rest.push(v) }
+        forward(e.rows[(g - 1) * 2 * n * wide..g * 2 * n * wide], wide, e.swaps[(g - 1) * n..g * n], mut rest)
+        for v in rest[0..n] { kept.push(v) }
+        rest = rest[n..2 * n].to_vec()
+    }
+    for v in b[(nodes - 1) * n..b.len()] { rest.push(v) }
+    forward(e.last, width, e.last_swaps, mut rest)
+    for back in 1..=width {
+        let i = width - back
+        for j in i + 1..width { rest[i] -= e.last[i * width + j] * rest[j] }
+        rest[i] /= e.last[i * width + i]
+    }
+    for i in 0..n {
+        x[i] = rest[i]
+        x[(nodes - 1) * n + i] = rest[n + i]
+    }
+    for i in 0..k { x[nodes * n + i] = rest[2 * n + i] }
+    for left in 1..nodes - 1 {
+        let g = nodes - 1 - left
+        let a = e.rows[(g - 1) * 2 * n * wide..g * 2 * n * wide]
+        for back in 1..=n {
+            let i = n - back
+            let sum = kept[(g - 1) * n + i]
+            for j in 0..n { sum -= a[i * wide + n + j] * x[j] + a[i * wide + 2 * n + j] * x[(g + 1) * n + j] }
+            for j in 0..k { sum -= a[i * wide + 3 * n + j] * x[nodes * n + j] }
+            for j in i + 1..n { sum -= a[i * wide + j] * x[g * n + j] }
+            x[g * n + i] = sum / a[i * wide + i]
+        }
+    }
+    x
+}
+
+priv fn Problem.matrix(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, fun_jac: (f64, [f64], [f64], mut [f64]) -> () from { fun_jac }, bc_jac: ([f64], [f64], [f64], mut [f64]) -> () from { bc_jac }, o: Bvp, x: [f64], y: [f64], p: [f64], c: Collocated) -> Option<Eliminated> {
+    let (n, k, m) = (q.n, q.k, x.len())
+    let cols = n + k
+    let d = std.Vec.filled(m * n * cols, 0.0f64)
+    for i in 0..m { q.derivatives({ x, y, p, out => f(x, y, p, mut out) }, { x, y, p, out => fun_jac(x, y, p, mut out) }, o.fun_jac, x[i], y[i * n..(i + 1) * n], p, c.f[i * n..(i + 1) * n], mut d[i * n * cols..(i + 1) * n * cols]) }
+    let (left, right, by_p) = (Vec.with_capacity<f64>((m - 1) * n * n), Vec.with_capacity<f64>((m - 1) * n * n), Vec.with_capacity<f64>((m - 1) * n * k))
+    let between = std.Vec.filled(n * cols, 0.0f64)
+    for i in 0..m - 1 {
+        let h = x[i + 1] - x[i]
+        q.derivatives({ x, y, p, out => f(x, y, p, mut out) }, { x, y, p, out => fun_jac(x, y, p, mut out) }, o.fun_jac, x[i] + 0.5 * h, c.middle[i * n..(i + 1) * n], p, c.f_middle[i * n..(i + 1) * n], mut between)
+        let (d0, d1) = (d[i * n * cols..(i + 1) * n * cols], d[(i + 1) * n * cols..(i + 2) * n * cols])
+        let (t0, t1) = (matrix_product(between, cols, d0, cols), matrix_product(between, cols, d1, cols))
+        for r in 0..n {
+            for j in 0..n {
+                let l = r * cols + j
+                let one = if r == j { 1.0 } else { 0.0 }
+                left.push(-one - h / 6.0 * (d0[l] + 2.0 * between[l]) - h * h / 12.0 * t0[l])
+                right.push(one - h / 6.0 * (d1[l] + 2.0 * between[l]) + h * h / 12.0 * t1[l])
+            }
+            for l in r * cols + n..(r + 1) * cols { by_p.push(-h / 6.0 * (d0[l] + d1[l] + 4.0 * (between[l] + 0.125 * h * (t0[l] - t1[l])))) }
+        }
+    }
+    let wide = 2 * n + k
+    let ends = std.Vec.filled(cols * wide, 0.0f64)
+    let (ya, yb) = (y[0..n].to_vec(), y[(m - 1) * n..m * n].to_vec())
+    if o.bc_jac {
+        let given = std.Vec.filled(if q.complex { cols * wide / 2 } else { cols * wide }, 0.0f64)
+        bc_jac(ya, yb, p, mut given)
+        q.widen(given, wide, mut ends)
+    } else {
+        q.differences({ v, out => bc(v, yb, p, mut out) }, ya, c.bc, mut ends, 0)
+        q.differences({ v, out => bc(ya, v, p, mut out) }, yb, c.bc, mut ends, n)
+        q.differences({ v, out => bc(ya, yb, v, mut out) }, p, c.bc, mut ends, 2 * n)
+    }
+    Eliminated.new(n, k, left, right, by_p, ends)
+}
+priv fn square(v: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += x * x }
+    sum
+}
+priv fn both(c: Collocated) -> Vec<f64> {
+    let out = c.res.clone()
+    for v in c.bc { out.push(v) }
+    out
+}
+/// Newton's method for the collocation equations. A step is cut to a half, up to four times, until the next one with the same matrix would be shorter.
+/// Gives false for a singular matrix.
+priv fn Problem.newton(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, fun_jac: (f64, [f64], [f64], mut [f64]) -> () from { fun_jac }, bc_jac: ([f64], [f64], [f64], mut [f64]) -> () from { bc_jac }, o: Bvp, tol: f64, bc_tol: f64, x: [f64], mut y: Vec<f64>, mut p: Vec<f64>) -> bool {
+    let (n, m) = (q.n, x.len())
+    let c = q.collocated({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, x, y, p)
+    let (made, anew, cost): (u64, bool, f64) = (0, true, 0.0)
+    let held: Option<Eliminated> = .None
+    let step = Vec.new<f64>()
+    for _ in 0..8u64 {
+        if anew {
+            held = q.matrix({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, { x, y, p, out => fun_jac(x, y, p, mut out) }, { a, b, p, out => bc_jac(a, b, p, mut out) }, o, x, y, p, c)
+            made += 1
+            if held is .Some(e) { step = e.solve(both(c)) } else { return false }
+            cost = square(step)
+        }
+        let (alpha, trial): (f64, u64) = (1.0, 0)
+        let (y_new, p_new, step_new, cost_new): (Vec<f64>, Vec<f64>, Vec<f64>, f64) = (y.clone(), p.clone(), step.clone(), 0.0)
+        while true {
+            for i in 0..m * n { y_new[i] = y[i] - alpha * step[i] }
+            for i in 0..q.k { p_new[i] = p[i] - alpha * step[m * n + i] }
+            q.hold_first(mut y_new)
+            c = q.collocated({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, x, y_new, p_new)
+            if held is .Some(e) { step_new = e.solve(both(c)) }
+            cost_new = square(step_new)
+            if cost_new < (1.0 - 0.4 * alpha) * cost || trial == 4 { break }
+            alpha *= 0.5
+            trial += 1
+        }
+        y = y_new
+        p = p_new
+        if made == 4 || q.solved(c, x, tol, bc_tol) { break }
+        anew = alpha != 1.0
+        if !anew {
+            step = step_new
+            cost = cost_new
+        }
+    }
+    true
+}
+priv fn Problem.solved(q: Problem, c: Collocated, x: [f64], tol: f64, bc_tol: f64) -> bool {
+    let each = if q.complex { q.n / 2 } else { q.n }
+    for i in 0..(x.len() - 1) * each {
+        let g = i / each
+        if !(size_at(c.res, i, q.complex) < 2.0 / 3.0 * (x[g + 1] - x[g]) * 5e-2 * tol * (1.0 + size_at(c.f_middle, i, q.complex))) { return false }
+    }
+    for i in 0..(if q.complex { c.bc.len() / 2 } else { c.bc.len() }) { if !(size_at(c.bc, i, q.complex) < bc_tol) { return false } }
+    true
+}
+/// The root of the mean square of the relative residual over each interval, by Lobatto's rule with five points; at three of them it is 0 or known.
+priv fn Problem.residuals(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, sol: BvpSolution, p: [f64], c: Collocated) -> Vec<f64> {
+    let n = q.n
+    let out = Vec.new<f64>()
+    let there = std.Vec.filled(n, 0.0f64)
+    for i in 0..sol.x.len() - 1 {
+        let h = sol.x[i + 1] - sol.x[i]
+        let middle = sol.x[i] + 0.5 * h
+        let off = 0.5 * h * std.f64.sqrt(3.0 / 7.0)
+        let res = Vec.with_capacity<f64>(n)
+        for v in c.res[i * n..(i + 1) * n] { res.push(1.5 * v / h) }
+        let sum: f64 = 0.0
+        for x in [middle + off, middle - off] {
+            f(x, sol.at(x), p, mut there)
+            let slope = sol.at(x, 1)
+            for j in 0..n { slope[j] -= there[j] }
+            sum += q.relative(slope, there)
+        }
+        out.push(std.f64.sqrt(0.5 * (32.0 / 45.0 * q.relative(res, c.f_middle[i * n..(i + 1) * n]) + 49.0 / 90.0 * sum)))
+    }
+    out
+}
+priv fn Problem.relative(q: Problem, r: [f64], f: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..(if q.complex { r.len() / 2 } else { r.len() }) {
+        let v = size_at(r, i, q.complex) / (1.0 + size_at(f, i, q.complex))
+        sum += v * v
+    }
+    sum
+}
+priv fn states_of(v: [f64], n: u64) -> Vec<Vec<f64>> {
+    let out = Vec.new<Vec<f64>>()
+    for i in 0..v.len() / n { out.push(v[i * n..(i + 1) * n].to_vec()) }
+    out
+}
+priv fn Problem.search(q: Problem, f: (f64, [f64], [f64], mut [f64]) -> () from { f }, bc: ([f64], [f64], [f64], mut [f64]) -> () from { bc }, fun_jac: (f64, [f64], [f64], mut [f64]) -> () from { fun_jac }, bc_jac: ([f64], [f64], [f64], mut [f64]) -> () from { bc_jac }, x0: [f64], y0: [f64], p0: [f64], o: Bvp, tol: f64, bc_tol: f64) -> BvpResult {
+    let (x, y, p, rounds): (Vec<f64>, Vec<f64>, Vec<f64>, u64) = (x0.to_vec(), y0.to_vec(), p0.to_vec(), 0)
+    while true {
+        let regular = q.newton({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, { x, y, p, out => fun_jac(x, y, p, mut out) }, { a, b, p, out => bc_jac(a, b, p, mut out) }, o, tol, bc_tol, x, mut y, mut p)
+        rounds += 1
+        let c = q.collocated({ x, y, p, out => f(x, y, p, mut out) }, { a, b, p, out => bc(a, b, p, mut out) }, x, y, p)
+        let sol = BvpSolution { x: x.clone(), n: q.n, y: y.clone(), yp: c.f.clone() }
+        let rms = q.residuals({ x, y, p, out => f(x, y, p, mut out) }, sol, p, c)
+        let met = true
+        for i in 0..(if q.complex { c.bc.len() / 2 } else { c.bc.len() }) { if !(size_at(c.bc, i, q.complex) <= bc_tol) { met = false } }
+        let finer = Vec.new<f64>()
+        for i in 0..rms.len() {
+            finer.push(x[i])
+            if rms[i] >= 100.0 * tol {
+                finer.push((2.0 * x[i] + x[i + 1]) / 3.0)
+                finer.push((x[i] + 2.0 * x[i + 1]) / 3.0)
+            } else if rms[i] > tol { finer.push(0.5 * (x[i] + x[i + 1])) }
+        }
+        finer.push(x[x.len() - 1])
+        let enough = finer.len() == x.len()
+        let status: BvpStatus = if !regular { .Singular } else if finer.len() > o.max_nodes { .TooManyNodes } else if enough && met { .Converged } else { .BoundaryNotMet }
+        if status != .BoundaryNotMet || (enough && rounds >= 10) {
+            let (ys, yps) = (states_of(y, q.n), states_of(c.f, q.n))
+            return BvpResult { sol, p, x, y: ys, yp: yps, rms_residuals: rms, niter: rounds, status }
+        }
+        if !enough {
+            y = []
+            for t in finer { for v in sol.at(t) { y.push(v) } }
+            x = finer
+        }
+    }
+    BvpResult { sol: BvpSolution { x: x.clone(), n: q.n, y: y.clone(), yp: [] }, p, x, y: [], yp: [], rms_residuals: [], niter: rounds, status: .BoundaryNotMet }
+}

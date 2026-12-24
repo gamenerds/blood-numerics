@@ -1,0 +1,213 @@
+namespace interpolate_check
+
+fn largest(v: replay.Val) -> f64 {
+    let size: f64 = 0.0
+    if v is .List(l) { for x in l { size = std.f64.max(size, largest(x)) } }
+    for z in (v.c() ?? nd.of([0], Vec.new<fourier.Complex>())).data { size = std.f64.max(size, nd.c_abs(z)) }
+    size
+}
+/// The mean distance of knots that differ.
+fn mean_span(t: [f64]) -> f64 {
+    let n: f64 = 0.0
+    for i in 1..t.len() { if t[i] != t[i - 1] { n += 1.0 } }
+    (t[t.len() - 1] - t[0]) / std.f64.max(n, 1.0)
+}
+/// The values of a curve lose what the size of its numbers takes from them, however small they are themselves. A derivative of a
+/// spline loses as much again by dividing by the distance of its knots.
+fn loose(c: replay.Case) -> replay.Loose {
+    // for points 6e-4 apart and lam = 100 SciPy itself is 1.5e-9 off the curve worked out in fractions
+    if c.name == "make_smoothing_spline" && c.has("lam") { return replay.Loose { rel: 1e-8, scale: 1e-8 } }
+    // the search for lam ends where the validation, which is flat there, is least but for rounding: with the last digit of the points
+    // changed SciPy's own coefficients move as much
+    if c.name == "make_smoothing_spline" && !c.has("lam") { return replay.Loose { rel: 1e-5, scale: 1e-5 } }
+    if c.name == "interpn" || c.name == "RegularGridInterpolator.__call__" {
+        let abs = 1e-14 * std.f64.max(largest(c.get("values") ?? replay.Val.None), largest(c.get("self.values") ?? replay.Val.None))
+        return replay.Loose { abs }
+    }
+    // coefficients that would be 0 are what rounding the points leaves
+    if c.name == "make_splrep" || c.name == "make_splprep" || c.name == "splrep" || c.name == "splprep" { return replay.Loose { abs: 1e-14 * largest(c.get("y") ?? c.get("x") ?? replay.Val.None) } }
+    if c.name == "splev" || c.name == "splint" || c.name == "spalde" {
+        let tck = tck_in(c.get("tck") ?? replay.Val.None) ?? return replay.Loose {}
+        let size = largest(replay.vf(tck.c))
+        if c.name == "splint" { return replay.Loose { abs: 1e-14 * size * std.f64.max(1.0, tck.t[tck.t.len() - 1] - tck.t[0]) } }
+        let der = if c.name == "spalde" { tck.k.to_f64() } else { (c.int("der", 0) ?? 0).to_f64() }
+        let out = false
+        for v in (c.f("x") ?? nd.list([0.0])).data { out = out || v < tck.t[0] || v > tck.t[tck.t.len() - 1] }
+        // the first piece runs on for a thousand times its length in some cases, and its terms cancel: SciPy misses
+        // the exact value by as much
+        return replay.Loose { abs: 1e-14 * size * std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(tck.t)), der), scale: if out { 1e-7 } else { 1e-12 } }
+    }
+    // what is left of points that a surface goes through is what rounding leaves
+    if c.name.contains("variateSpline") || c.name == "bisplrep" {
+        let size: f64 = 0.0
+        for name in ["y", "z", "r", "self.y", "self.z", "self.r", "state.c"] { size = std.f64.max(size, largest(c.get(name) ?? replay.Val.None)) }
+        return replay.Loose { abs: 1e-14 * size }
+    }
+    // the equations of these can be nearly singular: `spread` is how far SciPy's own answer moves when the last digits of the
+    // points and values change. AAA stops as soon as it is within `rtol`, so that two answers may differ by as much
+    if c.has("spread") {
+        let size: f64 = 0.0
+        for name in ["self.d", "self.y", "self.yi", "self.values", "self.*"] { size = std.f64.max(size, if name == "self.*" { largest(last_of(c.get(name) ?? replay.Val.None)) } else { largest(c.get(name) ?? replay.Val.None) }) }
+        let near = if c.name.starts_with("AAA") { c.num("self.rtol", std.f64.pow(std.f64.EPSILON, 0.75)) ?? 1e-12 } else { 1e-14 }
+        return replay.Loose { abs: 10.0 * (c.num("spread", 0.0) ?? 0.0) + near * size }
+    }
+    // rounding makes up for the difference of two equal values
+    if c.name == "griddata" || c.name.contains("NDInterpolator") || c.name.starts_with("CloughTocher") { return replay.Loose { abs: 1e-14 * std.f64.max(largest(c.get("values") ?? replay.Val.None), largest(c.get("self.values") ?? replay.Val.None)) } }
+    if !c.name.ends_with(".__call__") { return replay.Loose {} }
+    let size: f64 = 0.0
+    for a in c.args { if a.name == "self.y" || a.name == "self.yi" || c.name == "BSpline.__call__" && a.name == "state.c" { size = std.f64.max(size, largest(a.val)) } }
+    if c.name == "BSpline.__call__" {
+        let nu = c.int("nu", 0) ?? 0
+        let t = (c.f("state.t") ?? nd.list([0.0, 1.0])).data
+        size *= std.f64.pow(std.f64.max(1.0, 1.0 / mean_span(t)), nu.to_f64())
+    }
+    replay.Loose { abs: 1e-14 * size }
+}
+/// Where rounding settles which of two equal spans is split, SciPy's answers for points that differ in the last digit are
+/// recorded as well; one of them has to be ours.
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    let l = loose(c)
+    let got = try { answer(c)? }
+    let also = c.get("also") ?? replay.Val.None
+    if got is .Ok(v) {
+        // SciPy finds the coefficients of splines on a grid by steps that stop when the equations hold to 1e-5; `exact` is its
+        // answer when it solves them
+        if c.has("exact") { if replay.matches(v, c.get("exact") ?? replay.Val.None, l) { return .Agrees } }
+        // what SciPy answers once an error of its own is put right
+        if c.has("mended") { if !replay.matches(v, c.want, l) && replay.matches(v, c.get("mended") ?? replay.Val.None, l) { return .Theirs(c.text("why", "") ?? "") } }
+    }
+    if got is .Ok(v) { if also is .List(others) {
+        if replay.matches(v, c.want, l) { return .Agrees }
+        for w in others { if replay.matches(v, w, l) { return .Theirs(if c.name.contains("NDInterpolator") || c.name.starts_with("CloughTocher") { "the last digits of the points settle whether a corner of a flat triangle is inside" } else { "the last digits of the points settle which knots it takes" }) } }
+        if c.name == "bisplrep" { if as_near(c, v) ?? false { return .Theirs("the last digits of the points settle which knots it takes") } }
+    } }
+    if got is .Ok(v) { if is_rational(c) {
+        if replay.matches(v, c.want, l) || method_of(c) == "" && same_but_for_sign(v, c.want) { return .Agrees }
+        let good = try { rational_agrees(c, v)? }
+        if good is .Ok(yes) { if yes { return if method_of(c) == "" || method_of(c) == "clean_up" { .Theirs("several choices of support points are within the tolerance") } else if c.name.starts_with("Floater") && method_of(c) != "roots" && count_within(c.want) != count_within(v) { .Theirs("poles that are infinite come out finite") } else { .Agrees } } }
+    } }
+    // SciPy answers these points, which do not rise, with coefficients that are all 0
+    if c.name == "InterpolatedUnivariateSpline" && (c.f("x") ?? nd.list([0.0])).shape.len() == 2 { return .Theirs("0 everywhere for points in two dimensions") }
+    if got is .Ok(v) { if (method_of(c) == "roots" || method_of(c) == "solve") && c.has("more") { if same_places(v, c.want, c.get("spread") ?? replay.Val.None, c.get("more") ?? replay.Val.None, false) ?? false { return .Agrees } } }
+    replay.verdict(c, got, l)
+}
+
+fn last_of(v: replay.Val) -> replay.Val { if v is .List(l) { if l.len() > 0 { return l[l.len() - 1].clone() } }
+    v.clone() }
+/// Whether a surface is as near to the points as SciPy's.
+fn as_near(c: replay.Case, v: replay.Val) -> Option<bool> {
+    let (x, y, z) = (c.f("x") ?? return .None, c.f("y") ?? return .None, c.f("z") ?? return .None)
+    let far = [0.0f64, 0.0]
+    let most: f64 = 0.0
+    for q in z.data { most = std.f64.max(most, std.f64.abs(q)) }
+    for which in 0..2 {
+        let w = if which == 0 { v.clone() } else { c.want.clone() }
+        if w is .List(l) {
+            let tck = if l.len() == 5 { l.clone() } else if l[0] is .List(inner) { inner.clone() } else { return .None }
+            let s = interpolate.BivariateSpline { tck: interpolate.Tck2 { tx: (tck[0].f() ?? return .None).data, ty: (tck[1].f() ?? return .None).data, c: (tck[2].f() ?? return .None).data, kx: (tck[3].int() ?? return .None).to_u64(), ky: (tck[4].int() ?? return .None).to_u64() }, fp: .None, ier: 0 }
+            let found = s.ev(x.reshape([-1]), y.reshape([-1]))
+            for i in 0..z.data.len() { far[which] = std.f64.max(far[which], std.f64.abs(found.data[i] - z.data[i])) }
+        }
+    }
+    .Some(far[0] <= 2.0 * far[1] + 1e-13 * most)
+}
+
+fn is_rational(c: replay.Case) -> bool { c.name.starts_with("AAA") || c.name == "FloaterHormannInterpolator.poles" || c.name == "FloaterHormannInterpolator.roots" || c.name == "FloaterHormannInterpolator.residues" }
+/// The weights of a rational function may all be turned by the same complex number of length 1. They are the direction in which a
+/// matrix is least, which rounding moves the more the smaller the next direction is.
+fn same_but_for_sign(v: replay.Val, w: replay.Val) -> bool {
+    let (mine, theirs) = (field(v, "weights") ?? return false, field(w, "weights") ?? return false)
+    let (a, b) = (mine.c() ?? return false, theirs.c() ?? return false)
+    for name in ["points", "values"] { if !replay.matches(field(v, name) ?? return false, field(w, name) ?? return false, replay.Loose {}) { return false } }
+    if a.data.len() != b.data.len() { return false }
+    let way = fourier.Complex { re: 0.0, im: 0.0 }
+    for i in 0..a.data.len() { way = way.add(b.data[i].mul(nd.Field.mirror(a.data[i]))) }
+    way = way.scale(1.0 / nd.c_abs(way))
+    let turned = Vec.new<fourier.Complex>()
+    for z in a.data { turned.push(z.mul(way)) }
+    replay.matches(replay.vc(nd.list(turned)), replay.vc(b), replay.Loose { rel: 1e-4, scale: 1e-6 })
+}
+/// Where rounding settles more than the last digits: the poles of a rational function are compared without their order, each as
+/// exactly as SciPy's own stay when the last digits of the points change, and `AAA` by how near it comes to the samples.
+fn rational_agrees(c: replay.Case, v: replay.Val) -> bool fails { replay.Skip } {
+    let how = method_of(c)
+    let m = makers(c)
+    if how == "" || how == "clean_up" {
+        let (x, y) = (m.get("x")?.c()?.data, m.get("y")?.c()?.data)
+        let (mine, theirs) = (farthest(v, x, y)?, farthest(c.want, x, y)?)
+        // SciPy keeps 35 to 41 of 60 points of the recorded `clean_up` when the last digits change, with errors up to 2e-12
+        let usual = std.f64.pow(std.f64.EPSILON, 0.75)
+        let near = if how == "" { some_number(m, "rtol")? ?? usual } else { usual }
+        let (a, b) = (field(v, "weights")?.c()?.data.len(), field(c.want, "weights")?.c()?.data.len())
+        return mine <= std.f64.max(near * largest(m.get("y")?), 2.0 * theirs) && (a <= b + 2 || how == "clean_up")
+    }
+    if how == "poles" || how == "roots" || how == "residues" { return same_places(v, c.want, c.get("spread")?, c.get("more")?, c.name.starts_with("Floater") && how != "roots")? }
+    fail .Skip
+}
+/// `spread` is how far each of SciPy's numbers moves, and `more` how many others there may be. `infinite` says that SciPy's
+/// rounding can make infinite numbers finite.
+fn same_places(v: replay.Val, want: replay.Val, spreads: replay.Val, more: replay.Val, infinite: bool) -> bool fails { replay.Skip } {
+    if v is .List(a) { if want is .List(b) { if spreads is .List(s) {
+        for i in 0..b.len() { if !same_places(a[i], b[i], s[i], if more is .List(m) { m[i].clone() } else { .Int(more.shape()?[i].to_i64()) }, infinite)? { return false } }
+        return a.len() == b.len()
+    } } }
+    let (mine, theirs, spread) = (without_nan(v)?, without_nan(want)?, Vec.new<f64>())
+    if v.c()?.data.len() - mine.len() != want.c()?.data.len() - theirs.len() { return false }
+    for i in 0..want.c()?.data.len() { if !std.f64.is_nan(want.c()?.data[i].re) && !std.f64.is_nan(want.c()?.data[i].im) { spread.push(spreads.f()?.data[i]) } }
+    let taken = std.Vec.filled(mine.len(), false)
+    // those that rounding alone puts somewhere, the ones that are infinitely far away among them
+    let lost = more.int()?
+    // the surest first, so that a vague one does not take the place of another
+    for at in nd.list(spread).argsort(-1).data {
+        let j = at.to_u64()
+        let size = nd.c_abs(theirs[j])
+        // with d = 3 on an even grid three of the poles are infinite, which SciPy's rounding makes finite at times
+        if infinite && theirs.len() == mine.len() + 3 && size > 1e3 { continue }
+        let best: Option<u64> = .None
+        for i in 0..mine.len() { if !taken[i] { if best is .Some(b) { if nd.c_abs(mine[i].sub(theirs[j])) < nd.c_abs(mine[b].sub(theirs[j])) { best = .Some(i) } } else { best = .Some(i) } } }
+        if best is .Some(i) { if nd.c_abs(mine[i].sub(theirs[j])) <= 1e-9 * size + 1e-13 + 10.0 * spread[j] {
+            taken[i] = true
+            continue
+        } }
+        // two numbers for the same place count as one
+        let twice = false
+        for i in 0..theirs.len() { twice = twice || i != j && nd.c_abs(theirs[i].sub(theirs[j])) <= 1e-7 * size }
+        if !twice && !(spread[j] > 0.01 * size) { return false }
+        lost += 1
+    }
+    let left: i64 = 0
+    for yes in taken { if !yes { left += 1 } }
+    left <= lost
+}
+fn without_nan(v: replay.Val) -> Vec<fourier.Complex> fails { replay.Skip } {
+    let out = Vec.new<fourier.Complex>()
+    for z in v.c()?.data { if !std.f64.is_nan(z.re) && !std.f64.is_nan(z.im) { out.push(z) } }
+    out
+}
+fn plain<T: nd.Field + Copy>(v: T) -> fourier.Complex {
+    let (re, im) = nd.Field.halves(v)
+    fourier.Complex { re, im }
+}
+/// The largest error of a rational function at the samples.
+fn farthest(v: replay.Val, x: [fourier.Complex], y: [fourier.Complex]) -> f64 fails { replay.Skip } {
+    let (s, f, w) = (field(v, "points")?.c()?.data, field(v, "values")?.c()?.data, field(v, "weights")?.c()?.data)
+    let most: f64 = 0.0
+    for i in 0..x.len() {
+        if !std.f64.is_finite(y[i].re) || !std.f64.is_finite(y[i].im) { continue }
+        let (above, below) = (fourier.Complex { re: 0.0, im: 0.0 }, fourier.Complex { re: 0.0, im: 0.0 })
+        let hit = false
+        for j in 0..s.len() {
+            let off = x[i].sub(s[j])
+            if off.re == 0.0 && off.im == 0.0 {
+                hit = true
+                continue
+            }
+            let part = nd.c_div(w[j], off)
+            below = below.add(part)
+            above = above.add(part.mul(f[j]))
+        }
+        if !hit { most = std.f64.max(most, nd.c_abs(nd.c_div(above, below).sub(y[i]))) }
+    }
+    most
+}
+fn count_within(v: replay.Val) -> u64 { (v.c() ?? nd.of([0], Vec.new<fourier.Complex>())).data.len() }

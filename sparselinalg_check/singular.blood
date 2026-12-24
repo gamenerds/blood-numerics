@@ -1,0 +1,124 @@
+namespace sparselinalg_check
+
+/// Values that go up, and their vectors as columns when they were asked for.
+struct Side { s: Vec<f64>, u: Option<nd.Array<fourier.Complex>>, vh: Option<nd.Array<fourier.Complex>> }
+fn svd_once<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, turn: u64) -> Option<Side> fails { replay.Skip } {
+    let given = csr<T>(c.get("A")?)?
+    let a = if turn == 0 { given } else { sparse.Csr { rows: given.rows, cols: given.cols, indptr: given.indptr.clone(), indices: given.indices.clone(), data: shaken<T>(given.data, turn) } }
+    let v0: Option<Vec<T>> = if c.has("v0") { .Some(list<T>(c.get("v0")?)?) } else { .None }
+    let solver: sparselinalg.SvdSolver = match c.text("solver", "arpack")? {
+        "propack" => .Propack,
+        "lobpcg" => .Lobpcg,
+        _ => .Arpack,
+    }
+    let vectors = wanted_vectors(c)?
+    let o = sparselinalg.Svds { k: c.int("k", 6)?.to_u64(), ncv: limit(c, "ncv")?, tol: c.num("tol", 0.0)?, which: which_of(c, "LM")?, v0, maxiter: limit(c, "maxiter")?, vectors, solver, seed: turn + 1 }
+    let tried: Option<sparselinalg.SvdsAnswer<T>> = try sparselinalg.svds(a, o)
+    if tried is .Some(e) {
+        let u: Option<nd.Array<fourier.Complex>> = if vectors is .Both | .U { .Some(nd.of(e.u.shape, full_complex(e.u.data))) } else { .None }
+        let vh: Option<nd.Array<fourier.Complex>> = if vectors is .Both | .Vh { .Some(nd.of(e.vh.shape, full_complex(e.vh.data))) } else { .None }
+        return .Some(Side { s: e.s.clone(), u, vh })
+    }
+    .None
+}
+fn wanted_vectors(c: replay.Case) -> sparselinalg.Vectors fails { replay.Skip } {
+    if !c.has("return_singular_vectors") { return .Both }
+    if c.get("return_singular_vectors")? is .Text(t) { return if t == "u" { .U } else { .Vh } }
+    if c.flag("return_singular_vectors", true)? { .Both } else { .None }
+}
+fn recorded_side(v: replay.Val) -> Side fails { replay.Skip } {
+    if v is .List(l) {
+        let u: Option<nd.Array<fourier.Complex>> = if l[0] is .None { .None } else { .Some(l[0].c()?) }
+        let vh: Option<nd.Array<fourier.Complex>> = if l[2] is .None { .None } else { .Some(l[2].c()?) }
+        return Side { s: list<f64>(l[1])?, u, vh }
+    }
+    Side { s: list<f64>(v)?, u: .None, vh: .None }
+}
+/// How far the triplets are from being ones of A: the largest of |A v - s u| and |A^H u - s v|, of |s - |A^H u|| when only u is there, and of how much
+/// the vectors are not square to each other.
+fn off_by(a: sparse.Csr<fourier.Complex>, e: Side) -> f64 {
+    let most = 0.0
+    let k = e.s.len()
+    let size = sparselinalg.norm(a)
+    if e.u is .Some(u) { most = std.f64.max(most, size * unsquare(u)) }
+    if e.vh is .Some(vh) { most = std.f64.max(most, size * unsquare(nd.turn_h(vh))) }
+    for j in 0..k {
+        let (x, y) = (Vec.new<fourier.Complex>(), Vec.new<fourier.Complex>())
+        if e.u is .Some(u) { x = column(u, j) }
+        if e.vh is .Some(vh) { y = column(nd.turn_h(vh), j) }
+        if y.len() > 0 {
+            let p = sparselinalg.times(a, y)
+            for i in 0..x.len() { p[i] = p[i].sub(x[i].scale(e.s[j])) }
+            most = std.f64.max(most, if x.len() > 0 { sparselinalg.length(p) } else { std.f64.abs(sparselinalg.length(p) - e.s[j]) })
+        }
+        if x.len() > 0 {
+            let p = sparselinalg.times_h(a, x)
+            for i in 0..y.len() { p[i] = p[i].sub(y[i].scale(e.s[j])) }
+            most = std.f64.max(most, if y.len() > 0 { sparselinalg.length(p) } else { std.f64.abs(sparselinalg.length(p) - e.s[j]) })
+        }
+    }
+    most
+}
+fn unsquare(u: nd.Array<fourier.Complex>) -> f64 {
+    let g = nd.matmul(nd.turn_h(u), u)
+    let k = g.shape[0]
+    let most = 0.0
+    for i in 0..k { for j in 0..k { most = std.f64.max(most, far(g.data[i * k + j].sub(fourier.complex(if i == j { 1.0 } else { 0.0 }, 0.0)))) } }
+    most
+}
+fn gap_of(x: [f64], y: [f64]) -> f64 {
+    let most = 0.0
+    for i in 0..x.len() { most = std.f64.max(most, std.f64.abs(x[i] - y[i])) }
+    most
+}
+fn alike(ours: Side, theirs: Side, a: sparse.Csr<fourier.Complex>, share: f64, least: f64) -> replay.Verdict {
+    if ours.s.len() != theirs.s.len() { return .Differs("$(ours.s.len()) values, not $(theirs.s.len())", "") }
+    for i in 0..ours.s.len() {
+        let gap = std.f64.abs(ours.s[i] - theirs.s[i])
+        if !(gap <= share * theirs.s[i] + least) { return .Differs("value $i of ${ours.s.len()}: ${ours.s[i]}, not ${theirs.s[i]}, least $least", "") }
+    }
+    if ours.u is .Some(u) { if theirs.u is .Some(t) { if u.shape != t.shape { return .Differs("shape of u", "") } } else { return .Differs("u", "") } }
+    if ours.vh is .Some(v) { if theirs.vh is .Some(t) { if v.shape != t.shape { return .Differs("shape of vh", "") } } else { return .Differs("vh", "") } }
+    let (x, y) = (off_by(a, ours), off_by(a, theirs))
+    if x <= std.f64.max(10.0 * y, 10.0 * least) { .Agrees } else { .Differs("vectors miss by $x, scipy's by $y", "") }
+}
+/// Judged by the values and by how well the vectors fit A, as `eigen` does. Scipy finds the squares of the values by two of its solvers, so the small ones
+/// are good to the root of a last digit only. Where the two differ the values of the whole matrix say who is right.
+fn singular<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    c.only(["A", "k", "ncv", "tol", "which", "v0", "maxiter", "return_singular_vectors", "solver", "rng", "random_state", "options"])?
+    let given = csr<T>(c.get("A")?)?
+    let a = all_complex(given)
+    let k = c.int("k", 6)?.to_u64()
+    let fell = c.name.ends_with(".fails")
+    let ours = svd_once<T>(c, 0)?
+    let size = sparselinalg.norm(given)
+    let least = 1e-11 * size
+    let share = std.f64.max(l.rel, 10.0 * c.num("tol", 0.0)?)
+    if fell && ours is .None { return .Agrees }
+    let theirs = if fell { Side { s: [], u: .None, vh: .None } } else { recorded_side(c.want)? }
+    let first: replay.Verdict = .Differs("ours failed", "")
+    if !fell { if ours is .Some(e) { first = alike(e, theirs, a, share, least) } }
+    if first is .Agrees { return first }
+    let found = nd.svdvals(dense(a)) ?? return first
+    let all = nd.sorted(found.data)
+    let true_ones = if which_of(c, "LM")? is .LM { all[all.len() - k..all.len()].to_vec() } else { all[0..k].to_vec() }
+    // a value is off by the square of what its vector is, and `tol` squared is what the value may be off
+    let right = false
+    if ours is .Some(e) { right = gap_of(e.s, true_ones) <= share * size + 1e-10 * size && off_by(a, e) <= (1e-7 + c.num("tol", 0.0)?) * size }
+    if right && fell { return .Theirs("gave up") }
+    if right && (gap_of(theirs.s, true_ones) > 1e-9 * size || off_by(a, theirs) > 1e-7 * size) { return .Theirs(if c.text("solver", "arpack")? == "propack" { "not the singular values of A" } else { "not yet found" }) }
+    // scipy's PROPACK gives 0 for what it has not found by the last round and does not say so; ours says so
+    if !fell && ours is .None && gap_of(theirs.s, true_ones) > 1e-9 * size { return .Theirs("not the singular values of A, ours gives up") }
+    // neither is right: the start or rounding decides
+    let (wide, met): (f64, bool) = (0.0, false)
+    for turn in 1u64..41 {
+        if svd_once<T>(c, turn)? is .Some(other) {
+            if ours is .Some(e) { wide = std.f64.max(wide, gap_of(e.s, other.s)) }
+            if !fell && !met { met = alike(other, theirs, a, share, least) is .Agrees }
+        } else if fell { met = true }
+    }
+    if !fell && !met { if ours is .Some(e) { met = gap_of(e.s, theirs.s) <= 10.0 * wide } }
+    if met { return if wide > 1e-3 * size || fell { .Theirs("rounding or the start decides") } else { .Agrees } }
+    if first is .Differs(what, _) { return .Differs("$what; scipy off by ${gap_of(theirs.s, true_ones)}", "") }
+    first
+}

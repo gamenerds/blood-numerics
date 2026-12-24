@@ -1,0 +1,324 @@
+namespace interpolate
+
+/// Points that stand in no order. With `rescale` each coordinate is shifted by its mean and divided by its range.
+struct Moved { by: Vec<f64>, scale: Vec<f64> }
+fn moved_for(points: nd.Array<f64>, rescale: bool) -> Option<Moved> {
+    if !rescale { return .None }
+    let (n, m) = (points.shape[0], points.shape[1])
+    let q = Moved { by: [], scale: [] }
+    for k in 0..m {
+        let (low, high, sum) = (std.f64.INFINITY, -std.f64.INFINITY, 0.0f64)
+        for i in 0..n {
+            let v = points.data[i * m + k]
+            low = std.f64.min(low, v)
+            high = std.f64.max(high, v)
+            sum += v
+        }
+        q.by.push(sum / n.to_f64())
+        q.scale.push(if high > low { high - low } else { 1.0 })
+    }
+    .Some(q)
+}
+/// The places as rows, moved as the points were.
+fn as_rows(x: nd.Array<f64>, m: u64, how: Option<Moved>) -> nd.Array<f64> {
+    assert x.shape.len() > 0 && x.shape[x.shape.len() - 1] == m
+    let data = x.data.clone()
+    if how is .Some(q) { for i in 0..data.len() { data[i] = (data[i] - q.by[i % m]) / q.scale[i % m] } }
+    nd.of([data.len() / m, m], data)
+}
+fn front_of(x: nd.Array<f64>, rest: [u64]) -> Vec<u64> {
+    let shape = x.shape[0..x.shape.len() - 1].to_vec()
+    for s in rest { shape.push(s) }
+    shape
+}
+
+/// Each place has the value of the nearest point.
+pub struct NearestNDInterpolator<T> {
+    pub tree: spatial.KDTree
+    pub values: nd.Array<T>
+    priv how: Option<Moved>
+}
+/// `points` has a point in each row, and `values` a value for each point, or several in further dimensions.
+pub fn NearestNDInterpolator.new<T: Copy>(points: nd.Array<f64>, values: nd.Array<T>, rescale: bool = false, tree_options: spatial.Build = spatial.Build {}) -> NearestNDInterpolator<T> fails { Error } {
+    assert points.shape.len() == 2 && points.shape[1] > 1 && values.shape.len() > 0 && values.shape[0] == points.shape[0]
+    if !all_finite(points.data) { fail .NotFinite }
+    let how = moved_for(points, rescale)
+    NearestNDInterpolator { tree: spatial.KDTree.new(as_rows(points, points.shape[1], how), tree_options), values: values.clone(), how }
+}
+/// The values at the points along the last dimension of `x`; nan where no point is as near as `query_options` wants it.
+pub fn NearestNDInterpolator.at<T: nd.Num + nd.Field + Copy>(q: NearestNDInterpolator<T>, x: nd.Array<f64>, query_options: spatial.Near = spatial.Near {}) -> nd.Array<T> fails { Error } {
+    if !all_finite(x.data) { fail .NotFinite }
+    let n = q.values.shape[0]
+    let near = q.tree.query(as_rows(x, q.tree.m, q.how), 1, query_options)
+    let wide = q.values.data.len() / std.num.max(n, 1)
+    let out = Vec.with_capacity<T>(near.i.data.len() * wide)
+    for r in near.i.data {
+        let i = r.to_u64()
+        for c in 0..wide { out.push(if i < n { q.values.data[i * wide + c].clone() } else { no_number() }) }
+    }
+    nd.of(front_of(x, q.values.shape[1..q.values.shape.len()]), out)
+}
+
+/// Triangles, or simplices in more dimensions, with a value at each corner.
+pub struct Mesh<T> {
+    /// What places outside of the points get; nan unless given.
+    pub fill_value: Option<T> = .None
+    /// Move and scale the coordinates to the same range first.
+    pub rescale: bool = false
+}
+fn plain_mesh<T>() -> Mesh<T> { Mesh {} }
+fn triangles(points: nd.Array<f64>) -> spatial.Delaunay fails { Error } {
+    assert points.shape.len() == 2 && points.shape[1] > 1
+    if !all_finite(points.data) { fail .NotFinite }
+    spatial.Delaunay.new(points) ?? fail .Singular
+}
+/// The simplex of each row of x, and its barycentric coordinates there.
+fn within(t: spatial.Delaunay, x: nd.Array<f64>, tolerance: f64) -> (Vec<i64>, Vec<f64>) {
+    assert tolerance > 0.0
+    let m = t.ndim
+    let own = t.find_simplex(x, tol: 100.0 * std.f64.EPSILON * tolerance).data.clone()
+    let out = Vec.with_capacity<f64>(own.len() * (m + 1))
+    for i in 0..own.len() {
+        let last: f64 = 1.0
+        for k in 0..m {
+            let v: f64 = 0.0
+            if own[i] >= 0 {
+                let from = own[i].to_u64() * (m + 1) * m
+                for j in 0..m { v += t.transform.data[from + k * m + j] * (x.data[i * m + j] - t.transform.data[from + m * m + j]) }
+            }
+            last -= v
+            out.push(v)
+        }
+        out.push(last)
+    }
+    (own, out)
+}
+
+/// Linear between the corners of the simplices of a Delaunay triangulation.
+pub struct LinearNDInterpolator<T> {
+    pub tri: spatial.Delaunay
+    pub values: nd.Array<T>
+    pub fill_value: T
+    priv how: Option<Moved>
+}
+/// `points` has a point in each row, and `values` a value for each point, or several in further dimensions. Places outside of
+/// the points get `fill_value`.
+pub fn LinearNDInterpolator.new<T: nd.Num + nd.Field + Copy>(points: nd.Array<f64>, values: nd.Array<T>, o: Mesh<T> = plain_mesh<T>()) -> LinearNDInterpolator<T> fails { Error } {
+    let how = moved_for(points, o.rescale)
+    let q = LinearNDInterpolator.on(triangles(as_rows(points, points.shape[1], how))?, values, (o.fill_value ?? no_number()).clone())
+    q.how = how
+    q
+}
+/// With a triangulation that is there already.
+pub fn LinearNDInterpolator.on<T: nd.Num + nd.Field + Copy>(tri: spatial.Delaunay, values: nd.Array<T>, fill_value: T = no_number<T>()) -> LinearNDInterpolator<T> {
+    assert values.shape.len() > 0 && values.shape[0] == tri.npoints
+    LinearNDInterpolator { tri: tri.clone(), values: values.clone(), fill_value: fill_value.clone(), how: .None }
+}
+/// The values at the points along the last dimension of `x`. A place may lie as far outside of a simplex as rounding, times
+/// `simplex_tolerance`, makes it.
+pub fn LinearNDInterpolator.at<T: nd.Num + nd.Field + Copy>(q: LinearNDInterpolator<T>, x: nd.Array<f64>, simplex_tolerance: f64 = 1.0) -> nd.Array<T> {
+    let m = q.tri.ndim
+    let (own, b) = within(q.tri, as_rows(x, m, q.how), simplex_tolerance)
+    let wide = q.values.data.len() / q.tri.npoints
+    let out = Vec.with_capacity<T>(own.len() * wide)
+    for i in 0..own.len() { for c in 0..wide {
+        if own[i] < 0 {
+            out.push(q.fill_value.clone())
+            continue
+        }
+        let sum = nd.Num.zero<T>()
+        for k in 0..m + 1 { sum = nd.Num.plus(sum, nd.Field.grown(q.values.data[q.tri.simplices.data[own[i].to_u64() * (m + 1) + k].to_u64() * wide + c], b[i * (m + 1) + k])) }
+        out.push(sum)
+    } }
+    nd.of(front_of(x, q.values.shape[1..q.values.shape.len()]), out)
+}
+
+pub struct Gradients {
+    /// The two slopes stand in the last dimension.
+    pub gradients: nd.Array<f64>
+    /// Whether the search came to an end for every function.
+    pub converged: bool
+}
+/// The slopes at the points of a triangulation in the plane that bend the cubics along its edges least, found point after point
+/// again and again (Nielson 1983, Renka and Cline 1984).
+pub fn estimate_gradients_2d_global(tri: spatial.Delaunay, y: nd.Array<f64>, maxiter: u64 = 400, tol: f64 = 1e-6) -> Gradients {
+    let n = tri.npoints
+    assert tri.ndim == 2 && y.shape.len() > 0 && y.shape[0] == n
+    let near = tri.vertex_neighbor_vertices()
+    let wide = y.data.len() / n
+    let out = std.Vec.filled(n * wide * 2, 0.0f64)
+    let x = tri.points.data.view_of()
+    let all = true
+    for c in 0..wide {
+        let done = false
+        for _ in 0..maxiter {
+            let error: f64 = 0.0
+            for i in 0..n {
+                let (xx, xy, yy, sx, sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+                for at in near.indptr.data[i].to_u64()..near.indptr.data[i + 1].to_u64() {
+                    let j = near.indices.data[at].to_u64()
+                    let (ex, ey) = (x[2 * j] - x[2 * i], x[2 * j + 1] - x[2 * i + 1])
+                    let long = std.f64.sqrt(ex * ex + ey * ey)
+                    let cube = long * long * long
+                    let slope = -ex * out[(j * wide + c) * 2] - ey * out[(j * wide + c) * 2 + 1]
+                    xx += 4.0 * ex * ex / cube
+                    xy += 4.0 * ex * ey / cube
+                    yy += 4.0 * ey * ey / cube
+                    let pull = 6.0 * (y.data[i * wide + c] - y.data[j * wide + c]) - 2.0 * slope
+                    sx += pull * ex / cube
+                    sy += pull * ey / cube
+                }
+                let det = xx * yy - xy * xy
+                let (rx, ry) = ((yy * sx - xy * sy) / det, (xx * sy - xy * sx) / det)
+                let own = (i * wide + c) * 2
+                let change = std.f64.max(std.f64.abs(out[own] + rx), std.f64.abs(out[own + 1] + ry))
+                out[own] = -rx
+                out[own + 1] = -ry
+                error = std.f64.max(error, change / std.f64.max(1.0, std.f64.max(std.f64.abs(rx), std.f64.abs(ry))))
+            }
+            if error < tol {
+                done = true
+                break
+            }
+        }
+        all = all && done
+    }
+    let shape = y.shape.clone()
+    shape.push(2)
+    Gradients { gradients: nd.of(shape, out), converged: all }
+}
+
+pub struct CloughTocher<T> {
+    /// What places outside of the points get; nan unless given.
+    pub fill_value: Option<T> = .None
+    /// How exact the slopes at the points have to be, and after how many rounds to stop.
+    pub tol: f64 = 1e-6
+    pub maxiter: u64 = 400
+    pub rescale: bool = false
+}
+fn plain_clough<T>() -> CloughTocher<T> { CloughTocher {} }
+/// Cubic pieces on triangles that meet without a crease (Alfeld 1984, Farin 1986).
+pub struct CloughTocher2DInterpolator<T> {
+    pub tri: spatial.Delaunay
+    pub values: nd.Array<T>
+    /// The slopes at the points; those of the real and of the imaginary parts stand side by side.
+    pub grad: Gradients
+    pub fill_value: T
+    priv how: Option<Moved>
+}
+/// `points` has a point in the plane in each row, and `values` a value for each point, or several in further dimensions.
+pub fn CloughTocher2DInterpolator.new<T: nd.Num + nd.Field + Copy>(points: nd.Array<f64>, values: nd.Array<T>, o: CloughTocher<T> = plain_clough<T>()) -> CloughTocher2DInterpolator<T> fails { Error } {
+    let how = moved_for(points, o.rescale)
+    let q = CloughTocher2DInterpolator.on(triangles(as_rows(points, points.shape[1], how))?, values, o)
+    q.how = how
+    q
+}
+/// With a triangulation that is there already.
+pub fn CloughTocher2DInterpolator.on<T: nd.Num + nd.Field + Copy>(tri: spatial.Delaunay, values: nd.Array<T>, o: CloughTocher<T> = plain_clough<T>()) -> CloughTocher2DInterpolator<T> {
+    assert values.shape.len() > 0 && values.shape[0] == tri.npoints && tri.ndim == 2
+    let flat = flattened(values.data)
+    let shape: Vec<u64> = [tri.npoints, flat.len() / tri.npoints]
+    CloughTocher2DInterpolator { tri: tri.clone(), values: values.clone(), grad: estimate_gradients_2d_global(tri, nd.of(shape, flat), o.maxiter, o.tol), fill_value: (o.fill_value ?? no_number()).clone(), how: .None }
+}
+/// The values at the points along the last dimension of `x`.
+pub fn CloughTocher2DInterpolator.at<T: nd.Num + nd.Field + Copy>(q: CloughTocher2DInterpolator<T>, x: nd.Array<f64>, simplex_tolerance: f64 = 1.0) -> nd.Array<T> {
+    let (own, b) = within(q.tri, as_rows(x, 2, q.how), simplex_tolerance)
+    let f = flattened(q.values.data)
+    let cols = f.len() / q.tri.npoints
+    let out = Vec.with_capacity<f64>(own.len() * cols)
+    let fill = flattened([q.fill_value.clone()])
+    for i in 0..own.len() {
+        if own[i] < 0 {
+            for c in 0..cols { out.push(fill[c % fill.len()]) }
+            continue
+        }
+        let s = own[i].to_u64()
+        let g = across(q.tri, s)
+        for c in 0..cols { out.push(clough_tocher(q.tri, s, g, b[i * 3..(i + 1) * 3], f, q.grad.gradients.data, cols, c)) }
+    }
+    nd.of(front_of(x, q.values.shape[1..q.values.shape.len()]), unflattened(out))
+}
+/// For each edge of a triangle the direction in which the slope across it is linear: towards the middle of the triangle on the
+/// other side, so that scaling the plane does not change the surface.
+fn across(t: spatial.Delaunay, s: u64) -> [f64; 3] {
+    let g = [-0.5f64, -0.5, -0.5]
+    let m = t.transform.data[s * 6..(s + 1) * 6]
+    for k in 0..3 {
+        let other = t.neighbors.data[3 * s + k]
+        if other == -1 { continue }
+        let (x, y) = (0.0f64, 0.0f64)
+        for i in 0..3 {
+            let p = t.simplices.data[3 * other.to_u64() + i].to_u64()
+            x += t.points.data[2 * p]
+            y += t.points.data[2 * p + 1]
+        }
+        let (dx, dy) = (x / 3.0 - m[4], y / 3.0 - m[5])
+        let (c0, c1) = (m[0] * dx + m[1] * dy, m[2] * dx + m[3] * dy)
+        let c = [c0, c1, 1.0 - c0 - c1]
+        let (a, b) = (c[(k + 1) % 3], c[(k + 2) % 3])
+        g[k] = (2.0 * b + a - 1.0) / (2.0 - 3.0 * b - 3.0 * a)
+    }
+    g
+}
+/// The surface over the triangle s at the barycentric coordinates b. Its three parts are cubics in Bernstein form; c[ijkl] is the
+/// coefficient of the powers i, j, k of the corners and l of the middle.
+fn clough_tocher(t: spatial.Delaunay, s: u64, g: [f64; 3], b: [f64], f: [f64], slopes: [f64], cols: u64, c: u64) -> f64 {
+    let p = [0u64, 0, 0]
+    for k in 0..3 { p[k] = t.simplices.data[3 * s + k].to_u64() }
+    let at = t.points.data.view_of()
+    // the slope at the corner i along the edge from corner i to corner j
+    let along = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 { for j in 0..3 {
+        let from = (p[i] * cols + c) * 2
+        along[i * 3 + j] = slopes[from] * (at[2 * p[j]] - at[2 * p[i]]) + slopes[from + 1] * (at[2 * p[j] + 1] - at[2 * p[i] + 1])
+    } }
+    let (c3000, c0300, c0030) = (f[p[0] * cols + c], f[p[1] * cols + c], f[p[2] * cols + c])
+    let (c2100, c2010) = ((along[1] + 3.0 * c3000) / 3.0, (along[2] + 3.0 * c3000) / 3.0)
+    let (c1200, c0210) = ((along[3] + 3.0 * c0300) / 3.0, (along[5] + 3.0 * c0300) / 3.0)
+    let (c1020, c0120) = ((along[6] + 3.0 * c0030) / 3.0, (along[7] + 3.0 * c0030) / 3.0)
+    let c2001 = (c2100 + c2010 + c3000) / 3.0
+    let c0201 = (c1200 + c0300 + c0210) / 3.0
+    let c0021 = (c1020 + c0120 + c0030) / 3.0
+    let c0111 = (g[0] * (-c0300 + 3.0 * c0210 - 3.0 * c0120 + c0030) + (-c0300 + 2.0 * c0210 - c0120 + c0021 + c0201)) / 2.0
+    let c1011 = (g[1] * (-c0030 + 3.0 * c1020 - 3.0 * c2010 + c3000) + (-c0030 + 2.0 * c1020 - c2010 + c2001 + c0021)) / 2.0
+    let c1101 = (g[2] * (-c3000 + 3.0 * c2100 - 3.0 * c1200 + c0300) + (-c3000 + 2.0 * c2100 - c1200 + c2001 + c0201)) / 2.0
+    let c1002 = (c1101 + c1011 + c2001) / 3.0
+    let c0102 = (c1101 + c0111 + c0201) / 3.0
+    let c0012 = (c1011 + c0111 + c0021) / 3.0
+    let c0003 = (c1002 + c0102 + c0012) / 3.0
+    // the part away from the corner whose coordinate is least
+    let low = std.f64.min(std.f64.min(b[0], b[1]), b[2])
+    let (x, y, z, w) = (b[0] - low, b[1] - low, b[2] - low, 3.0 * low)
+    x * x * x * c3000 + y * y * y * c0300 + z * z * z * c0030 + w * w * w * c0003 +
+        3.0 * (x * x * (y * c2100 + z * c2010 + w * c2001) + y * y * (x * c1200 + z * c0210 + w * c0201) + z * z * (x * c1020 + y * c0120 + w * c0021) + w * w * (x * c1002 + y * c0102 + z * c0012)) +
+        6.0 * (w * (x * y * c1101 + x * z * c1011 + y * z * c0111))
+}
+
+@derive(Copy, Eq)
+pub enum ScatterMethod { Nearest, Linear, Cubic }
+pub struct Griddata<T> {
+    pub method: ScatterMethod = .Linear
+    /// What places outside of the points get; nan unless given. The nearest point needs none.
+    pub fill_value: Option<T> = .None
+    pub rescale: bool = false
+    pub simplex_tolerance: f64 = 1.0
+}
+fn plain_griddata<T>() -> Griddata<T> { Griddata {} }
+/// The values at `xi` from values at scattered points. Points of one dimension may come as a list; otherwise the last dimension
+/// of `points` and of `xi` has the coordinates. `Cubic` is for one or two dimensions.
+pub fn griddata<T: nd.Num + nd.Field + Copy>(points: nd.Array<f64>, values: nd.Array<T>, xi: nd.Array<f64>, o: Griddata<T> = plain_griddata<T>()) -> nd.Array<T> fails { Error } {
+    if points.shape.len() < 2 || points.shape[1] == 1 {
+        let kind: Kind = match o.method {
+            .Nearest => .Nearest,
+            .Linear => .Linear,
+            .Cubic => .Cubic,
+        }
+        let fill: Fill<T> = if o.method == .Nearest { .Extrapolate } else { .Value(nd.scalar((o.fill_value ?? no_number()).clone())) }
+        return interp1d(points.data, values, kind: kind, axis: 0, bounds_error: .Some(false), fill_value: fill)?.at(xi)?
+    }
+    match o.method {
+        .Nearest => NearestNDInterpolator.new(points, values, o.rescale)?.at(xi)?,
+        .Linear => LinearNDInterpolator.new(points, values, fill_value: o.fill_value.clone(), rescale: o.rescale)?.at(xi, o.simplex_tolerance),
+        .Cubic => CloughTocher2DInterpolator.new(points, values, fill_value: o.fill_value.clone(), rescale: o.rescale)?.at(xi, o.simplex_tolerance),
+    }
+}

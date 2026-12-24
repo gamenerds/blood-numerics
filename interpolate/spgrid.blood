@@ -1,0 +1,316 @@
+namespace interpolate
+
+/// Points on a sphere where circles around the poles meet half circles from pole to pole (fpspgr of FITPACK). `smooth` tells
+/// for either pole whether the surface has a tangent plane there.
+struct Globe { a: Side, b: Side, r: Vec<f64>, smooth: (bool, bool) }
+/// Whether the value at a pole is given (1), is to be near to one that is given (0) or free (-1), and whether the slopes are 0.
+struct Held { first: i64, first_flat: bool, last: i64, last_flat: bool }
+
+/// Rows of numbers turned into a triangle, with `d` right sides each.
+struct Sides { a: Vec<f64>, y: Vec<f64>, n: u64, wide: u64, d: u64 }
+/// Turns in a row that starts in the column `from`, not before that of the last one, and returns the squares left of it.
+fn Sides.turn_in(mut m: Sides, mut h: [f64], from: u64, mut y: [f64]) -> f64 {
+    let count = h.len()
+    for i in 0..count {
+        if from + i >= m.n { break }
+        let row = from + i
+        if h[i] == 0.0 { continue }
+        let (c, s, r) = givens(m.a[row * m.wide], h[i])
+        m.a[row * m.wide] = r
+        turn(mut m.y, row * m.d, mut y, 0, m.d, c, s)
+        turn(mut m.a, row * m.wide + 1, mut h, i + 1, count - 1 - i, c, s)
+    }
+    let sum: f64 = 0.0
+    for v in y { sum += v * v }
+    sum
+}
+
+/// The coefficients of cos(phi) and sin(phi) as closed curves; too few knots leave a circle constant.
+fn Globe.waves(g: Globe) -> (Vec<f64>, Vec<f64>) {
+    let n = g.b.spans()
+    if n < 4 { return (std.Vec.filled(n, 0.0f64), std.Vec.filled(n, 0.0f64)) }
+    let (one, two) = (Vec.new<f64>(), Vec.new<f64>())
+    for v in g.b.t[3..3 + n] {
+        one.push(std.f64.cos(v))
+        two.push(std.f64.sin(v))
+    }
+    (wave(g.b.t, one), wave(g.b.t, two))
+}
+/// Six numbers `d` tell what is known at the poles: the value and its slopes towards phi = 0 and phi = pi / 2, for the first
+/// pole and then for the last one. These are the rows of coefficients that they settle, those of the first pole and then those of the last one.
+fn Globe.known(g: Globe, d: [f64; 6]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let (one, two) = g.waves()
+    let (t, own, n) = (g.a.t.clone(), g.a.own(), g.b.spans())
+    let top = Vec.new<Vec<f64>>()
+    let low = Vec.new<Vec<f64>>()
+    top.push(std.Vec.filled(n, d[0]))
+    if g.smooth.0 {
+        let by = (t[4] - t[3]) / 3.0
+        let row = Vec.new<f64>()
+        for j in 0..n { row.push(d[0] + by * (d[1] * one[j] + d[2] * two[j])) }
+        top.push(row)
+    }
+    if g.smooth.1 {
+        let by = (t[own - 1] - t[own]) / 3.0
+        let row = Vec.new<f64>()
+        for j in 0..n { row.push(d[3] + by * (d[4] * one[j] + d[5] * two[j])) }
+        low.push(row)
+    }
+    low.push(std.Vec.filled(n, d[3]))
+    (top, low)
+}
+/// The nearest coefficients for what is known at the poles, with the jumps at the knots weighed by 1 / p, and the squares of
+/// what is left of all equations.
+fn Globe.solved(g: Globe, d: [f64; 6], p: Option<f64>) -> (Vec<f64>, f64) fails { Error } {
+    let (sx, hx) = g.a.seen()?
+    let (sy, hy) = g.b.seen()?
+    let (mv, n, own) = (g.b.x.len(), g.b.spans(), g.a.own())
+    let (top, low) = g.known(d)
+    let free = own - top.len() - low.len()
+    let jump_a = if p is .Some(_) { if g.a.spans() > 1 { jumps(g.a.t, 3) } else { Vec.new<f64>() } } else { Vec.new<f64>() }
+    let jump_b = if p is .Some(_) { if n > 1 { jumps(g.b.t, 3) } else { Vec.new<f64>() } } else { Vec.new<f64>() }
+    let by = 1.0 / (p ?? 1.0)
+    let more = jump_b.len() / 5
+    // the known rows at the places and at the jumps around
+    let width = mv + more
+    let seen = Vec.new<Vec<f64>>()
+    for i in 0..own {
+        let line = std.Vec.filled(width, 0.0f64)
+        if i < top.len() || i + low.len() >= own {
+            let c = if i < top.len() { top[i].clone() } else { low[i + low.len() - own].clone() }
+            for j in 0..mv { for l in 0..4 { line[j] += hy[j * 4 + l] * c[(sy[j] + l) % n] } }
+            for j in 0..more { for l in 0..5 { line[mv + j] += by * jump_b[j * 5 + l] * c[(j + l) % n] } }
+        }
+        seen.push(line)
+    }
+    let m = Sides { a: std.Vec.filled(free * 5, 0.0f64), y: std.Vec.filled(free * width, 0.0f64), n: free, wide: 5, d: width }
+    let sum: f64 = 0.0
+    let y = std.Vec.filled(width, 0.0f64)
+    // the triangle has room for 5 numbers in a row, so that the rows have to come in the order of their first column
+    let order = Vec.with_capacity<u64>(sx.len() + jump_a.len() / 5)
+    let next: u64 = 0
+    for i in 0..sx.len() {
+        while next < sx[i] {
+            if next < jump_a.len() / 5 { order.push(sx.len() + next) }
+            next += 1
+        }
+        order.push(i)
+    }
+    while next < jump_a.len() / 5 {
+        order.push(sx.len() + next)
+        next += 1
+    }
+    for i in order {
+        let (from, row) = if i < sx.len() { (sx[i], hx[i * 4..i * 4 + 4].to_vec()) } else { (i - sx.len(), jump_a[(i - sx.len()) * 5..(i - sx.len()) * 5 + 5].to_vec()) }
+        for j in 0..width { y[j] = 0.0 }
+        if i < sx.len() { for j in 0..mv { y[j] = g.r[i * mv + j] } } else { for l in 0..5 { row[l] *= by } }
+        let left = Vec.new<f64>()
+        for l in 0..row.len() {
+            let at = from + l
+            if at < top.len() || at + low.len() >= own { for j in 0..width { y[j] -= row[l] * seen[at][j] } } else { left.push(row[l]) }
+        }
+        sum += m.turn_in(mut left, from.saturating_sub(top.len()), mut y)
+    }
+    let around = Closed { a: std.Vec.filled((n + 4) * 5, 0.0f64), b: std.Vec.filled(n * 4, 0.0f64), z: std.Vec.filled((n + 4) * free, 0.0f64), far: 4, n, d: free, left: 0.0 }
+    let near = std.Vec.filled(5, 0.0f64)
+    let far = std.Vec.filled(4, 0.0f64)
+    let row = std.Vec.filled(5, 0.0f64)
+    let z = std.Vec.filled(free, 0.0f64)
+    for i in 0..width {
+        let at = if i < mv { sy[i] } else { i - mv }
+        for l in 0..5 { row[l] = if i >= mv { by * jump_b[at * 5 + l] } else if l < 4 { hy[i * 4 + l] } else { 0.0 } }
+        for j in 0..free { z[j] = m.y[j * width + i] }
+        around.add_spline_row(row, at, mut near, mut far, mut z, 0.0)
+        for v in z { sum += v * v }
+    }
+    let c = Vec.with_capacity<f64>(own * (n + 3))
+    for line in top { for j in 0..n + 3 { c.push(line[j % n]) } }
+    if free > 0 {
+        let half = around.solved(3)
+        let rows = turned(half[0..(n + 3) * free], n + 3, free)
+        for v in from_triangle(Rows { a: m.a.clone(), from: [], wide: 5 }, free, rows, n + 3) { c.push(v) }
+    }
+    for line in low { for j in 0..n + 3 { c.push(line[j % n]) } }
+    (c, sum)
+}
+/// The squares left together with those of the values wanted at the poles.
+fn Globe.squares(g: Globe, d: [f64; 6], h: Held, wanted: (f64, f64), p: Option<f64>) -> f64 fails { Error } {
+    let sum = g.solved(d, p)?.1
+    if h.first == 0 { sum += (wanted.0 - d[0]) * (wanted.0 - d[0]) }
+    if h.last == 0 { sum += (wanted.1 - d[3]) * (wanted.1 - d[3]) }
+    sum
+}
+/// Finds what is free at the poles, where the squares are least, and then the coefficients (fpopsp). The squares are a
+/// polynomial of the second degree in it, so that a few of its values settle it.
+fn Globe.settled(g: Globe, d0: [f64; 6], h: Held, wanted: (f64, f64), step: f64, p: Option<f64>) -> (Vec<f64>, [f64; 6]) fails { Error } {
+    let d = d0
+    let (c, _) = g.solved(d, p)?
+    let whole = g.squares(d, h, wanted, p)?
+    if whole <= 0.0 || step <= 0.0 { return (c, d) }
+    let t = g.a.t.clone()
+    let free = Vec.new<(u64, f64)>()
+    if h.first <= 0 { free.push((0, step)) }
+    if g.smooth.0 && !h.first_flat { for i in 1..3 { free.push((i, step * 3.0 / (t[4] - t[3]))) } }
+    if h.last <= 0 { free.push((3, step)) }
+    if g.smooth.1 && !h.last_flat { for i in 4..6 { free.push((i, step * 3.0 / (t[t.len() - 1] - t[t.len() - 5]))) } }
+    let n = free.len()
+    if n == 0 { return (c, d) }
+    let a = std.Vec.filled(n * n, 0.0f64)
+    let slope = std.Vec.filled(n, 0.0f64)
+    let ahead = Vec.new<f64>()
+    for i in 0..n {
+        let (q, by) = free[i]
+        let e = d
+        e[q] += by
+        let up = g.squares(e, h, wanted, p)?
+        e[q] = d[q] - by
+        let down = g.squares(e, h, wanted, p)?
+        ahead.push(up)
+        a[i * n + i] = (up + down - 2.0 * whole) / (by * by)
+        if a[i * n + i] <= 0.0 { return (c, d) }
+        slope[i] = (down - up) / (2.0 * by)
+    }
+    for i in 0..n { for j in 0..i {
+        let e = d
+        e[free[i].0] += free[i].1
+        e[free[j].0] += free[j].1
+        let v = (whole + g.squares(e, h, wanted, p)? - ahead[i] - ahead[j]) / (free[i].1 * free[j].1)
+        a[i * n + j] = v
+        a[j * n + i] = v
+    } }
+    let by = linalg.solve(a, slope, n, 1) ?? return (c, d)
+    for i in 0..n { d[free[i].0] += by[i] }
+    (g.solved(d, p)?.0, d)
+}
+
+/// `pole_values` are the values at the poles, `pole_exact` says that the function has them and is not only near to them,
+/// `pole_continuity` that it has a tangent plane there, and `pole_flat` that this plane is level; each for the first pole and
+/// the last one. `s` is how far the squares of what is left may add up.
+pub struct RectSphere {
+    pub s: f64 = 0.0
+    pub pole_continuity: (bool, bool)
+    pub pole_values: (Option<f64>, Option<f64>)
+    pub pole_exact: (bool, bool)
+    pub pole_flat: (bool, bool)
+}
+pub fn RectSphere.plain() -> RectSphere { RectSphere { pole_continuity: (false, false), pole_values: (.None, .None), pole_exact: (false, false), pole_flat: (false, false) } }
+
+/// The smoothest function near points on a grid over a sphere, or the one through all of them when `s` is 0. `u` runs from
+/// pole to pole and `v` around, less than one turn; `r` has a row for each u.
+pub fn RectSphereBivariateSpline(u: [f64], v: [f64], r: nd.Array<f64>, o: RectSphere = RectSphere.plain()) -> SphereBivariateSpline fails { Error } {
+    let (mu, mv) = (u.len(), v.len())
+    let pi = std.f64.PI
+    assert mu > 0 && r.shape == [mu, mv] && o.s >= 0.0 && (o.pole_continuity.0 || !o.pole_flat.0) && (o.pole_continuity.1 || !o.pole_flat.1)
+    if !all_finite(u) || !all_finite(v) || !all_finite(r.data) { fail .NotFinite }
+    if u[0] <= 0.0 || u[mu - 1] >= pi || mv == 0 || v[0] < -pi || v[0] >= pi || v[mv - 1] >= v[0] + 2.0 * pi { fail .Outside }
+    for i in 1..mu { if u[i] <= u[i - 1] { fail .Order } }
+    for i in 1..mv { if v[i] <= v[i - 1] { fail .Order } }
+    let held = Held { first: if o.pole_values.0 is .None { -1 } else if o.pole_exact.0 { 1 } else { 0 }, first_flat: o.pole_flat.0, last: if o.pole_values.1 is .None { -1 } else if o.pole_exact.1 { 1 } else { 0 }, last_flat: o.pole_flat.1 }
+    let known: u64 = 0
+    for yes in [held.first >= 0, held.first_flat, held.last >= 0, held.last_flat] { if yes { known += 1 } }
+    if mv < 4 || mu < std.num.max(4 - known, 1) { fail .Singular }
+    let (first, last) = (0.0f64, 0.0f64)
+    for j in 0..mv {
+        first += r.data[j] / mv.to_f64()
+        last += r.data[(mu - 1) * mv + j] / mv.to_f64()
+    }
+    let wanted = (o.pole_values.0 ?? first, o.pole_values.1 ?? last)
+    let low = std.f64.min(std.f64.min(least(r.data), wanted.0), wanted.1)
+    let step = std.f64.max(std.f64.max(most_of(r.data), wanted.0), wanted.1) - low
+    let more = (if o.pole_continuity.0 { 1u64 } else { 0 }) + (if o.pole_continuity.1 { 1u64 } else { 0 })
+    let a = Side { x: u.to_vec(), low: 0.0, high: pi, k: 3, t: plain_knots(0.0, pi, 3), most: mu + 6 + more }
+    let b = Side { x: v.to_vec(), low: v[0], high: v[0] + 2.0 * pi, k: 3, t: plain_knots(0.0, 0.0, 3), most: mv + 7 }
+    close_knots(mut b.t, 3, b.low, b.high)
+    let g = Globe { a, b, r: r.data.clone(), smooth: o.pole_continuity }
+    let f = if o.s == 0.0 { g.through(held, wanted, step)? } else { g.fitted(held, wanted, step, o.s)? }
+    let out = on_sphere(f)?
+    out.v0 = .Some(v[0])
+    out
+}
+fn Globe.sheet(g: Globe, move c: Vec<f64>, fp: f64, ier: i64) -> Sheet { Sheet { tx: g.a.t.clone(), ty: g.b.t.clone(), c, fp, ier } }
+/// The function through all points. What is free at the poles is found with half of the knots first.
+fn Globe.through(mut g: Globe, h0: Held, wanted: (f64, f64), step: f64) -> Sheet fails { Error } {
+    let (mu, mv) = (g.a.x.len(), g.b.x.len())
+    let around = std.Vec.filled(mv + 7, 0.0f64)
+    for j in 1..mv { around[3 + j] = g.b.x[j] }
+    g.b.t = around
+    close_knots(mut g.b.t, 3, g.b.low, g.b.high)
+    let h = Held { first: if h0.first == 0 { 1 } else { h0.first }, last: if h0.last == 0 { 1 } else { h0.last }, ..h0 }
+    let d: [f64; 6] = [wanted.0, 0.0, 0.0, wanted.1, 0.0, 0.0]
+    if h.first < 0 || h.last < 0 || g.smooth.0 && !h.first_flat || g.smooth.1 && !h.last_flat {
+        g.a.t = std.Vec.filled(4, 0.0f64)
+        let i: u64 = 2
+        while i + 3 <= mu {
+            g.a.t.push(g.a.x[i])
+            i += 2
+        }
+        for _ in 0..4 { g.a.t.push(g.a.high) }
+        d = g.settled(d, h, wanted, step, .None)?.1
+    }
+    g.a.t = std.Vec.filled(4, 0.0f64)
+    for i in (if g.smooth.0 { 0u64 } else { 1 })..(if g.smooth.1 { mu } else { mu - 1 }) { g.a.t.push(g.a.x[i]) }
+    for _ in 0..4 { g.a.t.push(g.a.high) }
+    let (c, _) = g.settled(d, h, wanted, step, .None)?
+    g.sheet(move c, 0.0, -1)
+}
+fn Globe.fitted(mut g: Globe, h0: Held, wanted: (f64, f64), step: f64, s: f64) -> Sheet fails { Error } {
+    let (mu, mv) = (g.a.x.len(), g.b.x.len())
+    let close = 0.001 * s
+    // a pole with a tangent plane counts as a place
+    let places = Vec.new<f64>()
+    if g.smooth.0 { places.push(0.0) }
+    for v in g.a.x { places.push(v) }
+    let more = (if g.smooth.0 { 1u64 } else { 0 }) + (if g.smooth.1 { 1u64 } else { 0 })
+    let a = GridSide { side: g.a.clone(), spans: Spans { left: [], inside: [mu + more - 2] }, plus: 0, gain: 0.0 }
+    let b = GridSide { side: g.b.clone(), spans: Spans { left: [], inside: [mv - 1] }, plus: 0, gain: 0.0 }
+    let d: [f64; 6] = [wanted.0, 0.0, 0.0, wanted.1, 0.0, 0.0]
+    let (f0, fp, over) = (0.0f64, 0.0f64, 0.0f64)
+    let last_a: Option<bool> = .None
+    for turn in 0..mu + mv {
+        g.a = a.side.clone()
+        g.b = b.side.clone()
+        let h = if turn == 0 { Held { first_flat: true, last_flat: true, ..h0 } } else { h0.clone() }
+        let (c, found) = g.settled(d, h, wanted, step, .None)?
+        d = found
+        let before = fp
+        fp = grid_left(mut a, mut b, g.r, c)?
+        if turn == 0 { f0 = fp }
+        over = fp - s
+        if std.f64.abs(over) < close || over < 0.0 && turn == 0 { return g.sheet(c.clone(), fp, if turn == 0 { -2 } else { 0 }) }
+        if over < 0.0 { break }
+        let (full_a, full_b) = (a.side.t.len() == a.side.most, b.side.t.len() == b.side.most)
+        if full_a && full_b { return g.sheet(c.clone(), 0.0, -1) }
+        let ends = a.spans.left.len() - 1
+        if h0.first == 0 { a.spans.left[0] += (wanted.0 - d[0]) * (wanted.0 - d[0]) }
+        if h0.last == 0 { a.spans.left[ends] += (wanted.1 - d[3]) * (wanted.1 - d[3]) }
+        if last_a is .Some(was) { if was { a.gain = before - fp } else { b.gain = before - fp } }
+        let na = a.next(over, close)
+        let nb = if b.side.t.len() == 8 { 3 } else { b.next(over, close) }
+        let to_a = turn > 0 && !full_a && (full_b || na < nb || na == nb && last_a != .Some(false))
+        if to_a { a.more_places(places, na)? } else { b.more_places(g.b.x, nb)? }
+        if !to_a { close_knots(mut b.side.t, 3, b.side.low, b.side.high) }
+        last_a = .Some(to_a)
+    }
+    let q = Search { p: 1.0, p1: 0.0, f1: f0 - s, p3: std.f64.INFINITY, f3: over, low: false, high: false, close }
+    let c = Vec.new<f64>()
+    for _ in 0..20 {
+        let (c2, found) = g.settled(d, h0, wanted, step, .Some(q.p))?
+        c = c2
+        d = found
+        fp = grid_left(mut a, mut b, g.r, c)?
+        let how = q.step(fp - s)
+        if how is .Again { continue }
+        return g.sheet(c.clone(), fp, if how is .Found { 0 } else { 2 })
+    }
+    g.sheet(c.clone(), fp, 3)
+}
+/// Adds up to `plus` knots at some of the places.
+fn GridSide.more_places(mut g: GridSide, x: [f64], plus: u64) fails { Error } {
+    g.plus = plus
+    let t = g.side.t.clone()
+    for _ in 0..plus {
+        g.spans.add_knot(x, mut t, 3)?
+        if t.len() == g.side.most { break }
+    }
+    g.side.t = t
+}

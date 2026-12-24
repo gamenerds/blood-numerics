@@ -1,0 +1,130 @@
+namespace interpolate
+
+/// A function of several unknowns that is a sum of products of B-splines, one for each unknown. `c` has a dimension for each
+/// of them, and any number of functions in the others.
+pub struct NdBSpline<T> { pub t: Vec<Vec<f64>>, pub c: nd.Array<T>, pub k: Vec<u64>, pub extrapolate: bool = true }
+pub struct Reach { pub extrapolate: bool = true }
+/// `nu` has the number of the derivative for each unknown; none stands for the value.
+pub struct NdEval { pub nu: Vec<u64> = [], pub extrapolate: Option<bool> = .None }
+
+pub fn NdBSpline.new<T: nd.Num + nd.Field + Copy>(t: [Vec<f64>], c: nd.Array<T>, k: [u64], o: Reach = Reach {}) -> NdBSpline<T> fails { Error } {
+    assert t.len() == k.len() && t.len() > 0 && c.shape.len() >= t.len()
+    for d in 0..t.len() {
+        check_knots(t[d], k[d])?
+        assert c.shape[d] == t[d].len() - k[d] - 1
+    }
+    NdBSpline { t: t.to_vec(), c: c.clone(), k: k.to_vec(), extrapolate: o.extrapolate }
+}
+/// The B-splines that are not 0 at a point: for each unknown the first of them and their k + 1 values, `wide` places apart.
+struct Around { first: Vec<u64>, h: Vec<f64>, wide: u64, room: Vec<f64> }
+fn Around.new(k: [u64]) -> Around {
+    let wide: u64 = 0
+    for q in k { wide = std.num.max(wide, q + 1) }
+    Around { first: std.Vec.filled(k.len(), 0u64), h: std.Vec.filled(k.len() * wide, 0.0f64), wide, room: std.Vec.filled(2 * wide, 0.0f64) }
+}
+/// False where the point lies outside.
+fn Around.look(mut a: Around, t: [Vec<f64>], k: [u64], point: [f64], nu: [u64], extrapolate: bool) -> bool {
+    for d in 0..k.len() {
+        let .Some(l) = find_span(t[d], k[d], point[d], a.first[d] + k[d], extrapolate) else { return false }
+        let m = if nu.len() == 0 { 0 } else { nu[d] }
+        if m > k[d] { for j in 0..k[d] + 1 { a.h[d * a.wide + j] = 0.0 } } else {
+            basis(t[d], point[d], k[d], l, m, mut a.room)
+            for j in 0..k[d] + 1 { a.h[d * a.wide + j] = a.room[j] }
+        }
+        a.first[d] = l - k[d]
+    }
+    true
+}
+/// The values at `xi`, whose last dimension has the coordinates of a point; nan outside unless the function runs on.
+pub fn NdBSpline.at<T: nd.Num + nd.Field + Copy>(b: NdBSpline<T>, xi: nd.Array<f64>, o: NdEval = NdEval {}) -> nd.Array<T> {
+    let n = b.t.len()
+    assert xi.shape.len() > 0 && xi.shape[xi.shape.len() - 1] == n && (o.nu.len() == 0 || o.nu.len() == n)
+    let rest = b.c.shape[n..b.c.shape.len()].to_vec()
+    let r = nd.count(rest)
+    let steps = std.Vec.filled(n, r)
+    for back in 1..n { steps[n - 1 - back] = steps[n - back] * b.c.shape[n - back] }
+    let count = xi.data.len() / n
+    let out = std.Vec.filled(count * r, nd.Num.zero<T>())
+    let a = Around.new(b.k)
+    for i in 0..count {
+        if !a.look(b.t, b.k, xi.data[i * n..(i + 1) * n], o.nu, o.extrapolate ?? b.extrapolate) {
+            for q in 0..r { out[i * r + q] = neither() }
+            continue
+        }
+        add_products(a, b.k, steps, 0, 0, 1.0, b.c.data, i * r, r, mut out)
+    }
+    let shape = xi.shape[0..xi.shape.len() - 1].to_vec()
+    for s in rest { shape.push(s) }
+    nd.of(shape, out)
+}
+/// Adds up the products from the unknown `d` on.
+fn add_products<T: nd.Num + nd.Field + Copy>(a: Around, k: [u64], steps: [u64], d: u64, at: u64, by: f64, c: [T], to: u64, r: u64, mut out: Vec<T>) {
+    let from = at + a.first[d] * steps[d]
+    let last = d + 1 == k.len()
+    for j in 0..k[d] + 1 {
+        let v = by * a.h[d * a.wide + j]
+        if last { for q in 0..r { out[to + q] = more(out[to + q], c[from + j * steps[d] + q], v) } } else { add_products(a, k, steps, d + 1, from + j * steps[d], v, c, to, r, mut out) }
+    }
+}
+/// The products of B-splines at the points, the rows of `x`: one row for each point, and the columns in the order of the coefficients.
+pub fn NdBSpline.design_matrix(x: nd.Array<f64>, t: [Vec<f64>], k: [u64]) -> Csr fails { Error } {
+    let n = t.len()
+    assert x.shape.len() == 2 && x.shape[1] == n && k.len() == n && n > 0
+    for d in 0..n { check_knots(t[d], k[d])? }
+    let steps = std.Vec.filled(n, 1u64)
+    for back in 1..n { steps[n - 1 - back] = steps[n - back] * (t[n - back].len() - k[n - back] - 1) }
+    let out = Csr { data: Vec.new<f64>(), indices: Vec.new<u64>(), indptr: [0], rows: x.shape[0], cols: steps[0] * (t[0].len() - k[0] - 1) }
+    let a = Around.new(k)
+    let none = Vec.new<u64>()
+    for i in 0..x.shape[0] {
+        if !a.look(t, k, x.data[i * n..(i + 1) * n], none, true) { fail .NotFinite }
+        push_products(a, k, steps, 0, 0, 1.0, mut out)
+        out.indptr.push(out.data.len())
+    }
+    out
+}
+fn push_products(a: Around, k: [u64], steps: [u64], d: u64, at: u64, by: f64, mut out: Csr) {
+    for j in 0..k[d] + 1 {
+        let v = by * a.h[d * a.wide + j]
+        let to = at + (a.first[d] + j) * steps[d]
+        if d + 1 == k.len() {
+            out.data.push(v)
+            out.indices.push(to)
+        } else { push_products(a, k, steps, d + 1, to, v, mut out) }
+    }
+}
+/// The function of the derivatives, `nu[d]` times along the unknown d.
+pub fn NdBSpline.derivative<T: nd.Num + nd.Field + Copy>(b: NdBSpline<T>, nu: [u64]) -> NdBSpline<T> fails { Error } {
+    assert nu.len() == b.t.len()
+    let out = b.clone()
+    for d in 0..nu.len() {
+        if nu[d] == 0 { continue }
+        let front = out.c.moveaxis(d.to_i64(), 0)
+        let r = nd.count(front.shape[1..front.shape.len()])
+        let k = out.k[d]
+        let shape = front.shape.clone()
+        if nu[d] > k {
+            shape[0] = out.t[d].len() - 1
+            out.k[d] = 0
+            out.c = nd.full(shape, nd.Num.zero<T>()).moveaxis(0, d.to_i64())
+            continue
+        }
+        let (t, c) = lowered_spline(out.t[d], filled_up(front.data, out.t[d].len() * r), r, k, nu[d])?
+        shape[0] = t.len() - (k - nu[d]) - 1
+        out.t[d] = t
+        out.k[d] = k - nu[d]
+        out.c = nd.of(shape, c[0..shape[0] * r].to_vec()).moveaxis(0, d.to_i64())
+    }
+    out
+}
+/// The function of degree `k` through the values at all points of a grid. The equations of one unknown after the other are solved.
+fn through_grid<T: nd.Num + nd.Field + Copy>(grid: [Vec<f64>], values: nd.Array<T>, k: u64) -> NdBSpline<T> fails { Error } {
+    let c = values.clone()
+    let t = Vec.new<Vec<f64>>()
+    for d in 0..grid.len() {
+        let b = make_interp_spline(grid[d], c, k: k, axis: d.to_i64())?
+        t.push(b.t.clone())
+        c = b.c.moveaxis(0, d.to_i64())
+    }
+    NdBSpline { t, c, k: std.Vec.filled(grid.len(), k) }
+}

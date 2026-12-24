@@ -29,7 +29,7 @@ let period = 4.0 * special.ellipk(0.25)
 In these places scipy is wrong and this package is not:
 
 - `pro_rad2`, `obl_rad2` and the modified Mathieu functions of high order. The check is their Wronskian.
-- `hyp2f1` for parameters beyond about 15. Of 600 random calls with parameters up to 40, scipy was off by more than 1e-9 in 121 and this package in 6. Up to 80 it was 92 and 15 of 300. The truth was worked out with 400 digits.
+- `hyp2f1` for parameters beyond about 15. Of 600 random calls with parameters up to 40, scipy was off by more than 1e-9 in 121 and this package in 5. Up to 80 it was 92 and 12 of 300. The truth was worked out with 400 digits. `hyp2f1_complex` is as good for a real argument below 1. For complex arguments it is only a little better than scipy's: of 300 random calls with parameters up to 40, scipy was off in 51 and this package in 38, and up to 80 in 101 and 86.
 - `hyp1f1` for a < b < 0 and at infinity.
 - `assoc_legendre_p` at 1 and -1, normalised Legendre functions and spherical harmonics from degree 646 on, `lqn` and `lqmn` below -1.
 
@@ -40,8 +40,8 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | | scipy's tests | own cases |
 | --- | --- | --- |
 | recorded | 9,019 | 20,443 |
-| same | 7,116 | 20,157 |
-| scipy is wrong | 9 | 286 |
+| same | 7,114 | 20,157 |
+| scipy is wrong | 11 | 286 |
 | not offered: names of the other half | 1,894 | 0 |
 | different | 0 | 0 |
 

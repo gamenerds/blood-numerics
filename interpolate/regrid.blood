@@ -1,0 +1,140 @@
+namespace interpolate
+
+/// One direction of a grid of points: its places and knots, the search for more of these, and how much the last ones helped.
+struct GridSide { side: Side, spans: Spans, plus: u64, gain: f64 }
+
+/// The coefficients of the curves nearest to `y`, which has `d` numbers for each place, with the jumps at the knots weighed by
+/// 1 / p where p is given.
+fn Side.near(a: Side, y: [f64], d: u64, p: Option<f64>) -> Vec<f64> fails { Error } {
+    let w = std.Vec.filled(a.x.len(), 1.0f64)
+    if p is .Some(v) {
+        if a.t.len() > 2 * a.k + 2 { return Smoother.new(Data { x: a.x.clone(), y: y.to_vec(), w, d }, a.t, a.k, false)?.0.curve(jumps(a.t, a.k), v, a.k) }
+    }
+    let m = observed(a.x, w, a.t, a.k)?
+    let turned = y.to_vec()
+    into_triangle(mut m, a.own(), mut turned, d, 0)
+    from_triangle(m, a.own(), turned, d)
+}
+fn turned(a: [f64], rows: u64, cols: u64) -> Vec<f64> { nd.of([rows, cols], a.to_vec()).transpose([1, 0]).data.clone() }
+/// The coefficients for a grid of points, one direction after the other.
+fn grid_coefs(a: Side, b: Side, z: [f64], p: Option<f64>) -> Vec<f64> fails { Error } {
+    let across = a.near(z, b.x.len(), p)?
+    turned(b.near(turned(across, a.own(), b.x.len()), a.own(), p)?, b.own(), a.own())
+}
+/// Adds up what the surface leaves of the points in each span of both directions; a point on a knot counts half for either side.
+fn grid_left(mut a: GridSide, mut b: GridSide, z: [f64], c: [f64]) -> f64 fails { Error } {
+    let (sx, hx) = a.side.seen()?
+    let (sy, hy) = b.side.seen()?
+    let (kx1, ky1, ny, my) = (a.side.k + 1, b.side.k + 1, b.side.own(), b.side.x.len())
+    let along_x = std.Vec.filled(a.side.spans(), 0.0f64)
+    let along_y = std.Vec.filled(b.side.spans(), 0.0f64)
+    let row = std.Vec.filled(ny, 0.0f64)
+    let sum: f64 = 0.0
+    for i in 0..sx.len() {
+        for j in 0..ny { row[j] = 0.0 }
+        for l in 0..kx1 {
+            let (at, by) = ((sx[i] + l) * ny, hx[i * kx1 + l])
+            for j in 0..ny { row[j] += by * c[at + j] }
+        }
+        let whole: f64 = 0.0
+        for q in 0..my {
+            let v: f64 = 0.0
+            for j in 0..ky1 { v += row[sy[q] + j] * hy[q * ky1 + j] }
+            let e = z[i * my + q] - v
+            let left = e * e
+            whole += left
+            if sy[q] != (if q == 0 { 0 } else { sy[q - 1] }) {
+                along_y[sy[q]] += left / 2.0
+                along_y[sy[q] - 1] += left / 2.0
+            } else { along_y[sy[q]] += left }
+        }
+        sum += whole
+        if sx[i] != (if i == 0 { 0 } else { sx[i - 1] }) {
+            along_x[sx[i]] += whole / 2.0
+            along_x[sx[i] - 1] += whole / 2.0
+        } else { along_x[sx[i]] += whole }
+    }
+    a.spans.left = along_x
+    b.spans.left = along_y
+    sum
+}
+/// Adds up to `plus` knots; when there is one for each point they are those of a surface through all points.
+fn GridSide.add_knots(mut g: GridSide, plus: u64) fails { Error } {
+    g.plus = plus
+    let t = g.side.t.clone()
+    for _ in 0..plus {
+        g.spans.add_knot(g.side.x, mut t, g.side.k)?
+        if t.len() == g.side.most {
+            t = not_a_knot(g.side.x, g.side.k)
+            break
+        }
+    }
+    g.side.t = t
+    g.side.set_ends()
+}
+fn GridSide.next(g: GridSide, over: f64, close: f64) -> u64 { more_knots(g.side.t.len() == 2 * g.side.k + 2, g.plus, over, g.gain, close) }
+
+fn grid_side(x: [f64], low: f64, high: f64, k: u64) -> GridSide {
+    GridSide { side: Side { x: x.to_vec(), low, high, k, t: plain_knots(low, high, k), most: x.len() + k + 1 }, spans: Spans { left: [], inside: [x.len() - 2] }, plus: 0, gain: 0.0 }
+}
+/// The smoothest surface of B-splines near points on a grid (fpregr of FITPACK).
+fn grid_fitted(mut a: GridSide, mut b: GridSide, z: [f64], s: f64, maxit: u64) -> Sheet fails { Error } {
+    if s == 0.0 {
+        a.side.t = not_a_knot(a.side.x, a.side.k)
+        b.side.t = not_a_knot(b.side.x, b.side.k)
+        a.side.set_ends()
+        b.side.set_ends()
+    }
+    let close = 0.001 * s
+    let (f0, fp, over) = (0.0f64, 0.0f64, 0.0f64)
+    // whether the last knots were added along x, along y, or none yet
+    let last: Option<bool> = .None
+    for turn in 0..a.side.x.len() + b.side.x.len() {
+        let c = grid_coefs(a.side, b.side, z, .None)?
+        let before = fp
+        fp = grid_left(mut a, mut b, z, c)?
+        let first = a.side.t.len() == 2 * a.side.k + 2 && b.side.t.len() == 2 * b.side.k + 2
+        if first { f0 = fp }
+        over = fp - s
+        let ier: i64 = if first { -2 } else { 0 }
+        if std.f64.abs(over) < close || over < 0.0 && first { return Sheet { tx: a.side.t.clone(), ty: b.side.t.clone(), c, fp, ier } }
+        if over < 0.0 { break }
+        let (full_x, full_y) = (a.side.t.len() == a.side.most, b.side.t.len() == b.side.most)
+        if full_x && full_y { return Sheet { tx: a.side.t.clone(), ty: b.side.t.clone(), c, fp: 0.0, ier: -1 } }
+        if turn > 0 { if last == .Some(true) { a.gain = before - fp } else { b.gain = before - fp } }
+        let (nx, ny) = (a.next(over, close), b.next(over, close))
+        let along_x = !full_x && (full_y || nx < ny || nx == ny && last != .Some(true))
+        if along_x { a.add_knots(nx)? } else { b.add_knots(ny)? }
+        last = .Some(along_x)
+    }
+    let q = Search { p: 1.0, p1: 0.0, f1: f0 - s, p3: std.f64.INFINITY, f3: over, low: false, high: false, close }
+    let c = Vec.new<f64>()
+    let ier: i64 = 3
+    for _ in 0..maxit {
+        c = grid_coefs(a.side, b.side, z, .Some(q.p))?
+        fp = grid_left(mut a, mut b, z, c)?
+        let how = q.step(fp - s)
+        if how is .Again { continue }
+        ier = if how is .Found { 0 } else { 2 }
+        break
+    }
+    Sheet { tx: a.side.t.clone(), ty: b.side.t.clone(), c, fp, ier }
+}
+
+/// `bbox` are the ends of the surface, xb, xe, yb and ye; `s` is how far the squares of what is left may add up; `maxit` is the
+/// most steps of the search for the smoothest surface.
+pub struct RectSurface { pub bbox: Vec<Option<f64>> = [], pub kx: u64 = 3, pub ky: u64 = 3, pub s: f64 = 0.0, pub maxit: u64 = 20 }
+/// The smoothest surface near points on a grid, or the one through all of them when `s` is 0. `z` has a row for each x.
+pub fn RectBivariateSpline(x: [f64], y: [f64], z: nd.Array<f64>, o: RectSurface = RectSurface {}) -> BivariateSpline fails { Error } {
+    let (kx, ky) = (o.kx, o.ky)
+    assert z.shape == [x.len(), y.len()] && kx >= 1 && kx <= 5 && ky >= 1 && ky <= 5 && x.len() > kx && y.len() > ky && o.s >= 0.0
+    if !all_finite(x) || !all_finite(y) || !all_finite(z.data) { fail .NotFinite }
+    for i in 1..x.len() { if x[i] <= x[i - 1] { fail .Order } }
+    for i in 1..y.len() { if y[i] <= y[i - 1] { fail .Order } }
+    let (xb, xe) = (box_end(o.bbox, 0) ?? x[0], box_end(o.bbox, 1) ?? x[x.len() - 1])
+    let (yb, ye) = (box_end(o.bbox, 2) ?? y[0], box_end(o.bbox, 3) ?? y[y.len() - 1])
+    if xb > x[0] || xe < x[x.len() - 1] || yb > y[0] || ye < y[y.len() - 1] { fail .Outside }
+    let (a, b) = (grid_side(x, xb, xe, kx), grid_side(y, yb, ye, ky))
+    let f = grid_fitted(mut a, mut b, z.data, o.s, o.maxit)?
+    BivariateSpline { tck: Tck2 { tx: f.tx, ty: f.ty, c: f.c, kx, ky }, fp: .Some(f.fp), ier: f.ier }
+}

@@ -1,0 +1,468 @@
+namespace sparselinalg
+
+// Incomplete LU with a threshold and a limit of the fill, for blocks of columns: X. S. Li and M. Shao, "A supernodal approach to incomplete
+// LU factorization with partial pivoting", ACM TOMS 37 (2011). After dgsitrf and its helpers in SuperLU 7.
+
+@derive(Copy)
+pub enum Quota {
+    /// no limit of the fill
+    None
+    /// `fill_factor` times the average column
+    Rows
+    /// `fill_factor` times the size of each column
+    Column
+    /// `fill_factor` times the numbers met so far
+    Area
+}
+@derive(Copy)
+pub enum Milu {
+    /// what is dropped is lost
+    Silu
+    /// its sum goes to the diagonal
+    Smilu1
+    /// the size of its sum goes to the diagonal
+    Smilu2
+    /// the sum of its sizes goes to the diagonal
+    Smilu3
+}
+@derive(Copy)
+pub enum RowNorm {
+    One
+    Two
+    Inf
+}
+/// What to drop: numbers (in L whole rows of a block) below `drop_tol`, when `basic`; then the smallest until `quota` holds. `dynamic` changes the
+/// threshold on the way, `interpolate` guesses the size of the smallest that stay instead of sorting. The other settings are those of `Lu`.
+@derive(Copy)
+pub struct Ilu {
+    pub order: Order = .Colamd, pub diag_pivot_thresh: f64 = 0.1, pub relax: u64 = 10, pub panel: u64 = 20, pub symmetric: bool = false
+    pub drop_tol: f64 = 1e-4, pub fill_factor: f64 = 10.0, pub basic: bool = true, pub quota: Quota = .Area, pub dynamic: bool = false, pub interpolate: bool = false
+    pub milu: Milu = .Silu, pub norm: RowNorm = .Inf
+}
+/// Factors that are only near those of A but have fewer numbers. Their `solve` is a good preconditioner.
+pub fn spilu<T: Number + Copy>(a: sparse.Csr<T>, o: Ilu = Ilu {}) -> SuperLU<T> fails { linalg.Error } {
+    let c = turned(tidy(a))
+    assert c.rows == c.cols && o.panel > 0
+    let s = ordered(c.rows, c.indptr, c.indices, o.order, o.symmetric || o.order is .Natural)
+    let (f, perm_r, nnz) = factorize_part(s, c.indices, c.data, o)?
+    SuperLU { f, perm_r, perm_c: s.place.clone(), nnz }
+}
+priv const WIDEST: u64 = 10
+/// The k-th largest of x, counted from 0.
+@overflow(wrap)
+priv fn kth_largest(mut x: [f64], k: i64) -> f64 {
+    let from: u64 = 0
+    let n = x.len()
+    let k = std.num.clamp(k, 0, n.to_i64() - 1).to_u64()
+    while n > 1 {
+        let i = from
+        let j = from + n - 1
+        let p = j
+        let v = x[p]
+        while i < j {
+            while i < p && x[i] >= v { i += 1 }
+            if x[i] < v {
+                x[p] = x[i]
+                p = i
+            }
+            while j > p && x[j] <= v { j -= 1 }
+            if x[j] > v {
+                x[p] = x[j]
+                p = j
+            }
+        }
+        x[p] = v
+        if p == k { return v }
+        if p > k { n = p - from } else {
+            n -= p + 1 - from
+            from = p + 1
+        }
+    }
+    x[from]
+}
+/// The running state: numbers of A, L and U so far, and the thresholds of both factors.
+priv struct Drops { o: Ilu, n: u64, total: f64, met: f64, in_l: i64, in_u: i64, tol_l: f64, tol_u: f64, alpha: f64, work: Vec<f64> }
+priv fn whole(x: f64) -> i64 { std.f64.trunc(x).to_i64() }
+fn Drops.none(d: Drops) -> bool { !d.o.basic && d.o.quota is .None && !d.o.dynamic && !d.o.interpolate }
+
+/// `Factors.store_upper` without the small numbers. Gives the sum of what was dropped.
+@overflow(wrap)
+fn Factors.store_part<T: Number + Copy>(mut f: Factors<T>, w: Walk, low_at: u64, place: [u64], mut dense: [T], off: u64, col: u64, mut d: Drops, least: f64, quota: i64) -> T {
+    let own = f.block[col]
+    let sum = zero<T>()
+    let all = d.none()
+    let least = if all { -1.0 } else { least }
+    let quota = if all { d.n.to_i64() } else { quota }
+    let most: f64 = 0.0
+    let smallest: f64 = 1.0 / std.f64.MIN_POSITIVE
+    let from = f.urows.len()
+    for back in 0..w.reached.len() {
+        let k = w.reached[w.reached.len() - 1 - back]
+        let b = f.block[k]
+        let low = w.low[low_at + k]
+        if b == own || low == NONE { continue }
+        let at = f.rowptr[f.first[b]] + low - f.first[b]
+        for i in at..at + k - low + 1 {
+            let r = f.rows[i]
+            let x = dense[off + r].own()
+            let size = x.rough()
+            if quota > 0 && size >= least {
+                if size > most { most = size }
+                if size < smallest { smallest = size }
+                f.urows.push(place[r])
+                f.uvals.push(x)
+            } else { sum = with_dropped(sum, x, d.o.milu) }
+            dense[off + r] = zero()
+        }
+    }
+    let m = f.urows.len() - from
+    if !(d.o.quota is .None) && m.to_i64() > quota {
+        let tol = most
+        if quota > 0 {
+            if d.o.interpolate {
+                let (hi, lo) = (1.0 / most, 1.0 / smallest)
+                tol = 1.0 / (hi + (lo - hi) * quota.to_f64() / m.to_f64())
+            } else {
+                // SuperLU looks for the limit among real numbers with their signs, so that fewer are dropped than the quota asks for
+                for i in 0..m {
+                    let x = f.uvals[from + i].own()
+                    d.work[i] = if x.is_complex() { x.rough() } else { x.re() }
+                }
+                tol = kth_largest(mut d.work[0..m], quota)
+            }
+        }
+        let i = from
+        while i < f.urows.len() {
+            let x = f.uvals[i].own()
+            if x.rough() > tol {
+                i += 1
+                continue
+            }
+            sum = with_dropped(sum, x, d.o.milu)
+            let end = f.urows.len() - 1
+            f.uvals[i] = f.uvals[end].own()
+            f.urows[i] = f.urows[end]
+            f.uvals.truncate(end)
+            f.urows.truncate(end)
+        }
+    }
+    f.uptr[col + 1] = f.urows.len()
+    d.in_u += (f.urows.len() - from).to_i64()
+    match d.o.milu {
+        .Smilu2 => Number.of(sum.rough()),
+        .Smilu3 => Number.of(sum.re()),
+        _ => sum,
+    }
+}
+@inline priv fn with_dropped<T: Number + Copy>(sum: T, x: T, milu: Milu) -> T {
+    match milu {
+        .Silu => sum,
+        .Smilu3 => sum.plus(Number.of(x.rough())),
+        _ => sum.plus(x),
+    }
+}
+/// Makes a sum of dropped numbers no larger than `most`; a real one also loses its sign.
+priv fn held<T: Number + Copy>(sum: T, most: f64) -> T {
+    let size = sum.rough()
+    if size == 0.0 { return sum }
+    let by = std.f64.min(most / size, 1.0)
+    if sum.is_complex() { sum.grow(by) } else { Number.of(size * by) }
+}
+/// Drops small rows of the block with the columns first..=last. When column last + 1 is already there, it moves up.
+/// Fails when what was dropped takes away a pivot.
+@overflow(wrap)
+fn Factors.drop_small<T: Number + Copy>(mut f: Factors<T>, first: u64, last: u64, mut d: Drops, more: bool) fails { linalg.Error } {
+    let (o, m_all) = (d.o, d.n.to_f64())
+    let (a, z) = (first.to_f64(), last.to_f64())
+    let quota = match o.quota {
+        .Rows => whole(o.fill_factor * d.total / m_all * (m_all - a) / m_all * (z - a + 1.0)),
+        .Column => {
+            let size: f64 = 0.0
+            for j in first..last + 1 { size += d.work[d.n + j] }
+            whole(o.fill_factor * size * (m_all - a) / m_all)
+        }
+        .Area => whole(std.f64.fma(o.fill_factor * d.met, 1.0 - 0.5 * (z + 1.0) / m_all, -d.in_l.to_f64())),
+        .None => (d.n * d.n).to_i64(),
+    }
+    Factors.drop_rows_of(mut f, first, last, quota, mut d, more)?
+    if o.dynamic { d.tol_l = if o.fill_factor * d.met * (1.0 - 0.5 * (z + 1.0) / m_all) < d.in_l.to_f64() { std.f64.min(1.0, d.tol_l * 2.0) } else { std.f64.max(o.drop_tol, d.tol_l * 0.5) } }
+}
+@overflow(wrap)
+fn Factors.drop_rows_of<T: Number + Copy>(mut f: Factors<T>, first: u64, last: u64, quota: i64, mut d: Drops, more: bool) fails { linalg.Error } {
+    let o = d.o
+    let at = f.valptr[first]
+    let rows_at = f.rowptr[first]
+    let m = f.valptr[first + 1] - at
+    let n = last - first + 1
+    if m == 0 || m == n || d.none() {
+        d.in_l += (m * n).to_i64()
+        return
+    }
+    // sizes of the rows; those from `end` on are dropped, with their sum in the last one
+    let size = std.Vec.filled(m, 0.0f64)
+    let end = m
+    let most: f64 = 0.0
+    let least: f64 = 1.0
+    let i = n
+    while i < end {
+        size[i] = Factors.row_size(f, at + i, m, n, o.norm)
+        if o.basic && size[i] < d.tol_l {
+            end -= 1
+            Factors.drop_row(mut f, at, rows_at, m, n, i, end, o.milu)
+            continue
+        }
+        if size[i] > most { most = size[i] }
+        if size[i] < least { least = size[i] }
+        i += 1
+    }
+    let quota = whole(std.f64.ceil(quota.to_f64() / n.to_f64()))
+    if !(o.quota is .None) && end.to_i64() > quota {
+        let tol = most
+        if quota > n.to_i64() {
+            if o.interpolate {
+                let (hi, lo) = (1.0 / most, 1.0 / least)
+                tol = 1.0 / (hi + (lo - hi) * quota.to_f64() / (end - n).to_f64())
+            } else {
+                let list = size[n..end].to_vec()
+                tol = kth_largest(mut list, quota - n.to_i64())
+            }
+        }
+        let i = n
+        while i < end {
+            if size[i] > tol {
+                i += 1
+                continue
+            }
+            end -= 1
+            Factors.drop_row(mut f, at, rows_at, m, n, i, end, o.milu)
+            // SuperLU takes the size of the row before the one that moved here, so that a small row may stay in place of a larger one
+            if end > n { size[i] = size[end - 1] }
+        }
+    }
+    let r = m - end
+    d.in_l += (end * n).to_i64()
+    if r == 0 { return }
+    if !(o.milu is .Silu) {
+        for j in 0..n {
+            let t = f.vals[at + m - 1 + j * m].own()
+            if is_zero(t) { continue }
+            let t = held(t, 2.0 * (1.0 - d.alpha))
+            let k = at + j * (m + 1)
+            if o.milu is .Smilu2 { f.vals[k] = f.vals[k].grow(1.0 + t.rough()) } else {
+                if o.milu is .Smilu1 && t.re() == -1.0 && t.im() == 0.0 { fail .Singular }
+                f.vals[k] = f.vals[k].by(t.plus(Number.of(1.0)))
+            }
+        }
+    }
+    for j in 1..n { for i in 0..end { f.vals[at + j * end + i] = f.vals[at + j * m + i].own() } }
+    let tail = if more { f.valptr[last + 2] - f.valptr[last + 1] } else { 0 }
+    for i in 0..tail { f.vals[at + n * end + i] = f.vals[at + n * m + i].own() }
+    f.vals.truncate(at + n * end + tail)
+    let from = f.rowptr[last + 1]
+    for i in 0..tail { f.rows[from - r + i] = f.rows[from + i] }
+    f.rows.truncate(from - r + tail)
+    for i in first + 1..last + 2 {
+        f.valptr[i] -= r * (i - first)
+        f.rowptr[i] -= r
+    }
+    if more {
+        f.valptr[last + 2] -= r * n
+        f.rowptr[last + 2] -= r
+    }
+}
+/// The size of a row of a block, whose n numbers are `down` apart.
+@overflow(wrap)
+fn Factors.row_size<T: Number + Copy>(f: Factors<T>, at: u64, down: u64, n: u64, norm: RowNorm) -> f64 {
+    let s: f64 = 0.0
+    for j in 0..n {
+        let x = f.vals[at + j * down]
+        match norm {
+            .One => { s += x.rough() }
+            .Two => { s = std.f64.hypot(s, x.size()) }
+            .Inf => { s = std.f64.max(s, x.rough()) }
+        }
+    }
+    match norm {
+        .One => s / n.to_f64(),
+        .Two => s / std.f64.sqrt(n.to_f64()),
+        .Inf => s,
+    }
+}
+/// Puts row `end` of a block in the place of row i. The last row of the block takes the sum of those that were dropped.
+@overflow(wrap)
+fn Factors.drop_row<T: Number + Copy>(mut f: Factors<T>, at: u64, rows_at: u64, m: u64, n: u64, i: u64, end: u64, milu: Milu) {
+    for j in 0..n {
+        let c = at + j * m
+        let x = f.vals[c + i].own()
+        f.vals[c + i] = f.vals[c + end].own()
+        f.vals[c + m - 1] = if end == m - 1 {
+            if milu is .Smilu3 { Number.of(x.rough()) } else { x }
+        } else { with_dropped(f.vals[c + m - 1], x, milu) }
+    }
+    f.rows[rows_at + i] = f.rows[rows_at + end]
+}
+/// The rows that have no pivot yet, at places col.. of `at`, in an order that changes as little as can be.
+priv struct Free { at: Vec<u64>, back: Vec<u64> }
+/// `Factors.pivot` where rows with `kept[row]` beyond this column are left for the blocks to come, and where `sum`, that of the dropped numbers,
+/// goes to the pivot. Fails when the pivot is 0.
+@overflow(wrap)
+fn Factors.pivot_part<T: Number + Copy>(mut f: Factors<T>, mut place: [u64], col: u64, diagonal: u64, kept: [u64], mut free: Free, o: Ilu, sum: T) fails { linalg.Error } {
+    let first = f.first[f.block[col]]
+    let start = f.rowptr[first]
+    let down = f.rowptr[first + 1] - start
+    let above = col - first
+    let at = f.valptr[col]
+    let inside = if o.milu is .Smilu1 { sum } else { zero<T>() }
+    let beside = if o.milu is .Smilu2 || o.milu is .Smilu3 { sum.re() } else { 0.0 }
+    let best = above
+    let diag = NONE
+    let most: f64 = -1.0
+    for i in above..down {
+        let r = f.rows[start + i]
+        if kept[r] != NONE && kept[r] > col { continue }
+        let x = f.vals[at + i].plus(inside).rough()
+        if x > most {
+            most = x
+            best = i
+        }
+        if r == diagonal { diag = i }
+    }
+    most += beside
+    if most <= 0.0 { fail .Singular }
+    if diag != NONE {
+        let x = f.vals[at + diag].plus(inside).rough() + beside
+        if x != 0.0 && x >= o.diag_pivot_thresh * most { best = diag }
+    }
+    let x = f.vals[at + best].own()
+    f.vals[at + best] = match o.milu {
+        .Silu => x,
+        .Smilu1 => x.plus(sum),
+        // for complex numbers the original adds the sum as it is
+        _ => if !x.is_complex() && x.re() < 0.0 { x.minus(sum) } else { x.plus(sum) },
+    }
+    let row = f.rows[start + best]
+    place[row] = col
+    let from = free.back[row]
+    if from != col {
+        free.at.swap(from, col)
+        free.back.swap(free.at[from], free.at[col])
+    }
+    if best != above { Factors.swap_rows(mut f, col, best, above) }
+    let by = Number.of<T>(1.0).over(f.vals[at + above])
+    for i in at + above + 1..at + down { f.vals[i] = f.vals[i].by(by) }
+}
+@overflow(wrap)
+priv fn largest_of<T: Number + Copy>(x: [T]) -> f64 {
+    let most: f64 = 0.0
+    for v in x { most = std.f64.max(most, v.rough()) }
+    most
+}
+@overflow(wrap)
+priv fn factorize_part<T: Number + Copy>(s: Ordered, rowind: [u64], data: [T], o: Ilu) -> (Factors<T>, Vec<u64>, u64) fails { linalg.Error } {
+    let n = s.place.len()
+    let f = new_factors<T>(n, rowind.len() * 4 + n)
+    let place = std.Vec.filled(n, NONE)
+    let diagonal = std.Vec.filled(n, 0u64)
+    for j in 0..n { diagonal[s.place[j]] = j }
+    let free = Free { at: diagonal.clone(), back: s.place.clone() }
+    let symmetric = o.symmetric || o.order is .Natural
+    let (last, firsts) = if symmetric { leaf_blocks_of_heap(s.tree, o.relax) } else { leaf_blocks(s.tree, o.relax) }
+    // rows that a block of whole columns needs, by its first column
+    let kept = std.Vec.filled(n, NONE)
+    for j in firsts { for c in j..last[j] + 1 { for r in rowind[s.begin[c]..s.end[c]] { kept[r] = j } } }
+    let real = n.to_f64()
+    let d = Drops { o, n, total: rowind.len().to_f64(), met: 0.0, in_l: 0, in_u: 0, tol_l: o.drop_tol, tol_u: o.drop_tol, alpha: std.f64.pow(real, -1.0 / 3.0), work: std.Vec.filled(2 * n, 0.0) }
+    for j in 0..n { d.work[n + j] = (s.end[j] - s.begin[j]).to_f64() }
+    let drop_to = std.num.max(n.to_i64() - 2 * WIDEST.to_i64(), whole(real * 0.95)).to_u64()
+    let w = new_walk(n, o.panel)
+    let leaf_marks = std.Vec.filled(n, 0u64)
+    let no_cut = Vec.new<u64>()
+    let dense = zeros_of<T>(n * o.panel)
+    let temp = zeros_of<T>(n)
+    let lists = std.Vec.filled(o.panel, Vec.new<u64>())
+    let j: u64 = 0
+    while j < n {
+        if last[j] != NONE {
+            let end = last[j]
+            if j > 0 && j < drop_to {
+                let first = f.first[f.block[j - 1]]
+                Factors.drop_small(mut f, first, j - 1, mut d, false)?
+            }
+            Factors.open_block(mut f, mut leaf_marks, s, rowind, j, end)
+            for c in j..end + 1 {
+                for k in s.begin[c]..s.end[c] { dense[rowind[k]] = data[k].own() }
+                d.met += d.work[n + c]
+                f.uptr[c + 1] = f.uptr[j]
+                Factors.close_column(mut f, mut dense, 0, mut temp, c, j)
+                Factors.pivot_part(mut f, mut place, c, diagonal[c], kept, mut free, o, zero())?
+            }
+            j = end + 1
+            continue
+        }
+        let width: u64 = 1
+        while width < o.panel && j + width < n && last[j + width] == NONE { width += 1 }
+        w.reached.clear()
+        for c in 0..width {
+            w.found.clear()
+            for k in s.begin[j + c]..s.end[j + c] {
+                dense[c * n + rowind[k]] = data[k].own()
+                Walk.visit(mut w, f, place, no_cut, rowind[k], j + c, c * n, j)
+            }
+            lists[c].clear()
+            lists[c].append_copy(w.found)
+        }
+        let shared = w.reached.len()
+        for back in 0..shared {
+            let k = w.reached[shared - 1 - back]
+            for c in 0..width {
+                let low = w.low[c * n + k]
+                if low != NONE { Factors.update(f, mut dense, c * n, mut temp, k, low) }
+            }
+        }
+        for c in 0..width {
+            let col = j + c
+            d.met += d.work[n + col]
+            w.reached.truncate(shared)
+            w.found.clear()
+            w.same = true
+            for r in lists[c] { Walk.visit(mut w, f, place, no_cut, r, col, c * n, NONE) }
+            Factors.join_or_open(mut f, w, mut no_cut, col, WIDEST)
+            for back in 0..w.reached.len() - shared {
+                let k = w.reached[w.reached.len() - 1 - back]
+                if f.block[k] == f.block[col] { continue }
+                Factors.update(f, mut dense, c * n, mut temp, k, std.num.max(w.low[c * n + k], j))
+            }
+            if f.rows.len() == f.rowptr[col] {
+                // every row of this column was dropped: it takes one that nobody needs
+                for i in col..n {
+                    let r = free.at[i]
+                    if kept[r] == NONE || kept[r] <= col {
+                        f.rows.push(r)
+                        f.rowptr[col + 1] = f.rows.len()
+                        break
+                    }
+                }
+                if f.rows.len() == f.rowptr[col] { fail .Singular }
+            }
+            Factors.close_column(mut f, mut dense, c * n, mut temp, col, j)
+            let quota = match o.quota {
+                .Rows => whole(o.fill_factor * d.total / real * col.to_f64() / real),
+                .Column => whole(o.fill_factor * d.work[n + col] * (col.to_f64() + 1.0) / real),
+                .Area => whole(o.fill_factor * 0.9 * d.met * 0.5 - d.in_u.to_f64()),
+                .None => n.to_i64(),
+            }
+            let most = largest_of(data[s.begin[col]..s.end[col]])
+            let sum = Factors.store_part(mut f, w, c * n, place, mut dense, c * n, col, mut d, most * d.tol_u, quota)
+            if o.dynamic { d.tol_u = if o.fill_factor * 0.9 * d.met * 0.5 < d.in_l.to_f64() { std.f64.min(1.0, d.tol_u * 2.0) } else { std.f64.max(o.drop_tol, d.tol_u * 0.5) } }
+            Factors.pivot_part(mut f, mut place, col, diagonal[col], kept, mut free, o, held(sum, 2.0 * (1.0 - d.alpha) * (if sum.is_complex() { 1.0 } else { most })))?
+            for k in w.reached { w.low[c * n + k] = NONE }
+            if col > 0 && f.block[col] > f.block[col - 1] && col < drop_to {
+                let first = f.first[f.block[col - 1]]
+                Factors.drop_small(mut f, first, col - 1, mut d, true)?
+            }
+        }
+        j += width
+    }
+    let count = Factors.finish(mut f, place)
+    (f, place, count)
+}

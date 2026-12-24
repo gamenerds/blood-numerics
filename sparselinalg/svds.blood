@@ -1,0 +1,125 @@
+namespace sparselinalg
+
+/// How `svds` finds singular values.
+@derive(Copy)
+pub enum SvdSolver {
+    /// `eigsh` of A^H A
+    Arpack
+    /// `lobpcg` of A^H A
+    Lobpcg
+    /// A basis that gives A itself two diagonals
+    Propack
+}
+@derive(Copy)
+pub enum Vectors {
+    Both
+    None
+    U
+    Vh
+}
+/// `k` values, the largest or, with `.SM`, the smallest. `ncv` directions are held by `Arpack`; `tol` is how much of a value it may be off (0: the last
+/// digit); `v0` where to start, as long as the shorter side of A, or as A has rows for `Propack`; `maxiter` rounds, or for `Propack` directions (10 k).
+pub struct Svds<T> { pub k: u64 = 6, pub ncv: Option<u64> = .None, pub tol: f64 = 0.0, pub which: Which = .LM, pub v0: Option<Vec<T>> = .None, pub maxiter: Option<u64> = .None, pub vectors: Vectors = .Both, pub solver: SvdSolver = .Arpack, pub seed: u64 = 0 }
+/// A is near u diag(s) vh. The values go up. Without vectors `u` has no columns or `vh` no rows.
+pub struct SvdsAnswer<T> { pub u: nd.Array<T>, pub s: Vec<f64>, pub vh: nd.Array<T> }
+
+/// Some singular values and vectors of a sparse matrix.
+pub fn svds<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
+    let back = turned_h(a)
+    svds_with(a.rows, a.cols, { x => times(a, x) }, { x => times(back, x) }, o)?
+}
+/// The same for functions that give A x and A^H y, of a matrix with `m` rows and `n` columns.
+pub fn svds_with<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
+    let k = o.k
+    let short = std.num.min(m, n)
+    assert o.which is .LM | .SM && k > 0 && k <= short && (o.solver is .Propack || k < short)
+    let largest = o.which is .LM
+    let v0: Option<Vec<T>> = if o.v0 is .Some(v) { .Some(owned(v)) } else { .None }
+    let both = o.vectors is .Both
+    let (left, right) = (both || o.vectors is .U, both || o.vectors is .Vh)
+    if o.solver is .Propack {
+        assert v0 is .None || (v0 ?? []).len() == m
+        let most = o.maxiter ?? 10 * k
+        if m <= n {
+            let t = propack<T>(m, n, { x => a(x) }, { x => a_h(x) }, k, most, largest, v0, o.tol * o.tol, o.seed)?
+            return SvdsAnswer { u: if left { t.u } else { no_block<T>([m, 0]) }, s: t.s, vh: if right { t.vh } else { no_block<T>([0, n]) } }
+        }
+        // from the shorter side, as A^H times a vector has nothing of those that A makes 0 of; a start that is given gets a little of them
+        if v0 is .Some(v) {
+            let x = owned(a_h(v))
+            let chance = Signs { state: o.seed }
+            let little = 0.001 * length(x) / std.f64.sqrt(n.to_f64())
+            Number.add_scaled(mut x, Number.of(little), Signs.list<T>(mut chance, n))
+            v0 = .Some(x)
+        }
+        let t = propack<T>(n, m, { x => a_h(x) }, { x => a(x) }, k, most, largest, v0, o.tol * o.tol, o.seed)?
+        return SvdsAnswer { u: if left { nd.turn_h(t.vh) } else { no_block<T>([m, 0]) }, s: t.s, vh: if right { nd.turn_h(t.u) } else { no_block<T>([0, n]) } }
+    }
+    // the shorter of A^H A and A A^H
+    let tall = m >= n
+    let z = if tall { near_null(short, { x => a_h(a(x)) }, move v0, o)? } else { near_null(short, { x => a(a_h(x)) }, move v0, o)? }
+    let image = if tall { each_column(z, m) { x => a(x) } } else { each_column(z, n) { x => a_h(x) } }
+    let (p, w, qh) = nd.svd(image)?
+    let s = Vec.with_capacity<f64>(k)
+    for i in 0..k { s.push(w.data[k - 1 - i]) }
+    // the vectors on the side of `image`, and those on the side of `z`, as columns
+    let near = backwards(p)
+    let far_side = backwards(nd.matmul(z, nd.turn_h(qh)))
+    let (u, v) = if tall { (near, far_side) } else { (far_side, near) }
+    SvdsAnswer { u: if left { u } else { no_block<T>([m, 0]) }, s, vh: if right { nd.turn_h(v) } else { no_block<T>([0, n]) } }
+}
+/// Columns that span the eigenvectors wanted of the square matrix `c`.
+fn near_null<T: Number + nd.Field + nd.Num + Copy>(n: u64, c: [T] -> Vec<T> from { c }, move v0: Option<Vec<T>>, o: Svds<T>) -> nd.Array<T> fails { ArpackError, linalg.Error } {
+    let k = o.k
+    let tol = o.tol * o.tol
+    if o.solver is .Lobpcg {
+        let x = Vec.new<T>()
+        if k == 1 { if v0 is .Some(v) { x = owned(v) } }
+        if x.len() == 0 {
+            let chance = Signs { state: o.seed }
+            x = Signs.list<T>(mut chance, n * k)
+        }
+        return lobpcg_with<T>(nd.of([n, k], x), { b => each_column(b, n) { x => c(x) } }, { b => copied(b) }, { b => copied(b) }, false, Lobpcg { tol: .Some(tol), maxiter: o.maxiter ?? 20, largest: o.which is .LM })?.v
+    }
+    let e = eigsh_with<T>(n, { x => c(x) }, { x => owned(x) }, { x => owned(x) }, false, Eigsh { k, which: o.which, v0, ncv: o.ncv, maxiter: o.maxiter, tol, seed: o.seed })?
+    let (q, _) = nd.qr(e.v)
+    q
+}
+/// The columns from the last to the first.
+fn backwards<T: Number + Copy>(x: nd.Array<T>) -> nd.Array<T> {
+    let (n, k) = (x.shape[0], x.shape[1])
+    let out = Vec.with_capacity<T>(n * k)
+    for i in 0..n { for j in 0..k { out.push(x.data[i * k + k - 1 - j].own()) } }
+    nd.of([n, k], out)
+}
+test "singular values by three ways" {
+    // B with 1 on its diagonal and -1 beside it: 2 sin((2 i + 1) pi / (4 n + 2))
+    let n: u64 = 40
+    let rows = std.Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        rows[i * n + i] = 1.0
+        if i > 0 { rows[i * n + i - 1] = -1.0 }
+    }
+    let a = from_full(rows, n, n)
+    for largest in [true, false] {
+        for way in 0u64..3 {
+            let solver: SvdSolver = if way == 0 { .Arpack } else if way == 1 { .Propack } else { .Lobpcg }
+            let e = svds(a, Svds { k: 3, which: if largest { .LM } else { .SM }, solver, maxiter: if way != 1 { .Some(2000) } else if largest { .Some(40) } else { .None } })?
+            for i in 0u64..3 {
+                let at = if largest { n - 3 + i } else { i }
+                assert std.f64.abs(e.s[i] - 2.0 * std.f64.sin((2 * at + 1).to_f64() * 3.141592653589793 / (4 * n + 2).to_f64())) < 1e-7
+            }
+        }
+    }
+}
+test "singular values of few columns" {
+    // 30 rows of rank 1, and 30 rows and 4 columns with values 1, 2, 3 and 4
+    let rows = Vec.with_capacity<f64>(120)
+    let columns = std.Vec.filled(120, 0.0f64)
+    for i in 0u64..30 { for j in 0u64..4 { rows.push((i + 1).to_f64() * (j + 1).to_f64()) } }
+    for j in 0u64..4 { columns[(7 * j + 1) * 4 + j] = (j + 1).to_f64() }
+    let one = svds(from_full(rows, 30, 4), Svds { k: 2, solver: .Propack })?
+    assert std.f64.abs(one.s[1] - std.f64.sqrt(9455.0 * 30.0)) < 1e-10 && std.f64.abs(one.s[0]) < 1e-10
+    let low = svds(from_full(columns, 30, 4), Svds { k: 2, which: .SM, solver: .Propack })?
+    assert std.f64.abs(low.s[0] - 1.0) < 1e-12 && std.f64.abs(low.s[1] - 2.0) < 1e-12
+}

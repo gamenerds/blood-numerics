@@ -1,0 +1,238 @@
+namespace interpolate
+
+/// What is left over in each span between knots, and how many points lie inside it.
+struct Spans { left: Vec<f64>, inside: Vec<u64> }
+
+/// Dierckx's search for a curve near points (fpcurf, fpperi, fppara and fpclos of FITPACK): knots are added where the most is
+/// left over until the nearest curve is near enough, and then the smoothest curve on these knots is taken. `own` are knots
+/// that are given. The number tells how it ended: 0, -1 when the curve goes through all points, -2 when it has no knots inside,
+/// 1 when `nest` knots were too few, 2 and 3 when the squares do not add up to `s`.
+struct Knotted { p: Data, xb: f64, xe: f64, k: u64, s: f64, closed: bool, nest: u64 }
+struct Found { t: Vec<f64>, c: Vec<f64>, fp: f64, ier: i64 }
+
+fn Knotted.run(q: Knotted, own: [f64]) -> Found fails { Error } {
+    let (p, k, s) = (q.p.clone(), q.k, q.s)
+    if own.len() > 0 {
+        let t = own.to_vec()
+        if t.len() < 2 * k + 2 { fail .Singular }
+        q.set_ends(mut t)
+        if !knots_fit(p.x, t, k, q.closed) { fail .Singular }
+        let (c, _, fp) = nearest(p, t, k, q.closed)?
+        return Found { ier: if t.len() == 2 * k + 2 { -2 } else { 0 }, t, c, fp }
+    }
+    let m = p.x.len()
+    let fewest = 2 * k + 2
+    let most = if q.closed { m + 2 * k } else { m + k + 1 }
+    if s == 0.0 && (!q.closed || most > fewest) {
+        let t = q.all_knots()
+        let (c, _, fp) = nearest(p, t, k, q.closed)?
+        return Found { t, c, fp, ier: -1 }
+    }
+    let close = 0.001 * s
+    let t = if q.closed { constant_knots(p.x, k, q.xe - q.xb) } else { q.plain() }
+    let (c, left, fp) = nearest(p, t, k, q.closed)?
+    let f0 = fp
+    if fp - s < close || most == fewest { return Found { t, c, fp, ier: if q.closed || std.f64.abs(fp - s) < close || fp < s { -2 } else { -1 } } }
+    if q.nest <= fewest { return Found { t, c, fp, ier: 1 } }
+    let spans = Spans { left: [], inside: [m - 2] }
+    let plus: u64 = 1
+    if q.closed {
+        let mid = (m + 1) / 2
+        t = std.Vec.filled(2 * k + 3, 0.0f64)
+        t[k + 1] = p.x[mid - 1]
+        spans.inside = [mid - 2, m - 1 - mid]
+    } else {
+        spans.measure(p, t, k, left, false)
+        spans.add_knot(p.x, mut t, k)?
+        if t.len() == most { t = q.all_knots() }
+    }
+    let over: f64 = 0.0
+    for _ in 0..2 * m {
+        let before = fp
+        q.set_ends(mut t)
+        let (c2, left2, fp2) = nearest(p, t, k, q.closed)?
+        c = c2
+        fp = fp2
+        if fp != fp { fail .Singular }
+        over = fp - s
+        if std.f64.abs(over) < close { return Found { t, c, fp, ier: 0 } }
+        if over < 0.0 { break }
+        if t.len() == most { return Found { t, c, fp, ier: -1 } }
+        if t.len() == q.nest { return Found { t, c, fp, ier: 1 } }
+        plus = more_knots(false, plus, over, before - fp, close)
+        spans.measure(p, t, k, left2, q.closed)
+        for _ in 0..plus {
+            spans.add_knot(p.x, mut t, k)?
+            if t.len() == most {
+                t = q.all_knots()
+                break
+            }
+            if t.len() == q.nest { break }
+        }
+    }
+    let (c3, fp3, how) = smoothest(p, t, k, q.closed, s, f0 - s, over)?
+    Found { t, c: c3, fp: fp3, ier: match how {
+        .Found => 0,
+        .Lost => 2,
+        .Again => 3,
+    } }
+}
+/// The knots of a curve through all points.
+fn Knotted.all_knots(q: Knotted) -> Vec<f64> {
+    let t = if q.closed { periodic_knots(q.p.x, q.k) } else { not_a_knot(q.p.x, q.k) }
+    q.set_ends(mut t)
+    t
+}
+fn Knotted.plain(q: Knotted) -> Vec<f64> {
+    let t = std.Vec.filled(q.k + 1, q.xb)
+    for _ in 0..q.k + 1 { t.push(q.xe) }
+    t
+}
+fn Knotted.set_ends(q: Knotted, mut t: Vec<f64>) {
+    let (n, k) = (t.len(), q.k)
+    if q.closed { close_knots(mut t, k, q.xb, q.xe) } else {
+        for i in 0..k + 1 {
+            t[i] = q.xb
+            t[n - 1 - i] = q.xe
+        }
+    }
+}
+/// Adds up what is left of the points in each span; a point on a knot counts half for either side.
+fn Spans.measure(mut m: Spans, p: Data, t: [f64], k: u64, left: [f64], closed: bool) {
+    let own = t.len() - k - 1
+    let span = k + 1
+    let parts = Vec.new<f64>()
+    let part: f64 = 0.0
+    for i in 0..if closed { p.x.len() - 1 } else { p.x.len() } {
+        part += left[i]
+        if p.x[i] >= t[span] && span < own {
+            parts.push(part - left[i] / 2.0)
+            part = left[i] / 2.0
+            span += 1
+        }
+    }
+    // the first point of a closed curve is its last one as well
+    if closed { part += left[0] }
+    parts.push(part)
+    m.left = parts
+}
+/// A new knot in the middle of the span with the most left over, among those that hold points (fpknot). What was left is
+/// split by the numbers of points. Of spans that leave the same but for rounding the first is taken.
+fn Spans.add_knot(mut m: Spans, x: [f64], mut t: Vec<f64>, k: u64) fails { Error } {
+    let best: Option<u64> = .None
+    let most: f64 = 0.0
+    let first: u64 = 0
+    let begin: u64 = 0
+    for i in 0..m.left.len() {
+        if m.inside[i] > 0 && m.left[i] > most * (1.0 + 1e-12) {
+            best = .Some(i)
+            most = m.left[i]
+            first = begin
+        }
+        begin += m.inside[i] + 1
+    }
+    let i = best ?? fail .Singular
+    let count = m.inside[i]
+    let half = count / 2 + 1
+    let (left, inside, knots) = (Vec.new<f64>(), Vec.new<u64>(), t[0..k + 1 + i].to_vec())
+    for j in 0..m.left.len() {
+        if j != i {
+            left.push(m.left[j])
+            inside.push(m.inside[j])
+            continue
+        }
+        left.push(most * (half - 1).to_f64() / count.to_f64())
+        left.push(most * (count - half).to_f64() / count.to_f64())
+        inside.push(half - 1)
+        inside.push(count - half)
+    }
+    knots.push(x[first + half])
+    for v in t[k + 1 + i..t.len()] { knots.push(v) }
+    m.left = left
+    m.inside = inside
+    t = knots
+}
+
+/// `w` are the weights of the points, `xb` and `xe` the ends of the curve, `t` its knots inside when they are known, none
+/// of them for a polynomial, `s` how far the squares of what is left may add up: 0 without weights, m - sqrt(2 m) with them.
+/// `per` closes the curve.
+pub struct Splrep {
+    pub w: Vec<f64> = []
+    pub xb: Option<f64> = .None
+    pub xe: Option<f64> = .None
+    pub k: u64 = 3
+    pub s: Option<f64> = .None
+    pub t: Option<Vec<f64>> = .None
+    pub per: bool = false
+}
+/// `fp` is the sum of the squares of what is left. `ier` tells how the search ended: 0 when `fp` is `s` but for a thousandth,
+/// -1 when the curve goes through all points, -2 when it is one polynomial, 1 when there may be no more knots, 2 and 3 when
+/// `fp` is not `s`.
+pub struct Smoothed { pub tck: Tck, pub fp: f64, pub ier: i64 }
+
+fn smoothing(m: u64) -> f64 { m.to_f64() - std.f64.sqrt(2.0 * m.to_f64()) }
+/// Weights above 0, as many as there are points; the last one of a closed curve is not used.
+fn check_weights(w: [f64], closed: bool) {
+    for i in 0..if closed { w.len() - 1 } else { w.len() } { assert w[i] > 0.0 }
+}
+/// The smoothest curve that lies near enough to the points, as knots and coefficients.
+pub fn splrep(x: [f64], y: [f64], o: Splrep = Splrep {}) -> Smoothed fails { Error } {
+    let (m, k) = (x.len(), o.k)
+    assert y.len() == m && k >= 1 && k <= 5 && m > k
+    let w = or_ones(o.w, m)
+    let s = o.s ?? if o.w.len() > 0 { smoothing(m) } else { 0.0 }
+    assert s >= 0.0
+    if !all_finite(x) || !all_finite(y) || !all_finite(w) || !all_finite(o.t ?? []) { fail .NotFinite }
+    if o.per { check_weights(w, true) }
+    let (xb, xe) = if o.per { (x[0], x[m - 1]) } else { (o.xb ?? x[0], o.xe ?? x[m - 1]) }
+    if xb > x[0] || xe < x[m - 1] { fail .Outside }
+    for i in 1..m { if x[i] < x[i - 1] || x[i] == x[i - 1] && (o.per || s == 0.0 && o.t is .None) { fail .Order } }
+    let t = Vec.new<f64>()
+    if o.t is .Some(inside) {
+        t = std.Vec.filled(k + 1, xb)
+        for v in inside { t.push(v) }
+        for _ in 0..k + 1 { t.push(xe) }
+    }
+    let nest = std.num.max(if o.per { m + 2 * k } else { m + k + 1 }, 2 * k + 3)
+    let q = Knotted { p: Data { x: x.to_vec(), y: y.to_vec(), w, d: 1 }, xb, xe, k, s, closed: o.per, nest }
+    let f = q.run(t)?
+    Smoothed { tck: Tck { c: nd.list(filled_up(f.c[0..f.t.len() - k - 1], f.t.len())), t: f.t, k }, fp: f.fp, ier: f.ier }
+}
+
+/// `u` are the places of the points along the curve, otherwise the distances between them are taken; `ub` and `ue` are its ends.
+/// `t` are all knots, when they are known, and `nest` is the most there may be.
+pub struct Splprep {
+    pub w: Vec<f64> = []
+    pub u: Vec<f64> = []
+    pub ub: Option<f64> = .None
+    pub ue: Option<f64> = .None
+    pub k: u64 = 3
+    pub s: Option<f64> = .None
+    pub t: Vec<f64> = []
+    pub nest: Option<u64> = .None
+    pub per: bool = false
+}
+pub struct SmoothedCurve { pub tck: Tck, pub u: Vec<f64>, pub fp: f64, pub ier: i64 }
+/// The smoothest curve in space that lies near enough to the points. `x` has a row for each dimension.
+pub fn splprep(x: nd.Array<f64>, o: Splprep = Splprep {}) -> SmoothedCurve fails { Error } {
+    assert x.shape.len() == 2
+    let (d, m, k) = (x.shape[0], x.shape[1], o.k)
+    assert d >= 1 && d <= 10 && k >= 1 && k <= 5 && m > k && (o.u.len() == 0 || o.u.len() == m)
+    let w = or_ones(o.w, m)
+    check_weights(w, o.per)
+    if !all_finite(x.data) || !all_finite(o.u) || !all_finite(w) || !all_finite(o.t) { fail .NotFinite }
+    let points = x.transpose([1, 0]).data.clone()
+    if o.per { for q in 0..d { points[(m - 1) * d + q] = points[q] } }
+    let u = if o.u.len() > 0 { o.u.clone() } else { along(points, d) }
+    for i in 1..m { if !(u[i - 1] < u[i]) { fail .Order } }
+    let (ub, ue) = if o.u.len() == 0 || o.per { (u[0], u[m - 1]) } else { (o.ub ?? u[0], o.ue ?? u[m - 1]) }
+    if ub > u[0] || ue < u[m - 1] { fail .Outside }
+    let s = o.s ?? smoothing(m)
+    assert s >= 0.0
+    let nest = o.nest ?? m + 2 * k
+    if s == 0.0 { nest = if o.per { m + 2 * k } else { m + k + 1 } }
+    let q = Knotted { p: Data { x: u.clone(), y: points, w, d }, xb: ub, xe: ue, k, s, closed: o.per, nest: std.num.max(nest, 2 * k + 3) }
+    let f = q.run(o.t)?
+    let c = nd.of([f.c.len() / d, d], f.c.clone()).transpose([1, 0])
+    SmoothedCurve { tck: Tck { t: f.t, c, k }, u, fp: f.fp, ier: f.ier }
+}

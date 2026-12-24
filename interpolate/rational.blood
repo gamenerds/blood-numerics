@@ -1,0 +1,337 @@
+namespace interpolate
+
+/// A quotient of two polynomials in barycentric form: r(z) = sum(w f / (z - s)) / sum(w / (z - s)) for the weights w and the
+/// values f at the support points s.
+pub struct Rational<T> {
+    pub support_points: Vec<T>
+    /// The first dimension is that of the points.
+    pub support_values: nd.Array<T>
+    pub weights: Vec<T>
+    /// Where the dimensions of the places asked for go.
+    pub axis: u64 = 0
+    /// The largest error after each step of `AAA`.
+    pub errors: Vec<f64> = []
+    /// Whether `AAA` came as near as asked.
+    pub converged: bool = true
+    priv x: Vec<T> = []
+    priv y: Vec<T> = []
+}
+pub struct Aaa {
+    /// How near to the values, as a share of the largest one; none stands for the 3/4th power of the distance of 1.0 to the next number.
+    pub rtol: Option<f64> = .None
+    pub max_terms: u64 = 100
+    /// Whether to take poles away that hardly do anything, as `clean_up` does.
+    pub clean_up: bool = true
+    pub clean_up_tol: f64 = 1e-13
+}
+fn less_number<T: nd.Field + Copy>(a: T, b: T) -> bool {
+    let (x, y) = (nd.Field.halves(a), nd.Field.halves(b))
+    x.0 < y.0 || x.0 == y.0 && x.1 < y.1
+}
+fn finite_number<T: nd.Field + Copy>(a: T) -> bool {
+    let (re, im) = nd.Field.halves(a)
+    std.f64.is_finite(re) && std.f64.is_finite(im)
+}
+@inline
+fn minus<T: nd.Num + nd.Field + Copy>(a: T, b: T) -> T { nd.Num.plus(a, nd.Field.grown(b, -1.0)) }
+/// 1 / a, infinite for 0.
+@inline
+fn one_over<T: nd.Num + nd.Field + Copy>(a: T) -> T {
+    let size = nd.Field.size(a)
+    if size == 0.0 { return nd.Field.join(std.f64.INFINITY, 0.0) }
+    nd.Field.shared(nd.Field.shared(nd.Field.mirror(a), size), size)
+}
+/// The points in their order, each once, without those whose values are not finite.
+fn samples<T: nd.Num + nd.Field + Copy>(x: [T], y: nd.Array<T>) -> (Vec<T>, nd.Array<T>) fails { Error } {
+    assert y.shape.len() > 0 && y.shape[0] == x.len()
+    for v in x { if !finite_number(v) { fail .NotFinite } }
+    let (re, im) = (Vec.with_capacity<f64>(x.len()), Vec.with_capacity<f64>(x.len()))
+    for v in x {
+        let (a, b) = nd.Field.halves(v)
+        re.push(a)
+        im.push(b)
+    }
+    let wide = y.data.len() / std.num.max(x.len(), 1)
+    let places = Vec.new<T>()
+    let values = Vec.new<T>()
+    for at in nd.lexsort([nd.list(im), nd.list(re)]).data {
+        let i = at.to_u64()
+        let row = y.data[i * wide..(i + 1) * wide]
+        let whole = true
+        for v in row { whole = whole && finite_number(v) }
+        if !whole || places.len() > 0 && !less_number(places[places.len() - 1], x[i]) { continue }
+        places.push(x[i].clone())
+        for v in row { values.push(v.clone()) }
+    }
+    let shape = y.shape.clone()
+    shape[0] = places.len()
+    (places, nd.of(shape, values))
+}
+
+/// The rational function near to the values `y` at `x` with as few terms as it takes. It adds the point where it is farthest off
+/// as a support point again and again (Nakatsukasa, Sete and Trefethen 2018, "The AAA algorithm for rational approximation").
+pub fn AAA<T: nd.Num + nd.Field + Copy>(x: [T], y: [T], o: Aaa = Aaa {}) -> Rational<T> fails { Error } {
+    assert o.max_terms > 0
+    let (z, values) = samples(x, nd.list(y.to_vec()))?
+    let f = values.data.clone()
+    let m = z.len()
+    if m == 0 { fail .Singular }
+    let largest: f64 = 0.0
+    let mean = nd.Num.zero<T>()
+    for v in f {
+        largest = std.f64.max(largest, nd.Field.size(v))
+        mean = nd.Num.plus(mean, v)
+    }
+    let near = (o.rtol ?? std.f64.pow(std.f64.EPSILON, 0.75)) * largest
+    let r = std.Vec.filled(m, nd.Field.shared(mean, m.to_f64()))
+    let free = std.Vec.filled(m, true)
+    let chosen = Vec.new<u64>()
+    let w = Vec.new<T>()
+    let q = Rational { support_points: [], support_values: nd.of([0], Vec.new<T>()), weights: [], converged: false }
+    let poor = false
+    while chosen.len() < std.num.min(o.max_terms, m) && !q.converged {
+        let next: u64 = m
+        let far: f64 = -1.0
+        for i in 0..m { if free[i] {
+            let off = nd.Field.size(minus(f[i], r[i]))
+            if off > far || off != off && far == far {
+                next = i
+                far = off
+            }
+        } }
+        chosen.push(next)
+        free[next] = false
+        w = nearest_weights(z, f, chosen, free, mut poor)?
+        let error: f64 = 0.0
+        for i in 0..m {
+            let (above, below) = (nd.Num.zero<T>(), nd.Num.zero<T>())
+            let hit = false
+            for j in 0..chosen.len() {
+                if nd.Field.size(w[j]) == 0.0 { continue }
+                if chosen[j] == i { hit = true } else {
+                    let by = nd.Num.times(w[j], one_over(minus(z[i], z[chosen[j]])))
+                    below = nd.Num.plus(below, by)
+                    above = nd.Num.plus(above, nd.Num.times(by, f[chosen[j]]))
+                }
+            }
+            r[i] = if hit { f[i].clone() } else { nd.Num.times(above, one_over(below)) }
+            let off = nd.Field.size(minus(f[i], r[i]))
+            if off > error || off != off { error = off }
+        }
+        q.errors.push(error)
+        q.converged = error <= near
+    }
+    let kept = Vec.new<T>()
+    for j in 0..chosen.len() {
+        if nd.Field.size(w[j]) == 0.0 { continue }
+        q.support_points.push(z[chosen[j]].clone())
+        q.weights.push(w[j].clone())
+        kept.push(f[chosen[j]].clone())
+    }
+    q.support_values = nd.list(kept)
+    q.x = z
+    q.y = f
+    if o.clean_up { let _ = q.clean_up(o.clean_up_tol)? }
+    q
+}
+/// The weights of length 1 that make the errors least: (f - f[j]) / (z - z[j]) for the free points and the chosen ones is a matrix
+/// that takes them as near to 0 as can be. `poor` says that its columns had to be made equally long.
+fn nearest_weights<T: nd.Num + nd.Field + Copy>(z: [T], f: [T], chosen: [u64], free: [bool], mut poor: bool) -> Vec<T> fails { Error } {
+    let n = chosen.len()
+    let a = Vec.new<T>()
+    let rows: u64 = 0
+    for i in 0..z.len() { if free[i] {
+        for j in chosen { a.push(nd.Num.times(minus(f[i], f[j]), one_over(minus(z[i], z[j])))) }
+        rows += 1
+    } }
+    if rows < n {
+        // with rows of 0 the vectors that go to 0 are among those of the matrix
+        for _ in rows * n..n * n { a.push(nd.Num.zero<T>()) }
+        let (_, s, v) = nd.Field.svd_of(a, n, n) ?? fail .NotConverged
+        let gone = Vec.new<u64>()
+        for i in 0..n { if s[i] <= s[0] * std.f64.EPSILON * n.to_f64() { gone.push(i) } }
+        return mixed(v, gone, n)
+    }
+    if !poor {
+        let (_, s, v) = nd.Field.svd_of(a, rows, n) ?? fail .NotConverged
+        if s[0] / s[n - 1] > 1.0 / (3.0 * std.f64.EPSILON) { poor = true } else { return mixed(v, same_as_last(s), n) }
+    }
+    let long = std.Vec.filled(n, 0.0f64)
+    for i in 0..a.len() { long[i % n] = std.f64.hypot(long[i % n], nd.Field.size(a[i])) }
+    for i in 0..a.len() { a[i] = nd.Field.shared(a[i], long[i % n]) }
+    let (_, s, v) = nd.Field.svd_of(a, rows, n) ?? fail .NotConverged
+    let w = mixed(v, same_as_last(s), n)
+    for j in 0..n { w[j] = nd.Field.shared(w[j], long[j]) }
+    w
+}
+fn same_as_last(s: [f64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..s.len() { if s[i] == s[s.len() - 1] { out.push(i) } }
+    out
+}
+/// The sum of some rows, so that few weights are 0.
+fn mixed<T: nd.Num + nd.Field + Copy>(v: [T], rows: [u64], n: u64) -> Vec<T> {
+    let out = std.Vec.filled(n, nd.Num.zero<T>())
+    for i in rows { for j in 0..n { out[j] = nd.Num.plus(out[j], nd.Field.mirror(v[i * n + j])) } }
+    let by = std.f64.sqrt(rows.len().to_f64())
+    for j in 0..n { out[j] = nd.Field.shared(out[j], by) }
+    out
+}
+/// Takes the support points nearest to poles away whose residues are smaller than `tol` for the values around, and weighs the
+/// others anew. The number of these poles comes back.
+pub fn Rational.clean_up<T: nd.Num + nd.Field + Copy>(mut q: Rational<T>, tol: f64 = 1e-13) -> u64 fails { Error } {
+    assert q.x.len() > 0
+    let logs: f64 = 0.0
+    for v in q.y { logs += std.f64.ln(nd.Field.size(v)) }
+    let mean = std.f64.exp(logs / q.y.len().to_f64())
+    let poles = q.poles()?
+    let residues = q.residues_at(poles)
+    let gone = std.Vec.filled(q.weights.len(), false)
+    let count: u64 = 0
+    for i in 0..poles.len() {
+        let away = std.f64.INFINITY
+        for v in q.x { away = std.f64.min(away, nd.c_abs(poles[i].sub(as_complex(v)))) }
+        if !(nd.c_abs(residues[i]) / away < tol * mean) { continue }
+        count += 1
+        let nearest: u64 = 0
+        for j in 1..gone.len() { if nd.c_abs(poles[i].sub(as_complex(q.support_points[j]))) < nd.c_abs(poles[i].sub(as_complex(q.support_points[nearest]))) { nearest = j } }
+        gone[nearest] = true
+    }
+    if count == 0 { return 0 }
+    let (points, values) = (Vec.new<T>(), Vec.new<T>())
+    for j in 0..gone.len() { if !gone[j] {
+        points.push(q.support_points[j].clone())
+        values.push(q.support_values.data[j].clone())
+    } }
+    let n = points.len()
+    let a = Vec.new<T>()
+    let rows: u64 = 0
+    for i in 0..q.x.len() {
+        let own = false
+        for p in points { own = own || nd.Field.size(minus(p, q.x[i])) == 0.0 }
+        if own { continue }
+        for j in 0..n { a.push(nd.Num.times(minus(q.y[i], values[j]), one_over(minus(q.x[i], points[j])))) }
+        rows += 1
+    }
+    while rows < n {
+        for _ in 0..n { a.push(nd.Num.zero<T>()) }
+        rows += 1
+    }
+    if n > 0 {
+        let (_, _, v) = nd.Field.svd_of(a, rows, n) ?? fail .NotConverged
+        q.weights = mixed(v, [n - 1], n)
+    } else { q.weights = [] }
+    q.support_points = points
+    q.support_values = nd.list(values)
+    count
+}
+
+pub struct FloaterHormann { pub d: u64 = 3, pub axis: i64 = 0 }
+/// The rational function without poles on the real line that goes through the values `y`, whose dimension `axis` belongs to the
+/// points (Floater and Hormann 2007). It blends the polynomials of degree `d` through d + 1 points each.
+pub fn FloaterHormannInterpolator<T: nd.Num + nd.Field + Copy>(points: [T], values: nd.Array<T>, o: FloaterHormann = FloaterHormann {}) -> Rational<T> fails { Error } {
+    assert o.d < points.len()
+    let axis = nd.axis_of(o.axis, values.shape.len())
+    let (z, f) = samples(points, values.moveaxis(o.axis, 0))?
+    let n = z.len()
+    let w = Vec.with_capacity<T>(n)
+    for k in 0..n {
+        let sum: f64 = 0.0
+        for i in k.saturating_sub(o.d)..std.num.min(k + 1, n.saturating_sub(o.d)) {
+            let all: f64 = 1.0
+            for j in i..i + o.d + 1 { if j != k { all *= nd.Field.size(minus(z[k], z[j])) } }
+            sum += 1.0 / all
+        }
+        w.push(nd.Field.join(if (k + o.d) % 2 == 0 { sum } else { -sum }, 0.0))
+    }
+    Rational { support_points: z, support_values: f, weights: w, axis }
+}
+
+fn as_complex<T: nd.Field + Copy>(v: T) -> fourier.Complex {
+    let (re, im) = nd.Field.halves(v)
+    fourier.Complex { re, im }
+}
+/// The values at `z`.
+pub fn Rational.at<T: nd.Num + nd.Field + Copy>(q: Rational<T>, z: nd.Array<T>) -> nd.Array<T> {
+    let (n, wide) = (q.weights.len(), q.support_values.data.len() / std.num.max(q.weights.len(), 1))
+    let out = Vec.with_capacity<T>(z.data.len() * wide)
+    let above = std.Vec.filled(wide, nd.Num.zero<T>())
+    for v in z.data {
+        for c in 0..wide { above[c] = nd.Num.zero<T>() }
+        let below = nd.Num.zero<T>()
+        // far away only the weights count
+        let (re, im) = nd.Field.halves(v)
+        let far = std.f64.is_infinite(re) || std.f64.is_infinite(im)
+        let hit: Option<u64> = .None
+        for j in 0..n {
+            let off = minus(v, q.support_points[j])
+            if nd.Field.size(off) == 0.0 {
+                hit = .Some(j)
+                break
+            }
+            let by = if far { q.weights[j].clone() } else { nd.Num.times(q.weights[j], one_over(off)) }
+            below = nd.Num.plus(below, by)
+            for c in 0..wide { above[c] = nd.Num.plus(above[c], nd.Num.times(by, q.support_values.data[j * wide + c])) }
+        }
+        if hit is .Some(j) { for c in 0..wide { out.push(q.support_values.data[j * wide + c].clone()) } } else {
+            let by = one_over(below)
+            for c in 0..wide { out.push(nd.Num.times(above[c], by)) }
+        }
+    }
+    let shape = z.shape.clone()
+    for s in q.support_values.shape[1..q.support_values.shape.len()] { shape.push(s) }
+    let a = nd.of(shape, out)
+    if z.shape.len() > 0 { a.moveaxis(0, q.axis.to_i64()) } else { a }
+}
+/// Where sum(w / (z - s)) is 0, and the points s without a weight.
+fn Rational.zeros<T: nd.Num + nd.Field + Copy>(q: Rational<T>, w: [T]) -> Vec<fourier.Complex> fails { Error } {
+    let (alone, points, weights) = (Vec.new<fourier.Complex>(), Vec.new<fourier.Complex>(), Vec.new<fourier.Complex>())
+    let long: f64 = 0.0
+    for j in 0..w.len() {
+        let size = nd.Field.size(w[j])
+        if size == 0.0 { alone.push(as_complex(q.support_points[j])) } else {
+            points.push(as_complex(q.support_points[j]))
+            weights.push(as_complex(w[j]))
+        }
+        long = std.f64.hypot(long, size)
+    }
+    let n = points.len() + 1
+    let a = std.Vec.filled(n * n, complex(0.0))
+    for j in 1..n {
+        // weights of length 1 let numbers that are infinite come out as such
+        a[j] = weights[j - 1].scale(1.0 / long)
+        a[j * n] = complex(1.0)
+        a[j * n + j] = points[j - 1]
+    }
+    for z in pencil_values(move a, n)? { alone.push(z) }
+    alone
+}
+/// Where the function is infinite, in no order. Rounding may leave poles that hardly do anything next to a root, or poles very far
+/// away.
+pub fn Rational.poles<T: nd.Num + nd.Field + Copy>(q: Rational<T>) -> Vec<fourier.Complex> fails { Error } { q.zeros(q.weights)? }
+/// Where the function is 0, in no order; only for a single function.
+pub fn Rational.roots<T: nd.Num + nd.Field + Copy>(q: Rational<T>) -> Vec<fourier.Complex> fails { Error } {
+    assert q.support_values.shape.len() == 1
+    let w = Vec.with_capacity<T>(q.weights.len())
+    for j in 0..q.weights.len() { w.push(nd.Num.times(q.weights[j], q.support_values.data[j])) }
+    q.zeros(w)?
+}
+/// The residues at the poles, in the order of `poles`; only for a single function.
+pub fn Rational.residues<T: nd.Num + nd.Field + Copy>(q: Rational<T>) -> Vec<fourier.Complex> fails { Error } {
+    assert q.support_values.shape.len() == 1
+    q.residues_at(q.poles()?)
+}
+fn Rational.residues_at<T: nd.Num + nd.Field + Copy>(q: Rational<T>, poles: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(poles.len())
+    for p in poles {
+        let (above, slope) = (complex(0.0), complex(0.0))
+        for j in 0..q.weights.len() {
+            let by = nd.c_div(complex(1.0), p.sub(as_complex(q.support_points[j])))
+            let part = as_complex(q.weights[j]).mul(by)
+            above = above.add(part.mul(as_complex(q.support_values.data[j])))
+            slope = slope.sub(part.mul(by))
+        }
+        out.push(nd.c_div(above, slope))
+    }
+    out
+}

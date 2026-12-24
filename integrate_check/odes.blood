@@ -96,6 +96,35 @@ fn ode_of(name: str, p: [f64], t: f64, y: [f64], mut out: [f64]) {
             out[2 * i] = -p[0] * a - p[1] * b - sin(t)
             out[2 * i + 1] = -p[0] * b + p[1] * a + cos(t)
         },
+        "matrix" => for i in 0..n {
+            out[i] = 0.0
+            for j in 0..n { out[i] += p[i * n + j] * y[j] }
+        },
+        "cmatrix" => for i in 0..n / 2 {
+            out[2 * i] = 0.0
+            out[2 * i + 1] = 0.0
+            for j in 0..n / 2 {
+                let (a, b) = (p[i * n + 2 * j], p[i * n + 2 * j + 1])
+                out[2 * i] += a * y[2 * j] - b * y[2 * j + 1]
+                out[2 * i + 1] += a * y[2 * j + 1] + b * y[2 * j]
+            }
+        },
+        "one" => for i in 0..n { out[i] = 1.0 },
+        "cone" => for i in 0..n { out[i] = if i % 2 == 0 { 1.0 } else { 0.0 } },
+        "chain" => {
+            out[0] = y[0] + y[1]
+            out[1] = -y[1] * y[1]
+        }
+        "pole" => {
+            let (a, b) = (t - p[0], p[1])
+            out[0] = a / (a * a + b * b)
+            out[1] = -b / (a * a + b * b)
+        }
+        "robby" => {
+            out[0] = y[0]
+            ode_of("robertson", [], t, y[1..4], mut out[1..4])
+            out[4] = y[4]
+        }
         _ => for i in 0..n { out[i] = 0.0 },
     }
 }
@@ -117,6 +146,7 @@ fn medazko(t: f64, y: [f64], mut out: [f64]) {
 fn ode_jac(name: str, p: [f64], t: f64, y: [f64], complex: bool) -> Vec<f64> {
     let n = if complex { y.len() / 2 } else { y.len() }
     let m = std.Vec.filled(if complex { 2 * n * n } else { n * n }, 0.0f64)
+    if name == "matrix" || name == "cmatrix" { return p.to_vec() }
     if complex {
         for i in 0..n {
             let (re, im): (f64, f64) = match name { "turn" => (0.0, p[0]), "cstiff" => (-p[0], p[1]), _ => (-1.0, 0.0) }
@@ -132,6 +162,12 @@ fn ode_jac(name: str, p: [f64], t: f64, y: [f64], complex: bool) -> Vec<f64> {
         "dip" => return [t - 2.0],
         "robertson" => return [-0.04, 1e4 * y[2], 1e4 * y[1], 0.04, -1e4 * y[2] - 6e7 * y[1], -1e4 * y[1], 0.0, 6e7 * y[1], 0.0],
         "sys3" => return [0.0, -p[0], 0.0, p[0], 0.0, 0.0, 0.0, 0.0, p[1] * (1.0 - 2.0 * y[2])],
+        "robby" => {
+            let inner = ode_jac("robertson", [], t, y[1..4], false)
+            m[0] = 1.0
+            m[24] = 1.0
+            for i in 0..3 { for j in 0..3 { m[(i + 1) * 5 + j + 1] = inner[i * 3 + j] } }
+        }
         "vdp" => return [0.0, 1.0, -2.0 * p[0] * y[0] * y[1] - 1.0, p[0] * (1.0 - y[0] * y[0])],
         "lorenz" => return [-10.0, 10.0, 0.0, 28.0 - y[2], -1.0, -y[0], y[1], y[0], -8.0 / 3.0],
         "heat" => {
@@ -198,10 +234,10 @@ fn write_jac(m: [f64], n: u64, o: integrate.Ivp, mut out: [f64]) {
     if o.jac_sparsity is .Some(s) {
         for k in 0..s.rows.len() { for c in 0..pair { out[pair * k + c] = m[pair * (s.rows[k] * n + s.cols[k]) + c] } }
     } else if o.lband is .Some(_) || o.uband is .Some(_) {
-        let (lo, up) = (o.lband ?? 0, o.uband ?? 0)
-        for i in 0..n { for j in i - std.num.min(i, lo)..std.num.min(n, i + up + 1) { out[(i + up - j) * n + j] = m[i * n + j] } }
+        packed(m, n, o.lband ?? 0, o.uband ?? 0, pair, mut out)
     } else { for k in 0..m.len() { out[k] = m[k] } }
 }
+fn packed(m: [f64], n: u64, lo: u64, up: u64, pair: u64, mut out: [f64]) { for i in 0..n { for j in i - std.num.min(i, lo)..std.num.min(n, i + up + 1) { for c in 0..pair { out[pair * ((i + up - j) * n + j) + c] = m[pair * (i * n + j) + c] } } } }
 fn solved(c: replay.Case) -> replay.Val fails { replay.Skip } {
     let name = c.text("fn", "")?
     let p = c.f("p")?.data.clone()
@@ -279,18 +315,33 @@ fn stepped(c: replay.Case) -> replay.Val fails { replay.Skip } {
     out.push(vals(ys))
     .List(out)
 }
-fn ode_answer(c: replay.Case) -> replay.Val fails { replay.Skip } { if c.name == "step" { stepped(c)? } else { solved(c)? } }
+fn ode_answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    match c.name {
+        "step" => stepped(c)?,
+        "ode" => asked(c)?,
+        "odeint" => tabled(c)?,
+        "solve_bvp" => bounded(c)?,
+        _ => solved(c)?,
+    }
+}
 /// The step sizes come from differences of the slopes that cancel nearly to nothing, so a rounding error in the function moves the steps, and in a
 /// long or a chaotic problem their number. `slack` says for each part how far scipy's own answer moves when every value of the function gets
 /// another rounding error; the answer may be ten times as far from the recorded one. If the number of steps moves, only the last one is compared,
 /// and the parts from `times` on, which are the times and the states of the steps, have their `slack` for the rest.
 fn judge_ode(c: replay.Case) -> replay.Verdict {
-    let times: u64 = if c.name == "step" { 4 } else { 6 }
     let got = ode_answer(c) ?? return .NotOffered
     let slack = floats(c.get("slack") ?? return .NotOffered)
-    if (c.num("min_step", 0.0) ?? 0.0) > 0.0 { return .Theirs("lsoda.c never uses the least step") }
+    let times: u64 = match c.name { "step" => 4, "solve_ivp" => 6, _ => 100 }
+    let verdict = near(got, c.want, slack, times)
+    if verdict is .Differs(_, _) && c.has("right") {
+        let right = c.get("right") ?? return verdict
+        if near(got, right, slack, times) is .Agrees { return .Theirs("a mistake in the solver, in BUGS.md; without it the answers agree") }
+    }
+    verdict
+}
+fn near(got: replay.Val, want: replay.Val, slack: [f64], times: u64) -> replay.Verdict {
     if got is .List(g) {
-        if c.want is .List(w) {
+        if want is .List(w) {
             if g.len() != w.len() { return .Differs("${g.len()} parts", "${w.len()}") }
             let moved = false
             for i in 0..w.len() {
@@ -309,7 +360,7 @@ fn judge_ode(c: replay.Case) -> replay.Verdict {
             return .Agrees
         }
     }
-    .Differs(got.brief(), c.want.brief())
+    .Differs(got.brief(), want.brief())
 }
 /// A count as a number that may be a little off.
 fn real(v: replay.Val) -> replay.Val { if v is .Int(k) { .Num(k.to_f64()) } else { v.clone() } }

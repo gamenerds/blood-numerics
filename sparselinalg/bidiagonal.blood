@@ -1,0 +1,341 @@
+namespace sparselinalg
+
+// The largest or smallest singular values by a basis that gives A two diagonals: R. M. Larsen, "Lanczos bidiagonalization with partial
+// reorthogonalization", 1998, and his PROPACK.
+
+/// A V = U B with B lower bidiagonal: `alpha` on its diagonal, `beta` below. The columns of U, one more than V has, and of V stand one after the other.
+struct Lanczos<T> {
+    m: u64
+    n: u64
+    u: Vec<T>
+    v: Vec<T>
+    alpha: Vec<f64>
+    beta: Vec<f64>
+    /// About how large A is.
+    size: f64
+    /// How far each column of U and of V is from square to the newest one, as told by a recurrence.
+    mu: Vec<f64>
+    nu: Vec<f64>
+    chance: Signs
+}
+const HALF_DIGIT: f64 = 1.1102230246251565e-16
+/// Above `LEAN` a new column is made square again to those that it leans on, and to their neighbours above `TOUCH`.
+const LEAN: f64 = 1.4901161193847656e-08
+const TOUCH: f64 = 1.8189894035458565e-12
+
+fn Lanczos.new<T: Number + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, start: Option<Vec<T>>, seed: u64) -> Lanczos<T> {
+    let chance = Signs { state: seed }
+    let u = if start is .Some(x) { owned(x) } else { Signs.list<T>(mut chance, m) }
+    let long = length(u)
+    if long == 0.0 {
+        u = a(Signs.list<T>(mut chance, n))
+        long = length(u)
+    }
+    if long > 0.0 { scale_all(mut u, Number.of(1.0 / long)) }
+    let probe = Signs.list<T>(mut chance, n)
+    let size = 1.01 * length(a(probe)) / length(probe)
+    Lanczos { m, n, u, v: Vec.new<T>(), alpha: Vec.new<f64>(), beta: Vec.new<f64>(), size, mu: [1.0], nu: Vec.new<f64>(), chance }
+}
+/// x less its parts along these columns, twice when much of it is gone. Gives what is left of its length.
+fn made_square<T: Number + Copy>(mut x: [T], v: [T], n: u64, spans: [(u64, u64)], long: f64) -> f64 {
+    let before = long
+    for _ in 0u64..5 {
+        for (from, to) in spans {
+            for j in from..to {
+                let part = Number.inner(v[j * n..(j + 1) * n], x)
+                Number.add_scaled(mut x, neg(part), v[j * n..(j + 1) * n])
+            }
+        }
+        let now = length(x)
+        if now > HALF_ROOT * before { return now }
+        before = now
+    }
+    for i in 0..x.len() { x[i] = zero<T>() }
+    0.0
+}
+/// Runs of columns with a number above `LEAN`, as far as the numbers beside it are above `TOUCH`.
+fn leaning(lean: [f64], k: u64) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let i: u64 = 0
+    while i < k {
+        if std.f64.abs(lean[i]) < TOUCH {
+            i += 1
+            continue
+        }
+        let from = i
+        let much = false
+        while i < k && std.f64.abs(lean[i]) >= TOUCH {
+            if std.f64.abs(lean[i]) > LEAN { much = true }
+            i += 1
+        }
+        if much { out.push((from, i)) }
+    }
+    out
+}
+fn covered(spans: [(u64, u64)], mut lean: [f64]) { for (from, to) in spans { for j in from..to { lean[j] = HALF_DIGIT } } }
+/// A unit vector by chance, square to the `k` columns of `v`, or nothing when there is no direction left.
+fn fresh<T: Number + Copy>(mut chance: Signs, v: [T], n: u64, k: u64) -> Option<Vec<T>> {
+    if k >= n { return .None }
+    for _ in 0u64..3 {
+        let x = Signs.list<T>(mut chance, n)
+        let whole = length(x)
+        let long = made_square(mut x, v, n, [(0u64, k)], whole)
+        if long > 0.0 {
+            scale_all(mut x, Number.of(1.0 / long))
+            return .Some(x)
+        }
+    }
+    .None
+}
+/// Goes on until B has `to` columns, at most as many as A has rows or columns.
+fn Lanczos.extend<T: Number + Copy>(mut s: Lanczos<T>, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, to: u64) {
+    let (m, n) = (s.m, s.n)
+    let from = s.alpha.len()
+    let most = std.num.max(m, n).to_f64()
+    let nothing = most * HALF_DIGIT
+    let last_digit = std.f64.sqrt(most) * HALF_DIGIT
+    // after a step that had to be made square again the next one is too
+    let again = from > 0
+    let spans = [(0u64, from)].to_vec()
+    if from > 0 {
+        let x = owned(s.u[from * m..(from + 1) * m])
+        let long = made_square(mut x, s.u, m, spans, 1.0)
+        for i in 0..m { s.u[from * m + i] = if long > 0.0 { x[i].grow(1.0 / long) } else { x[i].own() } }
+        s.mu = std.Vec.filled(from, last_digit)
+        s.mu.push(1.0)
+        s.nu = std.Vec.filled(from, last_digit)
+    }
+    for j in from..to {
+        let before = if j > 0 { s.beta[j - 1] } else { 0.0 }
+        let r = a_h(s.u[j * m..(j + 1) * m])
+        if j > 0 { Number.add_scaled(mut r, Number.of(-before), s.v[(j - 1) * n..j * n]) }
+        let alpha = length(r)
+        if j > 0 && alpha < HALF_ROOT * before { alpha = made_square(mut r, s.v, n, [(j - 1, j)], alpha) }
+        s.size = std.f64.max(s.size, if j == 0 { 1.01 * alpha } else { 1.01 * grown(s.alpha[j - 1], before, if j > 1 { s.beta[j - 2] } else { 0.0 }, alpha) })
+        if alpha != 0.0 {
+            let lean: f64 = 0.0
+            for k in 0..j {
+                let x = s.beta[k] * s.mu[k + 1] + s.alpha[k] * s.mu[k] - before * s.nu[k]
+                let d = last_digit * (std.f64.hypot(s.alpha[k], s.beta[k]) + std.f64.hypot(alpha, before) + s.size)
+                s.nu[k] = (x + std.f64.copysign(d, x)) / alpha
+                lean = std.f64.max(lean, std.f64.abs(s.nu[k]))
+            }
+            if j > 0 && (lean > LEAN || again) {
+                if again { spans = [(0u64, j)].to_vec() } else { spans = leaning(s.nu, j) }
+                alpha = made_square(mut r, s.v, n, spans, alpha)
+                covered(spans, mut s.nu)
+                again = !again
+            }
+        }
+        if alpha <= s.size * nothing {
+            alpha = 0.0
+            r = fresh<T>(mut s.chance, s.v, n, j) ?? zeros_of<T>(n)
+            s.nu = std.Vec.filled(j, HALF_DIGIT)
+            again = true
+        } else { shrink(mut r, alpha) }
+        s.nu.push(1.0)
+        for x in r { s.v.push(x.own()) }
+        s.alpha.push(alpha)
+
+        let p = a(r)
+        Number.add_scaled(mut p, Number.of(-alpha), s.u[j * m..(j + 1) * m])
+        let beta = length(p)
+        if beta < HALF_ROOT * alpha { beta = made_square(mut p, s.u, m, [(j, j + 1)], beta) }
+        s.size = std.f64.max(s.size, grown(alpha, beta, before, 0.0))
+        if beta != 0.0 {
+            let lean: f64 = 0.0
+            for k in 0..j + 1 {
+                let x = s.alpha[k] * s.nu[k] - alpha * s.mu[k]
+                if k > 0 { x += s.beta[k - 1] * s.nu[k - 1] }
+                let d = last_digit * (std.f64.hypot(alpha, beta) + std.f64.hypot(s.alpha[k], if k > 0 { s.beta[k - 1] } else { 0.0 }) + s.size)
+                s.mu[k] = (x + std.f64.copysign(d, x)) / beta
+                lean = std.f64.max(lean, std.f64.abs(s.mu[k]))
+            }
+            if lean > LEAN || again {
+                if again { spans = [(0u64, j + 1)].to_vec() } else { spans = leaning(s.mu, j + 1) }
+                beta = made_square(mut p, s.u, m, spans, beta)
+                covered(spans, mut s.mu)
+                again = !again
+            }
+        }
+        if beta <= s.size * nothing {
+            beta = 0.0
+            p = fresh<T>(mut s.chance, s.u, m, j + 1) ?? zeros_of<T>(m)
+            s.mu = std.Vec.filled(j + 1, HALF_DIGIT)
+            again = true
+        } else { shrink(mut p, beta) }
+        s.mu.push(1.0)
+        for x in p { s.u.push(x.own()) }
+        s.beta.push(beta)
+    }
+}
+fn shrink<T: Number + Copy>(mut x: [T], by: f64) { for i in 0..x.len() { x[i] = x[i].over(Number.of(by)) } }
+/// The root of a^2 + b^2 + a c + d b, a bound of a column of B^H B, without overflow.
+fn grown(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let most = std.f64.max(std.f64.max(a, b), std.f64.max(c, d))
+    if most == 0.0 { return 0.0 }
+    let (x, y) = (a / most, b / most)
+    most * std.f64.sqrt(x * x + y * y + x * (c / most) + d / most * y)
+}
+/// The singular values of B, the largest first, and about how far each may be from one of A: how much its vector has of the newest column of U.
+/// They are half of the eigenvalues of the matrix that has 0 on its diagonal and alpha and beta by turns beside it.
+fn Lanczos.values<T: Number + Copy>(s: Lanczos<T>) -> Option<(Vec<f64>, Vec<f64>)> {
+    let j = s.alpha.len()
+    let side = Vec.with_capacity<f64>(2 * j)
+    for i in 0..j {
+        side.push(s.alpha[i])
+        side.push(s.beta[i])
+    }
+    let d = std.Vec.filled(2 * j + 1, 0.0f64)
+    let row = std.Vec.filled(2 * j + 1, 0.0f64)
+    row[2 * j] = 1.0
+    if !turn_diagonal(mut d, mut side, mut row, 1) { return .None }
+    let (theta, bound) = (Vec.with_capacity<f64>(j), Vec.with_capacity<f64>(j))
+    let whole = j == std.num.min(s.m, s.n)
+    for i in 0..j {
+        theta.push(std.f64.max(d[2 * j - i], 0.0))
+        bound.push(if whole { 0.0 } else { s.beta[j - 1] * std.f64.abs(row[2 * j - i]) * 1.4142135623730951 })
+    }
+    if !whole { refine(theta, mut bound, std.num.min(s.m, s.n).to_f64() * HALF_DIGIT * theta[0]) }
+    .Some((theta, bound))
+}
+/// Values that lie close together share one bound, and a value far from the others is much nearer than its bound says.
+fn refine(theta: [f64], mut bound: [f64], tol: f64) {
+    let k = theta.len()
+    if k < 2 { return }
+    let same: f64 = 1.0815775704056274e-12
+    for i in 0..k {
+        for other in [i, i + 2] {
+            if other == 0 || other > k { continue }
+            let at = other - 1
+            if std.f64.abs(theta[i] - theta[at]) < same * theta[i] && bound[i] > tol && bound[at] > tol {
+                bound[at] = std.f64.hypot(bound[i], bound[at])
+                bound[i] = 0.0
+            }
+        }
+    }
+    for i in 0..k - 1 {
+        let gap = theta[i] - theta[i + 1] - std.f64.max(bound[i], bound[i + 1])
+        if i > 0 { gap = std.f64.min(gap, theta[i - 1] - theta[i] - std.f64.max(bound[i - 1], bound[i])) }
+        if gap > bound[i] { bound[i] = bound[i] * (bound[i] / gap) }
+    }
+}
+/// QR steps on B with these shifts: `keep` columns are left as if begun with a better vector.
+@overflow(wrap)
+fn Lanczos.restart<T: Number + Copy>(mut s: Lanczos<T>, keep: u64, shifts: [f64]) {
+    let j = s.alpha.len()
+    let (p, q) = (linalg.identity(j + 1), linalg.identity(j))
+    let left = j
+    for shift in shifts {
+        chase_shift(mut s.alpha, mut s.beta, mut p, mut q, left, j, shift)
+        left -= 1
+    }
+    s.u = turned_basis(s.u, s.m, as_numbers<T>(p), j + 1, keep + 1)
+    s.v = turned_basis(s.v, s.n, as_numbers<T>(q), j, keep)
+    s.alpha.truncate(keep)
+    s.beta.truncate(keep)
+    if s.beta[keep - 1] < 0.0 {
+        s.beta[keep - 1] = -s.beta[keep - 1]
+        for i in keep * s.m..(keep + 1) * s.m { s.u[i] = neg(s.u[i]) }
+    }
+}
+fn as_numbers<T: Number + Copy>(x: [f64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    for v in x { out.push(Number.of(v)) }
+    out
+}
+/// c and s that turn (x, y) to (r, 0).
+fn turn_of(x: f64, y: f64) -> (f64, f64, f64) {
+    let r = std.f64.hypot(x, y)
+    if r == 0.0 { (1.0, 0.0, 0.0) } else { (x / r, y / r, r) }
+}
+/// One step on the first `k` columns of B. `p` and `q` take the turns of its rows and columns, `j` + 1 and `j` numbers a column.
+fn chase_shift(mut d: [f64], mut e: [f64], mut p: [f64], mut q: [f64], k: u64, j: u64, shift: f64) {
+    if k < 2 { return }
+    let size = std.f64.max(std.f64.abs(d[0]), shift)
+    let (x, y): (f64, f64) = if size > 0.0 { ((d[0] / size - shift / size) * (d[0] + shift), e[0] * (d[0] / size)) } else { (0.0, 0.0) }
+    for i in 0..k {
+        let (c, s, r) = turn_of(x, y)
+        if i > 0 { e[i - 1] = r }
+        x = c * d[i] + s * e[i]
+        e[i] = c * e[i] - s * d[i]
+        d[i] = x
+        turn_pair(mut p, j + 1, i, c, s)
+        if i + 1 == k { break }
+        y = s * d[i + 1]
+        d[i + 1] = c * d[i + 1]
+        let (c2, s2, r2) = turn_of(x, y)
+        d[i] = r2
+        x = c2 * e[i] + s2 * d[i + 1]
+        d[i + 1] = c2 * d[i + 1] - s2 * e[i]
+        e[i] = x
+        y = s2 * e[i + 1]
+        e[i + 1] = c2 * e[i + 1]
+        turn_pair(mut q, j, i, c2, s2)
+    }
+}
+fn turn_pair(mut a: [f64], rows: u64, i: u64, c: f64, s: f64) {
+    for r in 0..rows {
+        let (x, y) = (a[i * rows + r], a[(i + 1) * rows + r])
+        a[i * rows + r] = c * x + s * y
+        a[(i + 1) * rows + r] = c * y - s * x
+    }
+}
+
+/// `k` singular values, the smallest first, their left vectors as columns and the right ones, turned and conjugated, as rows.
+struct Triplets<T> { u: nd.Array<T>, s: Vec<f64>, vh: nd.Array<T> }
+/// Of the `good` largest or smallest values of B, back in the terms of A.
+fn Lanczos.triplets<T: Number + nd.Field + nd.Num + Copy>(s: Lanczos<T>, good: u64, largest: bool) -> Triplets<T> fails { linalg.Error } {
+    let j = s.alpha.len()
+    let b = std.Vec.filled((j + 1) * j, 0.0f64)
+    for i in 0..j {
+        b[i * j + i] = s.alpha[i]
+        b[(i + 1) * j + i] = s.beta[i]
+    }
+    let (p, w, qh) = nd.svd(nd.of([j + 1, j], b))?
+    let (pick, qick) = (Vec.with_capacity<T>(good * (j + 1)), Vec.with_capacity<T>(good * j))
+    let out = Vec.with_capacity<f64>(good)
+    for back in 0..good {
+        let i = if largest { good - 1 - back } else { j - 1 - back }
+        out.push(w.data[i])
+        for r in 0..j + 1 { pick.push(Number.of(p.data[r * j + i])) }
+        for r in 0..j { qick.push(Number.of(qh.data[i * j + r])) }
+    }
+    let u = nd.of([s.m, good], by_rows(turned_basis(s.u, s.m, pick, j + 1, good), s.m))
+    let vh = turned_basis(s.v, s.n, qick, j, good)
+    for i in 0..vh.len() { vh[i] = vh[i].conj() }
+    Triplets { u, s: out, vh: nd.of([good, s.n], vh) }
+}
+/// Up to `most` columns are used. The largest values come from a basis that grows, the smallest from one that is begun anew, at most 1000 times.
+fn propack<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, k: u64, most: u64, largest: bool, v0: Option<Vec<T>>, tol: f64, seed: u64) -> Triplets<T> fails { ArpackError, linalg.Error } {
+    let all = std.num.min(m, n)
+    let most = std.num.min(most, all)
+    let near = std.f64.min(1.0, std.f64.max(16.0 * HALF_DIGIT, tol))
+    let s = Lanczos.new<T>(m, n, { x => a(x) }, v0, seed)
+    let j = if largest { std.num.min(k + std.num.max(k, 8) + 1, most) } else { most }
+    let round: u64 = 0
+    while true {
+        round += 1
+        Lanczos.extend(mut s, { x => a(x) }, { x => a_h(x) }, j)
+        let (theta, bound) = Lanczos.values(s) ?? fail linalg.Error.NotConverged
+        let good: u64 = 0
+        if largest { while good < k && bound[good] <= near * theta[good] { good += 1 } } else { for i in j - k..j { if bound[i] <= near * theta[0] { good += 1 } } }
+        if good == k { return Lanczos.triplets(s, k, largest)? }
+        if largest && j == most || j == k || round == 1000 {
+            let values = Vec.with_capacity<fourier.Complex>(good)
+            if largest { for i in 0..good { values.push(fourier.complex(theta[i], 0.0)) } } else { for i in j - k..j { if bound[i] <= near * theta[0] { values.push(fourier.complex(theta[i], 0.0)) } } }
+            fail ArpackError.NoConvergence { rounds: j, values, vectors: nd.of([n, 0], Vec.new<fourier.Complex>()) }
+        }
+        if largest {
+            let more = if good > 1 { std.num.max(2, std.num.min(j / 2, (k - good) * (if j > 6 { j - 6 } else { 0 }) / (2 * good + 1))) } else { std.num.max(10, j / 2) }
+            j = std.num.min(j + std.num.min(100, more), most)
+        } else {
+            // the largest values are what the restart takes away; one next to those that are looked for would take of them too
+            let shifts = Vec.with_capacity<f64>(j - k)
+            let edge = theta[j - k - 1]
+            for i in 0..j - k { shifts.push(if theta[i] - bound[i] - edge > 0.002 * edge { theta[i] } else { theta[0] }) }
+            Lanczos.restart(mut s, k, shifts)
+        }
+    }
+    fail linalg.Error.NotConverged
+}

@@ -1,0 +1,82 @@
+namespace interpolate
+
+/// A curve near points, or through them. `ext` says what it is outside of its ends, `fp` is the sum of the squares of what it
+/// leaves of the points and is none for a derivative, and `ier` tells how the search for it ended, as for `splrep`.
+pub struct UnivariateSpline { pub tck: Tck, pub ext: Ext, pub fp: Option<f64>, pub ier: i64, points: Option<Knotted>, given: bool }
+
+/// `w` are the weights of the points; `bbox` are the two ends of the curve; `s` is how far the squares of what is left may add
+/// up, the number of points unless given.
+pub struct Univariate { pub w: Vec<f64> = [], pub bbox: Vec<Option<f64>> = [], pub k: u64 = 3, pub s: Option<f64> = .None, pub ext: Ext = .Extrapolate }
+pub struct Through { pub w: Vec<f64> = [], pub bbox: Vec<Option<f64>> = [], pub k: u64 = 3, pub ext: Ext = .Extrapolate }
+
+fn univariate_data(x: [f64], y: [f64], w: [f64], bbox: [Option<f64>], k: u64, s: f64) -> Knotted fails { Error } {
+    let m = x.len()
+    assert y.len() == m && k >= 1 && k <= 5 && m > k && s >= 0.0 && (bbox.len() == 0 || bbox.len() == 2)
+    let own = or_ones(w, m)
+    if !all_finite(x) || !all_finite(y) || !all_finite(own) { fail .NotFinite }
+    for i in 1..m { if x[i] < x[i - 1] || s == 0.0 && x[i] == x[i - 1] { fail .Order } }
+    let (xb, xe) = if bbox.len() == 0 { (x[0], x[m - 1]) } else { (bbox[0] ?? x[0], bbox[1] ?? x[m - 1]) }
+    if xb > x[0] || xe < x[m - 1] { fail .Outside }
+    Knotted { p: Data { x: x.to_vec(), y: y.to_vec(), w: own, d: 1 }, xb, xe, k, s, closed: false, nest: if s == 0.0 { m + k + 1 } else { std.num.max(m / 2, 2 * k + 2) } }
+}
+/// The search with few knots at first and, when these do not do, with as many as there may be.
+fn univariate(q: Knotted, ext: Ext, knots: [f64]) -> UnivariateSpline fails { Error } {
+    let f = q.run(knots)?
+    if f.ier == 1 {
+        let wider = Knotted { nest: q.p.x.len() + q.k + 1, ..q.clone() }
+        f = wider.run([])?
+    }
+    let c = nd.list(filled_up(f.c, f.t.len()))
+    UnivariateSpline { tck: Tck { t: f.t, c, k: q.k }, ext, fp: .Some(f.fp), ier: f.ier, points: .Some(q.clone()), given: knots.len() > 0 }
+}
+/// The smoothest curve near enough to the points.
+pub fn UnivariateSpline.new(x: [f64], y: [f64], o: Univariate = Univariate {}) -> UnivariateSpline fails { Error } {
+    univariate(univariate_data(x, y, o.w, o.bbox, o.k, o.s ?? x.len().to_f64())?, o.ext, [])?
+}
+/// The curve through all points.
+pub fn InterpolatedUnivariateSpline(x: [f64], y: [f64], o: Through = Through {}) -> UnivariateSpline fails { Error } {
+    univariate(univariate_data(x, y, o.w, o.bbox, o.k, 0.0)?, o.ext, [])?
+}
+/// The curve with the knots `t` inside that lies nearest to the points.
+pub fn LSQUnivariateSpline(x: [f64], y: [f64], t: [f64], o: Through = Through {}) -> UnivariateSpline fails { Error } {
+    let q = univariate_data(x, y, o.w, o.bbox, o.k, x.len().to_f64())?
+    let knots = std.Vec.filled(o.k + 1, q.xb)
+    for v in t { knots.push(v) }
+    for _ in 0..o.k + 1 { knots.push(q.xe) }
+    univariate(q, o.ext, knots)?
+}
+/// A spline that is known already.
+pub fn UnivariateSpline.from_tck(tck: Tck, ext: Ext) -> UnivariateSpline { UnivariateSpline { tck: tck.clone(), ext, fp: .None, ier: 0, points: .None, given: false } }
+/// The same points with another `s`. A curve whose knots were given stays as it is, and so does a derivative.
+pub fn UnivariateSpline.set_smoothing_factor(mut u: UnivariateSpline, s: f64) fails { Error } {
+    assert s >= 0.0
+    if u.given { return }
+    let points = u.points.clone()
+    if points is .Some(q) {
+        let next = q.clone()
+        if s == 0.0 { for i in 1..next.p.x.len() { if next.p.x[i] == next.p.x[i - 1] { fail .Order } } }
+        next.s = s
+        if s == 0.0 { next.nest = next.p.x.len() + next.k + 1 }
+        u = univariate(next, u.ext, [])?
+    }
+}
+pub struct Outside { pub nu: u64 = 0, pub ext: Option<Ext> = .None }
+/// The values of the curve, or of its derivative number `nu`.
+pub fn UnivariateSpline.at(u: UnivariateSpline, x: nd.Array<f64>, o: Outside = Outside {}) -> nd.Array<f64> fails { Error } {
+    splev(x, u.tck, der: o.nu, ext: o.ext ?? u.ext)?
+}
+/// The knots inside and both ends.
+pub fn UnivariateSpline.get_knots(u: UnivariateSpline) -> Vec<f64> { u.tck.t[u.tck.k..u.tck.t.len() - u.tck.k].to_vec() }
+pub fn UnivariateSpline.get_coeffs(u: UnivariateSpline) -> Vec<f64> { u.tck.c.data[0..u.tck.t.len() - u.tck.k - 1].to_vec() }
+pub fn UnivariateSpline.get_residual(u: UnivariateSpline) -> Option<f64> { u.fp }
+/// The integral from a to b; the curve is 0 outside of its ends.
+pub fn UnivariateSpline.integral(u: UnivariateSpline, a: f64, b: f64) -> f64 { splint(a, b, u.tck).data[0] }
+/// All derivatives at x, from the curve itself to number k.
+pub fn UnivariateSpline.derivatives(u: UnivariateSpline, x: f64) -> Vec<f64> fails { Error } { spalde(nd.scalar(x), u.tck)?.data.clone() }
+/// The places where a cubic curve is 0.
+pub fn UnivariateSpline.roots(u: UnivariateSpline) -> Vec<f64> fails { Error } { sproot(u.tck)? }
+/// The derivative number n; a curve that keeps its last value outside has the slope 0 there.
+pub fn UnivariateSpline.derivative(u: UnivariateSpline, n: u64) -> UnivariateSpline fails { Error } {
+    UnivariateSpline.from_tck(splder(u.tck, n)?, if u.ext == .Const { .Zeros } else { u.ext })
+}
+pub fn UnivariateSpline.antiderivative(u: UnivariateSpline, n: u64) -> UnivariateSpline { UnivariateSpline.from_tck(splantider(u.tck, n), u.ext) }
