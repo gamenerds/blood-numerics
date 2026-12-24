@@ -1,0 +1,253 @@
+namespace sparse
+
+// Arithmetic, sums and products of arrays of any number of dimensions.
+
+/// Other numbers in the same places.
+fn Coo.with<T, V>(a: Coo<T>, move data: Vec<V>) -> Coo<V> { Coo { shape: a.shape.clone(), coords: a.coords.clone(), data } }
+pub fn Coo.to_f64<T: Entry + Copy>(a: Coo<T>) -> Coo<f64> { a.with(recast(a.data)) }
+pub fn Coo.to_i64<T: Entry + Copy>(a: Coo<T>) -> Coo<i64> { a.with(recast(a.data)) }
+/// `true` for every stored number but 0.
+pub fn Coo.to_bool<T: Entry + Copy>(a: Coo<T>) -> Coo<bool> { a.with(recast(a.data)) }
+pub fn Coo.to_complex<T: Entry + Copy>(a: Coo<T>) -> Coo<fourier.Complex> { a.with(recast(a.data)) }
+/// Any function of every stored number. The places that are not stored stay empty, so it should give 0 for 0. Numbers in the same place
+/// go in one by one; `sum_duplicates` adds them up before.
+@inline
+pub fn Coo.map<T: Copy, V>(a: Coo<T>, f: |T| -> V from { f }) -> Coo<V> {
+    let data = Vec.with_capacity<V>(a.data.len())
+    for x in a.data { data.push(f(x)) }
+    Coo { shape: a.shape.clone(), coords: a.coords.clone(), data }
+}
+/// With the numbers in the same place added up.
+fn Coo.tidy<T: Entry + Copy>(a: Coo<T>) -> Coo<T> {
+    let out = a.clone()
+    out.sum_duplicates()
+    out
+}
+pub fn Coo.scale<T: Entry + Copy>(a: Coo<T>, by: T) -> Coo<T> { a.with(with_num(a.data, .Times, by)) }
+/// Every number divided by one.
+pub fn Coo.shrink<T: Entry + Copy>(a: Coo<T>, by: T) -> Coo<T> { a.with(with_num(a.data, .Over, by)) }
+pub fn Coo.neg<T: Entry + Copy>(a: Coo<T>) -> Coo<T> { a.with(each(a.data, .Negative)) }
+pub fn Coo.conj<T: Entry + Copy>(a: Coo<T>) -> Coo<T> { a.with(each(a.data, .Mirror)) }
+pub fn Coo.abs<T: Entry + Copy>(a: Coo<T>) -> Coo<T> {
+    let b = a.tidy()
+    b.with(each(b.data, .Size))
+}
+/// Every number to the power n. The power 0 is not allowed, for it would fill the array.
+pub fn Coo.power<T: Entry + Copy>(a: Coo<T>, n: f64) -> Coo<T> requires n != 0.0 {
+    let b = a.tidy()
+    b.with(each(b.data, .Power(n)))
+}
+/// How many places hold a number that is not 0.
+pub fn Coo.count_nonzero<T: Entry + Copy>(a: Coo<T>) -> u64 {
+    let n: u64 = 0
+    for x in a.tidy().data { if !is_zero(x) { n += 1 } }
+    n
+}
+/// The same along these dimensions.
+pub fn Coo.count_nonzero_axes<T: Entry + Copy>(a: Coo<T>, axes: [i64]) -> nd.Array<i64> {
+    let (m, kept) = a.unfolded(a.along(axes))
+    nd.of(kept, m.count_nonzero_axis(1))
+}
+/// These dimensions, each only once.
+fn Coo.along<T>(a: Coo<T>, axes: [i64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for x in axes {
+        let d = nd.axis_of(x, a.shape.len())
+        assert !among(out, d)
+        out.push(d)
+    }
+    out
+}
+
+/// Both arrays, spread over one shape, as matrices of one row.
+priv fn side_by_side<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> (Vec<u64>, Csr<T>, Csr<T>) {
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    (shape, if a.shape == shape { a.flat() } else { a.broadcast_to(shape).flat() }, if b.shape == shape { b.flat() } else { b.broadcast_to(shape).flat() })
+}
+priv fn joined<T: Entry + Copy>(a: Coo<T>, b: Coo<T>, how: Pair) -> Coo<T> {
+    let (shape, x, y) = side_by_side(a, b)
+    folded(shape, merge(x, y, how))
+}
+// All of these spread arrays over one shape, as numpy does.
+pub fn Coo.add<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> { joined(a, b, .Plus) }
+pub fn Coo.sub<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> { joined(a, b, .Minus) }
+/// Element by element.
+pub fn Coo.multiply<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> { joined(a, b, .Times) }
+/// The larger of each two numbers; a place that is not stored counts as 0.
+pub fn Coo.maximum<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> { joined(a, b, .Larger) }
+pub fn Coo.minimum<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> { joined(a, b, .Smaller) }
+/// The larger of every number and x; a full array when x is above 0.
+pub fn Coo.maximum_num<T: Entry + Copy>(a: Coo<T>, x: T) -> Coo<T> { folded(a.shape, a.flat().maximum_num(x)) }
+/// The smaller of every number and x; a full array when x is below 0.
+pub fn Coo.minimum_num<T: Entry + Copy>(a: Coo<T>, x: T) -> Coo<T> { folded(a.shape, a.flat().minimum_num(x)) }
+/// Compares every pair: `a.is(.Less, b)`. Where 0 and 0 make it true, the answer is nearly full.
+pub fn Coo.is<T: Entry + Copy>(a: Coo<T>, how: nd.Is, b: Coo<T>) -> Coo<bool> {
+    let (shape, x, y) = side_by_side(a, b)
+    folded(shape, x.is(how, y))
+}
+/// Compares every number with x. Where 0 makes it true, the answer is nearly full.
+pub fn Coo.is_num<T: Entry + Copy>(a: Coo<T>, how: nd.Is, x: T) -> Coo<bool> { folded(a.shape, a.flat().is_num(how, x)) }
+/// The sum with a full array, as a full one.
+pub fn Coo.add_dense<T: Entry + Copy>(a: Coo<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    let out = b.broadcast_to(shape)
+    let x = a.broadcast_to(shape).flat()
+    for k in 0..x.data.len() { out.data[x.indices[k]] = Entry.plus(x.data[k], out.data[x.indices[k]]) }
+    out
+}
+/// Element by element with a full array.
+pub fn Coo.multiply_dense<T: Entry + Copy>(a: Coo<T>, b: nd.Array<T>) -> Coo<T> {
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    let y = b.broadcast_to(shape)
+    let x = a.broadcast_to(shape).flat()
+    for k in 0..x.data.len() { x.data[k] = Entry.times(x.data[k], y.data[x.indices[k]]) }
+    folded(shape, x)
+}
+/// Divides by a full array.
+pub fn Coo.divide_dense<T: Entry + Copy>(a: Coo<T>, b: nd.Array<T>) -> Coo<T> {
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    let y = b.broadcast_to(shape)
+    let x = a.broadcast_to(shape).flat()
+    for k in 0..x.data.len() { x.data[k] = Entry.over(x.data[k], y.data[x.indices[k]]) }
+    folded(shape, x)
+}
+/// a / b as a full array: where neither has a number, 0 / 0 is not one.
+pub fn Coo.divide<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> nd.Array<T> {
+    let shape = nd.broadcast_shapes(a.shape, b.shape)
+    let x = a.broadcast_to(shape).to_dense()
+    let y = b.broadcast_to(shape).to_dense()
+    for k in 0..x.data.len() { x.data[k] = Entry.over(x.data[k], y.data[k]) }
+    x
+}
+
+pub fn Coo.sum<T: Entry + Copy>(a: Coo<T>) -> T { Entry.total(a.data) }
+/// The sums along these dimensions.
+pub fn Coo.sum_axes<T: Entry + Copy>(a: Coo<T>, axes: [i64]) -> nd.Array<T> {
+    let (m, kept) = a.unfolded(a.along(axes))
+    nd.of(kept, m.sum_axis(1))
+}
+/// The mean of all numbers, with those that are not stored. Whole numbers go through `to_f64` first.
+pub fn Coo.mean<T: Entry + Copy>(a: Coo<T>) -> T { a.scale(Entry.from_parts(1.0 / nd.count(a.shape).to_f64(), 0.0)).sum() }
+pub fn Coo.mean_axes<T: Entry + Copy>(a: Coo<T>, axes: [i64]) -> nd.Array<T> {
+    let n: u64 = 1
+    for d in a.along(axes) { n *= a.shape[d] }
+    a.scale(Entry.from_parts(1.0 / n.to_f64(), 0.0)).sum_axes(axes)
+}
+
+/// The products of the numbers along the last dimension with x.
+pub fn Coo.dot<T: Entry + Copy>(a: Coo<T>, x: [T]) -> nd.Array<T> {
+    let rank = a.shape.len()
+    assert rank > 0 && a.shape[rank - 1] == x.len()
+    let shape = a.shape[0..rank - 1].to_vec()
+    let rows = raveled(a.coords, a.shape, upto(rank - 1), a.data.len())
+    let out: Vec<T> = zeros(nd.count(shape))
+    let cols = a.coords[rank - 1][0..a.data.len()]
+    for k in 0..a.data.len() { out[rows[k]] = Entry.plus(out[rows[k]], Entry.times(a.data[k], x[cols[k]])) }
+    nd.of(shape, out)
+}
+/// The sums of products along pairs of dimensions: axes_a[i] of a goes with axes_b[i] of b. The others of a come first in the answer. The
+/// product of n-dimensional arrays that numpy calls `dot` takes -1 of a and -2 of b.
+pub fn Coo.tensordot<T: Entry + Copy>(a: Coo<T>, b: Coo<T>, axes_a: [i64], axes_b: [i64]) -> Coo<T> {
+    let (x, first) = a.unfolded(paired_axes(a.shape, b.shape, axes_a, axes_b))
+    let (y, second) = b.unfolded(b.along(axes_b))
+    let m = x.matmul(y.t()).to_coo()
+    let shape = first.clone()
+    for s in second { shape.push(s) }
+    let coords = unraveled(m.coords[0], first)
+    for of in unraveled(m.coords[1], second) { coords.push(of.clone()) }
+    Coo { shape, coords, data: m.data }
+}
+priv fn paired_axes(a: [u64], b: [u64], axes_a: [i64], axes_b: [i64]) -> Vec<u64> {
+    assert axes_a.len() == axes_b.len()
+    let out = Vec.new<u64>()
+    for k in 0..axes_a.len() {
+        let d = nd.axis_of(axes_a[k], a.len())
+        assert a[d] == b[nd.axis_of(axes_b[k], b.len())] && !among(out, d)
+        out.push(d)
+    }
+    out
+}
+/// The same with a full array.
+pub fn Coo.tensordot_dense<T: Entry + Copy>(a: Coo<T>, b: nd.Array<T>, axes_a: [i64], axes_b: [i64]) -> nd.Array<T> {
+    let (x, first) = a.unfolded(paired_axes(a.shape, b.shape, axes_a, axes_b))
+    let order = axes_b.to_vec()
+    for k in 0..order.len() { order[k] = nd.axis_of(order[k], b.shape.len()).to_i64() }
+    let shape = first.clone()
+    let wide: u64 = 1
+    for d in 0..b.shape.len() {
+        let gone = false
+        for y in order[0..axes_b.len()] { if y == d.to_i64() { gone = true } }
+        if gone { continue }
+        order.push(d.to_i64())
+        shape.push(b.shape[d])
+        wide *= b.shape[d]
+    }
+    let y = nd.of([x.cols, wide], b.transpose(order).data.clone())
+    let p = x.matmul_dense(y)
+    nd.of(shape, p.data)
+}
+/// The matrix product; of stacks of matrices for more than two dimensions, where one matrix goes with every one of the other stack.
+/// An array of one dimension is a row on the left and a column on the right, and that dimension goes away.
+pub fn Coo.matmul<T: Entry + Copy>(a: Coo<T>, b: Coo<T>) -> Coo<T> {
+    let (ra, rb) = (a.shape.len(), b.shape.len())
+    assert ra > 0 && rb > 0
+    if ra == 1 { return a.tensordot(b, [0], [if rb == 1 { 0 } else { -2 }]) }
+    if rb <= 2 { return a.tensordot(b, [-1], [0]) }
+    let (m, k, n) = (a.shape[ra - 2], a.shape[ra - 1], b.shape[rb - 1])
+    assert k == b.shape[rb - 2]
+    let stack = nd.broadcast_shapes(a.shape[0..ra - 2], b.shape[0..rb - 2])
+    let many = nd.count(stack)
+    let x = a.stacked(stack, m, k).on_diagonal(many)
+    let y = b.stacked(stack, k, n).on_diagonal(many)
+    let p = x.matmul(y).to_coo()
+    let layer = Vec.with_capacity<u64>(p.data.len())
+    for i in 0..p.data.len() {
+        layer.push(p.coords[0][i] / m)
+        p.coords[0][i] = p.coords[0][i] % m
+        p.coords[1][i] = p.coords[1][i] % n
+    }
+    let coords = unraveled(layer, stack)
+    coords.push(p.coords[0].clone())
+    coords.push(p.coords[1].clone())
+    stack.push(m)
+    stack.push(n)
+    Coo { shape: stack, coords, data: p.data }
+}
+/// A stack of m by n matrices with this shape of the stack, as an array of three dimensions.
+fn Coo.stacked<T: Entry + Copy>(a: Coo<T>, stack: [u64], m: u64, n: u64) -> Coo<T> {
+    let shape = stack.to_vec()
+    shape.push(m)
+    shape.push(n)
+    a.broadcast_to(shape).reshape([nd.count(stack).to_i64(), m.to_i64(), n.to_i64()])
+}
+/// All matrices of a stack along the diagonal of one.
+fn Coo.on_diagonal<T: Entry + Copy>(a: Coo<T>, many: u64) -> Csr<T> {
+    let (m, n) = (a.shape[1], a.shape[2])
+    let r = Vec.with_capacity<u64>(a.data.len())
+    let c = Vec.with_capacity<u64>(a.data.len())
+    for k in 0..a.data.len() {
+        r.push(a.coords[0][k] * m + a.coords[1][k])
+        c.push(a.coords[0][k] * n + a.coords[2][k])
+    }
+    gathered(many * m, many * n, r, c, a.data)
+}
+/// The matrix product with a full array, as numpy's `matmul`.
+pub fn Coo.matmul_dense<T: Entry + Copy>(a: Coo<T>, b: nd.Array<T>) -> nd.Array<T> {
+    let (ra, rb) = (a.shape.len(), b.shape.len())
+    assert ra > 0 && rb > 0
+    if ra == 1 { return a.tensordot_dense(b, [0], [if rb == 1 { 0 } else { -2 }]) }
+    if rb == 1 { return a.dot(b.data) }
+    if ra == 2 && rb == 2 { return a.to_csr().matmul_dense(b) }
+    let (m, k, n) = (a.shape[ra - 2], a.shape[ra - 1], b.shape[rb - 1])
+    assert k == b.shape[rb - 2]
+    let stack = nd.broadcast_shapes(a.shape[0..ra - 2], b.shape[0..rb - 2])
+    let many = nd.count(stack)
+    let x = a.stacked(stack, m, k).on_diagonal(many)
+    let spread = stack.clone()
+    spread.push(k)
+    spread.push(n)
+    let p = x.matmul_dense(nd.of([many * k, n], b.broadcast_to(spread).data.clone()))
+    stack.push(m)
+    stack.push(n)
+    nd.of(stack, p.data)
+}

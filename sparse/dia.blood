@@ -1,0 +1,246 @@
+namespace sparse
+
+/// A matrix by diagonals. Row k of `data` is the diagonal offsets[k], which is above the main one when positive; the number in column j
+/// of that row stands in column j of the matrix. What falls outside the matrix counts for nothing.
+@derive(Eq)
+pub struct Dia<T> { pub rows: u64, pub cols: u64, pub offsets: Vec<i64>, pub data: nd.Array<T> }
+
+/// From the diagonals, each offset once.
+pub fn dia<T>(rows: u64, cols: u64, move offsets: Vec<i64>, move data: nd.Array<T>) -> Dia<T> {
+    assert data.shape.len() == 2 && data.shape[0] == offsets.len()
+    let sorted = offsets.clone()
+    std.Vec.sort_unstable(mut sorted)
+    for k in 1..sorted.len() { assert sorted[k - 1] != sorted[k] }
+    Dia { rows, cols, offsets, data }
+}
+/// Without a number.
+pub fn empty_dia<T>(rows: u64, cols: u64) -> Dia<T> { Dia { rows, cols, offsets: Vec.new<i64>(), data: nd.of([0, 0], Vec.new<T>()) } }
+/// The columns where diagonal k is inside the matrix and has numbers: from the first up to but without the second.
+fn Dia.within<T>(a: Dia<T>, k: u64) -> (u64, u64) {
+    let from = std.num.max(a.offsets[k], 0)
+    let to = std.num.min(a.rows.to_i64() + a.offsets[k], std.num.min(a.cols, a.data.shape[1]).to_i64())
+    (from.to_u64(), std.num.max(from, to).to_u64())
+}
+/// How many places the diagonals have inside the matrix, zeros among them.
+pub fn Dia.nnz<T>(a: Dia<T>) -> u64 {
+    let n: u64 = 0
+    for k in 0..a.offsets.len() {
+        let (from, to) = a.within(k)
+        n += to - from
+    }
+    n
+}
+/// The matrix by diagonals; each diagonal with a stored number is kept in full.
+pub fn Csr.to_dia<T: Entry + Copy>(a: Csr<T>) -> Dia<T> {
+    // which diagonals there are, from the lowest left one on
+    let there = std.Vec.filled(a.rows + a.cols, false)
+    let wide: u64 = 0
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            there[a.indices[k] + a.rows - i] = true
+            wide = std.num.max(wide, a.indices[k] + 1)
+        }
+    }
+    let line = std.Vec.filled(there.len(), 0u64)
+    let offsets = Vec.new<i64>()
+    for d in 0..there.len() {
+        if there[d] {
+            line[d] = offsets.len()
+            offsets.push(d.to_i64() - a.rows.to_i64())
+        }
+    }
+    let data: Vec<T> = zeros(offsets.len() * wide)
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let at = line[a.indices[k] + a.rows - i] * wide + a.indices[k]
+            data[at] = Entry.plus(data[at], a.data[k])
+        }
+    }
+    Dia { rows: a.rows, cols: a.cols, data: nd.of([offsets.len(), wide], data), offsets }
+}
+/// Without the zeros on the diagonals.
+pub fn Dia.to_coo<T: Entry + Copy>(a: Dia<T>) -> Coo<T> {
+    let r = Vec.new<u64>()
+    let c = Vec.new<u64>()
+    let x = Vec.new<T>()
+    for k in 0..a.offsets.len() {
+        let (from, to) = a.within(k)
+        for j in from..to {
+            let v = a.data.data[k * a.data.shape[1] + j]
+            if is_zero(v) { continue }
+            r.push((j.to_i64() - a.offsets[k]).to_u64())
+            c.push(j)
+            x.push(v.clone())
+        }
+    }
+    Coo { shape: [a.rows, a.cols], coords: [r, c], data: x }
+}
+pub fn Dia.to_csr<T: Entry + Copy>(a: Dia<T>) -> Csr<T> { a.to_coo().to_csr() }
+pub fn Dia.to_dense<T: Entry + Copy>(a: Dia<T>) -> nd.Array<T> { a.to_coo().to_dense() }
+fn Dia.with<T: Copy>(a: Dia<T>, move data: Vec<T>) -> Dia<T> { Dia { rows: a.rows, cols: a.cols, offsets: a.offsets.clone(), data: nd.of(a.data.shape, data) } }
+pub fn Dia.scale<T: Entry + Copy>(a: Dia<T>, by: T) -> Dia<T> { a.with(with_num(a.data.data, .Times, by)) }
+/// Every number divided by one.
+pub fn Dia.shrink<T: Entry + Copy>(a: Dia<T>, by: T) -> Dia<T> { a.with(with_num(a.data.data, .Over, by)) }
+pub fn Dia.neg<T: Entry + Copy>(a: Dia<T>) -> Dia<T> { a.with(each(a.data.data, .Negative)) }
+pub fn Dia.abs<T: Entry + Copy>(a: Dia<T>) -> Dia<T> { a.with(each(a.data.data, .Size)) }
+pub fn Dia.conj<T: Entry + Copy>(a: Dia<T>) -> Dia<T> { a.with(each(a.data.data, .Mirror)) }
+pub fn Dia.power<T: Entry + Copy>(a: Dia<T>, n: f64) -> Dia<T> requires n != 0.0 { a.with(each(a.data.data, .Power(n))) }
+/// How many numbers inside the matrix are not 0.
+pub fn Dia.count_nonzero<T: Entry + Copy>(a: Dia<T>) -> u64 { a.to_coo().data.len() }
+
+/// Diagonal k as a list, with zeros where nothing is stored.
+pub fn Dia.diagonal<T: Entry + Copy>(a: Dia<T>, k: i64) -> Vec<T> {
+    let first = std.num.max(k, 0)
+    let last = std.num.min(a.cols.to_i64(), a.rows.to_i64() + k)
+    let out: Vec<T> = zeros(std.num.max(last - first, 0).to_u64())
+    for d in 0..a.offsets.len() {
+        if a.offsets[d] != k { continue }
+        let (from, to) = a.within(d)
+        for j in from..to { out[j - first.to_u64()] = a.data.data[d * a.data.shape[1] + j].clone() }
+    }
+    out
+}
+pub fn Dia.trace<T: Entry + Copy>(a: Dia<T>, k: i64) -> T { Entry.total(a.diagonal(k)) }
+pub fn Dia.at<T: Entry + Copy>(a: Dia<T>, i: i64, j: i64) -> T {
+    let r = nd.axis_of(i, a.rows).to_i64()
+    let c = nd.axis_of(j, a.cols)
+    let s: T = Entry.zero()
+    for d in 0..a.offsets.len() { if a.offsets[d] == c.to_i64() - r && c < a.data.shape[1] { return a.data.data[d * a.data.shape[1] + c].clone() } }
+    s
+}
+/// Sets diagonal k to these numbers, as far as both go. One number fills all of it.
+pub fn Dia.setdiag<T: Entry + Copy>(mut a: Dia<T>, values: [T], k: i64) {
+    assert k < std.num.max(a.cols.to_i64(), 1) && -k < std.num.max(a.rows.to_i64(), 1)
+    let first = std.num.max(k, 0).to_u64()
+    let last = std.num.max(std.num.min(a.cols.to_i64(), a.rows.to_i64() + k), first.to_i64()).to_u64()
+    if values.len() != 1 { last = std.num.min(last, first + values.len()) }
+    let line = a.offsets.len()
+    for d in 0..a.offsets.len() { if a.offsets[d] == k { line = d } }
+    if line == a.offsets.len() { a.offsets.push(k) }
+    a.widen(std.num.max(last, a.data.shape[1]))
+    for j in first..last { a.data.data[line * a.data.shape[1] + j] = values[if values.len() == 1 { 0 } else { j - first }].clone() }
+}
+/// Gives `data` a row for every offset, and this many columns.
+fn Dia.widen<T: Entry + Copy>(mut a: Dia<T>, wide: u64) {
+    let data: Vec<T> = zeros(a.offsets.len() * wide)
+    let (lines, had) = (a.data.shape[0], a.data.shape[1])
+    for d in 0..lines { for j in 0..std.num.min(had, wide) { data[d * wide + j] = a.data.data[d * had + j].clone() } }
+    a.data = nd.of([a.offsets.len(), wide], data)
+}
+/// Cuts off what lies outside the new shape, and adds empty rows and columns where it is larger.
+pub fn Dia.resize<T: Entry + Copy>(mut a: Dia<T>, rows: u64, cols: u64) {
+    // numbers that were below the last row or right of the last column must not come into sight
+    let wide = a.data.shape[1]
+    for d in 0..a.offsets.len() {
+        let (from, to) = a.within(d)
+        for j in 0..wide { if j < from || j >= to { a.data.data[d * wide + j] = Entry.zero() } }
+    }
+    a.rows = rows
+    a.cols = cols
+    if wide > cols { a.widen(cols) }
+}
+/// Rows become columns.
+pub fn Dia.t<T: Entry + Copy>(a: Dia<T>) -> Dia<T> {
+    let wide: u64 = 0
+    for d in 0..a.offsets.len() {
+        let (from, to) = a.within(d)
+        if to > from { wide = std.num.max(wide, (to.to_i64() - a.offsets[d]).to_u64()) }
+    }
+    let data: Vec<T> = zeros(a.offsets.len() * wide)
+    let offsets = Vec.with_capacity<i64>(a.offsets.len())
+    for d in 0..a.offsets.len() {
+        offsets.push(-a.offsets[d])
+        let (from, to) = a.within(d)
+        for j in from..to { data[d * wide + (j.to_i64() - a.offsets[d]).to_u64()] = a.data.data[d * a.data.shape[1] + j].clone() }
+    }
+    Dia { rows: a.cols, cols: a.rows, data: nd.of([offsets.len(), wide], data), offsets }
+}
+pub fn Dia.add<T: Entry + Copy>(a: Dia<T>, b: Dia<T>) -> Dia<T> { a.beside(b, .Plus) }
+pub fn Dia.sub<T: Entry + Copy>(a: Dia<T>, b: Dia<T>) -> Dia<T> { a.beside(b, .Minus) }
+fn Dia.beside<T: Entry + Copy>(a: Dia<T>, b: Dia<T>, how: Pair) -> Dia<T> {
+    assert a.rows == b.rows && a.cols == b.cols
+    let offsets = a.offsets.clone()
+    for k in b.offsets { offsets.push(k) }
+    std.Vec.sort_unstable(mut offsets)
+    let n: u64 = 0
+    for k in 0..offsets.len() {
+        if n == 0 || offsets[n - 1] != offsets[k] {
+            offsets[n] = offsets[k]
+            n += 1
+        }
+    }
+    offsets.truncate(n)
+    let wide = std.num.max(a.data.shape[1], b.data.shape[1])
+    let data: Vec<T> = zeros(n * wide)
+    for d in 0..n {
+        for k in 0..a.offsets.len() { if a.offsets[k] == offsets[d] { for j in 0..a.data.shape[1] { data[d * wide + j] = a.data.data[k * a.data.shape[1] + j].clone() } } }
+        for k in 0..b.offsets.len() {
+            if b.offsets[k] == offsets[d] { for j in 0..b.data.shape[1] { data[d * wide + j] = paired(how, data[d * wide + j], b.data.data[k * b.data.shape[1] + j]) } }
+        }
+    }
+    Dia { rows: a.rows, cols: a.cols, offsets, data: nd.of([n, wide], data) }
+}
+/// The matrix times a vector.
+@overflow(wrap)
+pub fn Dia.dot<T: Entry + Copy>(a: Dia<T>, x: [T]) -> Vec<T> {
+    assert x.len() == a.cols
+    let out: Vec<T> = zeros(a.rows)
+    for d in 0..a.offsets.len() {
+        let (from, to) = a.within(d)
+        let line = a.data.data[d * a.data.shape[1] + from..d * a.data.shape[1] + to]
+        let have = x[from..to]
+        let at = (from.to_i64() - a.offsets[d]).to_u64()
+        for j in 0..line.len() { out[at + j] = Entry.plus(out[at + j], Entry.times(line[j], have[j])) }
+    }
+    out
+}
+/// The product with a full matrix.
+@overflow(wrap)
+pub fn Dia.matmul_dense<T: Entry + Copy>(a: Dia<T>, b: nd.Array<T>) -> nd.Array<T> {
+    assert b.shape.len() == 2 && b.shape[0] == a.cols
+    let n = b.shape[1]
+    let out: Vec<T> = zeros(a.rows * n)
+    for d in 0..a.offsets.len() {
+        let (from, to) = a.within(d)
+        for j in from..to {
+            let x = a.data.data[d * a.data.shape[1] + j]
+            let at = (j.to_i64() - a.offsets[d]).to_u64() * n
+            for c in 0..n { out[at + c] = Entry.plus(out[at + c], Entry.times(x, b.data[j * n + c])) }
+        }
+    }
+    nd.of([a.rows, n], out)
+}
+/// The matrix product: every pair of diagonals gives a part of one.
+@overflow(wrap)
+pub fn Dia.matmul<T: Entry + Copy>(a: Dia<T>, b: Dia<T>) -> Dia<T> {
+    assert a.cols == b.rows
+    // where diagonal k of the answer goes, at k + a.rows
+    let line = std.Vec.filled(a.rows + b.cols, 0u64)
+    for x in a.offsets { for y in b.offsets { if x + y > -a.rows.to_i64() && x + y < b.cols.to_i64() { line[(x + y + a.rows.to_i64()).to_u64()] = 1 } } }
+    let offsets = Vec.new<i64>()
+    for k in 0..line.len() {
+        if line[k] == 1 {
+            line[k] = offsets.len()
+            offsets.push(k.to_i64() - a.rows.to_i64())
+        }
+    }
+    let wide = std.num.min(b.cols, b.data.shape[1])
+    let data: Vec<T> = zeros(offsets.len() * wide)
+    for p in 0..a.offsets.len() {
+        let (afrom, ato) = a.within(p)
+        for q in 0..b.offsets.len() {
+            let (bfrom, bto) = b.within(q)
+            let off = b.offsets[q]
+            // column m of a meets row m of b, which is column m + off there
+            let from = std.num.max(afrom.to_i64() + off, bfrom.to_i64())
+            let to = std.num.min(ato.to_i64() + off, bto.to_i64())
+            if from >= to { continue }
+            let at = line[(a.offsets[p] + off + a.rows.to_i64()).to_u64()] * wide
+            for j in from.to_u64()..to.to_u64() {
+                let x = a.data.data[p * a.data.shape[1] + (j.to_i64() - off).to_u64()]
+                data[at + j] = Entry.plus(data[at + j], Entry.times(x, b.data.data[q * b.data.shape[1] + j]))
+            }
+        }
+    }
+    Dia { rows: a.rows, cols: b.cols, data: nd.of([offsets.len(), wide], data), offsets }
+}
