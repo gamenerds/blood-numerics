@@ -1,0 +1,295 @@
+namespace stats
+
+// The largest distance between a sample and its distribution, from one side (ksone) and from both (kstwo).
+
+fn ksone_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    let n = s[0]
+    .Some(match ask {
+        .Valid => truth(n >= 1.0 && whole(n)),
+        .Low => 0.0,
+        .High => 1.0,
+        .Pdf => -special.smirnov_slope(n, x),
+        .Cdf => special.smirnov_cdf(n, x),
+        .Sf => special.smirnov(n, x),
+        .Ppf => special.smirnov_cdf_inverse(n, x),
+        .Isf => special.smirnovi(n, x),
+        _ => return .None,
+    })
+}
+/// The limit of kstwo for a large sample, for the distance times sqrt(n).
+fn kstwobign_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    .Some(match ask {
+        .Low => 0.0,
+        .Pdf => -special.kolmogorov_slope(x),
+        .Cdf => special.kolmogorov_cdf(x),
+        .Sf => special.kolmogorov(x),
+        .Ppf => special.kolmogorov_cdf_inverse(x),
+        .Isf => special.kolmogi(x),
+        _ => return .None,
+    })
+}
+/// Which method when: Simard and L'Ecuyer, "Computing the two-sided Kolmogorov-Smirnov distribution", J. Stat. Software 39/11 (2011).
+fn kstwo_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
+    let n = s[0]
+    .Some(match ask {
+        .Valid => truth(n >= 1.0 && whole(n)),
+        .Low => 0.5 / n,
+        .High => 1.0,
+        .Pdf => kstwo_pdf(n, x),
+        .Cdf => kstwo_side(n, x, false),
+        .Sf => kstwo_side(n, x, true),
+        .Ppf => kstwo_place(n, x, 1.0 - x, false),
+        .Isf => kstwo_place(n, 1.0 - x, x, x < 0.5),
+        _ => return .None,
+    })
+}
+/// ln (n! / n^n) by Stirling's series, with n ln n taken out before it can cancel.
+fn log_factorial_share(n: f64) -> f64 {
+    let r = 1.0 / n
+    std.f64.ln(n) / 2.0 - n + LN_ROOT_2PI + r * horner(r * r, [-0.029550653594771242, 0.00641025641025641, -0.0019175269175269176, 0.0008417508417508417, -0.0005952380952380953, 0.0007936507936507937, -0.002777777777777778, 0.08333333333333333])
+}
+/// b^m n! / n^n times n^(n - m), the product of i b / n over i up to m.
+fn ruben_gambino(n: f64, m: f64, b: f64) -> f64 {
+    if n > 140.0 { return std.f64.exp(log_factorial_share(n) + m * std.f64.ln(b)) }
+    let out: f64 = 1.0
+    let i: f64 = 1.0
+    while i <= m {
+        out *= i * (1.0 / n) * b
+        i += 1.0
+    }
+    out
+}
+fn kstwo_side(n: f64, x: f64, above: bool) -> f64 {
+    let t = n * x
+    if x >= 1.0 { return truth(!above) }
+    if t <= 0.5 { return truth(above) }
+    if t <= 1.0 { return one_side(ruben_gambino(n, n, 2.0 * t - 1.0), above) }
+    if t >= n - 1.0 { return one_side(2.0 * std.f64.pow(1.0 - x, n), !above) }
+    if x >= 0.5 { return one_side(2.0 * special.smirnov(n, x), !above) }
+    let nx2 = t * x
+    if n <= 140.0 {
+        if nx2 <= 0.754693 { return one_side(durbin(n.to_u64(), x), above) }
+        if nx2 <= 4.0 { return one_side(pomeranz(n.to_u64(), x), above) }
+        return one_side(2.0 * special.smirnov(n, x), !above)
+    }
+    if above && nx2 >= 370.0 { return 0.0 }
+    if above && nx2 >= 2.2 { return unit(2.0 * special.smirnov(n, x)) }
+    if nx2 >= 18.0 { return truth(!above) }
+    one_side(if n <= 100000.0 && n * std.f64.pow(x, 1.5) <= 1.4 { durbin(n.to_u64(), x) } else { pelz_good(n, x) }, above)
+}
+fn one_side(p: f64, other: bool) -> f64 { unit(if other { 1.0 - p } else { p }) }
+
+const BIG: f64 = 3.402823669209385e38
+/// p 2^e, by steps that neither overflow nor vanish before the end.
+fn times_power(p: f64, e: i64) -> f64 {
+    let out = p
+    let left = e
+    while left >= 128 {
+        out *= BIG
+        left -= 128
+    }
+    while left <= -128 {
+        out /= BIG
+        left += 128
+    }
+    out * std.f64.exp2(left.to_f64())
+}
+fn squares(a: [f64], b: [f64], m: u64) -> Vec<f64> {
+    let out = std.Vec.filled(m * m, 0.0f64)
+    for i in 0..m {
+        for k in 0..m {
+            let w = a[i * m + k]
+            if w == 0.0 { continue }
+            for j in 0..m { out[i * m + j] += w * b[k * m + j] }
+        }
+    }
+    out
+}
+/// Durbin's matrix to the power n: Marsaglia, Tsang and Wang, "Evaluating Kolmogorov's distribution", J. Stat. Software 8/18 (2003).
+fn durbin(n: u64, x: f64) -> f64 {
+    let t = n.to_f64() * x
+    let k = std.f64.ceil(t).to_u64()
+    let h = k.to_f64() - t
+    let m = 2 * k - 1
+    let v = std.Vec.filled(m, 0.0f64)
+    let w = std.Vec.filled(m, 0.0f64)
+    let fac: f64 = 1.0
+    for j in 0..m {
+        w[j] = fac
+        fac /= (j + 1).to_f64()
+        v[j] = (1.0 - std.f64.pow(h, (j + 1).to_f64())) * fac
+    }
+    v[m - 1] = (1.0 + (std.f64.pow(std.f64.max(2.0 * h - 1.0, 0.0), m.to_f64()) - 2.0 * std.f64.pow(h, m.to_f64()))) * fac
+    let a = std.Vec.filled(m * m, 0.0f64)
+    for i in 1..m { for r in (i - 1)..m { a[r * m + i] = w[r + 1 - i] } }
+    for i in 0..m { a[i * m] = v[i] }
+    for i in 0..m { a[(m - 1) * m + i] = v[m - 1 - i] }
+    let power = std.Vec.filled(m * m, 0.0f64)
+    for i in 0..m { power[i * m + i] = 1.0 }
+    let middle = (k - 1) * m + k - 1
+    let e: i64 = 0
+    let ae: i64 = 0
+    let left = n
+    loop {
+        if left % 2 == 1 {
+            power = squares(power, a, m)
+            e += ae
+        }
+        left /= 2
+        if left == 0 { break }
+        a = squares(a, a, m)
+        ae *= 2
+        if std.f64.abs(a[middle]) > BIG {
+            for i in 0..a.len() { a[i] /= BIG }
+            ae += 128
+        }
+    }
+    let p = power[middle]
+    for i in 1..=n {
+        p = i.to_f64() * p / n.to_f64()
+        if std.f64.abs(p) < 1.0 / BIG {
+            p *= BIG
+            e -= 128
+        }
+    }
+    times_power(p, e)
+}
+/// The first and the last entry that can differ from 0 in row i of Pomeranz's matrix.
+fn pomeranz_row(i: i64, n: i64, l: i64, up: i64, near: i64) -> (i64, i64) {
+    let half = (i + 1) / 2
+    let (a, b) = if i == 0 { (-l - up - 1, l + up - 1) } else if i % 2 == 0 { (half - 1 - l - 1, half + l + near - 1) } else if half == n + 1 { (n - l - up - 1, n + l + up - 1) } else { (half - 1 - l - near - 1, half + l - 1 + up - 1) }
+    (if a + 2 > 0 { a + 2 } else { 0 }, if b < n { b } else { n })
+}
+/// Pomeranz's recursion (CACM algorithm 487, 1974): 2 n + 2 rows, each the one before it folded with a Poisson distribution.
+fn pomeranz(count: u64, x: f64) -> f64 {
+    let n = count.to_i64()
+    let size = n.to_f64()
+    let t = size * x
+    let l = std.f64.floor(t).to_i64()
+    let f = t - std.f64.floor(t)
+    let g = std.f64.min(f, 1.0 - f)
+    let up: i64 = if f > 0.0 { 1 } else { 0 }
+    let near: i64 = if f > 0.5 { 1 } else { 0 }
+    let width = (2 * (l + 1)).to_u64()
+    let edge = poisson_terms(g / size, width)
+    let even = poisson_terms((1.0 - 2.0 * g) / size, width)
+    let odd = poisson_terms(2.0 * g / size, width)
+    let row = std.Vec.filled(width, 0.0f64)
+    row[0] = 1.0
+    let start: i64 = 0
+    let e: i64 = 0
+    let (from, to) = pomeranz_row(0, n, l, up, near)
+    for i in 1..=(2 * n + 1) {
+        let last = row
+        let last_start = start
+        let first = from
+        let ends = pomeranz_row(i, n, l, up, near)
+        from = ends.0
+        to = ends.1
+        row = std.Vec.filled(width, 0.0f64)
+        let terms = to - first + 1
+        if terms > 0 {
+            let most: f64 = 0.0
+            for j in 0..=(to - from) {
+                let at = from - first + j
+                let sum: f64 = 0.0
+                for q in 0..=at {
+                    let place = first - last_start + at - q
+                    if q < terms && at - q < terms && place < width.to_i64() {
+                        sum += last[place.to_u64()] * (if i == 1 || i == 2 * n + 1 { edge[q.to_u64()] } else if i % 2 == 1 { odd[q.to_u64()] } else { even[q.to_u64()] })
+                    }
+                }
+                row[j.to_u64()] = sum
+                most = std.f64.max(most, sum)
+            }
+            if 0.0 < most && most < 1.0 / BIG {
+                for j in 0..width { row[j] *= BIG }
+                e -= 128
+            }
+            start = last_start + from - first
+        }
+    }
+    let p = row[(n - start).to_u64()]
+    for m in 1..=n {
+        if std.f64.abs(p) > BIG {
+            p /= BIG
+            e += 128
+        }
+        p *= m.to_f64()
+    }
+    times_power(p, e)
+}
+/// g^m / m! for m below n
+fn poisson_terms(g: f64, n: u64) -> Vec<f64> {
+    let out = std.Vec.filled(n, 1.0f64)
+    for m in 1..n { out[m] = out[m - 1] * g / m.to_f64() }
+    out
+}
+/// Pelz and Good, "Approximating the lower tail-areas of the Kolmogorov-Smirnov one-sample statistic", J. Royal Stat. Soc. B 38/2 (1976).
+fn pelz_good(n: f64, x: f64) -> f64 {
+    let z = std.f64.sqrt(n) * x
+    let z2 = z * z
+    let z3 = z2 * z
+    let z4 = z2 * z2
+    let z6 = z4 * z2
+    let p2 = std.f64.PI * std.f64.PI
+    let p4 = p2 * p2
+    let p6 = p4 * p2
+    let lq = -p2 / 8.0 / z2
+    if lq < -708.0 { return 0.0 }
+    let q = std.f64.exp(lq)
+    let most = std.f64.ceil(16.0 * z / std.f64.PI).to_u64()
+    let k = [0.0f64, 0.0, 0.0, 0.0]
+    let i = most
+    while i > 0 {
+        let m = (2 * i - 1).to_f64()
+        let m2 = m * m
+        let m4 = m2 * m2
+        let w = std.f64.pow(q, 8.0 * i.to_f64())
+        k[0] = k[0] * w + 1.0
+        k[1] = k[1] * w + (-z2 + p2 / 4.0 * m2)
+        k[2] = k[2] * w + (6.0 * z6 + 2.0 * z4 + (2.0 * z4 - 5.0 * z2) * p2 / 4.0 * m2 + p4 * (1.0 - 2.0 * z2) / 16.0 * m4)
+        k[3] = k[3] * w + (-30.0 * z6 - 90.0 * z4 * z4 + p2 * (135.0 * z4 - 96.0 * z6) / 4.0 * m2 + p4 * (-60.0 * z2 + 212.0 * z4) / 16.0 * m4 + p6 * (5.0 - 30.0 * z2) / 64.0 * (m4 * m2))
+        i -= 1
+    }
+    let root = std.f64.sqrt(2.0 * std.f64.PI)
+    let by = [z, 6.0 * z4, 72.0 * z6 * z, 6480.0 * z6 * z4]
+    for j in 0..4u64 { k[j] = k[j] * q * root / by[j] }
+    let q2 = std.f64.exp(-p2 / 2.0 / z2)
+    let second: f64 = 0.0
+    let third: f64 = 0.0
+    i = most
+    while i > 0 {
+        let j = i.to_f64()
+        let w = j * j * std.f64.pow(q2, j * j)
+        second += w
+        third += (std.f64.sqrt(3.0) * z + std.f64.PI * j) * (std.f64.sqrt(3.0) * z - std.f64.PI * j) * w
+        i -= 1
+    }
+    k[2] += second * p2 * root / (-36.0 * z3)
+    k[3] += third * p2 * root / (216.0 * z6)
+    k[0] + k[1] / std.f64.sqrt(n) + k[2] / n + k[3] / std.f64.pow(n, 1.5)
+}
+fn kstwo_pdf(n: f64, x: f64) -> f64 {
+    let t = n * x
+    if x >= 1.0 || t <= 0.5 { return 0.0 }
+    if t <= 1.0 { return ruben_gambino(n, n - 1.0, 2.0 * t - 1.0) * 2.0 * n * n }
+    if t >= n - 1.0 { return 2.0 * std.f64.pow(1.0 - x, n - 1.0) * n }
+    if x >= 0.5 { return -2.0 * special.smirnov_slope(n, x) }
+    // The cdf is a polynomial between two multiples of 1 / n; the step stays short of the ends where the formula changes.
+    let h = std.f64.min(std.f64.min(x / 65536.0, x - 1.0 / n), 0.5 - x)
+    let sum: f64 = 0.0
+    let w = [1.0f64, -8.0, 0.0, 8.0, -1.0]
+    for k in 0..5u64 { sum += w[k] / 12.0 * kstwo_side(n, x + (k.to_f64() - 2.0) * h, false) }
+    sum / h
+}
+/// Where the cdf is p, or by the sf where that is q; from n = 141 on the two are computed in different ways.
+fn kstwo_place(n: f64, p: f64, q: f64, above: bool) -> f64 {
+    if p <= 0.0 { return 1.0 / n }
+    if q <= 0.0 { return 1.0 }
+    let d = std.f64.exp((std.f64.ln(p) - special.gammaln(n + 1.0)) / n)
+    if d <= 1.0 / n { return (d + 1.0 / n) / 2.0 }
+    let x = -std.f64.expm1(std.f64.ln(q / 2.0) / n)
+    if x >= 1.0 - 1.0 / n { return x }
+    if above { root_between(1.0 / n, 1.0 - 1.0 / n, { v => q - kstwo_side(n, v, true) }) } else { root_between(1.0 / n, 1.0 - 1.0 / n, { v => kstwo_side(n, v, false) - p }) }
+}
