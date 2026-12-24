@@ -1,0 +1,72 @@
+namespace stats_test_check
+
+fn anderson_family(name: str) -> stats.AndersonFamily fails { replay.Skip } {
+    match name {
+        "norm" => .Norm,
+        "expon" => .Expon,
+        "logistic" => .Logistic,
+        "gumbel_l" | "gumbel" | "extreme1" => .GumbelL,
+        "gumbel_r" => .GumbelR,
+        "weibull_min" => .WeibullMin,
+        _ => fail .Skip,
+    }
+}
+/// The parameters that are given under their names; nan for the others.
+fn given(c: replay.Case, name: str) -> (f64, f64) fails { replay.Skip } {
+    if !c.has(name) { return (std.f64.NAN, std.f64.NAN) }
+    let v = c.get(name)?
+    let loc = if under(v, "loc") is .Some(x) { x.num()? } else { std.f64.NAN }
+    let scale = if under(v, "scale") is .Some(x) { x.num()? } else { std.f64.NAN }
+    (loc, scale)
+}
+/// The normal distribution that fits best with these parameters held.
+fn fitted_normal(x: [f64], loc: f64, scale: f64) -> stats.Continuous {
+    let m = if loc == loc { loc } else { nd.mean_of(x) }
+    let s: f64 = 0.0
+    for v in x { s += (v - m) * (v - m) }
+    let free = if loc == loc { 0.0 } else { 1.0 }
+    stats.norm().scaled(m, if scale == scale { scale } else { std.f64.sqrt(s / (x.len().to_f64() - free)) })
+}
+fn fits(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    if c.name == "anderson" {
+        let name = c.text("dist", "norm")?
+        let method: stats.AndersonMethod = .Interpolate
+        if c.has("method") { if c.get("method")? is .List(_) { method = .MonteCarlo(monte_carlo_method(c.get("method")?)?) } }
+        let (x, family) = (c.f("x")?.data.clone(), anderson_family(name)?)
+        let r = settled(try { stats.anderson(x, family, method)? })?
+        if c.has("method") { return .List([number_of(r.statistic), number_of(r.pvalue)]) }
+        return .List([number_of(r.statistic), replay.vl(r.critical_values), replay.vl(r.significance_level.map { q => if family == .WeibullMin { 1.0 - q } else { 100.0 * q } })])
+    }
+    let x = c.f("data")?.data.clone()
+    let name = c.text("dist", "")?
+    let (loc, scale) = given(c, "known_params")?
+    let (null_loc, null_scale) = given(c, "fit_params")?
+    let o = stats.GoodnessOfFit {
+        statistic: match c.text("statistic", "ad")? {
+            "ks" => .Ks,
+            "cvm" => .Cvm,
+            "filliben" => .Filliben,
+            _ => .Ad,
+        },
+        n_mc_samples: c.int("n_mc_samples", 9999)?.to_u64(),
+        rng: seeded(c)?,
+    }
+    if null_loc == null_loc || null_scale == null_scale { o.null = .Some(fitted_normal(x, if null_loc == null_loc { null_loc } else { loc }, if null_scale == null_scale { null_scale } else { scale })) }
+    let own = c.text("statistic", "ad")? == "fn:farthest"
+    let r = match name {
+        "norm" => if own { stats.goodness_of_fit_by(x, { y => fitted_normal(y, loc, scale) }, { d, y => farthest(d, y) }, .Greater, o) } else { stats.goodness_of_fit(x, { y => fitted_normal(y, loc, scale) }, o) },
+        "expon" => stats.goodness_of_fit(x, { y => stats.expon().scaled(0.0, nd.mean_of(y)) }, o),
+        _ => {
+            if loc != loc || scale != scale { fail .Skip }
+            let d = family(name, [])?
+            stats.goodness_of_fit(x, { _ => d.scaled(loc, scale) }, o)
+        }
+    }
+    .List([.List([number_of(r.fit.loc), number_of(r.fit.scale)]), number_of(r.statistic), number_of(r.pvalue), replay.vl(r.null_distribution)])
+}
+/// The largest distance from the middle in units of the scale.
+fn farthest(d: stats.Continuous, x: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for v in x { most = std.f64.max(most, std.f64.abs(v - d.loc) / d.scale) }
+    most
+}
