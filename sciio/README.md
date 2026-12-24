@@ -24,6 +24,14 @@ let market = sciio.mmwrite(.Dense(sciio.reals(a)))
 
 An array of numbers is a `Numbers`: an `nd.Any`, and the kind that its numbers have in the file, such as `.I16`. A sparse matrix is a `Coo`; `Coo.csr` and `sciio.coo` turn it into one of [`sparse`](../sparse) and back. A file that is broken or cut off is an `Error`.
 
+## Files from strangers
+
+What a file says of itself is not believed. Sizes, axes and structures that its bytes cannot fill are an `Error`, found before much memory is taken. Two things are allowed to grow, up to `limit` bytes for the whole file, 1 GiB unless told otherwise: what packed MATLAB and IDL files unpack to, and the values that several pointers of an IDL file share, which are copied. In proportion to the length of the file there is always a little more room. Numbers of one byte take eight in memory, so the result may be larger than the limit.
+
+```blood
+let file = sciio.loadmat(bytes, limit: 50000000)?
+```
+
 ## What differs from scipy
 
 - Values of a MAT file are a `Mat`: numbers, a sparse matrix, characters, a cell, a structure, an object, a function or something opaque. There are no Python containers, so `struct_as_record` and `simplify_cells` are not here.
@@ -45,7 +53,8 @@ scipy 1.18.1's own tests ran with a recorder around the functions. What a file h
 | From scipy's tests | 1,515 | 1,514 | 0 | 1 |
 | Own cases | 29,645 | 29,505 | 140 | 0 |
 
-- The own cases cover all kinds of numbers and all options, and files that were cut, changed, or had bytes lost and doubled. Those are most of them. None stops the program.
+- The own cases cover all kinds of numbers and all options, and files that were cut, changed, or had bytes lost and doubled. Those are most of them.
+- 200,000 more damaged files were read without a stop, none with more than 700 MB of memory.
 - scipy's 140: `hb_read` refuses touching numbers (88), `loadmat` drops imaginary parts (20), `netcdf_file` writes a single number over the second record (13) or a byte too many (2), `mmread` takes symmetric matrices that are not square (7), `whosmat` fails on opaque objects (4), damaged files with a negative length are accepted (4), `savemat` fails on an empty text in version 4 (2).
 - Not recorded: 152 calls with memory maps, 2 with `simplify_cells`, and damaged files on which scipy itself crashes, never ends, or asks for all memory. 398 more damaged files are left out: Python takes signs like `_` in numbers, `netcdf_file` overlooks a wrong version and negative lengths, or the recording cannot hold the text.
 

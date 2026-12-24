@@ -41,6 +41,12 @@ priv struct RawStruct { shape: Vec<u64>, names: Vec<str>, rows: Vec<Vec<Raw>> }
 priv struct ArrayHead { bytes: u64, count: u64, axes: i64, dims: Vec<i64> }
 priv struct Tag { name: str, code: i64, array: Option<ArrayHead>, inner: Option<StructHead>, is_array: bool, is_struct: bool }
 priv struct StructHead { name: str, tags: Vec<Tag> }
+/// The fields with those of the structures inside.
+priv fn StructHead.size(s: StructHead) -> u64 {
+    let n = 1 + s.tags.len()
+    for t in s.tags { if t.inner is .Some(i) { n += i.size() } }
+    n
+}
 /// The structures of a file by name; a later one may say only the name.
 priv struct Known { heads: Vec<StructHead> }
 
@@ -100,7 +106,7 @@ priv fn ArrayHead.shape(h: ArrayHead, n: u64) -> Vec<u64> fails { Error } {
         total = std.u64.saturating_mul(total, h.dims[k].to_u64())
     }
     if total != n { fail .Bad("an array whose numbers do not fill its axes") }
-    out
+    fitting(out)?
 }
 priv fn Reader.array(mut r: Reader, code: i64, h: ArrayHead) -> Raw fails { Error } {
     if whole_kind(code) is .Some(kind) {
@@ -127,14 +133,17 @@ priv fn Reader.array(mut r: Reader, code: i64, h: ArrayHead) -> Raw fails { Erro
 priv fn Reader.structure(mut r: Reader, h: ArrayHead, s: StructHead) -> Raw fails { Error } {
     if h.count > r.left() { fail .Short }
     let names = Vec.new<str>()
+    r.make(1)?
     for t in s.tags {
         let name = small_letters(t.name)
+        r.make(1 + name.len() / 8)?
         if names.contains(name) { fail .Bad("two fields with the name $name") }
         if !t.is_array && !t.is_struct && whole_kind(t.code) is .None && t.code != 7 && t.code != 8 && t.code != 10 && t.code != 11 { fail .Unsupported("a field of the type ${t.code} of IDL") }
         names.push(name)
     }
     let rows = Vec.new<Vec<Raw>>()
     for _ in 0..h.count {
+        let from = r.at
         let row = Vec.new<Raw>()
         for t in s.tags {
             row.push(if t.is_struct {
@@ -143,6 +152,7 @@ priv fn Reader.structure(mut r: Reader, h: ArrayHead, s: StructHead) -> Raw fail
             } else if t.array is .Some(a) { r.array(t.code, a)? } else { r.value(t.code)? })
         }
         rows.push(row)
+        if r.at == from { r.make(1 + s.tags.len())? }
     }
     .Struct(RawStruct { shape: h.shape(h.count)?, names, rows })
 }
@@ -175,7 +185,12 @@ priv fn Reader.struct_head(mut r: Reader, mut known: Known, depth: u64) -> Struc
     let count = r.i32()?
     let _ = r.i32()?
     if flags & 1 == 1 {
-        for h in known.heads { if h.name == name { return h.clone() } }
+        for h in known.heads {
+            if h.name == name {
+                r.make(h.size())?
+                return h.clone()
+            }
+        }
         fail .Bad("a structure that was not described before: $name")
     }
     let tags = Vec.new<Tag>()
@@ -196,6 +211,7 @@ priv fn Reader.struct_head(mut r: Reader, mut known: Known, depth: u64) -> Struc
         for _ in 0..above { let _ = r.struct_head(mut known, depth + 1)? }
     }
     let h = StructHead { name: name.clone(), tags }
+    r.make(h.size())?
     for i in 0..known.heads.len() {
         if known.heads[i].name == name {
             known.heads[i] = h.clone()
@@ -218,12 +234,18 @@ priv fn Reader.variable(mut r: Reader, mut known: Known, next: u64) -> Raw fails
     if inner is .Some(s) { r.structure(h, s)? } else { r.array(code, h)? }
 }
 
-/// The heap, and how many values may still be taken from it.
+/// The heap, and how many bytes the values may still take that are read from it.
 priv struct Heap { at: std.Map<i64, u64>, values: Vec<Raw>, left: u64 }
 /// The value with everything that its pointers lead to.
 priv fn Heap.follow(mut h: Heap, x: Raw, depth: u64) -> Idl fails { Error } {
-    if depth > 200 || h.left == 0 { fail .Unsupported("pointers that lead round in a ring") }
-    h.left -= 1
+    if depth > 200 { fail .Unsupported("pointers that lead round in a ring") }
+    let size = 64 + (match x {
+        .Numbers(a) => a.len() * (if a.a is .Complex(_) { 16 } else { 8 }),
+        .Text(t) => t.len(),
+        _ => 0,
+    })
+    if size > h.left { fail .Unsupported("pointers that lead to more than the limit") }
+    h.left -= size
     match x {
         .Null => .Null,
         .Numbers(a) => .Numbers(a.clone()),
@@ -253,7 +275,7 @@ priv fn Heap.follow(mut h: Heap, x: Raw, depth: u64) -> Idl fails { Error } {
 
 priv const END: i64 = 6
 /// The file with its records unpacked.
-priv fn expanded(b: [u8]) -> Vec<u8> fails { Error } {
+priv fn expanded(b: [u8], limit: u64) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = ['S', 'R', 0, 4]
     let r = Reader { b, at: 4, big: true }
     loop {
@@ -267,31 +289,25 @@ priv fn expanded(b: [u8]) -> Vec<u8> fails { Error } {
         }
         if next < r.at { fail .Bad("a record that ends before it begins") }
         let (from, to) = r.some(next - r.at)
-        let part = unpacked(b[from..to])?
+        let part = Vec.new<u8>()
+        if !unpack(b[from..to], room(limit, b) - out.len(), mut part)? { fail .Unsupported(TOO_LARGE) }
         let end = out.len() + 12 + part.len()
         put_bits(mut out, end & 0xffffffff, 4, true)
         put_bits(mut out, end >> 32, 4, true)
         put_bits(mut out, more, 4, true)
         out.push_bytes(part)
+        if out.len() >= room(limit, b) { fail .Unsupported(TOO_LARGE) }
     }
     out
 }
-/// What zlib packed.
-priv fn unpacked(b: [u8]) -> Vec<u8> fails { Error } {
-    let out = Vec.new<u8>()
-    match try { std.compress.deflate.inflate_zlib_consumed_into(b, std.compress.deflate.Options { max_out: 1 << 40, max_blocks: 1 << 40 }, mut out)? } {
-        .Ok(_) => out,
-        .Err(_) => fail .Bad("a packed part that cannot be unpacked"),
-    }
-}
-
 /// The variables of a file, their names in small letters. A pointer is what it leads to.
-pub fn readsav(file: [u8]) -> Vec<IdlVariable> fails { Error } {
+/// A packed file may have `limit` bytes after unpacking, and values that pointers lead to are copied up to as many bytes; in proportion to the length of the file there is always more room.
+pub fn readsav(file: [u8], limit: u64 = GIB) -> Vec<IdlVariable> fails { Error } {
     if file.len() < 4 || file[0] != 'S' || file[1] != 'R' || file[2] != 0 || (file[3] != 4 && file[3] != 6) { fail .Bad("not a file of IDL") }
-    let b = if file[3] == 6 { expanded(file)? } else { file.to_vec() }
+    let b = if file[3] == 6 { expanded(file, limit)? } else { file.to_vec() }
     let r = Reader { b, at: 4, big: true }
     let known = Known { heads: [] }
-    let heap = Heap { at: std.Map.new<i64, u64>(), values: [], left: 1 << 24 }
+    let heap = Heap { at: std.Map.new<i64, u64>(), values: [], left: std.u64.saturating_add(limit, 64 * b.len()) }
     let names = Vec.new<str>()
     let values = Vec.new<Raw>()
     loop {

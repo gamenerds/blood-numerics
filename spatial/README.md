@@ -22,6 +22,7 @@ let v = turn.apply(nd.list([1.0, 0.0, 0.0]))
 ## What differs from scipy
 
 - A metric is an enum: `.Minkowski(3.0)`, `.Seuclidean(variances)`, `.Mahalanobis(vi)`. For a function of your own there are `pdist_by` and `cdist_by`.
+- `nan` and `inf` in the points of a `KDTree` or in a query are mistakes in the program and stop it; for hulls and triangulations they are a `QhullError`.
 - `KDTree`: `query_ranks` takes a list of ranks, `query_ball_count` gives the numbers alone, `count_weighted` takes weights, and `nodes` is the tree itself. `query_pairs` gives an array with two columns.
 - `Slerp` and `RotationSpline` are called with `at`. The spline's derivatives are `rate` and `acceleration`. `settled` says whether its search for the rates came to an end.
 - `Rotation` and `RigidTransform` have `mul` and `pow` for the operators, and `slice`, `take`, `compress` and `put` for the brackets.

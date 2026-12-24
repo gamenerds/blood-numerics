@@ -17,6 +17,8 @@ let found = signal.find_peaks(smooth.data, height: .Some(signal.Range { least: .
 - Answers keep their axes of length 1, where `lsim` and `step` of scipy drop them.
 - `ZoomFFT` is `CZT.zoom`, `firwin_2d(circular=True)` is `firwin_circular`, `choose_conv_method(measure=True)` is `measure_conv_methods`, and `find_peaks_cwt` with a wavelet of your own is `find_peaks_by`.
 - A window of your own is `.Given(weights)`. The `_symmetric` names are `.Given(get_window(w, n, false).data)`.
+- `cspline1d` and `qspline1d` go through the numbers of a short signal too, and `cspline1d` smooths for every `lamb` above 1/144. scipy misses the first numbers of a signal shorter than about 15, and its answers for `lamb` below 1/24 have 31 digits before the point.
+- `kaiser` and `kaiser_bessel_derived` work for any `beta`. scipy gives `nan` from 710 on.
 - `whittaker_henderson` says in a field when lamb is too large for its equations.
 
 ## How it was checked
@@ -26,13 +28,13 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | | scipy's tests | own cases |
 | --- | --- | --- |
 | recorded | 10,815 | 21,812 |
-| same | 10,613 | 21,551 |
-| scipy is wrong or leaves it open | 8 | 250 |
+| same | 10,607 | 21,520 |
+| scipy is wrong or leaves it open | 14 | 281 |
 | not offered | 194 | 11 |
 
 "Same" is 9 digits. Where rounding alone moves scipy's answer by more, the check allows that much, and [`main.blood`](../signal_check/main.blood) gives the reason beside each number. 1,858 of the calls are kept as tests in [`signal_check`](../signal_check).
 
-Most of the 250 are three faults: `istft` of more than one dimension returns as many times as the first axis is long, `ShortTimeFFT.istft` from before the signal adds pieces of its end, and `envelope` of a band from 0 loses the rest.
+Most of the 281 are three faults: `istft` of more than one dimension returns as many times as the first axis is long, `ShortTimeFFT.istft` from before the signal adds pieces of its end, and `envelope` of a band from 0 loses the rest.
 
 ## Speed
 

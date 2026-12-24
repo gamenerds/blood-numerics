@@ -87,4 +87,4 @@ blood check
 blood test raster
 ```
 
-The tests are ported from the libraries, for the calls that exist here, or compare with numbers those libraries gave. The recorded calls in the `_check` packages come from the tests of numpy, scipy and scikit-image, under the licences of the packages that they check.
+The tests are ported from the libraries, for the calls that exist here, or compare with numbers those libraries gave. The recorded calls in the `_check` packages come from the tests of numpy, scipy and scikit-image, under the licences of the packages that they check. They are a part of all recordings, which are too large to keep here, so the larger counts in the READMEs cannot be repeated from this repository alone.

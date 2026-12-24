@@ -41,6 +41,7 @@ let r = integrate.solve_bvp({ _, y, _, out =>
 - An event whose zero cannot be found between two steps is put at the nearer end. scipy raises an error.
 - `Ode.step` and `Ode.relax` work for LSODA too. `Ode.successful` tells about the last call.
 - `odeint` gives zeros in its `info` for times equal to the first one, where scipy shows memory that was never written.
+- A function that gives `nan`, and a pole that LSODA cannot pass, end `solve_ivp` with `.Failed`. scipy never ends, or says that it reached the end.
 - `min_step` of LSODA is respected. scipy reads it and does not use it.
 - `solve_bvp` takes one point a call. Its linear systems are solved interval by interval, not with a general sparse solver.
 
@@ -51,9 +52,9 @@ The problems of scipy 1.18.1's own tests, and more, were written down by name on
 | | Calls | Same | scipy's answer is wrong |
 | --- | --- | --- | --- |
 | From scipy's tests | 2,384 | 2,358 | 26 |
-| More cases | 4,303 | 4,120 | 183 |
+| More cases | 4,303 | 4,119 | 184 |
 
-The 209 come from mistakes in scipy: a saved matrix one place off in VODE, a diagonal in ZVODE, a norm and `min_step` in LSODA, the step after a refused one in DOP853, two in `solve_bvp`, and three in `quad`. For those of the solvers, scipy was built with the mistake put right, and then the answers agree.
+The 210 come from mistakes in scipy: a saved matrix one place off in VODE, a diagonal in ZVODE, a norm and `min_step` in LSODA, the step after a refused one in DOP853, two in `solve_bvp`, and three in `quad`. For those of the solvers, scipy was built with the mistake put right, and then the answers agree.
 
 Steps and errors of a solver hang on rounding errors. How far scipy's own answers move when each value of the function gets another rounding error was measured for each case, and ten times that is allowed. 738 of the calls are kept as tests in [`integrate_check`](../integrate_check).
 

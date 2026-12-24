@@ -59,6 +59,7 @@ Linear programs:
 - `method` has three names and one meaning: `HighsIpm` runs the simplex method too. Where several points are best, another one than SciPy's may come out.
 - Without a solution the arrays are empty and `fun` is `nan`, where SciPy has `None`. The messages are shorter.
 - Entries of at most 10⁻⁹ count. HiGHS drops them.
+- Costs and limits are not judged by their size: where the numbers of one row or of the costs are ten powers of ten apart, a point that is within the tolerances may be far from the best one, with status 0.
 - Semi-continuous variables need finite bounds.
 
 Assignment:

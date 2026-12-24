@@ -128,12 +128,11 @@ priv fn Reader.head5(mut r: Reader) -> Head5 fails { Error } {
         }
     }
     let name = latin(r.bytes()?)
-    Head5 { name, class, dims, complex: flags >> 11 & 1 == 1, global: flags >> 10 & 1 == 1, logical: flags >> 9 & 1 == 1 }
+    Head5 { name, class, dims: fitting(dims)?, complex: flags >> 11 & 1 == 1, global: flags >> 10 & 1 == 1, logical: flags >> 9 & 1 == 1 }
 }
 priv fn Head5.count(h: Head5) -> u64 {
     let n: u64 = 1
-    for d in h.dims { if d == 0 { return 0 } }
-    for d in h.dims { n = std.u64.saturating_mul(n, d) }
+    for d in h.dims { n *= d }
     n
 }
 /// Two arrays of numbers as real and imaginary parts.
@@ -231,7 +230,7 @@ priv fn Reader.chars(mut r: Reader, h: Head5, o: LoadMat) -> MatChars fails { Er
     let letters = Vec.new<u32>()
     if b.len() == 0 {
         // A file that says nothing of the letters has spaces.
-        if n > 1 << 30 { fail .Short }
+        r.make(n)?
         letters = Vec.filled(n, 32u32)
     } else {
         match code {
@@ -271,6 +270,7 @@ priv fn Reader.fields(mut r: Reader, h: Head5, o: LoadMat, depth: u64) -> MatStr
     let again = Vec.new<u64>()
     for i in 0..all.len() / step {
         let name = c_text(all[i * step..])?
+        r.make(1 + name.len() / 8)?
         // A name that comes again gets a number, as in scipy.
         let shown = name.clone()
         for j in 0..i {
@@ -336,15 +336,6 @@ priv fn Reader.value5(mut r: Reader, h: Head5, o: LoadMat, depth: u64) -> Mat fa
     }
 }
 
-/// What a packed element holds, up to `most` bytes, and whether that is all of it. The end may be missing.
-priv fn packed(b: [u8], most: u64) -> (Vec<u8>, bool) fails { Error } {
-    let out = Vec.new<u8>()
-    match try { std.compress.deflate.inflate_zlib_prefix_into(b, std.compress.deflate.Options { max_out: most, max_blocks: 1 << 40 }, mut out)? } {
-        .Ok(.PrefixReached { .. }) => (out, false),
-        .Ok(_) => (out, true),
-        .Err(_) => fail .Bad("a packed matrix that cannot be unpacked"),
-    }
-}
 /// The type of a variable and where its bytes are.
 priv fn Reader.variable5(mut r: Reader) -> (u64, u64, u64) fails { Error } {
     let code = r.bits(4)?
@@ -383,13 +374,14 @@ fn load5(b: [u8], o: LoadMat) -> MatFile fails { Error } {
     while to > from && (b[to - 1] == 0 || b[to - 1] == 32 || b[to - 1] == 9 || b[to - 1] == 10) { to -= 1 }
     let out = MatFile { header: latin(b[from..to]), version: "${version >> 8}.${version & 255}", globals: [], variables: [] }
     let wanted = o.variable_names.clone()
+    let left = room(o.limit, b)
     while r.at < b.len() {
         let (code, at, end) = r.variable5()?
         let unpacked = Vec.new<u8>()
-        let inside = Reader { b, at, big: r.big }
+        let inside = Reader { b, at, big: r.big, made: r.made }
         if code == COMPRESSED {
             let there = if end < b.len() { end } else { b.len() }
-            unpacked = packed(b[at..there], 1 << 40)?.0
+            if !unpack(b[at..there], left, mut unpacked)? { fail .Unsupported(TOO_LARGE) }
             let first = Reader { b: unpacked, at: 0, big: r.big }
             if first.bits(4)? != MATRIX { fail .Bad("something that is not a matrix") }
             inside = Reader { b: unpacked, at: 8, big: r.big }
@@ -401,6 +393,7 @@ fn load5(b: [u8], o: LoadMat) -> MatFile fails { Error } {
             let value = inside.value5(h, if h.name == "" { LoadMat { chars_as_strings: false, uint16_codec: o.uint16_codec.clone() } } else { o.clone() }, 0)?
             if code == COMPRESSED && o.verify_compressed_data_integrity && (inside.at < unpacked.len() || end > b.len()) { fail .Bad("a packed matrix with more in it than its size says") }
             out.set(name, value)
+            if code == COMPRESSED { left -= unpacked.len() } else { r.made = inside.made }
             if h.global { out.globals.push(name) }
             if wanted is .Some(names) && names.len() == 0 { break }
         }
@@ -417,9 +410,10 @@ fn list5(b: [u8], o: LoadMat) -> Vec<MatInfo> fails { Error } {
             // The first bytes have the name, unless it is a very long one. A short element is unpacked
             // to its end, where its checksum tells whether it is damaged.
             let there = if end < b.len() { end } else { b.len() }
-            let most: u64 = if there - at <= 131072 { 1 << 40 } else { 4096 }
+            let most: u64 = if there - at <= 131072 { room(o.limit, b) } else { 4096 }
             loop {
-                let (part, all) = packed(b[at..there], most)?
+                let part = Vec.new<u8>()
+                let all = unpack(b[at..there], most, mut part)?
                 let inside = Reader { b: part, at: 0, big: r.big }
                 if inside.bits(4)? != MATRIX { fail .Bad("something that is not a matrix") }
                 let _ = inside.skip(4)?
