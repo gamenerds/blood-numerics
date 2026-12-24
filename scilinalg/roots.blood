@@ -1,0 +1,377 @@
+namespace scilinalg
+
+// Square roots, logarithms and powers. They work on the triangle of the Schur form, and give complex numbers, since the answer
+// for a real matrix with negative eigenvalues has them.
+
+/// A = Z T Z^H with a complex triangle T; z is empty when A is a triangle already.
+struct Triangle { t: Vec<fourier.Complex>, z: Vec<fourier.Complex> }
+priv fn all_wide<T: Scalar + Copy>(a: [T]) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(a.len())
+    for x in a { out.push(wide_of(x)) }
+    out
+}
+priv fn is_upper<T: Scalar + Copy>(a: [T], n: u64) -> bool {
+    for i in 0..n { for j in 0..i { if !is_zero(a[i * n + j]) { return false } } }
+    true
+}
+priv fn in_triangle<T: Scalar + Copy>(move a: Vec<T>, n: u64) -> Triangle fails { Error } {
+    if is_upper(a, n) { return Triangle { t: all_wide(a), z: Vec.new() } }
+    let z = schur_one(mut a, n)?
+    let t = all_wide(a)
+    let w = all_wide(turned_h(z, n, n))
+    split_blocks(mut t, mut w, n)
+    Triangle { t, z: turned_h(w, n, n) }
+}
+/// Z X Z^H
+fn Triangle.back(f: Triangle, move x: Vec<fourier.Complex>, n: u64) -> Vec<fourier.Complex> { if f.z.len() == 0 { x } else { mul_by_h(mul(f.z, x, n, n, n), f.z, n, n, n) } }
+
+/// Puts the square root of the triangle a[from.., from..] of `size` rows in its place. A real one may have blocks of two rows with
+/// equal numbers on the diagonal. Deadman, Higham and Ralha: the roots of both halves, then a Sylvester equation for the rest.
+priv fn root_triangle<T: Scalar + Copy>(mut a: [T], n: u64, from: u64, size: u64) {
+    let p = from * n + from
+    if size == 0 { return }
+    if size == 1 {
+        a[p] = root_scalar(a[p])
+        return
+    }
+    if size == 2 {
+        let (x, b, c, y) = (Scalar.own(a[p]), Scalar.own(a[p + 1]), Scalar.own(a[p + n]), Scalar.own(a[p + n + 1]))
+        if is_zero(c) {
+            if is_zero(b) && is_zero(x) && is_zero(y) { return }
+            if is_zero(x) && is_zero(y) {
+                a[p + 1] = real(std.f64.INFINITY)
+                return
+            }
+            a[p] = root_scalar(x)
+            a[p + n + 1] = root_scalar(y)
+            a[p + 1] = Scalar.over(b, Scalar.plus(a[p], a[p + n + 1]))
+            return
+        }
+        let mid = Scalar.re(x)
+        let mu = std.f64.sqrt(-Scalar.re(b) * Scalar.re(c))
+        let alpha = if mid > 0.0 { std.f64.sqrt((mid + std.f64.hypot(mid, mu)) / 2.0) } else { mu / std.f64.sqrt(2.0 * (std.f64.hypot(mid, mu) - mid)) }
+        a[p] = real(alpha)
+        a[p + 1] = Scalar.scaled(b, 1.0 / (2.0 * alpha))
+        a[p + n] = Scalar.scaled(c, 1.0 / (2.0 * alpha))
+        a[p + n + 1] = real(alpha)
+        return
+    }
+    let half = size / 2
+    if !is_zero(a[(from + half) * n + from + half - 1]) { half += 1 }
+    let rest = size - half
+    let mid = from + half
+    root_triangle(mut a, n, from, half)
+    root_triangle(mut a, n, mid, rest)
+    if size == 3 {
+        // no root at all: two zeros on the diagonal with something beside them
+        let one_zero = is_zero(a[p])
+        let next = is_zero(a[p + n + 1])
+        let last = is_zero(a[p + 2 * n + 2])
+        if half == 1 && one_zero && (next || last) || half == 2 && last && (one_zero || next) {
+            for i in from..mid { for j in mid..from + size { a[i * n + j] = real(std.f64.INFINITY) } }
+            return
+        }
+    }
+    // R11 X + X R22 = T12. The solver takes a triangle B with X B^H, so R22 goes in turned over with its order reversed.
+    let b = Vec.with_capacity<T>(rest * rest)
+    for i in 0..rest { for j in 0..rest { b.push(Scalar.conj(a[(mid + rest - 1 - j) * n + mid + rest - 1 - i])) } }
+    let c = Vec.with_capacity<T>(half * rest)
+    for i in 0..half { for j in 0..rest { c.push(Scalar.own(a[(from + i) * n + mid + rest - 1 - j])) } }
+    sylvester_triangles(cut(a, n, from, mid, from, mid), b, half, rest, mut c)
+    for i in 0..half { for j in 0..rest { a[(from + i) * n + mid + rest - 1 - j] = Scalar.own(c[i * rest + j]) } }
+}
+priv fn root_scalar<T: Scalar + Copy>(x: T) -> T {
+    let r = nd.c_sqrt(wide_of(x))
+    Scalar.make(r.re, r.im)
+}
+/// The X with X X = A whose eigenvalues have no negative real part. A singular matrix may have none; then the answer holds
+/// infinities, or X X is far from A.
+pub fn sqrtm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<fourier.Complex> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<fourier.Complex>()
+    for i in 0..st.many { out.append_move(root_one(st.part(a, 2, i), n)?) }
+    nd.of(a.shape, out)
+}
+priv fn root_one<T: Scalar + Copy>(move a: Vec<T>, n: u64) -> Vec<fourier.Complex> fails { Error } {
+    finite(a)?
+    let z = Vec.new<T>()
+    if !is_upper(a, n) { z = schur_one(mut a, n)? }
+    let real_root = !complex_scalar<T>()
+    for i in 0..n {
+        let lone = (i == 0 || is_zero(a[i * n + i - 1])) && (i + 1 == n || is_zero(a[(i + 1) * n + i]))
+        if lone && Scalar.re(a[i * n + i]) < 0.0 { real_root = false }
+    }
+    if real_root {
+        root_triangle(mut a, n, 0, n)
+        return all_wide(if z.len() == 0 { a } else { mul_by_h(mul(z, a, n, n, n), z, n, n, n) })
+    }
+    let t = all_wide(a)
+    let w = all_wide(turned_h(z, n, if z.len() == 0 { 0 } else { n }))
+    if z.len() > 0 { split_blocks(mut t, mut w, n) }
+    root_triangle(mut t, n, 0, n)
+    Triangle { t: Vec.new(), z: if z.len() == 0 { Vec.new() } else { turned_h(w, n, n) } }.back(t, n)
+}
+priv fn complex_scalar<T: Scalar>() -> bool {
+    let x: T = zero()
+    Scalar.is_complex(x)
+}
+
+priv fn cx(re: f64, im: f64 = 0.0) -> fourier.Complex { fourier.Complex { re, im } }
+/// The turns of 2 pi that a sum of logarithms is off by.
+priv fn unwinding(z: fourier.Complex) -> f64 { std.f64.ceil((z.im - std.f64.PI) / (2.0 * std.f64.PI)) }
+/// a^(1 / 2^k) - 1 without loss. Al-Mohy.
+priv fn root_less_one(x: fourier.Complex, k: u64) -> fourier.Complex {
+    if k == 0 { return x.sub(cx(1.0)) }
+    if k == 1 { return nd.c_sqrt(x).sub(cx(1.0)) }
+    let a = x
+    let left = k
+    if std.f64.atan2(a.im, a.re) >= std.f64.PI / 2.0 {
+        a = nd.c_sqrt(a)
+        left -= 1
+    }
+    let top = a.sub(cx(1.0))
+    a = nd.c_sqrt(a)
+    let r = a.add(cx(1.0))
+    for _ in 1..left {
+        a = nd.c_sqrt(a)
+        r = r.mul(a.add(cx(1.0)))
+    }
+    nd.c_div(top, r)
+}
+/// The number beside the diagonal of the power p of [l1, t; 0, l2]. Higham and Lin.
+priv fn power_beside(l1: fourier.Complex, l2: fourier.Complex, t: fourier.Complex, p: f64) -> fourier.Complex {
+    if l1.re == l2.re && l1.im == l2.im { return t.mul(nd.c_pow(l1, cx(p - 1.0))).scale(p) }
+    let gap = l2.sub(l1)
+    if nd.c_abs(gap) > nd.c_abs(l1.add(l2)) / 2.0 { return nd.c_div(t.mul(nd.c_pow(l2, cx(p)).sub(nd.c_pow(l1, cx(p)))), gap) }
+    let (g1, g2) = (nd.c_ln(l1), nd.c_ln(l2))
+    let z = nd.c_fun(.Atanh, nd.c_div(gap, l2.add(l1))).add(cx(0.0, std.f64.PI * unwinding(g2.sub(g1))))
+    nd.c_div(t.mul(nd.c_exp(g1.add(g2).scale(p / 2.0))).mul(nd.c_fun(.Sinh, z.scale(p))).scale(2.0), gap)
+}
+/// The same of the logarithm.
+priv fn log_beside(l1: fourier.Complex, l2: fourier.Complex, t: fourier.Complex) -> fourier.Complex {
+    if l1.re == l2.re && l1.im == l2.im { return nd.c_div(t, l1) }
+    let gap = l2.sub(l1)
+    let step = nd.c_ln(l2).sub(nd.c_ln(l1))
+    if nd.c_abs(gap) > nd.c_abs(l1.add(l2)) / 2.0 { return nd.c_div(t.mul(step), gap) }
+    nd.c_div(t.mul(nd.c_fun(.Atanh, nd.c_div(gap, l2.add(l1))).add(cx(0.0, std.f64.PI * unwinding(step)))).scale(2.0), gap)
+}
+/// No eigenvalue is 0 or a negative real number.
+priv fn has_principal(t: [fourier.Complex], n: u64) -> bool {
+    for i in 0..n { if !(t[i * n + i].re > 0.0 || t[i * n + i].im != 0.0) { return false } }
+    true
+}
+/// How far square roots bring T, and what is left: R = T^(1 / 2^s) - 1 and the degree of the fraction that is exact enough there.
+/// `theta` holds the largest norm for each degree. Al-Mohy and Higham's inverse scaling and squaring.
+struct Rooted { r: Vec<fourier.Complex>, s: u64, m: u64 }
+priv fn rooted(t0: [fourier.Complex], n: u64, theta: [f64]) -> Rooted {
+    let diagonal = Vec.with_capacity<fourier.Complex>(n)
+    for i in 0..n { diagonal.push(t0[i * n + i]) }
+    let s0: u64 = 0
+    while true {
+        let far: f64 = 0.0
+        for x in diagonal { far = std.f64.max(far, nd.c_abs(x.sub(cx(1.0)))) }
+        if !(far > theta[7]) { break }
+        for i in 0..n { diagonal[i] = nd.c_sqrt(diagonal[i]) }
+        s0 += 1
+    }
+    let t = t0.to_vec()
+    for _ in 0..s0 { root_triangle(mut t, n, 0, n) }
+    let s = s0
+    let k: u64 = 0
+    let d2 = less_one_norm(t, n, 2)
+    let d3 = less_one_norm(t, n, 3)
+    let m: u64 = 0
+    for i in 1u64..3 { if m == 0 && std.f64.max(d2, d3) <= theta[i] { m = i } }
+    while m == 0 {
+        if s > s0 { d3 = less_one_norm(t, n, 3) }
+        let d4 = less_one_norm(t, n, 4)
+        let a3 = std.f64.max(d3, d4)
+        if a3 <= theta[7] {
+            let j: u64 = 3
+            while a3 > theta[j] { j += 1 }
+            if j <= 6 {
+                m = j
+                break
+            }
+            if a3 / 2.0 <= theta[5] && k < 2 {
+                k += 1
+                root_triangle(mut t, n, 0, n)
+                s += 1
+                continue
+            }
+        }
+        let eta = std.f64.min(a3, std.f64.max(d4, less_one_norm(t, n, 5)))
+        for i in 6u64..8 { if m == 0 && eta <= theta[i] { m = i } }
+        if m > 0 { break }
+        root_triangle(mut t, n, 0, n)
+        s += 1
+    }
+    for i in 0..n { t[i * n + i] = t[i * n + i].sub(cx(1.0)) }
+    if has_principal(t0, n) {
+        let p = std.f64.exp2(-s.to_f64())
+        for j in 0..n {
+            t[j * n + j] = root_less_one(t0[j * n + j], s)
+            if j + 1 < n { t[j * n + j + 1] = power_beside(t0[j * n + j], t0[(j + 1) * n + j + 1], t0[j * n + j + 1], p) }
+        }
+    }
+    Rooted { r: t, s, m }
+}
+/// norm((T - 1)^p)^(1 / p), guessed.
+priv fn less_one_norm(t: [fourier.Complex], n: u64, p: u64) -> f64 {
+    let a = t.to_vec()
+    for i in 0..n { a[i * n + i] = a[i * n + i].sub(cx(1.0)) }
+    std.f64.pow(power_norm(a, n, p), 1.0 / p.to_f64())
+}
+/// (1 + `by` R) \ (`top` R) with an upper triangle R.
+priv fn fraction_step(r: [fourier.Complex], n: u64, move bottom: Vec<fourier.Complex>, top: f64) -> Vec<fourier.Complex> {
+    for i in 0..n { bottom[i * n + i] = bottom[i * n + i].add(cx(1.0)) }
+    let x = r.to_vec()
+    Scalar.scale_run(mut x, cx(top), 0, n * n)
+    solve_triangle(at(bottom, 0, n), false, false, n, mut x, 0, n, n)
+    x
+}
+/// The points and weights of Gauss and Legendre for the interval from 0 to 1.
+priv fn gauss(m: u64) -> Vec<(f64, f64)> {
+    let out = Vec.with_capacity<(f64, f64)>(m)
+    for i in 0..m {
+        let x = std.f64.cos(std.f64.PI * (i.to_f64() + 0.75) / (m.to_f64() + 0.5))
+        let slope: f64 = 1.0
+        for _ in 0..8 {
+            let p: f64 = 1.0
+            let before: f64 = 0.0
+            for j in 0..m {
+                let k = j.to_f64()
+                let next = ((2.0 * k + 1.0) * x * p - k * before) / (k + 1.0)
+                before = p
+                p = next
+            }
+            slope = m.to_f64() * (x * p - before) / (x * x - 1.0)
+            x -= p / slope
+        }
+        out.push((0.5 + 0.5 * x, 1.0 / ((1.0 - x * x) * slope * slope)))
+    }
+    out
+}
+/// The logarithm with eigenvalues whose imaginary parts lie between -pi and pi. Eigenvalues of 0 count as 1e-20.
+/// Al-Mohy and Higham's inverse scaling and squaring.
+pub fn logm<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<fourier.Complex> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<fourier.Complex>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        let f = in_triangle(x, n)?
+        for j in 0..n { if is_zero(f.t[j * n + j]) { f.t[j * n + j] = cx(1e-20) } }
+        out.append_move(f.back(log_triangle(f.t, n), n))
+    }
+    nd.of(a.shape, out)
+}
+priv fn log_triangle(t: [fourier.Complex], n: u64) -> Vec<fourier.Complex> {
+    let f = rooted(t, n, [0.0, 1.59e-5, 2.31e-3, 1.94e-2, 6.21e-2, 1.28e-1, 2.06e-1, 2.88e-1])
+    let u = std.Vec.filled(n * n, cx(0.0))
+    for (at_, weight) in gauss(f.m) {
+        let bottom = f.r.clone()
+        Scalar.scale_run(mut bottom, cx(at_), 0, n * n)
+        Scalar.add_from(mut u, 0, cx(std.f64.exp2(f.s.to_f64())), fraction_step(f.r, n, bottom, weight), 0, n * n)
+    }
+    if has_principal(t, n) {
+        for i in 0..n {
+            u[i * n + i] = nd.c_ln(t[i * n + i])
+            if i + 1 < n { u[i * n + i + 1] = log_beside(t[i * n + i], t[(i + 1) * n + i + 1], t[i * n + i + 1]) }
+        }
+    }
+    u
+}
+/// T^p for -1 < p < 1.
+priv fn power_triangle(t: [fourier.Complex], n: u64, p: f64) -> Vec<fourier.Complex> {
+    let lone = true
+    for i in 0..n { for j in i + 1..n { if !is_zero(t[i * n + j]) { lone = false } } }
+    if lone {
+        let u = std.Vec.filled(n * n, cx(0.0))
+        for i in 0..n { u[i * n + i] = nd.c_pow(t[i * n + i], cx(p)) }
+        return u
+    }
+    let f = rooted(t, n, [0.0, 1.51e-5, 2.24e-3, 1.88e-2, 6.04e-2, 1.24e-1, 2.00e-1, 2.79e-1])
+    // the continued fraction of (1 - X)^p at X = -R, from its end
+    let x = f.r.clone()
+    Scalar.scale_run(mut x, cx(-1.0), 0, n * n)
+    let u = x.clone()
+    Scalar.scale_run(mut u, cx(power_term(2 * f.m, p)), 0, n * n)
+    for back in 1..2 * f.m { u = fraction_step(x, n, u, power_term(2 * f.m - back, p)) }
+    for i in 0..n { u[i * n + i] = u[i * n + i].add(cx(1.0)) }
+    let known_ = has_principal(t, n)
+    if known_ { power_diagonals(t, n, p * std.f64.exp2(-f.s.to_f64()), mut u) }
+    for step in 0..f.s {
+        u = mul(u, u, n, n, n)
+        if known_ { power_diagonals(t, n, p * std.f64.exp2((step + 1).to_f64() - f.s.to_f64()), mut u) }
+    }
+    u
+}
+priv fn power_term(i: u64, p: f64) -> f64 {
+    if i == 1 { return -p }
+    let j = (i / 2).to_f64()
+    if i % 2 == 0 { (p - j) / (2.0 * (2.0 * j - 1.0)) } else { (-j - p) / (2.0 * (2.0 * j + 1.0)) }
+}
+priv fn power_diagonals(t: [fourier.Complex], n: u64, p: f64, mut u: [fourier.Complex]) {
+    for i in 0..n {
+        u[i * n + i] = nd.c_pow(t[i * n + i], cx(p))
+        if i + 1 < n { u[i * n + i + 1] = power_beside(t[i * n + i], t[(i + 1) * n + i + 1], t[i * n + i + 1], p) }
+    }
+}
+/// A^p for any p. Of a singular matrix there is no power below 0: a whole p fails, another one gives nan. Higham and Lin.
+pub fn fractional_matrix_power<T: Scalar + Copy>(a: nd.Array<T>, p: f64) -> nd.Array<fourier.Complex> fails { Error } {
+    let n = square_of(a.shape)
+    let st = stack_of(a.shape, 2)
+    let out = Vec.new<fourier.Complex>()
+    for i in 0..st.many {
+        let x = st.part(a, 2, i)
+        finite(x)?
+        out.append_move(if p == std.f64.floor(p) { all_wide(whole_power(x, n, p)?) } else { broken_power(x, n, p)? })
+    }
+    nd.of(a.shape, out)
+}
+priv fn whole_power<T: Scalar + Copy>(a: [T], n: u64, p: f64) -> Vec<T> fails { Error } {
+    let by = copied(a)
+    if p < 0.0 {
+        by = eye(n)
+        let f = copied(a)
+        let (swaps, broken) = factor_lu(mut f, n, n)
+        if broken { fail .Singular }
+        lu_back(f, swaps, n, false, false, mut by, n)
+    }
+    let out = eye<T>(n)
+    let left = std.f64.abs(p).to_u64()
+    let first = true
+    while left > 0 {
+        if left % 2 == 1 {
+            out = if first { copied(by) } else { mul(out, by, n, n, n) }
+            first = false
+        }
+        left /= 2
+        if left > 0 { by = mul(by, by, n, n, n) }
+    }
+    out
+}
+priv fn broken_power<T: Scalar + Copy>(a: [T], n: u64, p: f64) -> Vec<fourier.Complex> fails { Error } {
+    if n == 0 { return Vec.new() }
+    let low = std.f64.floor(p)
+    let s = values_of_svd(copied(a), n, n)?
+    if s[n - 1] != 0.0 {
+        // the whole part goes down or up, whichever keeps the error of what is left smaller
+        let k = s[0] / s[n - 1]
+        let part = p - low
+        let down = part * std.f64.pow(k, 1.0 - part) <= (1.0 - part) * k
+        let f = in_triangle(copied(a), n)?
+        let singular = false
+        for i in 0..n { if is_zero(f.t[i * n + i]) { singular = true } }
+        if !singular {
+            let r = f.back(power_triangle(f.t, n, if down { part } else { part - 1.0 }), n)
+            return mul(all_wide(whole_power(a, n, if down { low } else { low + 1.0 })?), r, n, n, n)
+        }
+    }
+    if p < 0.0 { return std.Vec.filled(n * n, cx(std.f64.NAN, 0.0)) }
+    let (r, _) = by_parlett(copied(a), n) { x => nd.c_pow(x, cx(p - low)) }?
+    mul(all_wide(whole_power(a, n, low)?), r, n, n, n)
+}

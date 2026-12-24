@@ -1,0 +1,231 @@
+namespace scilinalg_check
+
+fn sort_of(c: replay.Case) -> scilinalg.Sort fails { replay.Skip } {
+    if !c.has("sort") || c.get("sort")? is .None { return .None }
+    match c.text("sort", "")? { "lhp" => .LeftHalf, "rhp" => .RightHalf, "iuc" => .InsideCircle, "ouc" => .OutsideCircle, _ => fail .Skip }
+}
+fn wanted(v: fourier.Complex, sort: scilinalg.Sort) -> bool {
+    let size = std.f64.hypot(v.re, v.im)
+    match sort { .None => false, .LeftHalf => v.re < 0.0, .RightHalf => v.re >= 0.0, .InsideCircle => size <= 1.0, .OutsideCircle => size > 1.0 }
+}
+/// How many eigenvalues lie on the border of what is chosen, up to rounding errors: on which side they fall is chance.
+fn on_border(v: [fourier.Complex], sort: scilinalg.Sort) -> i64 {
+    let most: f64 = 0.0
+    for x in v { if std.f64.is_finite(x.re) && std.f64.is_finite(x.im) { most = std.f64.max(most, std.f64.hypot(x.re, x.im)) } }
+    let out: i64 = 0
+    for x in v {
+        let far = match sort { .LeftHalf | .RightHalf => std.f64.abs(x.re), _ => std.f64.abs(std.f64.hypot(x.re, x.im) - 1.0) }
+        if far <= 1e-13 * most { out += 1 }
+    }
+    out
+}
+/// The eigenvalues of a triangle with blocks.
+fn values_of<T: scilinalg.Scalar + Copy>(t: nd.Array<T>) -> Vec<fourier.Complex> {
+    let n = t.shape[0]
+    let x = wide(t).data
+    let out = Vec.new<fourier.Complex>()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && x[(i + 1) * n + i].re != 0.0 {
+            let mid = (x[i * n + i].re + x[(i + 1) * n + i + 1].re) / 2.0
+            let gap = (x[i * n + i].re - x[(i + 1) * n + i + 1].re) / 2.0
+            let away = gap * gap + x[(i + 1) * n + i].re * x[i * n + i + 1].re
+            let root = std.f64.sqrt(std.f64.abs(away))
+            out.push(if away < 0.0 { fourier.Complex { re: mid, im: root } } else { fourier.Complex { re: mid + root, im: 0.0 } })
+            out.push(if away < 0.0 { fourier.Complex { re: mid, im: -root } } else { fourier.Complex { re: mid - root, im: 0.0 } })
+            i += 2
+        } else {
+            out.push(x[i * n + i])
+            i += 1
+        }
+    }
+    out
+}
+/// T and Z for A: the product, the form, and the eigenvalues that scipy found.
+fn schur_verdict<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, a: nd.Array<T>, t: nd.Array<T>, z: nd.Array<T>, want: nd.Array<T>, near: f64, squares: Vec<nd.Array<T>>) -> replay.Verdict {
+    if t.shape != want.shape || z.shape != a.shape { return no("shape") }
+    let ta = each(t)
+    let za = each(z)
+    let aa = each(a)
+    let wa = each(want)
+    for i in 0..ta.len() {
+        if !quasi_triangle(ta[i], !complex_kind<T>()) { return no("form") }
+        // Z of `rsf2csf` is as good as the one that went in
+        let square = mul(za[i], turn(za[i]))
+        if !((if squares.len() > 0 { off(square, squares[i]) } else { off(square, one<T>(square.shape[0])) }) <= NEAR) { return no("Z is not unitary") }
+        if !(off(mul(mul(za[i], ta[i]), turn(za[i])), aa[i]) <= NEAR) { return no("Z T Z^H is not A") }
+        if !same_set(values_of(ta[i]), values_of(wa[i]), near) { return no("eigenvalues") }
+    }
+    .Agrees
+}
+fn spectra<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "hessenberg" => {
+            let a = take<T>(c, "a")?
+            let f = scilinalg.hessenberg(a)?
+            if hessenberg_stands(a, f, if c.flag("calc_q", false)? { read<T>(part(c.want, 0)?)? } else { read<T>(c.want)? }) { return .Agrees }
+            verdict(c, if c.flag("calc_q", false)? { .List([Kind.show(f.h), Kind.show(f.q)]) } else { Kind.show(f.h) })
+        }
+        "schur" => {
+            c.only(["a", "output", "sort", "lwork", "overwrite_a", "check_finite"])?
+            let a = take<T>(c, "a")?
+            if c.has("sort") && c.get("sort")? is .Text(t) && t.starts_with("fn:") {
+                // the two functions of scipy's tests
+                let f = if t == "fn:sort" { scilinalg.schur_sorted(a, { v => v.im > 1e-15 })? } else { scilinalg.schur_sorted(a, { v => v.re >= 0.0 })? }
+                if !alike(replay.vi(f.sdim), part(c.want, 2)?) { return no("sdim") }
+                return schur_verdict(c, a, f.t, f.z, read<T>(part(c.want, 0)?)?, 1e-12, [])
+            }
+            let sort = sort_of(c)?
+            let f = scilinalg.schur(a, sort)?
+            if !(sort is .None) {
+                let many = part(c.want, 2)?.ints()?
+                if many.shape != f.sdim.shape { return no("shape of sdim") }
+                let ts = each(f.t)
+                for i in 0..ts.len() {
+                    let v = values_of(ts[i])
+                    if (many.data[i] - f.sdim.data[i]).abs() > on_border(v, sort) { return no(replay.difference(replay.vi(f.sdim), part(c.want, 2)?)) }
+                    for k in 0..v.len() { if wanted(v[k], sort) != (k.to_i64() < f.sdim.data[i]) { return no("order") } }
+                }
+            }
+            schur_verdict(c, a, f.t, f.z, read<T>(part(c.want, 0)?)?, 1e-12, [])
+        }
+        "rsf2csf" => {
+            let t = take<T>(c, "T")?
+            let z = take<T>(c, "Z")?
+            let f = scilinalg.rsf2csf(t, z)?
+            let ts = each(t)
+            let zs = each(z)
+            let whole = Vec.new<fourier.Complex>()
+            let squares = Vec.new<nd.Array<fourier.Complex>>()
+            for i in 0..ts.len() {
+                squares.push(wide(mul(zs[i], turn(zs[i]))))
+                for x in wide(mul(mul(zs[i], ts[i]), turn(zs[i]))).data { whole.push(x) }
+            }
+            schur_verdict(c, nd.of(f.t.shape, whole), f.t, f.z, part(c.want, 0)?.c()?, 1e-12, squares)
+        }
+        "qz" | "ordqz" => {
+            let a = take<T>(c, "A")?
+            let b = take<T>(c, "B")?
+            let ordered = c.name == "ordqz"
+            let sort = if ordered && !c.has("sort") { scilinalg.Sort.LeftHalf } else if ordered { sort_of(c)? } else { scilinalg.Sort.None }
+            let f = if ordered { scilinalg.ordqz(a, b, sort)? } else { scilinalg.qz(a, b)? }
+            let n = a.shape[a.shape.len() - 1]
+            let (sa, sb) = (each(spread(a, f.aa.shape)), each(spread(b, f.aa.shape)))
+            let (aa, bb, q, z) = (each(f.aa), each(f.bb), each(f.q), each(f.z))
+            for i in 0..aa.len() {
+                if !quasi_triangle(aa[i], !complex_kind<T>()) || !quasi_triangle(bb[i], false) { return no("form") }
+                for k in 0..n { if !(scilinalg.Scalar.re(bb[i].data[k * n + k]) >= 0.0) || scilinalg.Scalar.im(bb[i].data[k * n + k]) != 0.0 { return no("diagonal of BB") } }
+                for k in 1..n { if scilinalg.Scalar.size(aa[i].data[k * n + k - 1]) != 0.0 && scilinalg.Scalar.size(bb[i].data[(k - 1) * n + k]) != 0.0 { return no("block of BB") } }
+                if !unitary(q[i]) || !unitary(z[i]) { return no("Q or Z is not unitary") }
+                if !(off(mul(mul(q[i], aa[i]), turn(z[i])), sa[i]) <= NEAR) { return no("Q AA Z^H is not A") }
+                if !(off(mul(mul(q[i], bb[i]), turn(z[i])), sb[i]) <= NEAR) { return no("Q BB Z^H is not B") }
+            }
+            if !ordered { return .Agrees }
+            let alpha = part(c.want, 2)?.c()?
+            let beta = part(c.want, 3)?.c()?
+            if alpha.shape != f.alpha.shape { return no("shape") }
+            for i in 0..aa.len() {
+                let mine = Vec.new<fourier.Complex>()
+                let theirs = Vec.new<fourier.Complex>()
+                let many: u64 = 0
+                let theirs_many: u64 = 0
+                for k in i * n..(i + 1) * n {
+                    mine.push(ratio(f.alpha.data[k], fourier.Complex { re: f.beta.data[k], im: 0.0 }))
+                    theirs.push(ratio(alpha.data[k], beta.data[k]))
+                    if first(mine[mine.len() - 1], sort) {
+                        if many < k - i * n { return no("order") }
+                        many += 1
+                    }
+                    if first(theirs[theirs.len() - 1], sort) { theirs_many += 1 }
+                }
+                if (many.to_i64() - theirs_many.to_i64()).abs() > on_border(mine, sort) { return no("count") }
+                if !same_set(mine, theirs, 1e-9) { return no("eigenvalues") }
+            }
+            .Agrees
+        }
+        "eig" | "eigvals" => {
+            c.only(["a", "b", "left", "right", "homogeneous_eigvals", "overwrite_a", "overwrite_b", "check_finite"])?
+            let values = c.name == "eigvals"
+            let o = scilinalg.Vectors { left: !values && c.flag("left", false)?, right: !values && c.flag("right", true)? }
+            let a = take<T>(c, "a")?
+            let b = option<T>(c, "b")?
+            let f = scilinalg.eig(a, b, o)?
+            let want = (if o.left || o.right { part(c.want, 0)? } else { c.want.clone() }).c()?
+            if c.flag("homogeneous_eigvals", false)? {
+                // rows of alpha and of beta, made to eigenvalues
+                let n = want.shape[want.shape.len() - 1]
+                let out = Vec.new<fourier.Complex>()
+                for k in 0..want.data.len() { if k / std.num.max(n, 1) % 2 == 0 { out.push(ratio(want.data[k], want.data[k + n])) } }
+                want = nd.of(f.w.shape, out)
+            }
+            if want.shape != f.w.shape { return no("shape") }
+            let n = a.shape[a.shape.len() - 1]
+            for i in 0..f.w.data.len() / std.num.max(n, 1) {
+                // a double eigenvalue with one vector moves by the root of what the matrix moves by
+                let gap = set_gap(f.w.data[i * n..(i + 1) * n], want.data[i * n..(i + 1) * n])
+                if gap > 1e-10 && gap > 10.0 * values_move(a, b, f.w, i, n) { return no("eigenvalues ${replay.vc(f.w).brief()} for ${replay.vc(want).brief()}") }
+            }
+            if !o.left && !o.right || n == 0 { return .Agrees }
+            let shape = f.w.shape.clone()
+            shape.push(n)
+            let sa = each(spread(wide(a), shape))
+            let sb = if b is .Some(m) { each(spread(wide(m), shape)) } else { Vec.new<nd.Array<fourier.Complex>>() }
+            for i in 0..sa.len() {
+                let mb = if sb.len() > 0 { sb[i].slice([]) } else { one<fourier.Complex>(n) }
+                if o.right && !pencil_holds(sa[i], mb, each(f.vr)[i], f.alpha.data[i * n..(i + 1) * n], f.beta.data[i * n..(i + 1) * n]) { return no("A V is not B V w") }
+                if o.left && !pencil_holds(turn(sa[i]), turn(mb), each(f.vl)[i], f.alpha.conj().data[i * n..(i + 1) * n], f.beta.data[i * n..(i + 1) * n]) { return no("V^H A is not w V^H B") }
+            }
+            .Agrees
+        }
+        "cdf2rdf" => {
+            let f = scilinalg.cdf2rdf(take<fourier.Complex>(c, "w")?, take<fourier.Complex>(c, "v")?)
+            verdict(c, .List([replay.vf(f.w), replay.vf(f.v)]))
+        }
+        _ => fail .Skip,
+    }
+}
+/// alpha / beta; infinite ones all look the same, and 0 / 0 is nan.
+fn ratio(a: fourier.Complex, b: fourier.Complex) -> fourier.Complex {
+    if b.re != 0.0 { return a.scale(1.0 / b.re) }
+    fourier.Complex { re: if a.re == 0.0 && a.im == 0.0 { std.f64.NAN } else { std.f64.INFINITY }, im: 0.0 }
+}
+/// Whether `ordqz` puts this eigenvalue first.
+fn first(v: fourier.Complex, sort: scilinalg.Sort) -> bool {
+    let size = std.f64.hypot(v.re, v.im)
+    let inner = std.f64.is_finite(size)
+    match sort { .None => false, .LeftHalf => inner && v.re < 0.0, .RightHalf => inner && v.re > 0.0, .InsideCircle => size < 1.0, .OutsideCircle => size > 1.0 }
+}
+/// A V diag(beta) = B V diag(alpha), against the sizes of the matrices, and columns of length 1.
+fn pencil_holds(a: nd.Array<fourier.Complex>, b: nd.Array<fourier.Complex>, v: nd.Array<fourier.Complex>, alpha: [fourier.Complex], beta: [f64]) -> bool {
+    let n = alpha.len()
+    let av = mul(a, v)
+    let bv = mul(b, v)
+    let ma: f64 = 0.0
+    let mb: f64 = 0.0
+    for x in a.data { ma = std.f64.max(ma, nd.c_abs(x)) }
+    for x in b.data { mb = std.f64.max(mb, nd.c_abs(x)) }
+    for k in 0..n {
+        let size: f64 = 0.0
+        let far: f64 = 0.0
+        for i in 0..n {
+            let x = v.data[i * n + k]
+            size += x.re * x.re + x.im * x.im
+            far = std.f64.max(far, nd.c_abs(av.data[i * n + k].scale(beta[k]).sub(bv.data[i * n + k].mul(alpha[k]))))
+        }
+        if !(std.f64.abs(size - 1.0) <= NEAR) || !(far <= NEAR * (ma * beta[k] + mb * nd.c_abs(alpha[k]))) { return false }
+    }
+    true
+}
+/// How far eigenvalues of matrix `at` go when the last two bits of the matrices change.
+fn values_move<T: Kind + scilinalg.Scalar + Copy>(a: nd.Array<T>, b: Option<nd.Array<T>>, w: nd.Array<fourier.Complex>, at: u64, n: u64) -> f64 {
+    let most: f64 = 0.0
+    for seed in 1u64..4 {
+        let s = seed * 7919
+        let x = try { read<T>(nudged(Kind.show(a), mut s))? } catch { _ => return 0.0 }
+        let y: Option<nd.Array<T>> = if b is .Some(m) { .Some(try { read<T>(nudged(Kind.show(m), mut s))? } catch { _ => return 0.0 }) } else { .None }
+        let v = try { scilinalg.eigvals(x, y)? } catch { _ => return 0.0 }
+        let gap = set_gap(v.data[at * n..(at + 1) * n], w.data[at * n..(at + 1) * n])
+        if gap < 1e-3 { most = std.f64.max(most, gap) }
+    }
+    most
+}

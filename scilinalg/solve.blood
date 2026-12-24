@@ -1,0 +1,373 @@
+namespace scilinalg
+
+/// What is known about a matrix. `Any` looks at the numbers; the others trust the caller.
+@derive(Copy, Eq)
+pub enum Assume { Any, General, Diagonal, Tridiagonal, Banded, Upper, Lower, Positive, Symmetric, Hermitian }
+/// `lower` names the half that is read for `Positive`, `Symmetric` and `Hermitian`. `transposed` solves A^T x = b.
+pub struct Solve { pub assume: Assume = .Any, pub lower: bool = false, pub transposed: bool = false }
+
+/// How many diagonals below and above the main one hold something else than 0.
+priv fn widths<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> (u64, u64) {
+    let low: u64 = 0
+    let high: u64 = 0
+    for i in 0..m {
+        let j: u64 = 0
+        while j + low < i && j < n {
+            if !is_zero(a[i * n + j]) { low = i - j } else { j += 1 }
+        }
+        let k = n
+        while k > i + high + 1 {
+            if !is_zero(a[i * n + k - 1]) { high = k - 1 - i } else { k -= 1 }
+        }
+    }
+    (low, high)
+}
+/// Whether a[i, j] = a[j, i], with the conjugate when `mirrored`.
+priv fn same_turned<T: Scalar + Copy>(a: [T], n: u64, mirrored: bool) -> bool {
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let x = a[i * n + j]
+            let y = if mirrored { Scalar.conj(a[j * n + i]) } else { a[j * n + i] }
+            if Scalar.re(x) != Scalar.re(y) || Scalar.im(x) != Scalar.im(y) { return false }
+        }
+    }
+    true
+}
+/// Copies the half that is read over the other one.
+priv fn fill_half<T: Scalar + Copy>(mut a: [T], n: u64, lower: bool, mirrored: bool) {
+    for i in 0..n {
+        for j in 0..i {
+            let (from, to) = if lower { (i * n + j, j * n + i) } else { (j * n + i, i * n + j) }
+            a[to] = if mirrored { Scalar.conj(a[from]) } else { Scalar.own(a[from]) }
+        }
+        if mirrored { a[i * n + i] = real(Scalar.re(a[i * n + i])) }
+    }
+}
+/// Puts something known in place of the half that is not to be read.
+priv fn half_only<T: Scalar + Copy>(mut a: [T], n: u64, kind: Assume, lower: bool) {
+    match kind {
+        .Positive | .Hermitian => fill_half(mut a, n, lower, true),
+        .Symmetric => fill_half(mut a, n, lower, false),
+        .Upper => for i in 0..n { for j in 0..i { a[i * n + j] = zero() } },
+        .Lower => for i in 0..n { for j in i + 1..n { a[i * n + j] = zero() } },
+        _ => {}
+    }
+}
+priv fn no_zero_on_diagonal<T: Scalar + Copy>(a: [T], n: u64) fails { Error } { for i in 0..n { if is_zero(a[i * n + i]) { fail .Singular } } }
+/// Solves with the factors of `factor_lu`: A x = b, A^T x = b (`turned`) or A^H x = b (`mirrored` too).
+priv fn lu_back<T: Scalar + Copy>(f: [T], swaps: [u64], n: u64, turned: bool, mirrored: bool, mut b: [T], cols: u64) {
+    if !turned {
+        for i in 0..swaps.len() { swap_rows(mut b, cols, i, swaps[i]) }
+        solve_triangle(at(f, 0, n), true, true, n, mut b, 0, cols, cols)
+        solve_triangle(at(f, 0, n), false, false, n, mut b, 0, cols, cols)
+        return
+    }
+    let t = place(f, 0, 1, n, mirrored)
+    solve_triangle(t, true, false, n, mut b, 0, cols, cols)
+    solve_triangle(t, false, true, n, mut b, 0, cols, cols)
+    for back in 0..swaps.len() { swap_rows(mut b, cols, swaps.len() - 1 - back, swaps[swaps.len() - 1 - back]) }
+}
+/// One system; `a` is used up and `b` becomes the answer.
+priv fn solve_one<T: Scalar + Copy>(mut a: [T], n: u64, mut b: [T], cols: u64, o: Solve) fails { Error } {
+    let kind = o.assume
+    if kind is .Any {
+        let (low, high) = widths(a, n, n)
+        kind = if low == 0 && high == 0 { .Diagonal } else if low == 0 { .Upper } else if high == 0 { .Lower } else if low <= 1 && high <= 1 { .Tridiagonal } else if same_turned(a, n, true) { .Positive } else { .General }
+        if kind is .Positive {
+            // a guess, and the full matrix stands by when it is wrong
+            let l = copied(a)
+            let fine = true
+            for i in 0..n { if !(Scalar.re(a[i * n + i]) > 0.0) { fine = false } }
+            if fine {
+                match try { factor_cholesky(mut l, n)? } {
+                    .Ok(_) => {
+                        solve_triangle(at(l, 0, n), true, false, n, mut b, 0, cols, cols)
+                        solve_triangle(at_h(l, 0, n), false, false, n, mut b, 0, cols, cols)
+                        return
+                    }
+                    .Err(_) => {}
+                }
+            }
+            kind = .General
+        }
+    }
+    match kind {
+        .Diagonal => {
+            no_zero_on_diagonal(a, n)?
+            for i in 0..n { divide_run(mut b, a[i * n + i], i * cols, cols) }
+        }
+        .Upper | .Lower => {
+            no_zero_on_diagonal(a, n)?
+            let low = kind is .Lower
+            if o.transposed { solve_triangle(place(a, 0, 1, n, false), !low, false, n, mut b, 0, cols, cols) } else { solve_triangle(at(a, 0, n), low, false, n, mut b, 0, cols, cols) }
+        }
+        .Tridiagonal | .Banded => {
+            let x = if o.transposed { turned(a, n, n) } else { copied(a) }
+            let (low, high) = if kind is .Banded { widths(x, n, n) } else { (std.num.min(2, n) / 2, std.num.min(2, n) / 2) }
+            let band = to_band(x, n, low, high)
+            band_solve(mut band, n, low, high, mut b, cols)?
+        }
+        .Positive => {
+            try { factor_cholesky(mut a, n)? } catch { Error.NotPositiveDefinite => fail .Singular, _ => ? }
+            solve_triangle(at(a, 0, n), true, false, n, mut b, 0, cols, cols)
+            solve_triangle(at_h(a, 0, n), false, false, n, mut b, 0, cols, cols)
+        }
+        .Symmetric | .Hermitian => {
+            let (swaps, broken) = factor_lu(mut a, n, n)
+            if broken { fail .Singular }
+            lu_back(a, swaps, n, false, false, mut b, cols)
+        }
+        .General | .Any => {
+            let (swaps, broken) = factor_lu(mut a, n, n)
+            if broken { fail .Singular }
+            lu_back(a, swaps, n, o.transposed, false, mut b, cols)
+        }
+    }
+}
+/// The x of A x = b. A `b` of one dimension is one list; otherwise its last two dimensions are a matrix. Matrices before
+/// the last two dimensions are stacks. `rcond` tells how far to trust the answer.
+pub fn solve<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Solve = Solve {}) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let alone = b.shape.len() == 1
+    let shape = b.shape.clone()
+    if alone { shape.push(1) }
+    let wide = nd.of(shape, copied(b.data))
+    let cols = shape[shape.len() - 1]
+    assert shape[shape.len() - 2] == n || n == 1
+    let rows = shape[shape.len() - 2]
+    let s = stack_of(a.shape, 2).with(shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let y = s.part(wide, 2, i)
+        let x = s.part(a, 2, i)
+        half_only(mut x, n, o.assume, o.lower)
+        finite(x)?
+        finite(y)?
+        if n == 1 {
+            // a matrix of one number divides b, whatever its shape
+            if is_zero(x[0]) { fail .Singular }
+            for k in 0..y.len() { y[k] = Scalar.over(y[k], x[0]) }
+        } else if cols > 0 { solve_one(mut x, n, mut y, cols, o)? }
+        out.append_move(move y)
+    }
+    nd.of(if alone { s.shape([rows]) } else { s.shape([rows, cols]) }, out)
+}
+pub struct Inv { pub assume: Assume = .Any, pub lower: bool = false }
+pub fn inv<T: Scalar + Copy>(a: nd.Array<T>, o: Inv = Inv {}) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        half_only(mut x, n, o.assume, o.lower)
+        finite(x)?
+        let y = eye<T>(n)
+        solve_one(mut x, n, mut y, n, Solve { assume: o.assume, lower: o.lower })?
+        out.append_move(move y)
+    }
+    nd.of(a.shape, out)
+}
+/// One number for each matrix.
+pub fn det<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<T> {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.with_capacity<T>(s.many)
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let (swaps, _) = factor_lu(mut x, n, n)
+        let d = one<T>()
+        for j in 0..n {
+            d = Scalar.times(d, x[j * n + j])
+            if swaps[j] != j { d = neg(d) }
+        }
+        out.push(d)
+    }
+    nd.of(s.front, out)
+}
+/// About 1 / (|A| |A^-1|) in the norm of the largest column. Below 2.2e-16 no digit of `solve` is sure.
+pub fn rcond<T: Scalar + Copy>(a: nd.Array<T>) -> nd.Array<f64> {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.with_capacity<f64>(s.many)
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let size = norm1(x, n, n)
+        let (swaps, broken) = factor_lu(mut x, n, n)
+        if n == 0 { out.push(std.f64.INFINITY) } else if broken || size == 0.0 { out.push(0.0) } else if !std.f64.is_finite(size) { out.push(std.f64.NAN) } else {
+            out.push(1.0 / size / norm1_estimate<T>(n) { v, turned => lu_back(x, swaps, n, turned, true, mut v, 1) })
+        }
+    }
+    nd.of(s.front, out)
+}
+/// The largest sum of a column.
+priv fn norm1<T: Scalar + Copy>(a: [T], m: u64, n: u64) -> f64 {
+    let sums = std.Vec.filled(n, 0.0f64)
+    for i in 0..m { for j in 0..n { sums[j] += Scalar.size(a[i * n + j]) } }
+    let most: f64 = 0.0
+    for s in sums { if s > most || std.f64.is_nan(s) { most = s } }
+    most
+}
+/// `norm1` of a matrix known by what it does to a list: `f(v, false)` makes v = A v and `f(v, true)` makes v = A^H v.
+/// Hager's method as improved by Higham, LAPACK's lacn2.
+priv fn norm1_estimate<T: Scalar + Copy>(n: u64, f: (mut Vec<T>, bool) -> () from {}) -> f64 {
+    let x = std.Vec.filled(n, real<T>(1.0 / n.to_f64()))
+    f(mut x, false)
+    if n == 1 { return Scalar.size(x[0]) }
+    let best = sum_of_sizes(x)
+    let last = n
+    for round in 0..5 {
+        let sign = Vec.with_capacity<T>(n)
+        for v in x { sign.push(if Scalar.size(v) > TINY { Scalar.scaled(v, 1.0 / Scalar.size(v)) } else { one() }) }
+        f(mut sign, true)
+        let j: u64 = 0
+        for i in 1..n { if Scalar.size(sign[i]) > Scalar.size(sign[j]) { j = i } }
+        if round > 0 && (last == j || Scalar.size(sign[last]) == Scalar.size(sign[j])) { break }
+        last = j
+        for i in 0..n { x[i] = if i == j { one() } else { zero() } }
+        f(mut x, false)
+        let now = sum_of_sizes(x)
+        if round > 0 && now <= best { break }
+        best = std.f64.max(now, best)
+    }
+    for i in 0..n { x[i] = real((if i % 2 == 0 { 1.0 } else { -1.0 }) * (1.0 + i.to_f64() / (n - 1).to_f64())) }
+    f(mut x, false)
+    std.f64.max(best, 2.0 * sum_of_sizes(x) / (3.0 * n.to_f64()))
+}
+priv fn sum_of_sizes<T: Scalar + Copy>(x: [T]) -> f64 {
+    let out: f64 = 0.0
+    for v in x { out += Scalar.size(v) }
+    out
+}
+/// `trans` solves with A^T, and `conj` as well with A^H.
+pub struct Triangular { pub lower: bool = false, pub unit_diagonal: bool = false, pub trans: bool = false, pub conj: bool = false }
+/// The x of A x = b where only one half of A is read.
+pub fn solve_triangular<T: Scalar + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Triangular = Triangular {}) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let own = side_rank(b.shape)
+    let s = stack_of(a.shape, 2).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert b.shape[b.shape.len() - own] == n
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let y = s.part(b, own, i)
+        finite(x)?
+        finite(y)?
+        if !o.unit_diagonal && cols > 0 { no_zero_on_diagonal(x, n)? }
+        let t = if o.trans { place(x, 0, 1, n, o.conj) } else { place(x, 0, n, 1, o.conj) }
+        solve_triangle(t, o.lower != o.trans, o.unit_diagonal, n, mut y, 0, cols, cols)
+        out.append_move(move y)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}
+/// The factors in one matrix: L without its ones below the diagonal, U on and above it. Row i changed places with row piv[i], in order.
+pub fn lu_factor<T: Scalar + Copy>(a: nd.Array<T>) -> (nd.Array<T>, nd.Array<i64>) {
+    let (m, n) = sides(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    let piv = Vec.new<i64>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let (swaps, _) = factor_lu(mut x, m, n)
+        out.append_move(move x)
+        for p in swaps { piv.push(p.to_i64()) }
+    }
+    (nd.of(a.shape, out), nd.of(s.shape([std.num.min(m, n)]), piv))
+}
+/// `trans` solves A^T x = b, and `conj` as well A^H x = b.
+pub struct LuSolve { pub trans: bool = false, pub conj: bool = false }
+/// The x of A x = b from what `lu_factor` gave.
+pub fn lu_solve<T: Scalar + Copy>(lu: nd.Array<T>, piv: nd.Array<i64>, b: nd.Array<T>, o: LuSolve = LuSolve {}) -> nd.Array<T> {
+    let n = square_of(lu.shape)
+    let own = side_rank(b.shape)
+    let s = stack_of(lu.shape, 2).with(piv.shape, 1).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert b.shape[b.shape.len() - own] == n && piv.shape[piv.shape.len() - 1] == n
+    let turns = piv.to_f64()
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let swaps = Vec.with_capacity<u64>(n)
+        for p in s.part(turns, 1, i) { swaps.push(p.to_u64()) }
+        let y = s.part(b, own, i)
+        lu_back(s.part(lu, 2, i), swaps, n, o.trans, o.conj, mut y, cols)
+        out.append_move(move y)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}
+pub struct Lu<T> { pub p: nd.Array<i64>, pub l: nd.Array<T>, pub u: nd.Array<T> }
+/// Gauss's elimination with exchange of rows: row i of A is row p[i] of L, times U.
+pub fn lu<T: Scalar + Copy>(a: nd.Array<T>) -> Lu<T> {
+    let (m, n) = sides(a.shape)
+    let k = std.num.min(m, n)
+    let s = stack_of(a.shape, 2)
+    let p = Vec.new<i64>()
+    let l = Vec.new<T>()
+    let u = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        let (swaps, _) = factor_lu(mut x, m, n)
+        let rows = Vec.with_capacity<u64>(m)
+        for r in 0..m { rows.push(r) }
+        for r in 0..k { rows.swap(r, swaps[r]) }
+        let back = std.Vec.filled(m, 0i64)
+        for r in 0..m { back[rows[r]] = r.to_i64() }
+        for r in back { p.push(r) }
+        for r in 0..m { for j in 0..k { l.push(if j < r { Scalar.own(x[r * n + j]) } else if j == r { one() } else { zero() }) } }
+        for r in 0..k { for j in 0..n { u.push(if j < r { zero() } else { Scalar.own(x[r * n + j]) }) } }
+    }
+    Lu { p: nd.of(s.shape([m]), p), l: nd.of(s.shape([m, k]), l), u: nd.of(s.shape([k, n]), u) }
+}
+/// P L, the first factor of A when only two are wanted.
+pub fn Lu.permuted<T: Scalar + Copy>(f: Lu<T>) -> nd.Array<T> {
+    let (m, k) = sides(f.l.shape)
+    let out = Vec.with_capacity<T>(f.l.data.len())
+    for i in 0..f.p.data.len() {
+        let from = (i / m * m + f.p.data[i].to_u64()) * k
+        for j in 0..k { out.push(Scalar.own(f.l.data[from + j])) }
+    }
+    nd.of(f.l.shape, out)
+}
+/// The matrix of zeros and ones that puts the rows of L in order.
+pub fn Lu.matrix<T: Scalar + Copy>(f: Lu<T>) -> nd.Array<f64> {
+    let m = f.p.shape[f.p.shape.len() - 1]
+    let shape = f.p.shape.clone()
+    shape.push(m)
+    let out = nd.zeros(shape)
+    for i in 0..f.p.data.len() { out.data[i * m + f.p.data[i].to_u64()] = 1.0 }
+    out
+}
+pub struct Half { pub lower: bool = false }
+/// U with A = U^H U, or with `lower` L with A = L L^H. Only that half of A is read, and the other half of the answer is 0.
+pub fn cholesky<T: Scalar + Copy>(a: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> fails { Error } {
+    let n = square_of(a.shape)
+    let s = stack_of(a.shape, 2)
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(a, 2, i)
+        half_only(mut x, n, .Positive, o.lower)
+        finite(x)?
+        factor_cholesky(mut x, n)?
+        for r in 0..n { for c in r + 1..n { x[r * n + c] = zero() } }
+        out.append_move(if o.lower { x } else { turned_h(x, n, n) })
+    }
+    nd.of(a.shape, out)
+}
+/// The same, for `cho_solve`. (scipy leaves something in the other half.)
+pub fn cho_factor<T: Scalar + Copy>(a: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> fails { Error } { cholesky(a, o)? }
+/// The x of A x = b from what `cho_factor` or `cholesky` gave, with the same `lower`.
+pub fn cho_solve<T: Scalar + Copy>(c: nd.Array<T>, b: nd.Array<T>, o: Half = Half {}) -> nd.Array<T> {
+    let n = square_of(c.shape)
+    let own = side_rank(b.shape)
+    let s = stack_of(c.shape, 2).with(b.shape, own)
+    let cols = if own == 2 { b.shape[b.shape.len() - 1] } else { 1 }
+    assert b.shape[b.shape.len() - own] == n
+    let out = Vec.new<T>()
+    for i in 0..s.many {
+        let x = s.part(c, 2, i)
+        let y = s.part(b, own, i)
+        solve_triangle(if o.lower { at(x, 0, n) } else { at_h(x, 0, n) }, true, false, n, mut y, 0, cols, cols)
+        solve_triangle(if o.lower { at_h(x, 0, n) } else { at(x, 0, n) }, false, false, n, mut y, 0, cols, cols)
+        out.append_move(move y)
+    }
+    nd.of(s.shape(b.shape[b.shape.len() - own..b.shape.len()]), out)
+}

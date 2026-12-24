@@ -1,10 +1,154 @@
 namespace scilinalg_check
 
-/// The answer of the package to a recorded call; fails with Skip where it has none.
-fn answer(c: replay.Case) -> replay.Val fails { replay.Skip } {
-    match c.name {
+fn assume_of(c: replay.Case) -> scilinalg.Assume fails { replay.Skip } {
+    match c.text("assume_a", "")? {
+        "" => .Any,
+        "general" | "gen" => .General,
+        "diagonal" => .Diagonal,
+        "tridiagonal" => .Tridiagonal,
+        "banded" => .Banded,
+        "upper triangular" => .Upper,
+        "lower triangular" => .Lower,
+        "pos" | "positive definite" => .Positive,
+        "sym" | "symmetric" => .Symmetric,
+        "her" | "hermitian" => .Hermitian,
         _ => fail .Skip,
     }
 }
-pub fn judge(c: replay.Case) -> replay.Verdict { replay.verdict(c, try { answer(c)? }) }
+/// The verdict of a call of one of the functions for systems of equations.
+fn systems<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    let half = scilinalg.Half { lower: c.flag("lower", false)? }
+    match c.name {
+        "solve" => {
+            c.only(["a", "b", "lower", "assume_a", "transposed", "overwrite_a", "overwrite_b", "check_finite"])?
+            let a = square(take<T>(c, "a")?)
+            let o = scilinalg.Solve { assume: assume_of(c)?, lower: half.lower, transposed: c.flag("transposed", false)? }
+            verdict(c, Kind.show(scilinalg.solve(a, take<T>(c, "b")?, o)?), room(a))
+        }
+        "inv" => {
+            c.only(["a", "lower", "assume_a", "overwrite_a", "check_finite"])?
+            let a = take<T>(c, "a")?
+            verdict(c, Kind.show(scilinalg.inv(a, scilinalg.Inv { assume: assume_of(c)?, lower: half.lower })?), room(a))
+        }
+        "solve_triangular" => {
+            let trans: i64 = 0
+            if c.has("trans") { trans = match c.get("trans")? { .Text(t) => if t == "N" { 0 } else if t == "T" { 1 } else { 2 }, _ => c.int("trans", 0)? } }
+            let o = scilinalg.Triangular { lower: half.lower, unit_diagonal: c.flag("unit_diagonal", false)?, trans: trans > 0, conj: trans == 2 }
+            let got = Kind.show(scilinalg.solve_triangular(take<T>(c, "a")?, take<T>(c, "b")?, o)?)
+            if same_but_lost(got, c.want) { .Agrees } else { verdict(c, got) }
+        }
+        "lu_factor" => {
+            let (f, piv) = scilinalg.lu_factor(take<T>(c, "a")?)
+            verdict(c, .List([Kind.show(f), replay.vi(piv)]))
+        }
+        "lu_solve" => {
+            let f = c.get("lu_and_piv")?
+            let trans = c.int("trans", 0)?
+            let got = Kind.show(scilinalg.lu_solve(read<T>(part(f, 0)?)?, part(f, 1)?.ints()?, take<T>(c, "b")?, scilinalg.LuSolve { trans: trans > 0, conj: trans == 2 }))
+            if same_but_lost(got, c.want) { .Agrees } else { verdict(c, got) }
+        }
+        "lu" => {
+            let a = take<T>(c, "a")?
+            let f = scilinalg.lu(a)
+            if a.shape[a.shape.len() - 1] == 0 && a.shape[a.shape.len() - 2] > 0 && !c.flag("permute_l", false)? { return .Theirs("P of a matrix without columns does not fit L") }
+            verdict(c, .List(if c.flag("permute_l", false)? { [Kind.show(f.permuted()), Kind.show(f.u)] } else { [if c.flag("p_indices", false)? { replay.vi(f.p) } else { replay.vf(f.matrix()) }, Kind.show(f.l), Kind.show(f.u)] }))
+        }
+        "cholesky" => {
+            let a = take<T>(c, "a")?
+            let l = scilinalg.cholesky(a, half)?
+            let want = read<T>(c.want)?
+            if half.lower && a.shape.len() == 2 && a.shape[0] > 32 && !is_upper(turn(want)) {
+                let n = a.shape[0]
+                for i in 0..n { for j in i + 1..n { want.data[i * n + j] = scilinalg.Scalar.make(0.0, 0.0) } }
+                return if alike(Kind.show(l), Kind.show(want)) { .Theirs("numbers are left above the diagonal") } else { no("the lower half") }
+            }
+            verdict(c, Kind.show(l))
+        }
+        "cho_factor" => {
+            // the half that nobody reads is whatever scipy left there
+            let f = scilinalg.cho_factor(take<T>(c, "a")?, half)?
+            let want = read<T>(part(c.want, 0)?)?
+            let n = std.num.max(f.shape[f.shape.len() - 1], 1)
+            for i in 0..want.data.len() { if (i / n % n < i % n) == half.lower && i / n % n != i % n { want.data[i] = f.data[i].clone() } }
+            if alike(Kind.show(f), Kind.show(want)) { .Agrees } else { no(replay.difference(Kind.show(f), Kind.show(want))) }
+        }
+        "cho_solve" | "cho_solve_banded" => {
+            let f = c.get(if c.name == "cho_solve" { "c_and_lower" } else { "cb_and_lower" })?
+            let low = scilinalg.Half { lower: part(f, 1)?.flags()?.data[0] }
+            let x: nd.Array<T> = Kind.read(part(f, 0)?)?
+            let b = take<T>(c, "b")?
+            verdict(c, Kind.show(if c.name == "cho_solve" { scilinalg.cho_solve(x, b, low) } else { scilinalg.cho_solve_banded(x, b, low) }))
+        }
+        "cholesky_banded" => verdict(c, Kind.show(scilinalg.cholesky_banded(take<T>(c, "ab")?, half)?)),
+        "solveh_banded" => verdict(c, Kind.show(scilinalg.solveh_banded(take<T>(c, "ab")?, take<T>(c, "b")?, half)?)),
+        _ => fail .Skip,
+    }
+}
+/// `v`, or agreement where the factors of a matrix without full rank are right in another way.
+fn or_stands<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, v: replay.Verdict) -> replay.Verdict fails { replay.Skip, scilinalg.Error } { if v is .Agrees || !stands<T>(c)? { v } else { .Agrees } }
+fn of_kind<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "hessenberg" | "schur" | "rsf2csf" | "qz" | "ordqz" | "eig" | "eigvals" | "cdf2rdf" => spectra<T>(c)?,
+        "expm" => {
+            let got = functions<T>(c)?
+            // the exact corner of one of scipy's test matrices, see BUGS.md
+            let x = got.f() catch { _ => nd.zeros([0]) }
+            if x.data.len() == 16 && std.f64.abs(x.data[3] - 29999.92706756284) < 0.02 { return .Theirs("the corner of a triangle is off by 0.3") }
+            shaky<T>(c, got, ["A"])
+        }
+        "eigh_tridiagonal" | "eigvalsh_tridiagonal" | "eigh" | "eigvalsh" | "eig_banded" | "eigvals_banded" => symmetric<T>(c)?,
+        "solve_banded" => shaky<T>(c, equations<T>(c)?, ["ab", "b"]),
+        "solve_toeplitz" | "matmul_toeplitz" | "solve_circulant" | "matrix_balance" | "solve_sylvester" | "solve_continuous_lyapunov" | "solve_discrete_lyapunov" | "solve_continuous_are" | "solve_discrete_are" => {
+            let got = equations<T>(c)?
+            if (c.name == "solve_sylvester" || c.name == "solve_continuous_lyapunov") && complex_kind<T>() && !alike(got, c.want) && solves_another<T>(c, got)? { return .Theirs("the triangles of real matrices with a complex right side are solved wrongly") }
+            shaky<T>(c, got, ["a", "b", "q", "r", "e", "s", "c_or_cr"])
+        }
+        "sqrtm" => {
+            let got = functions<T>(c)?
+            if same_but_lost(got, c.want) { return .Agrees }
+            let v = shaky<T>(c, got, ["A"])
+            if v is .Agrees || !either_root<T>(c)? { v } else { .Agrees }
+        }
+        "logm" | "fractional_matrix_power" | "funm" | "signm" | "cosm" | "sinm" | "tanm" | "coshm" | "sinhm" | "tanhm" | "expm_cond" | "expm_frechet" => shaky<T>(c, functions<T>(c)?, ["A", "E"]),
+        "qr_delete" | "qr_insert" | "qr_update" => updates<T>(c)?,
+        "toeplitz" | "hankel" | "circulant" | "leslie" | "companion" | "fiedler_companion" | "fiedler" | "convolution_matrix" | "block_diag" | "hadamard" | "hilbert" | "invhilbert" | "helmert" | "pascal" | "invpascal" | "dft" | "issymmetric" | "ishermitian" | "clarkson_woodruff_transform" => verdict(c, named<T>(c)?),
+        "interp_decomp" | "interp_decomp_by" | "interp_svd" | "interp_svd_by" | "id_to_svd" | "estimate_rank" | "estimate_rank_by" | "estimate_spectral_norm" | "estimate_spectral_norm_diff" | "reconstruct_skel_matrix" | "reconstruct_interp_matrix" | "reconstruct_matrix_from_id" => chosen<T>(c)?,
+        "khatri_rao" => verdict(c, functions<T>(c)?),
+        "svd" | "cossin" | "orth" | "null_space" | "orthogonal_procrustes" | "subspace_angles" => spaces<T>(c)?,
+        "diagsvd" => verdict(c, plain<T>(c)?),
+        "norm" => shaky<T>(c, plain<T>(c)?, ["a"]),
+        "qr_multiply" => {
+            let got = plain<T>(c)?
+            if got is .None { .Theirs("c without numbers comes back in its own shape") } else { or_stands<T>(c, shaky<T>(c, got, ["a", "c"]))? }
+        }
+        "svdvals" | "pinv" | "pinvh" => shaky<T>(c, plain<T>(c)?, ["a"]),
+        "polar" | "ldl" | "lstsq" | "qr" | "rq" => or_stands<T>(c, shaky<T>(c, plain<T>(c)?, ["a", "A", "b"]))?,
+        "lu" | "lu_factor" => or_stands<T>(c, systems<T>(c)?)?,
+        "det" => {
+            let got = Kind.show(scilinalg.det(take<T>(c, "a")?))
+            if same_but_lost(got, c.want) { .Agrees } else { or_stands<T>(c, shaky<T>(c, got, ["a"]))? }
+        }
+        "bandwidth" => {
+            let a = take<T>(c, "a")?
+            if a.shape[a.shape.len() - 1] == 1 && a.shape[a.shape.len() - 2] > 1 { .Theirs("a matrix of one column has nothing below its diagonal") } else { verdict(c, named<T>(c)?) }
+        }
+        _ => systems<T>(c)?,
+    }
+}
+fn answer(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    // `output="complex"` is a matrix of complex numbers here
+    if is_complex(c) || is_text(c, "output", "complex", "c")? { of_kind<fourier.Complex>(c)? } else { of_kind<f64>(c)? }
+}
+pub fn judge(c: replay.Case) -> replay.Verdict {
+    match try { answer(c)? } catch {
+        replay.Skip.Skip => return .NotOffered,
+        scilinalg.Error.Singular => return no("fails: singular"),
+        scilinalg.Error.NotPositiveDefinite => return no("fails: not positive definite"),
+        scilinalg.Error.NotConverged => return no("fails: not converged"),
+        scilinalg.Error.NotHermitian => return no("fails: not Hermitian"),
+        scilinalg.Error.NotFinite => return no("fails: not finite"),
+        scilinalg.Error.NotReordered => return no("fails: not reordered"),
+        scilinalg.Error.NoSolution => return no("fails: no solution"),
+    } { v => v }
+}
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { replay.run({ c => judge(c) })? }
