@@ -1,0 +1,114 @@
+namespace sparselinalg_check
+
+fn order_of(s: str) -> sparselinalg.Order fails { replay.Skip } {
+    match plain(s) {
+        "colamd" => .Colamd,
+        "mmdata" => .MmdAta,
+        "mmdatplusa" => .MmdAtPlusA,
+        "natural" => .Natural,
+        _ => fail .Skip,
+    }
+}
+fn lu_options(c: replay.Case) -> sparselinalg.Lu fails { replay.Skip } {
+    let o = sparselinalg.Lu { order: order_of(c.text("permc_spec", "COLAMD")?)?, diag_pivot_thresh: c.num("diag_pivot_thresh", 1.0)?, relax: c.int("relax", 10)?.to_u64(), panel: c.int("panel_size", 20)?.to_u64() }
+    if c.has("options") {
+        if c.get("options")? is .List(l) {
+            let i: u64 = 0
+            while i < l.len() {
+                let name = if l[i] is .Text(t) { plain(t) } else { "" }
+                match name {
+                    "symmetricmode" => { o.symmetric = l[i + 1].flags()?.data[0] }
+                    "colperm" => { if l[i + 1] is .Text(t) { o.order = order_of(t)? } }
+                    "diagpivotthresh" => { o.diag_pivot_thresh = l[i + 1].num()? }
+                    "relax" => { o.relax = l[i + 1].int()?.to_u64() }
+                    "panelsize" => { o.panel = l[i + 1].int()?.to_u64() }
+                    "equil" => {}
+                    _ => fail .Skip,
+                }
+                i += 2
+            }
+        }
+    }
+    o
+}
+fn trans_of(s: str) -> sparselinalg.Trans { if s == "T" { .Yes } else if s == "H" { .Conj } else { .No } }
+
+/// The factors as a full L and U, the order of rows and columns, and the size.
+fn factors_val<T: sparselinalg.Number + Copy>(f: sparselinalg.SuperLU<T>) -> replay.Val {
+    let (l, u) = f.factors()
+    .List([from_array(dense(l)), from_array(dense(u)), wholes(f.perm_r), wholes(f.perm_c), .Int(f.nnz.to_i64())])
+}
+fn factors_want(v: replay.Val) -> replay.Val fails { replay.Skip } { .List([full_val(part(v, "L")?)?, full_val(part(v, "U")?)?, part(v, "perm_r")?, part(v, "perm_c")?, part(v, "nnz")?]) }
+/// Where two numbers of a column are equal but for rounding, either may be the pivot. Then the order of the columns and the size of the
+/// factors still have to be those of the original, L U has to be the matrix, and no pivot may be smaller than the threshold allows.
+fn same_fill<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>, f: sparselinalg.SuperLU<T>, perm_r: replay.Val, perm_c: replay.Val, nnz: i64, thresh: f64) -> replay.Verdict {
+    let n = a.rows
+    if replay.matches(wholes(f.perm_r), perm_r) { return .Differs("same pivots, other numbers", "") }
+    if !replay.matches(wholes(f.perm_c), perm_c) { return .Differs("another order of columns", "") }
+    if f.nnz.to_i64() != nnz { return .Differs("size ${f.nnz}", "$nnz") }
+    let (l, u) = f.factors()
+    for x in l.data { if x.rough() * thresh > 1.0 + 1e-9 { return .Differs("a pivot below the threshold", "") } }
+    let lu = sparselinalg.full(sparselinalg.product_of(l, u))
+    let most: f64 = 0.0
+    for x in a.data { most = std.f64.max(most, x.size()) }
+    for i in 0..n {
+        let row = std.Vec.filled(n, sparselinalg.Number.of<T>(0.0))
+        for k in a.indptr[i]..a.indptr[i + 1] { row[f.perm_c[a.indices[k]]] = a.data[k].own() }
+        for j in 0..n { if lu[f.perm_r[i] * n + j].minus(row[j]).size() > 1e-12 * most { return .Differs("L U is not the matrix", "") } }
+    }
+    .Agrees
+}
+fn all_nan(shape: [u64]) -> replay.Val { replay.vf(nd.full(shape, std.f64.NAN)) }
+
+fn direct<T: sparselinalg.Number + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    let a = csr<T>(c.get("A")?)?
+    match c.name {
+        "splu" => {
+            let f = sparselinalg.splu(a, lu_options(c)?) ?? return .Differs("singular", "")
+            let want = factors_want(c.want)?
+            let got = factors_val(f)
+            if replay.matches(got, want, l) { return .Agrees }
+            same_fill(a, f, part(c.want, "perm_r")?, part(c.want, "perm_c")?, part(c.want, "nnz")?.int()?, lu_options(c)?.diag_pivot_thresh)
+        }
+        "splu.solve" => {
+            let f = sparselinalg.splu(a, lu_options(c)?) ?? return .Differs("singular", "")
+            replay.verdict(c, .Ok(from_array(f.solve_all(array<T>(c.get("b")?)?, trans_of(c.text("trans", "N")?)))), l)
+        }
+        "spsolve" => {
+            let order = order_of(c.text("permc_spec", "COLAMD")?)?
+            let b = c.get("b")?
+            if is_sparse(b) {
+                let m = csr<T>(b)?
+                if m.cols > 1 {
+                    let x = sparselinalg.spsolve_sparse(a, m, order) ?? return .Differs("singular", "")
+                    return replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(dense(x))), l)
+                }
+            }
+            let y = array<T>(b)?
+            // one column gives a list
+            if y.shape.len() == 2 { if y.shape[1] == 1 { y = nd.list(y.data) } }
+            let x = try { from_array(sparselinalg.spsolve_all(a, y, order)?) } catch { _ => all_nan(y.shape) }
+            replay.verdict(c, .Ok(x), l)
+        }
+        "inv" => {
+            let x = sparselinalg.inv(a) ?? return .Differs("singular", "")
+            // scipy gives a list for a matrix of one number
+            let want = if a.rows == 1 { numbers([1, 1], list<T>(c.want)?) } else { full_val(c.want)? }
+            replay.verdict(replay.Case { want, ..c.clone() }, .Ok(from_array(dense(x))), l)
+        }
+        "spsolve_triangular" => {
+            let o = sparselinalg.Triangle { lower: c.flag("lower", true)?, unit_diagonal: c.flag("unit_diagonal", false)? }
+            let x = sparselinalg.spsolve_triangular_all(a, array<T>(c.get("b")?)?, o) ?? return .Differs("singular", "")
+            replay.verdict(c, .Ok(from_array(x)), l)
+        }
+        "is_sptriangular" => {
+            let (lower, upper) = sparselinalg.is_sptriangular(a)
+            replay.verdict(c, .Ok(.List([.Flag(lower), .Flag(upper)])), l)
+        }
+        "spbandwidth" => {
+            let (below, above) = sparselinalg.spbandwidth(a)
+            replay.verdict(c, .Ok(.List([.Int(below.to_i64()), .Int(above.to_i64())])), l)
+        }
+        _ => fail .Skip,
+    }
+}

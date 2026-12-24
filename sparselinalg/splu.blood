@@ -1,0 +1,272 @@
+namespace sparselinalg
+
+/// How to factor. `relax`: branches of fewer columns than this are one block. `panel`: how many columns are done together.
+/// `symmetric` keeps the order of the columns as it was found, for matrices with a strong diagonal and an almost symmetric pattern; the
+/// natural order implies it. The number on the diagonal is the pivot when it is at least `diag_pivot_thresh` times the largest of its column.
+pub struct Lu { pub order: Order = .Colamd, pub diag_pivot_thresh: f64 = 1.0, pub relax: u64 = 10, pub panel: u64 = 20, pub symmetric: bool = false }
+@derive(Copy)
+pub enum Trans {
+    /// A x = b
+    No
+    /// A^T x = b
+    Yes
+    /// conj(A)^T x = b
+    Conj
+}
+/// The factors of A: with row i moved to perm_r[i] and column j to perm_c[j], A is L U.
+pub struct SuperLU<T> {
+    priv f: Factors<T>
+    pub perm_r: Vec<u64>
+    pub perm_c: Vec<u64>
+    /// how many numbers L and U hold, the zeros in their blocks as well
+    pub nnz: u64
+}
+/// Factors a square matrix. Fails when a pivot is 0.
+pub fn splu<T: Number + Copy>(a: sparse.Csr<T>, o: Lu = Lu {}) -> SuperLU<T> fails { linalg.Error } {
+    // the columns of a are the rows of its mirror image
+    let c = turned(tidy(a))
+    splu_columns(c, o)?
+}
+/// The factors of the matrix whose columns are the rows of `c`.
+priv fn splu_columns<T: Number + Copy>(c: sparse.Csr<T>, o: Lu) -> SuperLU<T> fails { linalg.Error } {
+    assert c.rows == c.cols && o.panel > 0
+    let s = ordered(c.rows, c.indptr, c.indices, o.order, o.symmetric || o.order is .Natural)
+    let (f, perm_r, nnz) = factorize(s, c.indices, c.data, o)?
+    SuperLU { f, perm_r, perm_c: s.place.clone(), nnz }
+}
+/// The matrix with rising columns in each row and no place twice.
+pub fn tidy<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> {
+    let fine = a.indptr[a.rows] == a.data.len()
+    for i in 0..a.rows { for k in a.indptr[i] + 1..a.indptr[i + 1] { if a.indices[k] <= a.indices[k - 1] { fine = false } } }
+    if fine { return a.clone() }
+    let b = turned(turned(a))
+    let to: u64 = 0
+    let from: u64 = 0
+    for i in 0..b.rows {
+        let start = to
+        let end = b.indptr[i + 1]
+        while from < end {
+            if to > start && b.indices[to - 1] == b.indices[from] { b.data[to - 1] = b.data[to - 1].plus(b.data[from]) } else {
+                b.indices[to] = b.indices[from]
+                b.data[to] = b.data[from].own()
+                to += 1
+            }
+            from += 1
+        }
+        b.indptr[i + 1] = to
+    }
+    b.indices.truncate(to)
+    b.data.truncate(to)
+    b
+}
+/// The x of A x = b.
+pub fn SuperLU.solve<T: Number + Copy>(s: SuperLU<T>, b: [T]) -> Vec<T> { s.solve_as(b, .No) }
+pub fn SuperLU.solve_as<T: Number + Copy>(s: SuperLU<T>, b: [T], trans: Trans) -> Vec<T> {
+    let n = s.f.n
+    assert b.len() == n
+    let x = zeros_of<T>(n)
+    if trans is .No {
+        for i in 0..n { x[s.perm_r[i]] = b[i].own() }
+        Factors.lower(s.f, mut x)
+        Factors.upper(s.f, mut x)
+        return picked(x, s.perm_c)
+    }
+    let mirror = trans is .Conj
+    for j in 0..n { x[s.perm_c[j]] = if mirror { b[j].conj() } else { b[j].own() } }
+    Factors.upper_t(s.f, mut x)
+    Factors.lower_t(s.f, mut x)
+    if mirror { for i in 0..n { x[i] = x[i].conj() } }
+    picked(x, s.perm_r)
+}
+priv fn picked<T: Number + Copy>(x: [T], at: [u64]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(at.len())
+    for i in at { out.push(x[i].own()) }
+    out
+}
+/// The same for each column of a matrix.
+pub fn SuperLU.solve_all<T: Number + Copy>(s: SuperLU<T>, b: nd.Array<T>, trans: Trans) -> nd.Array<T> { each_column(b, s.f.n) { x => s.solve_as(x, trans) } }
+priv fn owned<T: Number + Copy>(x: [T]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(x.len())
+    for v in x { out.push(v.own()) }
+    out
+}
+/// f of every column of b; b may also be one list.
+priv fn each_column<T: Number + Copy>(b: nd.Array<T>, rows: u64, f: [T] -> Vec<T> from { f }) -> nd.Array<T> {
+    if b.shape.len() == 1 { return nd.of([rows], owned(f(b.data))) }
+    assert b.shape.len() == 2
+    let cols = b.shape[1]
+    let n = b.shape[0]
+    let out = zeros_of<T>(rows * cols)
+    let column = zeros_of<T>(n)
+    for j in 0..cols {
+        for i in 0..n { column[i] = b.data[i * cols + j].own() }
+        let x = f(column)
+        for i in 0..rows { out[i * cols + j] = x[i].own() }
+    }
+    nd.of([rows, cols], out)
+}
+/// x = L^-1 x
+@overflow(wrap)
+priv fn Factors.lower<T: Number + Copy>(f: Factors<T>, mut x: [T]) {
+    let temp = zeros_of<T>(f.n)
+    for b in 0..f.blocks {
+        let first = f.first[b]
+        let start = f.rowptr[first]
+        let rows = f.rows[start..f.rowptr[first + 1]]
+        let down = rows.len()
+        let cols = f.first[b + 1] - first
+        let at = f.valptr[first]
+        if cols == 1 {
+            let s = x[first].own()
+            let vals = f.vals[at..at + down]
+            for i in 1..down { x[rows[i]] = x[rows[i]].minus(s.by(vals[i])) }
+            continue
+        }
+        for i in 0..cols { temp[i] = x[first + i].own() }
+        for i in cols..down { temp[i] = zero() }
+        solve_unit(mut temp, 0, f.vals, at, down, cols)
+        Number.take_product(mut temp, cols, down - cols, f.vals, at + cols, down, 0, cols)
+        for i in 0..cols { x[first + i] = temp[i].own() }
+        for i in cols..down { x[rows[i]] = x[rows[i]].plus(temp[i]) }
+    }
+}
+/// x = U^-1 x
+@overflow(wrap)
+priv fn Factors.upper<T: Number + Copy>(f: Factors<T>, mut x: [T]) {
+    for back in 0..f.blocks {
+        let b = f.blocks - 1 - back
+        let first = f.first[b]
+        let down = f.rowptr[first + 1] - f.rowptr[first]
+        let end = f.first[b + 1]
+        for left in 0..end - first {
+            let j = end - 1 - left
+            let col = f.valptr[first] + (j - first) * down
+            let s = x[j].over(f.vals[col + j - first])
+            x[j] = s
+            for i in first..j { x[i] = x[i].minus(s.by(f.vals[col + i - first])) }
+        }
+        for j in first..end {
+            let s = x[j].own()
+            let rows = f.urows[f.uptr[j]..f.uptr[j + 1]]
+            let vals = f.uvals[f.uptr[j]..f.uptr[j + 1]]
+            for i in 0..rows.len() { x[rows[i]] = x[rows[i]].minus(s.by(vals[i])) }
+        }
+    }
+}
+/// x = U^-T x
+@overflow(wrap)
+priv fn Factors.upper_t<T: Number + Copy>(f: Factors<T>, mut x: [T]) {
+    for b in 0..f.blocks {
+        let first = f.first[b]
+        let down = f.rowptr[first + 1] - f.rowptr[first]
+        for j in first..f.first[b + 1] {
+            let s = x[j].minus(Number.gather(f.uvals[f.uptr[j]..f.uptr[j + 1]], f.urows[f.uptr[j]..f.uptr[j + 1]], x))
+            let col = f.valptr[first] + (j - first) * down
+            for i in first..j { s = s.minus(x[i].by(f.vals[col + i - first])) }
+            x[j] = s.over(f.vals[col + j - first])
+        }
+    }
+}
+/// x = L^-T x
+@overflow(wrap)
+priv fn Factors.lower_t<T: Number + Copy>(f: Factors<T>, mut x: [T]) {
+    for back in 0..f.blocks {
+        let b = f.blocks - 1 - back
+        let first = f.first[b]
+        let start = f.rowptr[first]
+        let rows = f.rows[start..f.rowptr[first + 1]]
+        let down = rows.len()
+        let end = f.first[b + 1]
+        let cols = end - first
+        for left in 0..cols {
+            let j = end - 1 - left
+            let col = f.valptr[first] + (j - first) * down
+            let s = x[j].minus(Number.gather(f.vals[col + cols..col + down], rows[cols..down], x))
+            for i in j + 1..end { s = s.minus(x[i].by(f.vals[col + i - first])) }
+            x[j] = s
+        }
+    }
+}
+/// L with ones on its diagonal, and U, without the zeros in their blocks.
+pub fn SuperLU.factors<T: Number + Copy>(s: SuperLU<T>) -> (sparse.Csr<T>, sparse.Csr<T>) {
+    let f = s.f
+    let n = f.n
+    let (lp, up): (Vec<u64>, Vec<u64>) = ([0], [0])
+    let li = Vec.new<u64>()
+    let ui = Vec.new<u64>()
+    let lx = Vec.new<T>()
+    let ux = Vec.new<T>()
+    for b in 0..f.blocks {
+        let first = f.first[b]
+        let rows = f.rows[f.rowptr[first]..f.rowptr[first + 1]]
+        for j in first..f.first[b + 1] {
+            for k in f.uptr[j]..f.uptr[j + 1] {
+                if is_zero(f.uvals[k]) { continue }
+                ui.push(f.urows[k])
+                ux.push(f.uvals[k].own())
+            }
+            li.push(j)
+            lx.push(Number.of(1.0))
+            for i in 0..rows.len() {
+                let x = f.vals[f.valptr[j] + i].own()
+                if is_zero(x) { continue }
+                if i <= j - first {
+                    ui.push(rows[i])
+                    ux.push(x)
+                } else {
+                    li.push(rows[i])
+                    lx.push(x)
+                }
+            }
+            lp.push(li.len())
+            up.push(ui.len())
+        }
+    }
+    (turned(sparse.Csr { rows: n, cols: n, indptr: lp, indices: li, data: lx }), turned(sparse.Csr { rows: n, cols: n, indptr: up, indices: ui, data: ux }))
+}
+/// The x of A x = b. Of the factors only what this needs is made: those of the mirror image of A, whose columns are the rows of A.
+pub fn spsolve<T: Number + Copy>(a: sparse.Csr<T>, b: [T], order: Order = .Colamd) -> Vec<T> fails { linalg.Error } {
+    splu_columns(tidy(a), Lu { order, symmetric: false })?.solve_as(b, .Yes)
+}
+/// The same for each column of b.
+pub fn spsolve_all<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>, order: Order = .Colamd) -> nd.Array<T> fails { linalg.Error } {
+    splu_columns(tidy(a), Lu { order, symmetric: false })?.solve_all(b, .Yes)
+}
+/// The same for a sparse b, with a sparse answer.
+pub fn spsolve_sparse<T: Number + Copy>(a: sparse.Csr<T>, b: sparse.Csr<T>, order: Order = .Colamd) -> sparse.Csr<T> fails { linalg.Error } {
+    assert a.rows == b.rows
+    let f = splu(a, Lu { order })?
+    let columns = turned(b)
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    let y = zeros_of<T>(b.rows)
+    for j in 0..b.cols {
+        for i in 0..b.rows { y[i] = zero() }
+        for k in columns.indptr[j]..columns.indptr[j + 1] { y[columns.indices[k]] = y[columns.indices[k]].plus(columns.data[k]) }
+        let x = f.solve(y)
+        for i in 0..x.len() {
+            if !is_zero(x[i]) {
+                indices.push(i)
+                data.push(x[i].own())
+            }
+        }
+        indptr.push(data.len())
+    }
+    turned(sparse.Csr { rows: b.cols, cols: b.rows, indptr, indices, data })
+}
+/// The inverse, which is seldom sparse.
+pub fn inv<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> fails { linalg.Error } { spsolve_sparse(a, eye(a.rows))? }
+
+test "factors" {
+    let a = from_full([4.0f64, 1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 2.0, 0.0, 0.0, 5.0, 1.0, 0.0, 2.0, 1.0, 6.0], 4, 4)
+    let b = [1.0f64, 2.0, 3.0, 4.0]
+    let x = spsolve(a, b)?
+    let r = minus_all(times(a, x), b)
+    assert length(r) < 1e-14
+    for order in [Order.Colamd, Order.MmdAta, Order.MmdAtPlusA, Order.Natural] {
+        let f = splu(a, Lu { order })?
+        assert length(minus_all(times(a, f.solve(b)), b)) < 1e-14
+        assert length(minus_all(times_t(a, f.solve_as(b, .Yes)), b)) < 1e-14
+    }
+}

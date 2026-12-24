@@ -1,0 +1,344 @@
+namespace sparselinalg
+
+// COLAMD: an order of the columns that keeps the factors of A sparse whatever the pivots turn out to be. After version 2.7 of
+// T. A. Davis, J. R. Gilbert, S. I. Larimore and E. Ng, "Algorithm 836: COLAMD", ACM TOMS 30 (2004).
+
+priv const NO: i64 = -1
+/// `thick`: how many columns stand together here, or the parent once the column is absorbed. `score`: the rough degree, or the place in
+/// the order once it is ordered. `back`: the one before in the list of a degree, or the hash, or the head of a hash list.
+/// `next`: the next in the list of a degree or of a hash. A start below 0 means that the column is gone: -1 on its own, -2 into another.
+@derive(Copy)
+priv struct Column { start: i64, length: i64, thick: i64 = 1, score: i64 = 0, back: i64 = -1, next: i64 = -1 }
+/// A mark below 0 means that the row is gone.
+@derive(Copy)
+priv struct Row { start: i64 = 0, length: i64 = 0, degree: i64 = 0, mark: i64 = 0 }
+
+/// How long a row or a column has to be to count as full.
+priv fn dense_degree(n: u64) -> i64 { std.f64.trunc(std.f64.max(16.0, 10.0 * std.f64.sqrt(n.to_f64()))).to_i64() }
+
+/// Column j of the matrix (rows `rowind[colptr[j]..colptr[j + 1]]`, rising) comes to place out[j].
+priv fn colamd(m: u64, n: u64, colptr: [u64], rowind: [u64]) -> Vec<u64> {
+    let nnz = colptr[n]
+    let room = 2 * nnz + nnz / 5 + n + 1
+    let a = std.Vec.filled(room, 0i64)
+    let cols = Vec.with_capacity<Column>(n)
+    let rows = std.Vec.filled(m, Row {})
+    for j in 0..n { cols.push(Column { start: colptr[j].to_i64(), length: (colptr[j + 1] - colptr[j]).to_i64() }) }
+    for k in 0..nnz {
+        a[k] = rowind[k].to_i64()
+        rows[rowind[k]].length += 1
+    }
+    let at = nnz
+    let fill = Vec.with_capacity<u64>(m)
+    for r in 0..m {
+        rows[r].start = at.to_i64()
+        rows[r].degree = rows[r].length
+        fill.push(at)
+        at += rows[r].length.to_u64()
+    }
+    for j in 0..n {
+        for k in colptr[j]..colptr[j + 1] {
+            let r = rowind[k]
+            a[fill[r]] = j.to_i64()
+            fill[r] += 1
+        }
+    }
+    let head = std.Vec.filled(n + 1, NO)
+    let (alive, most) = first_scores(m, n, mut rows, mut cols, mut a, mut head)
+    order_columns(m, n, mut rows, mut cols, mut a, mut head, alive, most, 2 * nnz)
+    order_children(mut cols)
+    let out = Vec.with_capacity<u64>(n)
+    for c in cols { out.push(c.score.to_u64()) }
+    out
+}
+/// Takes out what is full or empty and puts every other column into the list of its rough degree. Gives how many are left, and the longest row.
+priv fn first_scores(m: u64, n: u64, mut rows: [Row], mut cols: [Column], mut a: [i64], mut head: [i64]) -> (i64, i64) {
+    let full_row = dense_degree(n)
+    let full_col = dense_degree(std.num.min(m, n))
+    let left = n.to_i64()
+    let most: i64 = 0
+    let nn = n.to_i64()
+    for back in 0..n {
+        let c = n - 1 - back
+        if cols[c].length == 0 {
+            left -= 1
+            cols[c].score = left
+            cols[c].start = -1
+        }
+    }
+    for back in 0..n {
+        let c = n - 1 - back
+        if cols[c].start < 0 || cols[c].length <= full_col { continue }
+        left -= 1
+        cols[c].score = left
+        for k in cols[c].start.to_u64()..(cols[c].start + cols[c].length).to_u64() { rows[a[k].to_u64()].degree -= 1 }
+        cols[c].start = -1
+    }
+    for r in 0..m { if rows[r].degree > full_row || rows[r].degree == 0 { rows[r].mark = -1 } else { most = std.num.max(most, rows[r].degree) } }
+    for back in 0..n {
+        let c = n - 1 - back
+        if cols[c].start < 0 { continue }
+        let score: i64 = 0
+        let from = cols[c].start.to_u64()
+        let to = from
+        for k in from..from + cols[c].length.to_u64() {
+            let r = a[k]
+            if rows[r.to_u64()].mark < 0 { continue }
+            a[to] = r
+            to += 1
+            score = std.num.min(score + rows[r.to_u64()].degree - 1, nn)
+        }
+        if to == from {
+            left -= 1
+            cols[c].score = left
+            cols[c].start = -1
+        } else {
+            cols[c].length = (to - from).to_i64()
+            cols[c].score = score
+        }
+    }
+    for back in 0..n {
+        let c = n - 1 - back
+        if cols[c].start >= 0 { into_list(mut cols, mut head, c) }
+    }
+    (left, most)
+}
+@inline
+priv fn into_list(mut cols: [Column], mut head: [i64], c: u64) {
+    let s = cols[c].score.to_u64()
+    let next = head[s]
+    cols[c].next = next
+    cols[c].back = NO
+    if next != NO { cols[next.to_u64()].back = c.to_i64() }
+    head[s] = c.to_i64()
+}
+priv fn fresh_marks(tag: i64, most: i64, mut rows: [Row]) -> i64 {
+    if tag > 0 && tag < most { return tag }
+    for r in 0..rows.len() { if rows[r].mark >= 0 { rows[r].mark = 0 } }
+    1
+}
+priv fn order_columns(m: u64, n: u64, mut rows: [Row], mut cols: [Column], mut a: [i64], mut head: [i64], alive: i64, longest: i64, from: u64) {
+    let nn = n.to_i64()
+    let most = longest
+    let mark_end = 2147483647 - nn
+    let tag = fresh_marks(0, mark_end, mut rows)
+    let free = from
+    let low: u64 = 0
+    let k: i64 = 0
+    while k < alive {
+        while low < n && head[low] == NO { low += 1 }
+        let pivot = head[low].to_u64()
+        let after = cols[pivot].next
+        head[low] = after
+        if after != NO { cols[after.to_u64()].back = NO }
+        let score = cols[pivot].score
+        cols[pivot].score = k
+        let thick = cols[pivot].thick
+        k += thick
+        let need = std.num.min(score, nn - k)
+        if free.to_i64() + need >= a.len().to_i64() {
+            free = pack(mut rows, mut cols, mut a, free)
+            tag = fresh_marks(0, mark_end, mut rows)
+        }
+        // the new row: all columns that share a row with the pivot
+        let row_start = free
+        let degree: i64 = 0
+        cols[pivot].thick = -thick
+        let own = cols[pivot].start.to_u64()
+        let own_end = own + cols[pivot].length.to_u64()
+        for p in own..own_end {
+            let r = a[p].to_u64()
+            if rows[r].mark < 0 { continue }
+            let q0 = rows[r].start.to_u64()
+            for q in q0..q0 + rows[r].length.to_u64() {
+                let c = a[q].to_u64()
+                let t = cols[c].thick
+                if t > 0 && cols[c].start >= 0 {
+                    cols[c].thick = -t
+                    a[free] = c.to_i64()
+                    free += 1
+                    degree += t
+                }
+            }
+        }
+        cols[pivot].thick = thick
+        most = std.num.max(most, degree)
+        for p in own..own_end { rows[a[p].to_u64()].mark = -1 }
+        let row_length = free - row_start
+        let new_row = if row_length > 0 { a[own] } else { NO }
+        // how much of each row lies outside the new one
+        for p in row_start..free {
+            let c = a[p].to_u64()
+            let t = -cols[c].thick
+            cols[c].thick = t
+            let (back, next) = (cols[c].back, cols[c].next)
+            if back == NO { head[cols[c].score.to_u64()] = next } else { cols[back.to_u64()].next = next }
+            if next != NO { cols[next.to_u64()].back = back }
+            let q0 = cols[c].start.to_u64()
+            for q in q0..q0 + cols[c].length.to_u64() {
+                let r = a[q].to_u64()
+                let mark = rows[r].mark
+                if mark < 0 { continue }
+                let rest = mark - tag
+                if rest < 0 { rest = rows[r].degree }
+                rest -= t
+                rows[r].mark = if rest == 0 { -1 } else { rest + tag }
+            }
+        }
+        for p in row_start..free {
+            let c = a[p].to_u64()
+            let hash: i64 = 0
+            let now: i64 = 0
+            let q0 = cols[c].start.to_u64()
+            let to = q0
+            for q in q0..q0 + cols[c].length.to_u64() {
+                let r = a[q]
+                let mark = rows[r.to_u64()].mark
+                if mark < 0 { continue }
+                a[to] = r
+                to += 1
+                hash += r
+                now = std.num.min(now + mark - tag, nn)
+            }
+            cols[c].length = (to - q0).to_i64()
+            if to == q0 {
+                // nothing but the new row is left of it: it comes next
+                cols[c].start = -1
+                degree -= cols[c].thick
+                cols[c].score = k
+                k += cols[c].thick
+                continue
+            }
+            cols[c].score = now
+            // as an unsigned number of 32 bits, so that the lists are those of the original
+            hash = hash % 4294967296 % (nn + 1)
+            let top = head[hash.to_u64()]
+            let first = if top > NO {
+                let f = cols[top.to_u64()].back
+                cols[top.to_u64()].back = c.to_i64()
+                f
+            } else {
+                head[hash.to_u64()] = -(c.to_i64() + 2)
+                -(top + 2)
+            }
+            cols[c].next = first
+            cols[c].back = hash
+        }
+        join_equal(mut cols, a, mut head, row_start, row_length)
+        cols[pivot].start = -1
+        tag = fresh_marks(tag + most + 1, mark_end, mut rows)
+        let to = row_start
+        for p in row_start..free {
+            let c = a[p].to_u64()
+            if cols[c].start < 0 { continue }
+            a[to] = c.to_i64()
+            to += 1
+            a[(cols[c].start + cols[c].length).to_u64()] = new_row
+            cols[c].length += 1
+            cols[c].score = std.num.min(cols[c].score + degree - cols[c].thick, nn - k - cols[c].thick)
+            low = std.num.min(low, cols[c].score.to_u64())
+            into_list(mut cols, mut head, c)
+        }
+        if degree > 0 { rows[new_row.to_u64()] = Row { start: row_start.to_i64(), length: (to - row_start).to_i64(), degree, mark: 0 } }
+    }
+}
+/// Columns with the same rows become one.
+priv fn join_equal(mut cols: [Column], a: [i64], mut head: [i64], from: u64, count: u64) {
+    for p in from..from + count {
+        let col = a[p].to_u64()
+        if cols[col].start < 0 { continue }
+        let hash = cols[col].back.to_u64()
+        let top = head[hash]
+        let one = if top > NO { cols[top.to_u64()].back } else { -(top + 2) }
+        while one != NO {
+            let s = one.to_u64()
+            let length = cols[s].length
+            let before = s
+            let c = cols[s].next
+            while c != NO {
+                let i = c.to_u64()
+                let same = cols[i].length == length && cols[i].score == cols[s].score
+                if same {
+                    let (x, y) = (cols[s].start.to_u64(), cols[i].start.to_u64())
+                    for q in 0..length.to_u64() {
+                        if a[x + q] != a[y + q] {
+                            same = false
+                            break
+                        }
+                    }
+                }
+                c = cols[i].next
+                if !same {
+                    before = i
+                    continue
+                }
+                cols[s].thick += cols[i].thick
+                cols[i].thick = one
+                cols[i].start = -2
+                cols[i].score = NO
+                cols[before].next = cols[i].next
+            }
+            one = cols[s].next
+        }
+        if top > NO { cols[top.to_u64()].back = NO } else { head[hash] = NO }
+    }
+}
+/// Moves what is alive to the front of `a`; gives where the free room starts.
+priv fn pack(mut rows: [Row], mut cols: [Column], mut a: [i64], free: u64) -> u64 {
+    let to: u64 = 0
+    for c in 0..cols.len() {
+        if cols[c].start < 0 { continue }
+        let from = cols[c].start.to_u64()
+        let start = to
+        for k in from..from + cols[c].length.to_u64() {
+            if rows[a[k].to_u64()].mark >= 0 {
+                a[to] = a[k]
+                to += 1
+            }
+        }
+        cols[c].start = start.to_i64()
+        cols[c].length = (to - start).to_i64()
+    }
+    // the first number of each row makes place for the name of the row
+    for r in 0..rows.len() {
+        if rows[r].mark < 0 || rows[r].length == 0 { rows[r].mark = -1 } else {
+            let s = rows[r].start.to_u64()
+            rows[r].mark = a[s]
+            a[s] = -r.to_i64() - 1
+        }
+    }
+    let from = to
+    while from < free {
+        if a[from] >= 0 {
+            from += 1
+            continue
+        }
+        let r = (-a[from] - 1).to_u64()
+        a[from] = rows[r].mark
+        let start = to
+        for k in from..from + rows[r].length.to_u64() {
+            if cols[a[k].to_u64()].start >= 0 {
+                a[to] = a[k]
+                to += 1
+            }
+        }
+        from += rows[r].length.to_u64()
+        rows[r].start = start.to_i64()
+        rows[r].length = (to - start).to_i64()
+    }
+    to
+}
+/// Columns that were joined to another come right after it.
+priv fn order_children(mut cols: [Column]) {
+    for i in 0..cols.len() {
+        if cols[i].start == -1 || cols[i].score != NO { continue }
+        let top = i
+        loop {
+            top = cols[top].thick.to_u64()
+            if cols[top].start == -1 { break }
+        }
+        cols[i].score = cols[top].score
+        cols[i].thick = top.to_i64()
+        cols[top].score += 1
+    }
+}
