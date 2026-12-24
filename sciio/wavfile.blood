@@ -1,0 +1,184 @@
+namespace sciio
+
+// WAV files: RIFF, RIFX (the other order of bytes) and RF64 (more than 4 GB), after scipy.io.wavfile.
+
+pub struct Wav {
+    /// Samples in a second.
+    pub rate: u32
+    /// One row for each moment; a column for each channel when there are more than one. Samples of 3, 5, 6 and 7 bytes are at the upper end of 4 or 8 bytes.
+    pub data: Numbers
+    /// What was odd about the file, but could be read.
+    pub notes: Vec<str>
+}
+priv struct Format { tag: u64, channels: u64, rate: u64, align: u64, depth: u64 }
+priv const PCM: u64 = 1
+priv const FLOAT: u64 = 3
+priv const EXTENSIBLE: u64 = 0xfffe
+
+priv fn is_at(b: [u8], at: u64, t: str) -> bool {
+    if at + std.text.len(t) > b.len() { return false }
+    for i in 0..std.text.len(t) { if b[at + i] != std.text.byte(t, i) { return false } }
+    true
+}
+priv fn format_of(mut r: Reader) -> Format fails { Error } {
+    let size = r.bits(4)?
+    if size < 16 { fail .Bad("a fmt chunk of $size bytes") }
+    let start = r.at
+    let f = Format { tag: r.bits(2)?, channels: r.bits(2)?, rate: r.bits(4)?, align: 0, depth: 0 }
+    let per_second = r.bits(4)?
+    f.align = r.bits(2)?
+    f.depth = r.bits(2)?
+    if f.tag == EXTENSIBLE && size >= 18 {
+        if r.bits(2)? < 22 { fail .Bad("a short extension of the fmt chunk") }
+        // After the depth in use and the places of the speakers comes a GUID, which has the tag in front.
+        r.skip(6)?
+        let guid = r.skip(16)?
+        let tail: [u8; 12] = if r.big { [0, 0, 0, 0x10, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71] } else { [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71] }
+        let same = true
+        for i in 0..12 { if r.b[guid + 4 + i] != tail[i] { same = false } }
+        if same { f.tag = bits(r.b, guid, 4, r.big) }
+    }
+    if f.tag != PCM && f.tag != FLOAT { fail .Unsupported("wave format ${f.tag}") }
+    r.at = start + size + size % 2
+    if f.tag == PCM && per_second != f.rate * f.align { fail .Bad("the bytes for a second do not fit the rate") }
+    f
+}
+priv fn samples(mut r: Reader, f: Format, long: Option<u64>) -> Numbers fails { Error } {
+    let short = r.bits(4)?
+    let size = long ?? short
+    if f.channels == 0 || f.align < f.channels { fail .Bad("samples without bytes") }
+    let wide = f.align / f.channels
+    let kind: Kind = if f.tag == FLOAT {
+        if f.depth != 32 && f.depth != 64 { fail .Unsupported("floating point numbers of ${f.depth} bits") }
+        match wide {
+            2 => .F16,
+            4 => .F32,
+            8 => .F64,
+            _ => fail .Unsupported("floating point numbers of $wide bytes"),
+        }
+    } else if f.depth >= 1 && f.depth <= 8 { .U8 } else {
+        match wide {
+            1 => .I8,
+            2 => .I16,
+            3 | 4 => .I32,
+            5 | 6 | 7 | 8 => .I64,
+            _ => fail .Unsupported("whole numbers of $wide bytes"),
+        }
+    }
+    // A file that ends too early still has the samples before its end.
+    let have = if size < r.left() { size } else { r.left() }
+    let part = r.b[r.at..r.at + have]
+    let x = if wide == 3 || wide > 4 && wide < 8 {
+        let out = Vec.with_capacity<i64>(have / wide)
+        let full = kind.size()
+        for i in 0..have / wide { out.push(signed(bits(part, i * wide, wide, r.big) << (8 * (full - wide)), full)) }
+        Numbers { kind: kind.clone(), a: .I64(nd.of([out.len()], out)) }
+    } else { numbers(part, kind, r.big) }
+    r.at = std.u64.saturating_add(r.at, std.u64.saturating_add(size, size % 2))
+    if f.channels == 1 { return x }
+    if x.len() % f.channels != 0 { fail .Bad("the last moment does not have all channels") }
+    x.reshaped([x.len() / f.channels, f.channels])
+}
+priv fn pass_over(mut r: Reader) fails { Error } {
+    if r.left() == 0 { return }
+    let size = r.bits(4)?
+    r.at += size + size % 2
+}
+/// Reads PCM and floating point samples from the bytes of a file.
+pub fn read_wav(b: [u8]) -> Wav fails { Error } {
+    let r = Reader { b, at: 0, big: false }
+    let long: Option<u64> = .None
+    let notes = Vec.new<str>()
+    if b.len() < 12 { fail .Short }
+    r.big = is_at(b, 0, "RIFX")
+    if !r.big && !is_at(b, 0, "RIFF") && !is_at(b, 0, "RF64") { fail .Bad("not a RIFF file") }
+    r.at = 4
+    let end = std.u64.saturating_add(r.bits(4)?, 8)
+    if !is_at(b, 8, "WAVE") { fail .Bad("a RIFF file, but not a WAVE") }
+    r.at = 12
+    if is_at(b, 0, "RF64") {
+        if !is_at(b, 12, "ds64") { fail .Bad("an RF64 file without sizes") }
+        r.at = 16
+        let size = r.bits(4)?
+        end = std.u64.saturating_add(r.bits(8)?, 8)
+        long = .Some(r.bits(8)?)
+        if size < 16 { fail .Bad("a short chunk of sizes") }
+        r.at += size - 16
+    }
+    let format: Option<Format> = .None
+    let data: Option<Numbers> = .None
+    while r.at < end {
+        if r.left() < 4 {
+            if data.is_none() || (r.left() > 0 && format.is_none()) { fail .Short }
+            notes.push(if r.left() == 0 { "the file ends before the length in its head" } else { "an incomplete chunk at the end" })
+            break
+        }
+        let at = r.skip(4)?
+        if is_at(b, at, "fmt ") { format = .Some(format_of(mut r)?) } else if is_at(b, at, "data") {
+            if format is .Some(f) { data = .Some(samples(mut r, f, long)?) } else { fail .Bad("data before their format") }
+        } else {
+            if !is_at(b, at, "fact") && !is_at(b, at, "LIST") && !is_at(b, at, "JUNK") && !is_at(b, at, "Fake") { notes.push("a chunk of an unknown kind") }
+            pass_over(mut r)?
+        }
+    }
+    let rate: u64 = if format is .Some(f) { f.rate } else { 0 }
+    match move data {
+        .Some(x) => Wav { rate: rate.to_u32(), data: x, notes },
+        .None => fail .Bad("no data"),
+    }
+}
+/// The bytes of a WAV file. The numbers are `F32`, `F64`, `U8`, `I16`, `I32` or `I64`, with a row for each moment.
+pub fn write_wav(rate: u32, data: Numbers) -> Vec<u8> fails { Error } {
+    let kind = data.kind
+    if !(kind is .F32 || kind is .F64 || kind is .U8 || kind is .I16 || kind is .I32 || kind is .I64) { fail .Unsupported("${kind.name()} in a WAV file") }
+    let shape = data.shape()
+    assert data.fits() && (shape.len() == 1 || shape.len() == 2)
+    let channels = if shape.len() == 1 { 1 } else { shape[1] }
+    let out = wav_head(rate, kind, shape[0], channels)
+    if channels >= 65536 || channels * kind.size() >= 65536 { fail .Bad("$channels channels") }
+    put(mut out, data, false)
+    out
+}
+/// All that comes before the samples.
+fn wav_head(rate: u32, kind: Kind, rows: u64, channels: u64) -> Vec<u8> {
+    let float = kind is .F32 || kind is .F64
+    let align = channels * kind.size()
+    let bytes = rows * align
+    let about = Vec.new<u8>()
+    put_bits(mut about, if float { FLOAT } else { PCM }, 2, false)
+    put_bits(mut about, channels, 2, false)
+    put_bits(mut about, rate.to_u64(), 4, false)
+    put_bits(mut about, rate.to_u64() * align, 4, false)
+    put_bits(mut about, align, 2, false)
+    put_bits(mut about, 8 * kind.size(), 2, false)
+    if float { put_bits(mut about, 0, 2, false) }
+    // The head counts the 8 bytes in front of the samples, but not the chunk of facts.
+    let long = 12 + 8 + about.len() + 8 + bytes - 8 > 0xffffffff
+    let rest = (if float { 12u64 } else { 0 }) + 8 + about.len() + 8 + bytes
+    let out = Vec.new<u8>()
+    if long {
+        put_text(mut out, "RF64")
+        put_bits(mut out, 0xffffffff, 4, false)
+        put_text(mut out, "WAVEds64")
+        put_bits(mut out, 28, 4, false)
+        put_bits(mut out, 4 + 36 + rest, 8, false)
+        put_bits(mut out, bytes, 8, false)
+        put_bits(mut out, rows, 8, false)
+        put_bits(mut out, 0, 4, false)
+    } else {
+        put_text(mut out, "RIFF")
+        put_bits(mut out, 4 + rest, 4, false)
+        put_text(mut out, "WAVE")
+    }
+    put_text(mut out, "fmt ")
+    put_bits(mut out, about.len(), 4, false)
+    for x in about { out.push(x) }
+    if float {
+        put_text(mut out, "fact")
+        put_bits(mut out, 4, 4, false)
+        put_bits(mut out, rows, 4, false)
+    }
+    put_text(mut out, "data")
+    put_bits(mut out, if bytes > 0xffffffff { 0xffffffff } else { bytes }, 4, false)
+    out
+}
