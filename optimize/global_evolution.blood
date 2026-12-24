@@ -1,0 +1,503 @@
+namespace optimize
+
+/// How a trial comes out of the others. `Bin` takes each variable from the mix by chance, `Exp` a run of neighbours.
+@derive(Copy, Eq, Show)
+pub enum DeStrategy {
+    Best1Bin
+    Best1Exp
+    Rand1Bin
+    Rand1Exp
+    Rand2Bin
+    Rand2Exp
+    RandToBest1Bin
+    RandToBest1Exp
+    CurrentToBest1Bin
+    CurrentToBest1Exp
+    Best2Bin
+    Best2Exp
+    /// The closure `trial` of `differential_evolution_with` makes it.
+    Custom
+}
+/// Where the population starts.
+pub enum DePopulation {
+    LatinHypercube
+    Random
+    /// Points that fill the box evenly, at least as many as are asked for: a power of 2. SciPy's come from the first child of the
+    /// generator's seed: SeedSequence.new([5]).spawn(1)[0] for default_rng(5).
+    Sobol(nprand.SeedSequence)
+    Halton(nprand.SeedSequence)
+    /// A row for each member, 5 at least.
+    Given(nd.Array<f64>)
+}
+pub struct DifferentialEvolution {
+    pub strategy: DeStrategy = .Best1Bin
+    pub maxiter: u64 = 1000
+    /// Members for each variable that is not fixed.
+    pub popsize: u64 = 15
+    /// The search ends when the values differ, as their standard deviation, by less than atol + tol * |mean|.
+    pub tol: f64 = 0.01
+    pub atol: f64 = 0.0
+    /// The weight of the differences, below 2; of two it is drawn between them for each generation.
+    pub mutation: Vec<f64> = [0.5f64, 1.0f64]
+    /// The chance of a variable to come from the mix.
+    pub recombination: f64 = 0.7
+    pub maxfun: Option<u64> = .None
+    /// Goes on from the best point with a local method.
+    pub polish: bool = true
+    pub init: DePopulation = .LatinHypercube
+    /// A better trial takes its place at once, not after the generation.
+    pub immediate: bool = true
+    /// For `differential_evolution_with`: trials are made and valued a generation at a time, and `nfev` counts the calls, not the points.
+    pub vectorized: bool = false
+    pub x0: Option<Vec<f64>> = .None
+    /// Which variables are whole numbers; empty for none.
+    pub integrality: Vec<bool> = []
+    /// The bounds of what the constraints give; they may be infinite.
+    pub con_lb: Vec<f64> = []
+    pub con_ub: Vec<f64> = []
+}
+pub struct DifferentialEvolutionResult {
+    pub x: Vec<f64>
+    pub fun: f64
+    /// The gradient, when polishing found a better point.
+    pub jac: Vec<f64> = []
+    pub nit: u64
+    pub nfev: u64
+    pub success: bool
+    pub message: str
+    /// The members when the search ended, the best first, before it was polished.
+    pub population: nd.Array<f64>
+    pub population_energies: Vec<f64>
+    /// By how much each constraint is broken.
+    pub constr: Vec<f64> = []
+    pub maxcv: f64 = 0.0
+    /// For a closure that watches the search: how near its end is, 1 at the end.
+    pub convergence: f64 = 0.0
+}
+priv struct Evolving {
+    d: u64
+    count: u64
+    /// Members between 0 and 1.
+    pop: Vec<f64>
+    energy: Vec<f64>
+    feasible: Vec<bool>
+    /// `cons` numbers for each member.
+    broken: Vec<f64>
+    cons: u64
+    middle: Vec<f64>
+    width: Vec<f64>
+    whole: Vec<bool>
+    order: Vec<u64>
+    scale: f64
+    nfev: u64 = 0
+    maxfun: u64
+    vectorized: bool
+}
+
+/// The least value of `f` in a box, by a population that evolves (R. Storn and K. Price, "Differential evolution", Journal of Global
+/// Optimization 11, 1997). `bounds` are finite.
+pub fn differential_evolution(f: [f64] -> f64 from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DifferentialEvolution = DifferentialEvolution {}) -> DifferentialEvolutionResult {
+    differential_evolution_constrained(f, { x => Vec.new<f64>() }, bounds, mut rng, o)
+}
+/// The same where `con(x)` has to lie between `con_lb` and `con_ub` of the options. A point that breaks a constraint is not given to `f`.
+pub fn differential_evolution_constrained(f: [f64] -> f64 from {}, con: [f64] -> Vec<f64> from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DifferentialEvolution = DifferentialEvolution {}) -> DifferentialEvolutionResult {
+    evolve({ x => by_rows(x, f) }, con, { (i: u64, population: nd.Array<f64>, mut g: nprand.Generator) -> Vec<f64> => Vec.new<f64>() }, { r => false }, bounds, mut rng, o)
+}
+/// Everything that can be told: `values` takes a point in each row; `con` as above; `trial(i, population, rng)`
+/// makes the trial for member i with the strategy `Custom`; the search ends when `stop` says so after a generation.
+pub fn differential_evolution_with(
+    values: nd.Array<f64> -> Vec<f64> from {}, con: [f64] -> Vec<f64> from {}, trial: (u64, nd.Array<f64>, mut nprand.Generator) -> Vec<f64> from {},
+    stop: DifferentialEvolutionResult -> bool from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DifferentialEvolution = DifferentialEvolution {},
+) -> DifferentialEvolutionResult {
+    evolve(values, con, trial, stop, bounds, mut rng, o)
+}
+
+/// The value at the point in each row.
+fn by_rows(x: nd.Array<f64>, f: [f64] -> f64 from {}) -> Vec<f64> {
+    let d = x.shape[1]
+    let out = Vec.with_capacity<f64>(x.shape[0])
+    for i in 0..x.shape[0] { out.push(f(x.data[i * d..(i + 1) * d])) }
+    out
+}
+priv fn evolve(
+    values: nd.Array<f64> -> Vec<f64> from {}, con: [f64] -> Vec<f64> from {}, trial: (u64, nd.Array<f64>, mut nprand.Generator) -> Vec<f64> from {},
+    stop: DifferentialEvolutionResult -> bool from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DifferentialEvolution,
+) -> DifferentialEvolutionResult {
+    let (low, high) = o.limits(bounds)
+    let e = o.started(bounds, low, high, mut rng)
+    for i in 0..e.count {
+        let (fine, broken) = e.checked(e.placed(e.member(i)), con, o)
+        e.feasible[i] = fine
+        for k in 0..e.cons { e.broken[i * e.cons + k] = broken[k] }
+    }
+    e.value_all(values)
+    let nit: u64 = 0
+    let warned = true
+    let message = MAXITER
+    while nit < o.maxiter {
+        nit += 1
+        if !e.generation(values, con, trial, mut rng, o) {
+            message = if e.nfev > e.maxfun { MAXFEV } else { "Maximum number of function evaluations has been reached." }
+            break
+        }
+        let r = e.result(nit, "in progress", true, con, o)
+        r.convergence = o.tol / (e.convergence() + std.f64.EPSILON)
+        if stop(r) {
+            message = "callback function requested stop early"
+            break
+        }
+        if e.converged(o) {
+            warned = false
+            message = DONE
+            break
+        }
+    }
+    let r = e.result(nit, message, !warned, con, o)
+    let loose = Vec.from_fn(e.d, { j => j }).filter { j => !e.whole[j] }
+    if o.polish && loose.len() > 0 && e.cons == 0 { e.polish(mut r, low, high, values, con, o) }
+    if e.cons > 0 {
+        r.constr = o.violations(con(r.x))
+        r.maxcv = largest(r.constr)
+        if r.maxcv > 0.0 {
+            r.success = false
+            r.message = "The solution does not satisfy the constraints, MAXCV = ${r.maxcv}"
+        }
+    }
+    r
+}
+priv fn largest(x: [f64]) -> f64 {
+    let out = std.f64.NEG_INFINITY
+    for v in x { out = std.f64.maximum(out, v) }
+    out
+}
+priv fn DifferentialEvolution.violations(o: DifferentialEvolution, c: [f64]) -> Vec<f64> {
+    assert c.len() == o.con_lb.len() && c.len() == o.con_ub.len()
+    Vec.from_fn(c.len(), { i => std.f64.maximum(o.con_lb[i] - c[i], 0.0) + std.f64.maximum(c[i] - o.con_ub[i], 0.0) })
+}
+/// The box, for whole numbers widened by nearly a half on both sides.
+priv fn DifferentialEvolution.limits(o: DifferentialEvolution, bounds: [(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
+    let (low, high): (Vec<f64>, Vec<f64>) = ([], [])
+    assert o.integrality.len() == 0 || o.integrality.len() == 1 || o.integrality.len() == bounds.len()
+    for i in 0..bounds.len() {
+        let (l, h) = bounds[i]
+        assert std.f64.is_finite(l) && std.f64.is_finite(h)
+        if o.is_whole(i) {
+            let (a, b) = (std.f64.ceil(l), std.f64.floor(h))
+            assert a <= b
+            l = above(a - 0.5)
+            h = -above(-b - 0.5)
+        }
+        low.push(l)
+        high.push(h)
+    }
+    (low, high)
+}
+/// The next number after one that is not 0.
+priv fn above(x: f64) -> f64 { if x > 0.0 { next_up(x) } else { -std.f64.from_bits(std.f64.to_bits(-x) - 1) } }
+priv fn DifferentialEvolution.is_whole(o: DifferentialEvolution, i: u64) -> bool {
+    if o.integrality.len() == 0 { false } else { o.integrality[if o.integrality.len() == 1 { 0 } else { i }] }
+}
+priv fn DifferentialEvolution.started(o: DifferentialEvolution, bounds: [(f64, f64)], low: [f64], high: [f64], mut rng: nprand.Generator) -> Evolving {
+    let d = bounds.len()
+    assert d > 0 && o.mutation.len() > 0 && o.mutation.len() <= 2
+    for m in o.mutation { assert m >= 0.0 && m < 2.0 }
+    let free: u64 = 0
+    for i in 0..d { if low[i] != high[i] { free += 1 } }
+    let count = std.num.max(5u64, o.popsize * std.num.max(1u64, free))
+    let e = Evolving {
+        d, count, pop: [], energy: [], feasible: [], broken: [], cons: o.con_lb.len(),
+        middle: Vec.from_fn(d, { i => 0.5 * (bounds[i].0 + bounds[i].1) }), width: Vec.from_fn(d, { i => std.f64.abs(bounds[i].0 - bounds[i].1) }), whole: Vec.from_fn(d, { i => o.is_whole(i) }),
+        order: [], scale: o.mutation[0], maxfun: o.maxfun ?? NO_LIMIT, vectorized: o.vectorized,
+    }
+    match o.init {
+        .LatinHypercube => {
+            let part = 1.0 / count.to_f64()
+            let samples = Vec.with_capacity<f64>(count * d)
+            for i in 0..count { for _ in 0..d { samples.push(part * rng.random() + i.to_f64() * part) } }
+            e.pop = zeros(count * d)
+            for j in 0..d {
+                let order = rng.permutation(count)
+                for i in 0..count { e.pop[i * d + j] = samples[order[i] * d + j] }
+            }
+        }
+        .Random => for _ in 0..count * d { e.pop.push(rng.random()) },
+        .Sobol(seed) => {
+            let most: u64 = 1
+            while most < count { most *= 2 }
+            count = most
+            let points = EvenPoints.sobol(d, .Some(nprand.Generator.new(seed)))
+            e.pop = points.next(count)
+        }
+        .Halton(seed) => {
+            let points = EvenPoints.halton(d, nprand.Generator.new(seed))
+            e.pop = points.next(count)
+        }
+        .Given(p) => {
+            assert p.shape.len() == 2 && p.shape[0] >= 5 && p.shape[1] == d
+            count = p.shape[0]
+            for i in 0..count { for x in e.unplaced(p.data[i * d..(i + 1) * d]) { e.pop.push(std.f64.clamp(x, 0.0, 1.0)) } }
+        }
+    }
+    e.count = count
+    e.energy = std.Vec.filled(count, std.f64.INFINITY)
+    e.feasible = std.Vec.filled(count, true)
+    e.broken = zeros(count * e.cons)
+    e.order = Vec.from_fn(count, { i => i })
+    if o.x0 is .Some(x) {
+        assert x.len() == d
+        let at = e.unplaced(x)
+        for j in 0..d {
+            assert at[j] >= 0.0 && at[j] <= 1.0
+            e.pop[j] = at[j]
+        }
+    }
+    e
+}
+priv fn Evolving.member(e: Evolving, i: u64) -> Vec<f64> { e.pop[i * e.d..(i + 1) * e.d].to_vec() }
+/// From between 0 and 1 to the box.
+priv fn Evolving.placed(e: Evolving, x: [f64]) -> Vec<f64> {
+    Vec.from_fn(x.len(), { i =>
+        let j = i % e.d
+        let v = e.middle[j] + (x[i] - 0.5) * e.width[j]
+        if e.whole[j] { std.f64.round_ties_even(v) } else { v }
+    })
+}
+priv fn Evolving.unplaced(e: Evolving, x: [f64]) -> Vec<f64> {
+    Vec.from_fn(e.d, { j =>
+        let per = 1.0 / e.width[j]
+        (x[j] - e.middle[j]) * (if std.f64.is_finite(per) { per } else { 0.0 }) + 0.5
+    })
+}
+/// Whether a point keeps to the constraints, and by how much it breaks each.
+priv fn Evolving.checked(e: Evolving, x: [f64], con: [f64] -> Vec<f64> from {}, o: DifferentialEvolution) -> (bool, Vec<f64>) {
+    if e.cons == 0 { return (true, []) }
+    let broken = o.violations(con(x))
+    let sum: f64 = 0.0
+    for v in broken { sum += v }
+    (!(sum > 0.0), broken)
+}
+/// The values of those members that are asked for, infinite for the others and for what is beyond the limit of calls.
+priv fn Evolving.valued(mut e: Evolving, pop: [f64], which: [bool], values: nd.Array<f64> -> Vec<f64> from {}) -> Vec<f64> {
+    let d = e.d
+    let out = std.Vec.filled(which.len(), std.f64.INFINITY)
+    let rows: Vec<u64> = []
+    let points = Vec.with_capacity<f64>(pop.len())
+    for i in 0..which.len() {
+        if !which[i] || rows.len() >= e.maxfun - std.num.min(e.nfev, e.maxfun) { continue }
+        rows.push(i)
+        for x in e.placed(pop[i * d..(i + 1) * d]) { points.push(x) }
+    }
+    e.nfev += if e.vectorized { 1 } else { rows.len() }
+    if rows.len() == 0 { return out }
+    let got = values(nd.of([rows.len(), d], points))
+    assert got.len() == rows.len()
+    for k in 0..rows.len() { out[rows[k]] = got[k] }
+    out
+}
+priv fn Evolving.value_all(mut e: Evolving, values: nd.Array<f64> -> Vec<f64> from {}) {
+    let worth = e.valued(e.pop.clone(), e.feasible.clone(), values)
+    e.energy = worth
+    e.promote()
+}
+/// Puts the best member first: that of least value among those that keep to the constraints, else the one that breaks them least.
+priv fn Evolving.promote(mut e: Evolving) {
+    let best = NO_LIMIT
+    for i in 0..e.count {
+        if !e.feasible[i] { continue }
+        if best == NO_LIMIT || e.energy[i] < e.energy[best] || (std.f64.is_nan(e.energy[i]) && !std.f64.is_nan(e.energy[best])) { best = i }
+    }
+    if best == NO_LIMIT {
+        let least = std.f64.INFINITY
+        best = 0
+        for i in 0..e.count {
+            let sum: f64 = 0.0
+            for k in 0..e.cons { sum += e.broken[i * e.cons + k] }
+            if sum < least {
+                least = sum
+                best = i
+            }
+        }
+    }
+    if best == 0 { return }
+    e.energy.swap(0, best)
+    e.feasible.swap(0, best)
+    for j in 0..e.d { e.pop.swap(j, best * e.d + j) }
+    for k in 0..e.cons { e.broken.swap(k, best * e.cons + k) }
+}
+/// Whether a trial is at least as good as member i (J. Lampinen, "A constraint handling approach for the differential evolution
+/// algorithm", 2002).
+priv fn Evolving.beaten(e: Evolving, i: u64, energy: f64, feasible: bool, broken: [f64]) -> bool {
+    if e.feasible[i] && feasible { return energy <= e.energy[i] }
+    if feasible { return true }
+    if e.cons == 0 { return false }
+    for k in 0..e.cons { if !(broken[k] <= e.broken[i * e.cons + k]) { return false } }
+    true
+}
+priv fn Evolving.replace(mut e: Evolving, i: u64, x: [f64], energy: f64, feasible: bool, broken: [f64]) {
+    for j in 0..e.d { e.pop[i * e.d + j] = x[j] }
+    e.energy[i] = energy
+    e.feasible[i] = feasible
+    for k in 0..e.cons { e.broken[i * e.cons + k] = broken[k] }
+}
+/// One generation; false when the calls are used up.
+priv fn Evolving.generation(
+    mut e: Evolving, values: nd.Array<f64> -> Vec<f64> from {}, con: [f64] -> Vec<f64> from {}, trial: (u64, nd.Array<f64>, mut nprand.Generator) -> Vec<f64> from {},
+    mut rng: nprand.Generator, o: DifferentialEvolution,
+) -> bool {
+    let none = true
+    for x in e.energy { none = none && std.f64.is_infinite(x) }
+    if none { e.value_all(values) }
+    if o.mutation.len() == 2 { e.scale = rng.uniform(std.f64.min(o.mutation[0], o.mutation[1]), std.f64.max(o.mutation[0], o.mutation[1])) }
+    let d = e.d
+    if o.immediate && !e.vectorized {
+        for i in 0..e.count {
+            if e.nfev > e.maxfun { return false }
+            let x = if o.strategy == .Custom { e.custom(i, trial, mut rng) } else {
+                let start = rng.integers(0, d.to_i64()).to_u64()
+                let mixed = e.mix(i, o.strategy, e.partners(i, mut rng))
+                let chance = Vec.from_fn(d, { j => rng.random() })
+                e.crossed(i, mixed, start, chance, o)
+            }
+            e.inside(mut x, mut rng)
+            let (fine, broken) = e.checked(e.placed(x), con, o)
+            let energy = std.f64.INFINITY
+            if fine {
+                energy = values(nd.of([1, d], e.placed(x)))[0]
+                e.nfev += 1
+            }
+            if !e.beaten(i, energy, fine, broken) { continue }
+            e.replace(i, x, energy, fine, broken)
+            if e.beaten(0, energy, fine, broken) { e.promote() }
+        }
+        return true
+    }
+    if e.nfev >= e.maxfun { return false }
+    let trials = Vec.with_capacity<f64>(e.count * d)
+    if o.strategy == .Custom {
+        for i in 0..e.count { for x in e.custom(i, trial, mut rng) { trials.push(x) } }
+    } else {
+        let partners = Vec.from_fn(e.count, { i => e.partners(i, mut rng) })
+        let start = Vec.from_fn(e.count, { i => rng.integers(0, d.to_i64()).to_u64() })
+        for i in 0..e.count {
+            let mixed = e.mix(i, o.strategy, partners[i])
+            let chance = Vec.from_fn(d, { j => rng.random() })
+            for x in e.crossed(i, mixed, start[i], chance, o) { trials.push(x) }
+        }
+    }
+    e.inside(mut trials, mut rng)
+    let fine: Vec<bool> = []
+    let broken: Vec<Vec<f64>> = []
+    for i in 0..e.count {
+        let (ok, b) = e.checked(e.placed(trials[i * d..(i + 1) * d]), con, o)
+        fine.push(ok)
+        broken.push(b)
+    }
+    let energy = e.valued(trials, fine, values)
+    for i in 0..e.count {
+        if e.beaten(i, energy[i], fine[i], broken[i]) { e.replace(i, trials[i * d..(i + 1) * d], energy[i], fine[i], broken[i]) }
+    }
+    e.promote()
+    true
+}
+/// A number outside the box is drawn anew.
+priv fn Evolving.inside(e: Evolving, mut x: Vec<f64>, mut rng: nprand.Generator) {
+    for i in 0..x.len() { if x[i] > 1.0 || x[i] < 0.0 { x[i] = rng.random() } }
+}
+priv fn Evolving.custom(e: Evolving, i: u64, trial: (u64, nd.Array<f64>, mut nprand.Generator) -> Vec<f64> from {}, mut rng: nprand.Generator) -> Vec<f64> {
+    let x = trial(i, nd.of([e.count, e.d], e.placed(e.pop)), mut rng)
+    assert x.len() == e.d
+    e.unplaced(x)
+}
+/// Five others.
+priv fn Evolving.partners(mut e: Evolving, i: u64, mut rng: nprand.Generator) -> [u64; 5] {
+    rng.shuffle(mut e.order)
+    let out = [0u64; 5]
+    let n: u64 = 0
+    for k in e.order {
+        if k == i { continue }
+        if n == 5 { break }
+        out[n] = k
+        n += 1
+    }
+    out
+}
+@inline
+priv fn Evolving.at(e: Evolving, k: u64, j: u64) -> f64 { e.pop[k * e.d + j] }
+priv fn Evolving.mix(e: Evolving, i: u64, s: DeStrategy, r: [u64; 5]) -> Vec<f64> {
+    let d = e.d
+    let f = e.scale
+    Vec.from_fn(d, { j =>
+        match s {
+            .Best1Bin | .Best1Exp => e.at(0, j) + f * (e.at(r[0], j) - e.at(r[1], j)),
+            .Rand1Bin | .Rand1Exp => e.at(r[0], j) + f * (e.at(r[1], j) - e.at(r[2], j)),
+            .RandToBest1Bin | .RandToBest1Exp => e.at(r[0], j) + f * (e.at(0, j) - e.at(r[0], j)) + f * (e.at(r[1], j) - e.at(r[2], j)),
+            .CurrentToBest1Bin | .CurrentToBest1Exp => e.at(i, j) + f * (e.at(0, j) - e.at(i, j) + e.at(r[0], j) - e.at(r[1], j)),
+            .Best2Bin | .Best2Exp => e.at(0, j) + f * (e.at(r[0], j) + e.at(r[1], j) - e.at(r[2], j) - e.at(r[3], j)),
+            _ => e.at(r[0], j) + f * (e.at(r[1], j) + e.at(r[2], j) - e.at(r[3], j) - e.at(r[4], j)),
+        }
+    })
+}
+/// Member i with some of its numbers from the mix, at least the one at `start`.
+priv fn Evolving.crossed(e: Evolving, i: u64, mixed: [f64], start: u64, chance: [f64], o: DifferentialEvolution) -> Vec<f64> {
+    let x = e.member(i)
+    let d = e.d
+    let by_chance = match o.strategy { .Best1Bin | .Rand1Bin | .Rand2Bin | .RandToBest1Bin | .CurrentToBest1Bin | .Best2Bin => true, _ => false }
+    if by_chance {
+        for j in 0..d { if j == start || chance[j] < o.recombination { x[j] = mixed[j] } }
+        return x
+    }
+    let k: u64 = 0
+    while k < d && (k == 0 || chance[k] < o.recombination) {
+        x[(start + k) % d] = mixed[(start + k) % d]
+        k += 1
+    }
+    x
+}
+priv fn Evolving.spread(e: Evolving) -> (f64, f64) {
+    let n = e.count.to_f64()
+    let mean = nd.list(e.energy).sum() / n
+    let off = Vec.from_fn(e.count, { i => (e.energy[i] - mean) * (e.energy[i] - mean) })
+    (std.f64.sqrt(nd.list(off).sum() / n), std.f64.abs(mean))
+}
+priv fn Evolving.convergence(e: Evolving) -> f64 {
+    for x in e.energy { if std.f64.is_infinite(x) { return std.f64.INFINITY } }
+    let (off, mean) = e.spread()
+    off / (mean + std.f64.EPSILON)
+}
+priv fn Evolving.converged(e: Evolving, o: DifferentialEvolution) -> bool {
+    for x in e.energy { if std.f64.is_infinite(x) { return false } }
+    let (off, mean) = e.spread()
+    off <= o.atol + o.tol * mean
+}
+priv fn Evolving.result(e: Evolving, nit: u64, message: str, success: bool, con: [f64] -> Vec<f64> from {}, o: DifferentialEvolution) -> DifferentialEvolutionResult {
+    let r = DifferentialEvolutionResult {
+        x: e.placed(e.member(0)), fun: e.energy[0], nit, nfev: e.nfev, success, message: message.clone(),
+        population: nd.of([e.count, e.d], e.placed(e.pop)), population_energies: e.energy.clone(),
+    }
+    if e.cons > 0 {
+        r.constr = e.broken[0..e.cons].to_vec()
+        r.maxcv = largest(r.constr)
+        if r.maxcv > 0.0 { r.success = false }
+    }
+    r
+}
+/// A local search from the best point, with the whole numbers held; taken when it ends well, inside the box and lower.
+priv fn Evolving.polish(mut e: Evolving, mut r: DifferentialEvolutionResult, low: [f64], high: [f64], values: nd.Array<f64> -> Vec<f64> from {}, con: [f64] -> Vec<f64> from {}, o: DifferentialEvolution) {
+    let d = e.d
+    let (lb, ub) = (low.to_vec(), high.to_vec())
+    for j in 0..d {
+        if !e.whole[j] { continue }
+        lb[j] = r.x[j]
+        ub[j] = r.x[j]
+    }
+    let got = minimize(r.x, { x => values(nd.of([1, d], x.to_vec()))[0] }, Minimize { method: .Some(.LbfgsB(LbfgsB {})), lb: lb.clone(), ub: ub.clone() })
+    e.nfev += got.nfev
+    r.nfev = e.nfev
+    let inside = got.success && got.fun < r.fun
+    for j in 0..d { inside = inside && got.x[j] >= lb[j] && got.x[j] <= ub[j] }
+    if !inside { return }
+    r.fun = got.fun
+    r.x = got.x.clone()
+    r.jac = got.jac.clone()
+    r.population_energies[0] = got.fun
+}
