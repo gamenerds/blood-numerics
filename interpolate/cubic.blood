@@ -1,0 +1,272 @@
+namespace interpolate
+
+/// What holds at one end of a spline.
+pub enum Bc<T> {
+    /// The first two pieces, or the last two, are one polynomial.
+    NotAKnot
+    /// The curve is closed: it goes on from its end to its start. Both ends have to say so.
+    Periodic
+    /// The slope is 0.
+    Clamped
+    /// The second derivative is 0.
+    Natural
+    /// Derivatives by their number, with the shape that a point of the curve has.
+    Given(Vec<(u64, nd.Array<T>)>)
+}
+
+/// The points of a curve along the first dimension, `r` numbers each.
+struct Points<T> { y: Vec<T>, r: u64, rest: Vec<u64>, axis: u64 }
+
+/// Checks the points of a curve and brings the dimension of the places to the front.
+fn points_of<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, axis: i64) -> Points<T> fails { Error } {
+    let a = nd.axis_of(axis, y.shape.len())
+    assert x.len() >= 2 && y.shape[a] == x.len()
+    if !all_finite(x) || !all_finite(y.data) { fail .NotFinite }
+    for i in 1..x.len() { if x[i] <= x[i - 1] { fail .Order } }
+    let front = if a == 0 { y.clone() } else { y.moveaxis(a.to_i64(), 0) }
+    let rest = front.shape[1..front.shape.len()].to_vec()
+    Points { r: nd.count(rest), y: front.data, rest, axis: a }
+}
+/// The cubics that have the values `y` and the slopes `d` at both ends of each piece.
+fn hermite<T: nd.Num + nd.Field + Copy>(x: [f64], p: Points<T>, d: [T], extrapolate: Extrapolate) -> PPoly<T> {
+    let r = p.r
+    let step = (x.len() - 1) * r
+    let c = std.Vec.filled(4 * step, nd.Num.zero<T>())
+    for i in 0..step {
+        let h = x[i / r + 1] - x[i / r]
+        let slope = nd.Field.shared(less(p.y[i + r], p.y[i]), h)
+        let t = nd.Field.shared(more(nd.Num.plus(d[i].clone(), d[i + r].clone()), slope, -2.0), h)
+        c[i] = nd.Field.shared(t.clone(), h)
+        c[step + i] = less(nd.Field.shared(less(slope, d[i]), h), t)
+        c[2 * step + i] = d[i].clone()
+        c[3 * step + i] = p.y[i].clone()
+    }
+    let shape: Vec<u64> = [4, x.len() - 1]
+    for s in p.rest { shape.push(s) }
+    PPoly { c: nd.of(shape, c), x: x.to_vec(), extrapolate, axis: p.axis }
+}
+pub struct Along { pub axis: i64 = 0, pub extrapolate: Extrapolate = .Yes }
+
+/// The curve through the points (x, y) that has the slopes `dydx` there.
+pub fn CubicHermiteSpline<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, dydx: nd.Array<T>, o: Along = Along {}) -> PPoly<T> fails { Error } {
+    assert y.shape == dydx.shape
+    let p = points_of(x, y, o.axis)?
+    hermite(x, p, points_of(x, dydx, o.axis)?.y, o.extrapolate)
+}
+
+/// The curve through the points that rises and falls only where they do (Fritsch and Butland; the ends after Moler's pchiptx).
+pub fn PchipInterpolator(x: [f64], y: nd.Array<f64>, o: Along = Along {}) -> PPoly<f64> fails { Error } {
+    let p = points_of(x, y, o.axis)?
+    let n = x.len()
+    let r = p.r
+    let d = std.Vec.filled(n * r, 0.0f64)
+    let (h, m) = stretches(x, p)
+    for q in 0..r {
+        if n == 2 {
+            d[q] = m[q]
+            d[r + q] = m[q]
+            continue
+        }
+        for i in 1..n - 1 {
+            let a = m[(i - 1) * r + q]
+            let b = m[i * r + q]
+            if sign(a) != sign(b) || a == 0.0 { continue }
+            let w1 = 2.0 * h[i] + h[i - 1]
+            let w2 = h[i] + 2.0 * h[i - 1]
+            d[i * r + q] = 1.0 / ((w1 / a + w2 / b) / (w1 + w2))
+        }
+        d[q] = pchip_end(h[0], h[1], m[q], m[r + q])
+        d[(n - 1) * r + q] = pchip_end(h[n - 2], h[n - 3], m[(n - 2) * r + q], m[(n - 3) * r + q])
+    }
+    hermite(x, p, d, o.extrapolate)
+}
+/// The lengths of the pieces, and the slopes between their ends.
+fn stretches<T: nd.Num + nd.Field + Copy>(x: [f64], p: Points<T>) -> (Vec<f64>, Vec<T>) {
+    let n = x.len()
+    let h = Vec.with_capacity<f64>(n - 1)
+    for i in 1..n { h.push(x[i] - x[i - 1]) }
+    let m = Vec.with_capacity<T>((n - 1) * p.r)
+    for i in 0..(n - 1) * p.r { m.push(nd.Field.shared(less(p.y[i + p.r], p.y[i]), h[i / p.r])) }
+    (h, m)
+}
+fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+/// The slope at an end from the two pieces next to it.
+fn pchip_end(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+    let d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+    if sign(d) != sign(m0) { 0.0 } else if sign(m0) != sign(m1) && std.f64.abs(d) > 3.0 * std.f64.abs(m0) { 3.0 * m0 } else { d }
+}
+pub struct Derived { pub der: u64 = 0, pub axis: i64 = 0 }
+/// The values at `at` of the PCHIP curve through the points, or of its derivative.
+pub fn pchip_interpolate(xi: [f64], yi: nd.Array<f64>, at: nd.Array<f64>, o: Derived = Derived {}) -> nd.Array<f64> fails { Error } {
+    let p = PchipInterpolator(xi, yi, axis: o.axis)?
+    if o.der == 0 { p.at(at) } else { p.derivative(o.der).at(at) }
+}
+
+@derive(Copy, Eq)
+pub enum AkimaMethod {
+    Akima
+    /// Weights that overshoot less where the points lie level.
+    Makima
+}
+pub struct Akima { pub axis: i64 = 0, pub method: AkimaMethod = .Akima, pub extrapolate: Extrapolate = .No }
+/// The curve through the points whose slope at each depends on the five points around it (Akima 1970).
+pub fn Akima1DInterpolator(x: [f64], y: nd.Array<f64>, o: Akima = Akima {}) -> PPoly<f64> fails { Error } {
+    let p = points_of(x, y, o.axis)?
+    let n = x.len()
+    let r = p.r
+    let d = std.Vec.filled(n * r, 0.0f64)
+    if n == 2 {
+        for i in 0..2 * r { d[i] = (p.y[r + i % r] - p.y[i % r]) / (x[1] - x[0]) }
+        return hermite(x, p, d, o.extrapolate)
+    }
+    // the slopes of the pieces, and of two more at each end
+    let m = std.Vec.filled((n + 3) * r, 0.0f64)
+    for i in 0..(n - 1) * r { m[2 * r + i] = (p.y[i + r] - p.y[i]) / (x[i / r + 1] - x[i / r]) }
+    for q in 0..r {
+        m[r + q] = 2.0 * m[2 * r + q] - m[3 * r + q]
+        m[q] = 2.0 * m[r + q] - m[2 * r + q]
+        m[(n + 1) * r + q] = 2.0 * m[n * r + q] - m[(n - 1) * r + q]
+        m[(n + 2) * r + q] = 2.0 * m[(n + 1) * r + q] - m[n * r + q]
+    }
+    let weight = Vec.with_capacity<f64>((n + 2) * r)
+    for i in 0..(n + 2) * r {
+        let change = std.f64.abs(m[i + r] - m[i])
+        weight.push(if o.method == .Makima { change + 0.5 * std.f64.abs(m[i + r] + m[i]) } else { change })
+    }
+    let most: f64 = -std.f64.INFINITY
+    for i in 0..n * r { most = std.f64.max(most, weight[i + 2 * r] + weight[i]) }
+    for i in 0..n * r {
+        let f1 = weight[i + 2 * r]
+        let f2 = weight[i]
+        // between two level stretches the slope is open: the mean is taken
+        d[i] = if f1 + f2 > 1e-9 * most { m[i + r] + f2 / (f1 + f2) * (m[i + 2 * r] - m[i + r]) } else { 0.5 * (m[i + 3 * r] + m[i]) }
+    }
+    hermite(x, p, d, o.extrapolate)
+}
+
+/// A closed curve goes on for ever unless `extrapolate` says otherwise.
+pub struct Cubic<T> { pub bc_start: Bc<T> = .NotAKnot, pub bc_end: Bc<T> = .NotAKnot, pub axis: i64 = 0, pub extrapolate: Option<Extrapolate> = .None }
+priv fn plain_cubic<T>() -> Cubic<T> { Cubic {} }
+/// The curve of cubics through the points whose slope and second derivative run on through every point.
+pub fn CubicSpline<T: nd.Num + nd.Field + Copy>(x: [f64], y: nd.Array<T>, o: Cubic<T> = plain_cubic<T>()) -> PPoly<T> fails { Error } {
+    let p = points_of(x, y, o.axis)?
+    let closed = o.bc_start is .Periodic
+    assert closed == (o.bc_end is .Periodic)
+    if closed { must_close(p, x.len(), 1e-15, 1e-15)? }
+    let how = o.extrapolate ?? (if closed { Extrapolate.Periodic } else { Extrapolate.Yes })
+    let d = if p.y.len() == 0 { p.y.clone() } else { spline_slopes(x, p, o.bc_start, o.bc_end)? }
+    hermite(x, p, d, how)
+}
+fn must_close<T: nd.Num + nd.Field + Copy>(p: Points<T>, n: u64, rel: f64, abs: f64) fails { Error } {
+    for q in 0..p.r {
+        let last = p.y[(n - 1) * p.r + q].clone()
+        if !(nd.Field.size(less(p.y[q], last)) <= abs + rel * nd.Field.size(last)) { fail .Open }
+    }
+}
+/// The derivative that is asked for at an end, by its number (1 or 2) and its values; none when the points alone settle it.
+fn end_of<T: nd.Num + nd.Field + Copy>(b: Bc<T>, r: u64) -> Option<(u64, Vec<T>)> {
+    match b {
+        .NotAKnot | .Periodic => .None,
+        .Clamped => .Some((1, std.Vec.filled(r, nd.Num.zero<T>()))),
+        .Natural => .Some((2, std.Vec.filled(r, nd.Num.zero<T>()))),
+        .Given(l) => {
+            assert l.len() == 1 && (l[0].0 == 1 || l[0].0 == 2) && l[0].1.data.len() == r
+            .Some((l[0].0, l[0].1.data.clone()))
+        }
+    }
+}
+fn spline_slopes<T: nd.Num + nd.Field + Copy>(x: [f64], p: Points<T>, from: Bc<T>, to: Bc<T>) -> Vec<T> fails { Error } {
+    let n = x.len()
+    let r = p.r
+    let (h, m) = stretches(x, p)
+    let start = end_of(from, r)
+    let end = end_of(to, r)
+    if n == 2 {
+        if start is .None { start = .Some((1, m.clone())) }
+        if end is .None { end = .Some((1, m.clone())) }
+    }
+    let d = std.Vec.filled(n * r, nd.Num.zero<T>())
+    if n == 3 && start is .None && end is .None {
+        for q in 0..r {
+            if from is .Periodic {
+                let t = nd.Field.shared(more(nd.Field.shared(m[q].clone(), h[0]), m[r + q], 1.0 / h[1]), 1.0 / h[0] + 1.0 / h[1])
+                for i in 0..3 { d[i * r + q] = t.clone() }
+            } else {
+                // one parabola through three points
+                let t = nd.Field.shared(more(nd.Field.grown(m[r + q].clone(), h[0]), m[q], h[1]), h[0] + h[1])
+                d[q] = less(nd.Field.grown(m[q].clone(), 2.0), t)
+                d[r + q] = t.clone()
+                d[2 * r + q] = less(nd.Field.grown(m[r + q].clone(), 2.0), t)
+            }
+        }
+        return d
+    }
+    let below = std.Vec.filled(n, 0.0f64)
+    let own = std.Vec.filled(n, 0.0f64)
+    let above = std.Vec.filled(n, 0.0f64)
+    for i in 1..n - 1 {
+        below[i] = h[i]
+        own[i] = 2.0 * (h[i - 1] + h[i])
+        above[i] = h[i - 1]
+        for q in 0..r { d[i * r + q] = nd.Field.grown(more(nd.Field.grown(m[(i - 1) * r + q].clone(), h[i]), m[i * r + q], h[i - 1]), 3.0) }
+    }
+    if from is .Periodic && n > 3 { return closed_slopes(h, m, below, own, above, d, r)? }
+    match start {
+        .None => {
+            let w = x[2] - x[0]
+            own[0] = h[1]
+            above[0] = w
+            for q in 0..r { d[q] = nd.Field.shared(more(nd.Field.grown(m[q].clone(), (h[0] + 2.0 * w) * h[1]), m[r + q], h[0] * h[0]), w) }
+        }
+        .Some(e) => {
+            own[0] = if e.0 == 1 { 1.0 } else { 2.0 * h[0] }
+            above[0] = if e.0 == 1 { 0.0 } else { h[0] }
+            for q in 0..r { d[q] = if e.0 == 1 { e.1[q].clone() } else { more(nd.Field.grown(less(p.y[r + q], p.y[q]), 3.0), e.1[q], -0.5 * h[0] * h[0]) } }
+        }
+    }
+    let z = (n - 1) * r
+    let l = h[n - 2]
+    match end {
+        .None => {
+            let w = x[n - 1] - x[n - 3]
+            own[n - 1] = h[n - 3]
+            below[n - 1] = w
+            for q in 0..r { d[z + q] = nd.Field.shared(more(nd.Field.grown(m[(n - 3) * r + q].clone(), l * l), m[(n - 2) * r + q], (2.0 * w + l) * h[n - 3]), w) }
+        }
+        .Some(e) => {
+            own[n - 1] = if e.0 == 1 { 1.0 } else { 2.0 * l }
+            below[n - 1] = if e.0 == 1 { 0.0 } else { l }
+            for q in 0..r { d[z + q] = if e.0 == 1 { e.1[q].clone() } else { more(nd.Field.grown(less(p.y[z + q], p.y[z - r + q]), 3.0), e.1[q], 0.5 * l * l) } }
+        }
+    }
+    solve_tridiagonal(below, own, above, mut d, r)?
+    d
+}
+/// The slopes of a closed curve. Its equations have a number in two corners too, so the last unknown is taken out of them:
+/// the others are s1 + last * s2.
+fn closed_slopes<T: nd.Num + nd.Field + Copy>(h: [f64], m: [T], below: [f64], own: [f64], above: [f64], d: [T], r: u64) -> Vec<T> fails { Error } {
+    let n = h.len() + 1
+    let u = n - 2
+    let last = h[n - 2]
+    let own = own.to_vec()
+    let above = above.to_vec()
+    own[0] = 2.0 * (last + h[0])
+    above[0] = last
+    let s1 = d[0..u * r].to_vec()
+    for q in 0..r { s1[q] = nd.Field.grown(more(nd.Field.grown(m[(n - 2) * r + q].clone(), h[0]), m[q], last), 3.0) }
+    let s2 = std.Vec.filled(u, 0.0f64)
+    s2[0] = -h[0]
+    s2[u - 1] = -h[n - 4]
+    solve_tridiagonal(below[0..u], own[0..u], above[0..u], mut s1, r)?
+    solve_tridiagonal(below[0..u], own[0..u], above[0..u], mut s2, 1)?
+    let out = std.Vec.filled(n * r, nd.Num.zero<T>())
+    let by = 2.0 * (last + h[n - 3]) + h[n - 3] * s2[0] + last * s2[u - 1]
+    for q in 0..r {
+        let b = nd.Field.grown(more(nd.Field.grown(m[(n - 3) * r + q].clone(), last), m[(n - 2) * r + q], h[n - 3]), 3.0)
+        let s = nd.Field.shared(more(more(b, s1[q], -h[n - 3]), s1[(u - 1) * r + q], -last), by)
+        for i in 0..u { out[i * r + q] = more(s1[i * r + q], s, s2[i]) }
+        out[u * r + q] = s.clone()
+        out[(n - 1) * r + q] = out[q].clone()
+    }
+    out
+}
