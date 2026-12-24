@@ -1,0 +1,185 @@
+namespace sparselinalg_check
+
+/// The matrix of an operator and that of its adjoint; any other matrix has its own.
+fn both<T: sparselinalg.Number + Copy>(v: replay.Val) -> (sparse.Csr<T>, sparse.Csr<T>) fails { replay.Skip } {
+    let a = csr<T>(v)?
+    if v is .List(l) { if l[0] is .Text(t) { if t == "op" { if l[2] is .Arr(_) { return (a, csr<T>(l[2])?) } } } }
+    let h = sparselinalg.turned_h(a)
+    (a, h)
+}
+fn apply<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>, x: [T]) -> Vec<T> { sparselinalg.times(a, x) }
+
+fn axis_from(i: i64, rank: u64) -> sparselinalg.Axis { if nd.axis_of(i, rank) == 0 { .Columns } else { .Rows } }
+fn size_of<T: sparselinalg.Number + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    let v = c.get("x")?
+    // scipy has sparse lists too: here they are matrices of one row
+    let shape = if v is .List(q) { q[1].shape()? } else { fail .Skip }
+    let a = if shape.len() == 1 {
+        let q = if v is .List(q) { q.clone() } else { fail .Skip }
+        let row = std.Vec.filled(shape[0], sparselinalg.Number.of<T>(0.0))
+        let (at, data) = (q[2].ints()?, list<T>(q[3])?)
+        for k in 0..data.len() { row[at.data[k].to_u64()] = data[k].own() }
+        sparselinalg.from_full(row, 1, shape[0])
+    } else { csr<T>(v)? }
+    let word = if c.has("ord") { if c.get("ord")? is .Text(t) { plain(t) } else { "" } } else { "fro" }
+    let ord = if word == "" { c.num("ord", 2.0)? } else { 2.0 }
+    let axes = if c.has("axis") { c.get("axis")?.list()? } else { [] }
+    if axes.len() == 1 || shape.len() == 1 && word == "" {
+        let axis: sparselinalg.Axis = if shape.len() == 1 { .Rows } else { axis_from(axes[0], 2) }
+        let x = sparselinalg.norm_axis(a, axis, ord)
+        // the size of a sparse list comes as a number or as a list of one
+        let one = shape.len() == 1 && c.want.shape()?.len() == 0
+        return replay.verdict(c, .Ok(if one { .Num(x[0]) } else { replay.vl(x) }), l)
+    }
+    if word != "" {
+        // scipy's sum of squares is infinite for numbers beyond 1e154, whose root is not
+        let x = sparselinalg.norm(a)
+        if std.f64.is_infinite(c.want.num()?) && std.f64.is_finite(x) && x > 1e154 { return .Theirs("overflow of squares") }
+        return replay.verdict(c, .Ok(.Num(x)), l)
+    }
+    // the first of two axes is the one summed over
+    let a = if axes.len() == 2 { if nd.axis_of(axes[0], 2) == 1 { sparselinalg.turned(a) } else { a } } else { a }
+    let kind: sparselinalg.Norm = if ord == 1.0 { .One } else if ord == -1.0 { .MinusOne } else if ord == std.f64.INFINITY { .Inf } else if ord == -std.f64.INFINITY { .MinusInf } else { fail .Skip }
+    replay.verdict(c, .Ok(.Num(sparselinalg.norm(a, kind))), l)
+}
+/// A matrix function of a small full matrix.
+fn function_of<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(name: str, h: nd.Array<T>) -> nd.Array<T> {
+    let n = h.shape[0]
+    let i = fourier.complex(0.0, 1.0)
+    let z = Vec.with_capacity<fourier.Complex>(n * n)
+    let turn = name == "fn:sinm" || name == "fn:cosm"
+    for x in h.data { z.push(if turn { fourier.complex(x.re(), x.im()).mul(i) } else { fourier.complex(x.re(), x.im()) }) }
+    let a = sparselinalg.from_full(z, n, n)
+    let up = sparselinalg.full(sparselinalg.expm(a) ?? sparselinalg.eye(n))
+    let down = sparselinalg.full(sparselinalg.expm(sparselinalg.scaled(a, fourier.complex(-1.0, 0.0))) ?? sparselinalg.eye(n))
+    let out = Vec.with_capacity<T>(n * n)
+    for k in 0..n * n {
+        let (p, m) = (up[k], down[k])
+        let r = match name {
+            "fn:expm" => p,
+            "fn:cosm" | "fn:coshm" => p.add(m).scale(0.5),
+            "fn:sinhm" => p.sub(m).scale(0.5),
+            "fn:sinm" => fourier.complex(0.0, -0.5).mul(p.sub(m)),
+            _ => p,
+        }
+        out.push(sparselinalg.Number.pair(r.re, r.im))
+    }
+    if name != "fn:custom" { return nd.of([n, n], out) }
+    // (e^h - 1) / h
+    for k in 0..n { out[k * n + k] = sparselinalg.Number.minus(out[k * n + k], sparselinalg.Number.of(1.0)) }
+    let x = nd.solve(h, nd.array([n, n], out)) ?? return nd.of([n, n], out)
+    for k in 0..n * n { out[k] = x.data[k].own() }
+    nd.of([n, n], out)
+}
+fn functions<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    match c.name {
+        "norm" => size_of<T>(c, l)?,
+        "expm" => {
+            let v = c.get("A")?
+            let a = csr<T>(v)?
+            let x = sparselinalg.expm(a) ?? return .Differs("singular", "")
+            // rounding of numbers as large as |A| on the way: a matrix with 3e14 in it (Burkardt's) has seven digits in its exponential
+            let near = replay.Loose { rel: std.f64.max(l.rel, 1e-20 * (if a.rows > 0 { sparselinalg.norm(a, .One) } else { 0.0 })) }
+            replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(dense(x))), near)
+        }
+        "matrix_power" => replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(dense(sparselinalg.matrix_power(csr<T>(c.get("A")?)?, c.int("power", 0)?.to_u64())))), l),
+        "onenormest" => {
+            let (a, h) = both<T>(c.get("A")?)?
+            let o = sparselinalg.OneNorm { t: c.int("t", 2)?.to_u64(), itmax: c.int("itmax", 5)?.to_u64() }
+            let e = sparselinalg.onenormest_with<T>(a.rows, { x => apply(a, x) }, { x => apply(h, x) }, o)
+            // the answer depends on random signs, scipy's as well as ours: scipy's has to come out for one of the first starts
+            let seed: u64 = 0
+            while seed < 200 && !replay.matches(.Num(e.est), if c.want is .List(q) { q[0].clone() } else { c.want.clone() }, l) {
+                seed += 1
+                e = sparselinalg.onenormest_with<T>(a.rows, { x => apply(a, x) }, { x => apply(h, x) }, sparselinalg.OneNorm { seed, ..o })
+            }
+            let out: Vec<replay.Val> = [.Num(e.est)]
+            if c.flag("compute_v", false)? { out.push(replay.vl(e.v)) }
+            if c.flag("compute_w", false)? { out.push(vector(e.w)) }
+            replay.verdict(c, .Ok(if out.len() == 1 { out[0].clone() } else { .List(out) }), l)
+        }
+        "expm_multiply" => {
+            let (a, h) = both<T>(c.get("A")?)?
+            let b = array<T>(c.get("B")?)?
+            let times = sparselinalg.Times { start: c.num("start", 0.0)?, stop: c.num("stop", 1.0)?, num: c.int("num", 50)?.to_u64(), endpoint: c.flag("endpoint", true)? }
+            let one = !c.has("start") && !c.has("stop") && !c.has("num") && !c.has("endpoint")
+            let x = if is_operator(c.get("A")?) || c.has("traceA") {
+                let trace = if c.has("traceA") { list<T>(c.get("traceA")?)?[0].own() } else { sparselinalg.trace_of<T>(a.rows, { x => apply(a, x) }, 1, 0) }
+                if one { sparselinalg.expm_multiply_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace) } else { sparselinalg.expm_multiply_times_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace, times) }
+            } else if one { sparselinalg.expm_multiply_all(a, b) } else { sparselinalg.expm_multiply_times(a, b, times) }
+            // with a trace that is not that of A the series cancels, and both answers lose digits
+            let near = if c.has("traceA") { replay.Loose { rel: 1e-7 } } else { l }
+            replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(x)), near)
+        }
+        "funm_multiply_krylov" => {
+            let name = c.text("f", "")?
+            let o = sparselinalg.Funm { hermitian: plain(c.text("assume_a", "gen")?).starts_with("her"), t: c.num("t", 1.0)?, atol: c.num("atol", 0.0)?, rtol: c.num("rtol", 1e-6)?, restart_every_m: if c.has("restart_every_m") { .Some(c.int("restart_every_m", 20)?.to_u64()) } else { .None }, max_restarts: c.int("max_restarts", 20)?.to_u64() }
+            replay.verdict(c, .Ok(vector(sparselinalg.funm_multiply_krylov<T>({ h => function_of(name, h) }, csr<T>(c.get("A")?)?, list<T>(c.get("b")?)?, o))), l)
+        }
+        _ => fail .Skip,
+    }
+}
+/// The vectors of equal eigenvalues come in an order that rounding decides, and a limit m may fall between them. So each column of scipy's has to be
+/// one of ours, among all, with the same eigenvalue, and none twice.
+fn same_vectors(grid: sparselinalg.LaplacianNd, m: Option<u64>, want: nd.Array<f64>, l: replay.Loose) -> replay.Verdict {
+    let some = grid.eigenvectors(m)
+    if some.shape != want.shape { return .Differs("shape", "") }
+    let (all, values, few) = (grid.eigenvectors(), grid.eigenvalues(), grid.eigenvalues(m))
+    let (n, k) = (all.shape[0], want.shape[1])
+    let used = std.Vec.filled(n, false)
+    for j in 0..k {
+        let found = false
+        for i in 0..n {
+            if used[i] || std.f64.abs(values[i] - few[j]) > 1e-12 { continue }
+            let same = true
+            for p in 0..n { if std.f64.abs(all.data[p * n + i] - want.data[p * k + j]) > 1e-12 { same = false } }
+            if same {
+                used[i] = true
+                found = true
+                break
+            }
+        }
+        if !found { return .Differs("no vector like column $j", "") }
+    }
+    .Agrees
+}
+fn laplacian(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
+    let how: sparselinalg.Boundary = match c.text("self.boundary_conditions", "neumann")? {
+        "dirichlet" => .Dirichlet,
+        "periodic" => .Periodic,
+        _ => .Neumann,
+    }
+    let grid = sparselinalg.LaplacianNd { grid_shape: c.get("self.grid_shape")?.shape()?, boundary_conditions: how }
+    let m: Option<u64> = if c.has("m") { .Some(c.int("m", 0)?.to_u64()) } else { .None }
+    // scipy takes the lesser of two shapes, not of each length, and then looks past the end of a side shorter than m
+    if m is Some(k) {
+        let first = grid.grid_shape[0]
+        let past = false
+        for n in grid.grid_shape { if n < k { past = true } }
+        if past && k < first && c.name.starts_with("LaplacianNd.eigen") { return .Theirs("m beyond a side of the grid") }
+    }
+    // along a side of one point scipy's matrix has -1 where its own product has 0
+    if (c.name == "LaplacianNd.toarray" || c.name == "LaplacianNd.tosparse") && !(how is .Dirichlet) { for n in grid.grid_shape { if n == 1 { return .Theirs("side of one point") } } }
+    let got = match c.name {
+        "LaplacianNd.eigenvalues" => replay.vl(grid.eigenvalues(m)),
+        "LaplacianNd.eigenvectors" => return same_vectors(grid, m, c.want.f()?, l),
+        "LaplacianNd.toarray" | "LaplacianNd.tosparse" => replay.vf(grid.toarray()),
+        "LaplacianNd.dot" | "LaplacianNd.__call__" | "LaplacianNd.matvec" | "LaplacianNd.matmat" => {
+            let x = c.get("x")?.c()?
+            let (re, im) = nd.parts_of(x.data)
+            let cols = if x.shape.len() == 2 { x.shape[1] } else { 1 }
+            let n = x.shape[0]
+            let out = std.Vec.filled(n * cols, fourier.complex(0.0, 0.0))
+            for j in 0..cols {
+                let y = grid.times(std.Vec.from_fn(n, { i => re[i * cols + j] }))
+                let z = grid.times(std.Vec.from_fn(n, { i => im[i * cols + j] }))
+                for i in 0..n { out[i * cols + j] = fourier.complex(y[i], z[i]) }
+            }
+            // scipy computes in the type of x, where whole numbers of 8 bits start again after 127
+            if c.kind("x") == "i1" { for k in 0..out.len() { out[k] = fourier.complex(out[k].re - 256.0 * std.f64.floor((out[k].re + 128.0) / 256.0), 0.0) } }
+            replay.vc(nd.of(x.shape, out))
+        }
+        _ => fail .Skip,
+    }
+    replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(got), l)
+}

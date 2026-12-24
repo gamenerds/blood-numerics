@@ -1,0 +1,167 @@
+namespace sparselinalg
+
+@derive(Copy)
+pub enum Boundary {
+    /// zero outside of the grid
+    Dirichlet
+    /// the same outside of the grid as at its edge
+    Neumann
+    /// the other end of the grid follows the edge
+    Periodic
+}
+/// The discrete Laplacian on a grid of any number of dimensions: for each point, its neighbours less as many times itself.
+/// Its eigenvalues and eigenvectors are known.
+pub struct LaplacianNd { pub grid_shape: Vec<u64>, pub boundary_conditions: Boundary = .Neumann }
+
+fn LaplacianNd.size(l: LaplacianNd) -> u64 { nd.count(l.grid_shape) }
+/// The product with a list of the points of the grid, the last dimension fastest.
+@overflow(wrap)
+pub fn LaplacianNd.times(l: LaplacianNd, x: [f64]) -> Vec<f64> {
+    let n = l.size()
+    assert x.len() == n
+    let out = std.Vec.filled(n, 0.0f64)
+    let step = n
+    for dim in l.grid_shape {
+        let whole = step
+        step = whole / dim
+        for at in 0..n {
+            let i = at % whole / step
+            let s = -2.0 * x[at]
+            s += if i > 0 { x[at - step] } else { match l.boundary_conditions {
+                .Dirichlet => 0.0,
+                .Neumann => x[at],
+                .Periodic => x[at + (dim - 1) * step],
+            } }
+            s += if i + 1 < dim { x[at + step] } else { match l.boundary_conditions {
+                .Dirichlet => 0.0,
+                .Neumann => x[at],
+                .Periodic => x[at - (dim - 1) * step],
+            } }
+            out[at] += s
+        }
+    }
+    out
+}
+@overflow(wrap)
+pub fn LaplacianNd.tosparse(l: LaplacianNd) -> sparse.Csr<f64> {
+    let n = l.size()
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<f64>()
+    let row = Vec.new<(u64, f64)>()
+    for at in 0..n {
+        row.clear()
+        let step = n
+        let middle: f64 = 0.0
+        for dim in l.grid_shape {
+            let whole = step
+            step = whole / dim
+            let i = at % whole / step
+            middle -= 2.0
+            for up in [false, true] {
+                let edge = if up { i + 1 == dim } else { i == 0 }
+                let to = if up { at + step } else { at - step }
+                if edge {
+                    if l.boundary_conditions is .Dirichlet { continue }
+                    if l.boundary_conditions is .Neumann {
+                        middle += 1.0
+                        continue
+                    }
+                    to = if up { at - (dim - 1) * step } else { at + (dim - 1) * step }
+                }
+                if to == at { middle += 1.0 } else { row.push((to, 1.0)) }
+            }
+        }
+        row.push((at, middle))
+        for (j, x) in row {
+            indices.push(j)
+            data.push(x)
+        }
+        indptr.push(data.len())
+    }
+    tidy(sparse.Csr { rows: n, cols: n, indptr, indices, data })
+}
+pub fn LaplacianNd.toarray(l: LaplacianNd) -> nd.Array<f64> { nd.of([l.size(), l.size()], full(l.tosparse())) }
+/// The eigenvalues from the lowest up, with the number of each along every dimension.
+priv fn ordered_values(l: LaplacianNd, m: Option<u64>) -> (Vec<f64>, Vec<Vec<u64>>) {
+    // the m values nearest to 0 have numbers below m along each dimension
+    let shape = Vec.new<u64>()
+    for n in l.grid_shape { shape.push(if m is Some(k) { std.num.min(k, n) } else { n }) }
+    let size = nd.count(shape)
+    let steps = nd.strides(shape)
+    let values = Vec.with_capacity<f64>(size)
+    for at in 0..size {
+        let s: f64 = 0.0
+        for d in 0..shape.len() {
+            let j = (at / steps[d] % shape[d]).to_f64()
+            let n = l.grid_shape[d].to_f64()
+            let r = std.f64.sin(match l.boundary_conditions {
+                .Dirichlet => std.f64.PI * (j + 1.0) / (2.0 * (n + 1.0)),
+                .Neumann => std.f64.PI * j / (2.0 * n),
+                .Periodic => std.f64.PI * std.f64.floor((j + 1.0) / 2.0) / n,
+            })
+            s += -4.0 * (r * r)
+        }
+        values.push(s)
+    }
+    let order = nd.order_of(values)
+    let from = if m is Some(k) { size - std.num.min(k, size) } else { 0 }
+    let out = Vec.with_capacity<f64>(size - from)
+    let numbers = Vec.with_capacity<Vec<u64>>(size - from)
+    for at in order[from..size] {
+        out.push(values[at])
+        let along = Vec.with_capacity<u64>(shape.len())
+        for d in 0..shape.len() { along.push(at / steps[d] % shape[d]) }
+        numbers.push(along)
+    }
+    (out, numbers)
+}
+/// The m eigenvalues nearest to 0, or all, from the lowest up.
+pub fn LaplacianNd.eigenvalues(l: LaplacianNd, m: Option<u64> = .None) -> Vec<f64> {
+    let (values, _) = ordered_values(l, m)
+    values
+}
+/// The eigenvectors of these, as columns of length 1. Those of equal eigenvalues are chosen by their numbers along the dimensions.
+pub fn LaplacianNd.eigenvectors(l: LaplacianNd, m: Option<u64> = .None) -> nd.Array<f64> {
+    let (_, numbers) = ordered_values(l, m)
+    let n = l.size()
+    let cols = numbers.len()
+    let out = std.Vec.filled(n * cols, 1.0f64)
+    let steps = nd.strides(l.grid_shape)
+    for c in 0..cols {
+        for d in 0..l.grid_shape.len() {
+            let v = wave(l.boundary_conditions, numbers[c][d], l.grid_shape[d])
+            for i in 0..n { out[i * cols + c] *= v[i / steps[d] % l.grid_shape[d]] }
+        }
+    }
+    nd.of([n, cols], out)
+}
+/// Eigenvector j of the Laplacian of a line of n points.
+priv fn wave(how: Boundary, j: u64, n: u64) -> Vec<f64> {
+    let (real, size) = (j.to_f64(), n.to_f64())
+    let out = Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        let middle = std.f64.PI * (k.to_f64() + 0.5) / size
+        let x = match how {
+            .Dirichlet => std.f64.sqrt(2.0 / (size + 1.0)) * std.f64.sin(std.f64.PI * (k.to_f64() + 1.0) / (size + 1.0) * (real + 1.0)),
+            .Neumann => std.f64.sqrt((if j == 0 { 1.0 } else { 2.0 }) / size) * std.f64.cos(middle * real),
+            .Periodic => if j == 0 { std.f64.sqrt(1.0 / size) } else if j + 1 == n && n % 2 == 0 { std.f64.sqrt(1.0 / size) * (if k % 2 == 0 { 1.0 } else { -1.0 }) } else if j % 2 == 1 { std.f64.sqrt(2.0 / size) * std.f64.sin(middle * (real + 1.0)) } else { std.f64.sqrt(2.0 / size) * std.f64.cos(middle * real) },
+        }
+        out.push(if std.f64.abs(x) < std.f64.EPSILON { 0.0 } else { x })
+    }
+    out
+}
+test "laplacian" {
+    for how in [Boundary.Dirichlet, Boundary.Neumann, Boundary.Periodic] {
+        let l = LaplacianNd { grid_shape: [3, 4], boundary_conditions: how }
+        let v = l.eigenvectors()
+        let e = l.eigenvalues()
+        let a = l.tosparse()
+        for c in 0..12 {
+            let x = std.Vec.from_fn(12, { i => v.data[i * 12 + c] })
+            let y = l.times(x)
+            let z = times(a, x)
+            for i in 0..12 { assert std.f64.abs(y[i] - z[i]) < 1e-14 &&  std.f64.abs(y[i] - e[c] * x[i]) < 1e-14 }
+        }
+    }
+}

@@ -1,0 +1,203 @@
+namespace sparselinalg
+
+// A. H. Al-Mohy and N. J. Higham, "A new scaling and squaring algorithm for the matrix exponential", SIAM J. Matrix Anal. Appl. 31 (2009).
+
+/// Weights of the powers in the numerator of the Pade approximant of degree 3, 5, 7, 9 and 13.
+priv fn weights(m: u64) -> Vec<f64> {
+    match m {
+        3 => [120.0, 60.0, 12.0, 1.0],
+        5 => [30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0],
+        7 => [17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0],
+        9 => [17643225600.0, 8821612800.0, 2075673600.0, 302702400.0, 30270240.0, 2162160.0, 110880.0, 3960.0, 90.0, 1.0],
+        _ => [64764752532480000.0, 32382376266240000.0, 7771770303897600.0, 1187353796428800.0, 129060195264000.0, 10559470521600.0, 670442572800.0, 33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0],
+    }
+}
+/// w[from] I + w[from + 2] p[0] + w[from + 4] p[1] ...
+priv fn mixed<T: Number + Copy>(p: [sparse.Csr<T>], w: [f64], from: u64) -> sparse.Csr<T> {
+    let out = scaled(eye<T>(p[0].rows), Number.of(w[from]))
+    for k in 0..p.len() { if from + 2 * k + 2 < w.len() { out = sum_of(out, Number.of(1.0), p[k], Number.of(w[from + 2 * k + 2])) } }
+    out
+}
+/// e to the power of a square matrix. The answer has few zeros unless the matrix falls apart.
+pub fn expm<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> fails { linalg.Error } {
+    let n = a.rows
+    assert a.cols == n
+    if n == 0 { return a.clone() }
+    let a = tidy(a)
+    if n == 1 { return from_full([if a.data.len() > 0 { a.data[0].exp() } else { Number.of(1.0) }], 1, 1) }
+    let (below, _) = spbandwidth(nonzero(a))
+    // sizes of powers are measured for a small matrix and estimated for a large one
+    let exact = n < 200
+    let a2 = product_of(a, a)
+    let d6: f64 = 0.0
+    if !exact {
+        d6 = root(power_size(a2, 3), 6.0)
+        if std.f64.max(root(power_size(a2, 2), 4.0), d6) < 0.01495585217958292 && extra_steps(a, 3) == 0 { return approximant(a, [a2], 3)? }
+    }
+    let a4 = product_of(a2, a2)
+    let d4 = root(norm(a4, .One), 4.0)
+    if !exact && std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(a, 5) == 0 { return approximant(a, [a2, a4], 5)? }
+    let a6 = product_of(a4, a2)
+    d6 = root(norm(a6, .One), 6.0)
+    if exact {
+        if std.f64.max(d4, d6) < 0.01495585217958292 && extra_steps(a, 3) == 0 { return approximant(a, [a2], 3)? }
+        if std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(a, 5) == 0 { return approximant(a, [a2, a4], 5)? }
+    }
+    let d8 = root(if exact { norm(product_of(a6, a2), .One) } else { power_size(a4, 2) }, 8.0)
+    let eta3 = std.f64.max(d6, d8)
+    if eta3 < 0.9504178996162932 && extra_steps(a, 7) == 0 { return approximant(a, [a2, a4, a6], 7)? }
+    if eta3 < 2.097847961257068 && extra_steps(a, 9) == 0 { return approximant(a, [a2, a4, a6, product_of(a6, a2)], 9)? }
+    let d10 = root(if exact { norm(product_of(a4, a6), .One) } else { onenormest_with<T>(n, { x => times(a4, times(a6, x)) }, { x => times_h(a6, times_h(a4, x)) }).est }, 10.0)
+    let eta5 = std.f64.min(eta3, std.f64.max(d8, d10))
+    let s: u64 = if eta5 == 0.0 { 0 } else { std.f64.max(std.f64.ceil(std.f64.log2(eta5 / 4.25)), 0.0).to_u64() }
+    s += extra_steps(scaled(a, Number.of(half_to(s))), 13)
+    let h = half_to(s)
+    let x = approximant(scaled(a, Number.of(h)), [scaled(a2, Number.of(std.f64.pow(h, 2.0))), scaled(a4, Number.of(std.f64.pow(h, 4.0))), scaled(a6, Number.of(std.f64.pow(h, 6.0)))], 13)?
+    if below == 0 { return squared_triangle(x, a, s) }
+    for _ in 0..s { x = product_of(x, x) }
+    x
+}
+priv fn half_to(s: u64) -> f64 { std.f64.pow(2.0, -s.to_f64()) }
+priv fn root(x: f64, of: f64) -> f64 { std.f64.pow(x, 1.0 / of) }
+/// Without the zeros that are written down.
+priv fn nonzero<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> {
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            if !is_zero(a.data[k]) {
+                indices.push(a.indices[k])
+                data.push(a.data[k].own())
+            }
+        }
+        indptr.push(data.len())
+    }
+    sparse.Csr { rows: a.rows, cols: a.cols, indptr, indices, data }
+}
+/// An estimate of the 1-norm of the p-th power.
+priv fn power_size<T: Number + Copy>(a: sparse.Csr<T>, p: u64) -> f64 {
+    onenormest_with<T>(a.rows, { x => over_and_over(a, x, p, false) }, { x => over_and_over(a, x, p, true) }).est
+}
+priv fn over_and_over<T: Number + Copy>(a: sparse.Csr<T>, x: [T], p: u64, turned: bool) -> Vec<T> {
+    let out = owned(x)
+    for _ in 0..p { out = if turned { times_h(a, out) } else { times(a, out) } }
+    out
+}
+/// How many more halvings the rounding of the approximant of degree m asks for.
+@overflow(wrap)
+priv fn extra_steps<T: Number + Copy>(a: sparse.Csr<T>, m: u64) -> u64 {
+    let c = match m {
+        3 => 100800.0,
+        5 => 10059033600.0,
+        7 => 4487938430976000.0,
+        9 => 5914384781877411840000.0,
+        _ => 113250775606021113483283660800000000.0,
+    }
+    let v = std.Vec.filled(a.rows, 1.0f64)
+    for _ in 0..2 * m + 1 {
+        let next = std.Vec.filled(a.rows, 0.0f64)
+        for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { next[a.indices[k]] += a.data[k].size() * v[i] } }
+        v = next
+    }
+    let size = most_of(v)
+    if size == 0.0 { return 0 }
+    let alpha = size / (norm(a, .One) * c)
+    std.f64.max(std.f64.ceil(std.f64.log2(alpha * 9007199254740992.0) / (2.0 * m.to_f64())), 0.0).to_u64()
+}
+/// w[from] a^8 + w[from + 2] a^10 + w[from + 4] a^12 from the second, fourth and sixth power.
+priv fn high_part<T: Number + Copy>(p: [sparse.Csr<T>], w: [f64], from: u64) -> sparse.Csr<T> {
+    let s = sum_of(p[0], Number.of(w[from]), p[1], Number.of(w[from + 2]))
+    product_of(p[2], sum_of(s, Number.of(1.0), p[2], Number.of(w[from + 4])))
+}
+/// (V - U)^-1 (V + U) with U the odd and V the even part of the numerator. `powers` are those of a from the second on, two apart.
+priv fn approximant<T: Number + Copy>(a: sparse.Csr<T>, powers: [sparse.Csr<T>], m: u64) -> sparse.Csr<T> fails { linalg.Error } {
+    let w = weights(m)
+    let (inner_u, inner_v) = if m == 13 {
+        // the powers from the eighth on come from the sixth
+        let low = w[0..8]
+        (sum_of(high_part(powers, w, 9), Number.of(1.0), mixed(powers, low, 1), Number.of(1.0)), sum_of(high_part(powers, w, 8), Number.of(1.0), mixed(powers, low, 0), Number.of(1.0)))
+    } else { (mixed(powers, w, 1), mixed(powers, w, 0)) }
+    let u = product_of(a, inner_u)
+    spsolve_sparse(sum_of(inner_v, Number.of(1.0), u, Number.of(-1.0)), sum_of(inner_v, Number.of(1.0), u, Number.of(1.0)))?
+}
+/// Squares s times the approximant of an upper triangular matrix `t`. The diagonal and the one above it are put right each time (code fragment 2.1).
+priv fn squared_triangle<T: Number + Copy>(x: sparse.Csr<T>, t: sparse.Csr<T>, s: u64) -> sparse.Csr<T> {
+    let n = t.rows
+    let diag = zeros_of<T>(n)
+    let above = zeros_of<T>(n)
+    for i in 0..n { for k in t.indptr[i]..t.indptr[i + 1] { if t.indices[k] == i { diag[i] = t.data[k].own() } else if t.indices[k] == i + 1 { above[i] = t.data[k].own() } } }
+    let ends = Vec.with_capacity<T>(n)
+    for i in 0..n { ends.push(diag[i].grow(half_to(s)).exp()) }
+    let out = with_band(x, ends, [])
+    for step in 0..s {
+        let scale = half_to(s - 1 - step)
+        let ends = Vec.with_capacity<T>(n)
+        for i in 0..n { ends.push(diag[i].grow(scale).exp()) }
+        let next = zeros_of<T>(n)
+        for i in 0..n - 1 {
+            let mean = diag[i].plus(diag[i + 1]).grow(0.5 * scale)
+            let half = diag[i].minus(diag[i + 1]).grow(0.5 * scale)
+            next[i] = above[i].grow(scale).by(exp_sinch(mean, half))
+        }
+        out = with_band(product_of(out, out), ends, next)
+    }
+    out
+}
+/// exp(a) sinh(x) / x
+priv fn exp_sinch<T: Number + Copy>(a: T, x: T) -> T {
+    let one = Number.of<T>(1.0)
+    if x.size() < 0.0135 {
+        let x2 = x.by(x)
+        return a.exp().by(one.plus(x2.grow(1.0 / 6.0).by(one.plus(x2.grow(1.0 / 20.0).by(one.plus(x2.grow(1.0 / 42.0)))))))
+    }
+    a.plus(x).exp().minus(a.minus(x).exp()).over(x.grow(2.0))
+}
+/// `a` with another diagonal, and, unless `above` is empty, with other numbers next to it.
+priv fn with_band<T: Number + Copy>(a: sparse.Csr<T>, diag: [T], above: [T]) -> sparse.Csr<T> {
+    let n = a.rows
+    let indptr: Vec<u64> = [0]
+    let indices = Vec.new<u64>()
+    let data = Vec.new<T>()
+    for i in 0..n {
+        let two = above.len() > 0 && i + 1 < n
+        let end = if two { i + 2 } else { i + 1 }
+        let k = a.indptr[i]
+        while k < a.indptr[i + 1] && a.indices[k] < i {
+            indices.push(a.indices[k])
+            data.push(a.data[k].own())
+            k += 1
+        }
+        indices.push(i)
+        data.push(diag[i].own())
+        if two {
+            indices.push(i + 1)
+            data.push(above[i].own())
+        }
+        while k < a.indptr[i + 1] {
+            if a.indices[k] >= end {
+                indices.push(a.indices[k])
+                data.push(a.data[k].own())
+            }
+            k += 1
+        }
+        indptr.push(data.len())
+    }
+    sparse.Csr { rows: n, cols: n, indptr, indices, data }
+}
+/// a @ a @ ... @ a, by squaring.
+pub fn matrix_power<T: Number + Copy>(a: sparse.Csr<T>, power: u64) -> sparse.Csr<T> {
+    assert a.rows == a.cols
+    if power == 0 { return eye(a.rows) }
+    if power == 1 { return a.clone() }
+    let half = matrix_power(a, power / 2)
+    if power % 2 == 1 { product_of(product_of(a, half), half) } else { product_of(half, half) }
+}
+test "exponential" {
+    let a = from_full([0.0f64, 1.0, 0.0, 0.0], 2, 2)
+    let e = full(expm(a)?)
+    assert e[0] == 1.0 && e[1] == 1.0 && e[2] == 0.0 && e[3] == 1.0
+    let turn = full(expm(from_full([0.0f64, -10.0, 10.0, 0.0], 2, 2))?)
+    assert std.f64.abs(turn[0] - std.f64.cos(10.0)) < 1e-13 && std.f64.abs(turn[2] - std.f64.sin(10.0)) < 1e-13
+    assert full(matrix_power(a, 2)) == [0.0, 0.0, 0.0, 0.0]
+}

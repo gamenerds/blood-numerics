@@ -1,0 +1,236 @@
+namespace sparselinalg
+
+@derive(Copy)
+pub enum Norm {
+    /// the root of the sum of the squares
+    Fro
+    /// the largest sum of a column
+    One
+    /// the smallest sum of a column
+    MinusOne
+    /// the largest sum of a row
+    Inf
+    /// the smallest sum of a row
+    MinusInf
+}
+/// The size of a matrix. The largest singular value, the 2-norm of dense matrices, is `norm_two`.
+pub fn norm<T: Number + Copy>(a: sparse.Csr<T>, kind: Norm = .Fro) -> f64 {
+    match kind {
+        .Fro => length(a.data),
+        .One => most_of(column_sums(a)),
+        .MinusOne => least_of(column_sums(a)),
+        .Inf => most_of(row_sums(a)),
+        .MinusInf => least_of(row_sums(a)),
+    }
+}
+@derive(Copy)
+pub enum Axis {
+    /// one size for each column
+    Columns
+    /// one size for each row
+    Rows
+}
+/// The size of each column or row: the number of numbers for `ord` 0, the largest and the smallest for the infinities, otherwise the
+/// `ord`-th root of the sum of the `ord`-th powers of the numbers that are there.
+@overflow(wrap)
+pub fn norm_axis<T: Number + Copy>(a: sparse.Csr<T>, axis: Axis, ord: f64 = 2.0) -> Vec<f64> {
+    let (lists, long) = if axis is .Rows { (a.rows, a.cols) } else { (a.cols, a.rows) }
+    let out = std.Vec.filled(lists, if ord == -std.f64.INFINITY { std.f64.INFINITY } else { 0.0f64 })
+    let here = std.Vec.filled(lists, 0u64)
+    for i in 0..a.rows {
+        for k in a.indptr[i]..a.indptr[i + 1] {
+            let to = if axis is .Rows { i } else { a.indices[k] }
+            let x = a.data[k].size()
+            here[to] += 1
+            out[to] = if ord == 0.0 { if x != 0.0 { out[to] + 1.0 } else { out[to] } } else if std.f64.is_infinite(ord) {
+                if std.f64.is_nan(x) || std.f64.is_nan(out[to]) { std.f64.NAN } else if ord > 0.0 { std.f64.max(out[to], x) } else { std.f64.min(out[to], x) }
+            } else if ord == 1.0 { out[to] + x } else if ord == 2.0 { out[to] + x * x } else { out[to] + std.f64.pow(x, ord) }
+        }
+    }
+    for j in 0..lists {
+        if std.f64.is_infinite(ord) { if ord < 0.0 && here[j] < long && !std.f64.is_nan(out[j]) { out[j] = 0.0 } } else if ord == 2.0 { out[j] = std.f64.sqrt(out[j]) } else if ord != 0.0 && ord != 1.0 { out[j] = std.f64.pow(out[j], 1.0 / ord) }
+    }
+    out
+}
+@overflow(wrap)
+priv fn column_sums<T: Number + Copy>(a: sparse.Csr<T>) -> Vec<f64> {
+    let out = std.Vec.filled(a.cols, 0.0f64)
+    for k in 0..a.indptr[a.rows] { out[a.indices[k]] += a.data[k].size() }
+    out
+}
+@overflow(wrap)
+priv fn row_sums<T: Number + Copy>(a: sparse.Csr<T>) -> Vec<f64> {
+    let out = std.Vec.filled(a.rows, 0.0f64)
+    for i in 0..a.rows { for x in a.data[a.indptr[i]..a.indptr[i + 1]] { out[i] += x.size() } }
+    out
+}
+priv fn most_of(x: [f64]) -> f64 {
+    assert x.len() > 0
+    let most = x[0]
+    for v in x { if v > most || std.f64.is_nan(v) { most = v } }
+    most
+}
+priv fn least_of(x: [f64]) -> f64 {
+    assert x.len() > 0
+    let least = x[0]
+    for v in x { if v < least || std.f64.is_nan(v) { least = v } }
+    least
+}
+
+/// `t` columns are tried together, at most `itmax` times. `seed` starts the random signs that take the place of columns that say nothing new.
+@derive(Copy)
+pub struct OneNorm { pub t: u64 = 2, pub itmax: u64 = 5, pub seed: u64 = 0 }
+/// `est` is the largest sum of a column that was seen, and seldom less than a third of the largest there is. `v` has a one in the place of that
+/// column and `w` is the column.
+pub struct Estimate<T> { pub est: f64, pub v: Vec<f64>, pub w: Vec<T> }
+
+/// Random signs by the SplitMix64 generator.
+priv struct Signs { state: u64 }
+@overflow(wrap)
+fn Signs.next(mut s: Signs) -> f64 {
+    s.state += 0x9e3779b97f4a7c15
+    let z = s.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    if (z ^ (z >> 31)) & 1 == 1 { 1.0 } else { -1.0 }
+}
+/// An estimate of `norm(a, .One)` that needs only products with vectors.
+pub fn onenormest<T: Number + Copy>(a: sparse.Csr<T>, o: OneNorm = OneNorm {}) -> Estimate<T> {
+    assert a.rows == a.cols
+    onenormest_with<T>(a.rows, { x => times(a, x) }, { x => times_h(a, x) }, o)
+}
+/// The same for an n by n matrix that is known by its products `a` and those of its transposed conjugate, `a_h`.
+/// N. J. Higham and F. Tisseur, "A block algorithm for matrix 1-norm estimation, with an application to 1-norm pseudospectra",
+/// SIAM J. Matrix Anal. Appl. 21 (2000), algorithm 2.4.
+pub fn onenormest_with<T: Number + Copy>(n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, o: OneNorm = OneNorm {}) -> Estimate<T> {
+    let t = o.t
+    assert n > 0 && t > 0
+    if t >= n {
+        let best = Estimate { est: -1.0, v: std.Vec.filled(n, 0.0f64), w: Vec.new<T>() }
+        for j in 0..n {
+            let w = owned(a(unit<T>(n, j)))
+            let s = total(w)
+            if s > best.est || std.f64.is_nan(s) && !std.f64.is_nan(best.est) {
+                for i in 0..n { best.v[i] = if i == j { 1.0 } else { 0.0 } }
+                best.est = s
+                best.w = w
+            }
+        }
+        return best
+    }
+    assert o.itmax >= 2
+    let signs = Signs { state: o.seed }
+    let x = std.Vec.filled(t, std.Vec.filled(n, Number.of<T>(1.0)))
+    for i in 1..t {
+        resample(mut x[i], mut signs)
+        while says_nothing(x, i, []) { resample(mut x[i], mut signs) }
+    }
+    for c in 0..t { grow_all(mut x[c], 1.0 / n.to_f64()) }
+    let old: Vec<Vec<T>> = Vec.new<Vec<T>>()
+    let seen = std.Vec.filled(n, false)
+    let known: u64 = 0
+    let ind = Vec.new<u64>()
+    let est_old: f64 = 0.0
+    let best: u64 = 0
+    let w = Vec.new<T>()
+    let k: u64 = 1
+    loop {
+        let y = Vec.with_capacity<Vec<T>>(t)
+        for c in 0..t { y.push(owned(a(x[c]))) }
+        let est: f64 = -1.0
+        let at: u64 = 0
+        for c in 0..t {
+            let s = total(y[c])
+            if s > est {
+                est = s
+                at = c
+            }
+        }
+        if est > est_old || k == 2 {
+            if k >= 2 { best = ind[at] }
+            w = owned(y[at])
+        }
+        if k >= 2 && est <= est_old { break }
+        est_old = est
+        if k > o.itmax { break }
+        for c in 0..t { for i in 0..n { y[c][i] = sign_of(y[c][i]) } }
+        let same = true
+        for c in 0..t { if !is_among(y[c], old) { same = false } }
+        if same { break }
+        if t > 1 { for c in 0..t { while says_nothing(y, c, old) { resample(mut y[c], mut signs) } } }
+        let h = std.Vec.filled(n, 0.0f64)
+        for c in 0..t {
+            let z = a_h(y[c])
+            for i in 0..n { h[i] = std.f64.max(h[i], z[i].size()) }
+        }
+        old = y
+        if k >= 2 && most_of(h) == h[best] { break }
+        let order = nd.order_of(h)
+        let next = Vec.new<u64>()
+        let late = Vec.new<u64>()
+        for r in 0..std.num.min(t + known, n) {
+            let i = order[n - 1 - r]
+            if seen[i] { late.push(i) } else { next.push(i) }
+        }
+        if t > 1 {
+            let fresh = false
+            for r in 0..t { if !seen[order[n - 1 - r]] { fresh = true } }
+            if !fresh { break }
+            next.append_copy(late)
+        } else { next = [order[n - 1]] }
+        ind = next
+        for c in 0..t { x[c] = unit(n, ind[c]) }
+        for c in 0..t {
+            if !seen[ind[c]] {
+                seen[ind[c]] = true
+                known += 1
+            }
+        }
+        k += 1
+    }
+    let v = std.Vec.filled(n, 0.0f64)
+    v[best] = 1.0
+    Estimate { est: est_old, v, w }
+}
+priv fn unit<T: Number + Copy>(n: u64, at: u64) -> Vec<T> {
+    let out = zeros_of<T>(n)
+    out[at] = Number.of(1.0)
+    out
+}
+@overflow(wrap)
+priv fn total<T: Number + Copy>(x: [T]) -> f64 {
+    let s: f64 = 0.0
+    for v in x { s += v.size() }
+    s
+}
+priv fn sign_of<T: Number + Copy>(x: T) -> T {
+    let size = x.size()
+    if size == 0.0 { Number.of(1.0) } else { x.over(Number.of(size)) }
+}
+priv fn resample<T: Number + Copy>(mut x: [T], mut signs: Signs) { for i in 0..x.len() { x[i] = Number.of(signs.next()) } }
+@overflow(wrap)
+priv fn are_parallel<T: Number + Copy>(a: [T], b: [T]) -> bool {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..a.len() {
+        let p = a[i].by(b[i])
+        re += p.re()
+        im += p.im()
+    }
+    re == a.len().to_f64() && im == 0.0
+}
+priv fn is_among<T: Number + Copy>(x: [T], of: [Vec<T>]) -> bool {
+    for y in of { if are_parallel(x, y) { return true } }
+    false
+}
+/// Whether column i is one of those before it or one of `old`.
+priv fn says_nothing<T: Number + Copy>(x: [Vec<T>], i: u64, old: [Vec<T>]) -> bool { is_among(x[i], x[0..i]) || is_among(x[i], old) }
+
+test "norms" {
+    let a = from_full([1.0f64, -2.0, 0.0, 3.0], 2, 2)
+    assert norm(a, .One) == 5.0 && norm(a, .MinusOne) == 1.0 && norm(a, .Inf) == 3.0 && norm(a, .MinusInf) == 3.0
+    assert norm_axis(a, .Rows, 1.0) == [3.0, 3.0]
+    assert norm_axis(a, .Columns, 0.0) == [1.0, 2.0]
+    assert onenormest(a, t: 1).est == 5.0
+    assert onenormest(a).est == 5.0
+}
