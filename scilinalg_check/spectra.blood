@@ -1,0 +1,93 @@
+namespace scilinalg_check
+
+fn sort_of(c: replay.Case) -> scilinalg.Sort fails { replay.Skip } {
+    if !c.has("sort") || c.get("sort")? is .None { return .None }
+    match c.text("sort", "")? { "lhp" => .LeftHalf, "rhp" => .RightHalf, "iuc" => .InsideCircle, "ouc" => .OutsideCircle, _ => fail .Skip }
+}
+fn wanted(v: fourier.Complex, sort: scilinalg.Sort) -> bool {
+    let size = std.f64.hypot(v.re, v.im)
+    match sort { .None => false, .LeftHalf => v.re < 0.0, .RightHalf => v.re >= 0.0, .InsideCircle => size <= 1.0, .OutsideCircle => size > 1.0 }
+}
+/// The eigenvalues of a triangle with blocks.
+fn values_of<T: scilinalg.Scalar + Copy>(t: nd.Array<T>) -> Vec<fourier.Complex> {
+    let n = t.shape[0]
+    let x = wide(t).data
+    let out = Vec.new<fourier.Complex>()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && x[(i + 1) * n + i].re != 0.0 {
+            let mid = (x[i * n + i].re + x[(i + 1) * n + i + 1].re) / 2.0
+            let gap = (x[i * n + i].re - x[(i + 1) * n + i + 1].re) / 2.0
+            let away = gap * gap + x[(i + 1) * n + i].re * x[i * n + i + 1].re
+            let root = std.f64.sqrt(std.f64.abs(away))
+            out.push(if away < 0.0 { fourier.Complex { re: mid, im: root } } else { fourier.Complex { re: mid + root, im: 0.0 } })
+            out.push(if away < 0.0 { fourier.Complex { re: mid, im: -root } } else { fourier.Complex { re: mid - root, im: 0.0 } })
+            i += 2
+        } else {
+            out.push(x[i * n + i])
+            i += 1
+        }
+    }
+    out
+}
+/// T and Z for A: the product, the form, and the eigenvalues that scipy found.
+fn schur_verdict<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case, a: nd.Array<T>, t: nd.Array<T>, z: nd.Array<T>, want: nd.Array<T>, near: f64, squares: Vec<nd.Array<T>>) -> replay.Verdict {
+    if t.shape != want.shape || z.shape != a.shape { return no("shape") }
+    let ta = each(t)
+    let za = each(z)
+    let aa = each(a)
+    let wa = each(want)
+    for i in 0..ta.len() {
+        if !quasi_triangle(ta[i], !complex_kind<T>()) { return no("form") }
+        // Z of `rsf2csf` is as good as the one that went in
+        let square = mul(za[i], turn(za[i]))
+        if !((if squares.len() > 0 { off(square, squares[i]) } else { off(square, one<T>(square.shape[0])) }) <= NEAR) { return no("Z is not unitary") }
+        if !(off(mul(mul(za[i], ta[i]), turn(za[i])), aa[i]) <= NEAR) { return no("Z T Z^H is not A") }
+        if !same_set(values_of(ta[i]), values_of(wa[i]), near) { return no("eigenvalues") }
+    }
+    .Agrees
+}
+fn spectra<T: Kind + scilinalg.Scalar + Copy>(c: replay.Case) -> replay.Verdict fails { replay.Skip, scilinalg.Error } {
+    match c.name {
+        "hessenberg" => {
+            let f = scilinalg.hessenberg(take<T>(c, "a")?)?
+            verdict(c, if c.flag("calc_q", false)? { .List([Kind.show(f.h), Kind.show(f.q)]) } else { Kind.show(f.h) })
+        }
+        "schur" => {
+            c.only(["a", "output", "sort", "lwork", "overwrite_a", "check_finite"])?
+            let a = take<T>(c, "a")?
+            if c.has("sort") && c.get("sort")? is .Text(t) && t.starts_with("fn:") {
+                // the two functions of scipy's tests
+                let f = if t == "fn:sort" { scilinalg.schur_sorted(a, { v => v.im > 1e-15 })? } else { scilinalg.schur_sorted(a, { v => v.re >= 0.0 })? }
+                if !alike(replay.vi(f.sdim), part(c.want, 2)?) { return no("sdim") }
+                return schur_verdict(c, a, f.t, f.z, read<T>(part(c.want, 0)?)?, 1e-12, [])
+            }
+            let sort = sort_of(c)?
+            let f = scilinalg.schur(a, sort)?
+            if !(sort is .None) {
+                if !alike(replay.vi(f.sdim), part(c.want, 2)?) { return no(replay.difference(replay.vi(f.sdim), part(c.want, 2)?)) }
+                let ts = each(f.t)
+                for i in 0..ts.len() {
+                    let v = values_of(ts[i])
+                    for k in 0..v.len() { if wanted(v[k], sort) != (k.to_i64() < f.sdim.data[i]) { return no("order") } }
+                }
+            }
+            schur_verdict(c, a, f.t, f.z, read<T>(part(c.want, 0)?)?, 1e-12, [])
+        }
+        "rsf2csf" => {
+            let t = take<T>(c, "T")?
+            let z = take<T>(c, "Z")?
+            let f = scilinalg.rsf2csf(t, z)?
+            let ts = each(t)
+            let zs = each(z)
+            let whole = Vec.new<fourier.Complex>()
+            let squares = Vec.new<nd.Array<fourier.Complex>>()
+            for i in 0..ts.len() {
+                squares.push(wide(mul(zs[i], turn(zs[i]))))
+                for x in wide(mul(mul(zs[i], ts[i]), turn(zs[i]))).data { whole.push(x) }
+            }
+            schur_verdict(c, nd.of(f.t.shape, whole), f.t, f.z, part(c.want, 0)?.c()?, 1e-12, squares)
+        }
+        _ => fail .Skip,
+    }
+}
