@@ -145,7 +145,7 @@ priv fn b_pow_real(z: fourier.Complex, p: f64) -> fourier.Complex { b_pow(z, b_c
 
 /// Gauss hypergeometric function 2F1(a, b; c; z) of a complex number.
 pub fn hyp2f1_complex(a: f64, b: f64, c: f64, z: fourier.Complex) -> fourier.Complex {
-    if z.im == 0.0 && z.re < 1.0 && z.re != 0.0 { return b_c(hyp2f1(a, b, c, z.re), 0.0) }
+    if z.im == 0.0 && z.re != 0.0 && (z.re < 1.0 || z.re == 1.0 && (b_is_pole(a) || b_is_pole(b))) { return b_c(hyp2f1(a, b, c, z.re), 0.0) }
     let off: f64 = 0.0
     b_gauss_bounded(a, b, c, z, mut off)
 }
@@ -365,14 +365,29 @@ priv fn b_gauss_by_steps(a: f64, b: f64, c: f64, z: fourier.Complex) -> fourier.
 // Gauss' hypergeometric function of a real number for large parameters, where the way of the Cephes library cancels: every transformation of
 // DLMF 15.8 whose series converges is summed with a bound of its error, and the best is taken.
 
-/// Gauss hypergeometric function 2F1(a, b; c; x).
+/// Gauss hypergeometric function 2F1(a, b; c; x); nan where no way leaves four digits.
 pub fn hyp2f1(a: f64, b: f64, c: f64, x: f64) -> f64 {
+    if x == 1.0 && (b_is_pole(a) || b_is_pole(b)) && !b_is_pole(c) { return b_gauss_end(a, b, c) }
     let loss: f64 = 0.0
     let y = cephes_hyp2f1(a, b, c, x, mut loss)
-    if !(loss > 1e-11) || !std.f64.is_finite(y) { return y }
-    let best = b_gauss_best(a, b, c, x)
+    if !(loss > 1e-11) || x > 1.0 && !b_is_pole(a) && !b_is_pole(b) { return y }
+    let best = b_gauss_best(a, b, c, x, false)
+    if best.off > 1e-11 { best = b_better(best, b_gauss_best(a, b, c, x, true)) }
+    if !std.f64.is_finite(y) { return if best.off < 1e-4 { best.y } else { y } }
     // The bound of a recurrence is far too dark where the recurrence is stable: what the best sum confirms stays.
+    if std.f64.abs(y - best.y) <= 1e-9 * std.f64.abs(y) { return if loss <= best.off { y } else { best.y } }
+    if std.f64.min(loss, best.off) > 1e-4 { return std.f64.NAN }
     if loss <= best.off || std.f64.abs(y - best.y) <= best.off * std.f64.abs(best.y) { y } else { best.y }
+}
+
+/// 2F1(a, b; c; 1) for a whole a or b <= 0 by the theorem of Chu and Vandermonde, dlmf.nist.gov/15.4.24.
+priv fn b_gauss_end(a: f64, b: f64, c: f64) -> f64 {
+    if !b_is_pole(a) || b_is_pole(b) && b > a { return b_gauss_end(b, a, c) }
+    let n = -a
+    if n > 1e5 { return b_four_gammas(c, c - b + n, c + n, c - b) }
+    let y: f64 = 1.0
+    for i in 0..n.to_u64() { y *= (c + i.to_f64() - b) / (c + i.to_f64()) }
+    y
 }
 
 /// A value and a bound of its relative error.
@@ -380,42 +395,54 @@ priv struct Guess { y: f64, off: f64 }
 priv const B_NO_GUESS: Guess = Guess { y: 0.0, off: std.f64.INFINITY }
 priv fn b_better(p: Guess, q: Guess) -> Guess { if q.off < p.off { q.clone() } else { p.clone() } }
 
-priv fn b_gauss_best(a: f64, b: f64, c: f64, x: f64) -> Guess {
+/// The best of all transformations, in simple or in doubled precision. The doubled one takes the first that is good enough, as it is slow.
+priv fn b_gauss_best(a: f64, b: f64, c: f64, x: f64, doubled: bool) -> Guess {
     let rest = 1.0 - x
     let best = B_NO_GUESS.clone()
-    let y = b_gauss_bounded(a, b, c, b_c(x, 0.0), mut best.off).re
-    best = if std.f64.is_finite(y) && best.off < 1.0 { Guess { y, off: best.off } } else { B_NO_GUESS.clone() }
+    let enough = if doubled { 1e-11 } else { 0.0 }
+    if !doubled {
+        let y = b_gauss_bounded(a, b, c, b_c(x, 0.0), mut best.off).re
+        best = if std.f64.is_finite(y) && best.off < 1.0 { Guess { y, off: best.off } } else { B_NO_GUESS.clone() }
+    }
     // the transformations below do not hold for a whole c <= 0
-    if b_is_pole(c) { return b_better(best, b_gauss_guess(a, b, c, x)) }
+    if b_is_pole(c) { return b_better(best, b_gauss_way(doubled, a, b, c, x)) }
+    let ends = b_is_pole(a) || b_is_pole(b)
+    if std.f64.abs(x) < 1.0 || ends {
+        best = b_better(best, b_gauss_way(doubled, a, b, c, x))
+        if best.off < enough { return best }
+    }
     // dlmf.nist.gov/15.8.1
     if std.f64.abs(x) < 1.0 {
-        best = b_better(best, b_gauss_guess(a, b, c, x))
-        best = b_better(best, b_guess_times(b_gauss_guess(c - a, c - b, c, x), std.f64.pow(rest, c - a - b)))
+        best = b_better(best, b_guess_times(b_gauss_way(doubled, c - a, c - b, c, x), std.f64.pow(rest, c - a - b)))
+        if best.off < enough { return best }
     }
     if x < 0.5 {
-        best = b_better(best, b_guess_times(b_gauss_guess(a, c - b, c, x / (x - 1.0)), std.f64.pow(rest, -a)))
-        best = b_better(best, b_guess_times(b_gauss_guess(c - a, b, c, x / (x - 1.0)), std.f64.pow(rest, -b)))
+        best = b_better(best, b_guess_times(b_gauss_way(doubled, a, c - b, c, x / (x - 1.0)), std.f64.pow(rest, -a)))
+        if best.off < enough { return best }
+        best = b_better(best, b_guess_times(b_gauss_way(doubled, c - a, b, c, x / (x - 1.0)), std.f64.pow(rest, -b)))
+        if best.off < enough { return best }
     }
     if x > 0.0 {
         // dlmf.nist.gov/15.8.4 and 15.8.5
-        let p = b_four_gammas(c, c - a - b, c - a, c - b)
-        let q = b_four_gammas(c, a + b - c, a, b) * std.f64.pow(rest, c - a - b)
-        best = b_better(best, b_joined(b_gauss_guess(a, b, a + b - c + 1.0, rest), p, b_gauss_guess(c - a, c - b, c - a - b + 1.0, rest), q))
-        if x > 0.5 {
+        let p = if ends { b_gauss_end(a, b, c) } else { b_four_gammas(c, c - a - b, c - a, c - b) }
+        let q = if ends { 0.0 } else { b_four_gammas(c, a + b - c, a, b) * std.f64.pow(rest, c - a - b) }
+        best = b_better(best, b_joined(b_gauss_way(doubled, a, b, a + b - c + 1.0, rest), p, b_gauss_way(doubled, c - a, c - b, c - a - b + 1.0, rest), q))
+        if x > 0.5 && !(best.off < enough) {
             let back = -rest / x
-            best = b_better(best, b_joined(b_gauss_guess(a, a - c + 1.0, a + b - c + 1.0, back), p * std.f64.pow(x, -a), b_gauss_guess(c - a, 1.0 - a, c - a - b + 1.0, back), q * std.f64.pow(x, a - c)))
+            best = b_better(best, b_joined(b_gauss_way(doubled, a, a - c + 1.0, a + b - c + 1.0, back), p * std.f64.pow(x, -a), b_gauss_way(doubled, c - a, 1.0 - a, c - a - b + 1.0, back), q * std.f64.pow(x, a - c)))
         }
     } else {
         // dlmf.nist.gov/15.8.2 and 15.8.3
         let p = b_four_gammas(c, b - a, b, c - a)
         let q = b_four_gammas(c, a - b, a, c - b)
-        best = b_better(best, b_joined(b_gauss_guess(a, c - b, a - b + 1.0, 1.0 / rest), p * std.f64.pow(rest, -a), b_gauss_guess(b, c - a, b - a + 1.0, 1.0 / rest), q * std.f64.pow(rest, -b)))
-        if x < -1.0 {
-            best = b_better(best, b_joined(b_gauss_guess(a, a - c + 1.0, a - b + 1.0, 1.0 / x), p * std.f64.pow(-x, -a), b_gauss_guess(b, b - c + 1.0, b - a + 1.0, 1.0 / x), q * std.f64.pow(-x, -b)))
+        best = b_better(best, b_joined(b_gauss_way(doubled, a, c - b, a - b + 1.0, 1.0 / rest), p * std.f64.pow(rest, -a), b_gauss_way(doubled, b, c - a, b - a + 1.0, 1.0 / rest), q * std.f64.pow(rest, -b)))
+        if x < -1.0 && !(best.off < enough) {
+            best = b_better(best, b_joined(b_gauss_way(doubled, a, a - c + 1.0, a - b + 1.0, 1.0 / x), p * std.f64.pow(-x, -a), b_gauss_way(doubled, b, b - c + 1.0, b - a + 1.0, 1.0 / x), q * std.f64.pow(-x, -b)))
         }
     }
     best
 }
+priv fn b_gauss_way(doubled: bool, a: f64, b: f64, c: f64, x: f64) -> Guess { if doubled { b_doubled_series([a, b], [c], x) } else { b_gauss_guess(a, b, c, x) } }
 /// The series itself.
 priv fn b_gauss_guess(a: f64, b: f64, c: f64, x: f64) -> Guess {
     let turn = b_gauss_turn(a, b, c, std.f64.abs(x))

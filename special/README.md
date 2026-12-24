@@ -56,9 +56,34 @@ What is here, 339 functions of scipy's list:
 In these places scipy is wrong and this package is not:
 
 - `pro_rad2`, `obl_rad2` and the modified Mathieu functions of high order. The check is their Wronskian.
-- `hyp2f1` for parameters beyond about 15. Of 600 random calls with parameters up to 40, scipy was off by more than 1e-9 in 121 and this package in 5. Up to 80 it was 92 and 12 of 300. The truth was worked out with 400 digits. `hyp2f1_complex` is as good for a real argument below 1. For complex arguments it is only a little better than scipy's: of 300 random calls with parameters up to 40, scipy was off in 51 and this package in 38, and up to 80 in 101 and 86.
+- `hyp1f1`, `hyp0f1`, `hyp2f1`, `hyperu`, `besselpoly`, the parabolic cylinder functions, `gammaln` next to 1 and 2, and the `eval_` functions of a degree that is not whole. The table below tells how often.
 - `hyp1f1` for a < b < 0 and at infinity.
 - `assoc_legendre_p` at 1 and -1, normalised Legendre functions and spherical harmonics from degree 646 on, `lqn` and `lqmn` below -1.
+
+Random calls, many of them with large parameters, against mpmath with 70 digits or more. "Off" is by more than 1e-9 of the value, or `nan`:
+
+| | Calls | scipy off | Off here |
+| --- | --- | --- | --- |
+| `hyp1f1` | 9,526 | 195 | 0 |
+| `hyp0f1` | 2,316 | 843 | 0 |
+| `hyp2f1`, parameters up to 40 | 2,382 | 663 | 0 |
+| `hyp2f1`, parameters up to 80 | 1,965 | 901 | 23, of these 16 `nan` |
+| `hyp2f1`, polynomials at 1 | 2,400 | 21 | 0 |
+| `hyperu` | 2,400 | 260 | 0 |
+| `besselpoly` | 2,400 | 1,320 | 0 |
+| `pbdv` | 4,800 | 438 | 0 |
+| `pbvv` | 4,800 | 610 | 0 |
+| `pbdv_seq` | 4,800 | 498 | 0 |
+| `pbvv_seq` | 4,800 | 1,033 | 0 |
+| `gammaln`, most next to 1 and 2 | 2,400 | 546 | 0 |
+| `eval_chebyt` | 2,400 | 462 | 0 |
+| `eval_chebyu` | 2,400 | 453 | 0 |
+| `eval_legendre` | 2,397 | 369 | 1 |
+| `eval_gegenbauer` | 2,400 | 528 | 1 |
+| `eval_jacobi` | 2,399 | 406 | 0 |
+| `eval_genlaguerre` | 2,400 | 776 | 0 |
+
+- `hyp2f1_complex` is as good as `hyp2f1` for a real argument below 1. For other arguments it is only a little better than scipy's: of 300 random calls with parameters up to 40, scipy was off in 51 and this package in 38, and up to 80 in 101 and 86.
 
 ## How it was checked
 
@@ -89,8 +114,8 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | | scipy's tests | own cases |
 | --- | --- | --- |
 | recorded | 9,019 | 20,443 |
-| same | 7,114 | 20,157 |
-| scipy is wrong | 11 | 286 |
+| same | 7,114 | 20,104 |
+| scipy is wrong | 11 | 339 |
 | functions of the part above | 1,894 | 0 |
 | different | 0 | 0 |
 
@@ -98,11 +123,10 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 
 | | allowed | why |
 | --- | --- | --- |
-| `jn` `jv` `yv` `jvp` `yvp` `hankel2` `hankel2e`, `mathieu_modcem1` `modcem2` `modsem1` `modsem2` | 2e-15 absolute | next to a zero |
-| `pbvv` | 1e-7 | scipy's C++ moves by 6.7e-8 with the compiler's fused multiply-add |
-| `pro_rad1`, `pro_rad1_cv` | 1e-5 | the same, by 8.4e-6 |
+| `jn` `jv` `yv` `jvp` `yvp` `hankel2` `hankel2e`, `mathieu_modcem1` `modcem2` `modsem1` `modsem2`, `eval_chebyt` `eval_sh_chebyt` `eval_chebyc` `eval_chebys` | 2e-15 absolute | next to a zero |
+| `pro_rad1`, `pro_rad1_cv` | 1e-5 | scipy's C++ moves by 8.4e-6 with the compiler's fused multiply-add |
 
-Where scipy is wrong the check compares with the right answer in [`truth.blood`](../special_b_check/truth.blood) and [`truth_more.blood`](../special_b_check/truth_more.blood): sums with 400 digits, Wronskians, Taylor series at the ends. 1,589 of the calls are kept as tests in [`special_b_check`](../special_b_check).
+Where scipy is wrong the check compares with the right answer in [`truth.blood`](../special_b_check/truth.blood) and [`truth_more.blood`](../special_b_check/truth_more.blood): sums with 400 digits, Wronskians, Taylor series at the ends. [`mpmath.txt`](../special_b_check/mpmath.txt) holds 900 more calls with mpmath's answers. 1,589 of the calls are kept as tests in [`special_b_check`](../special_b_check).
 
 ## Speed
 
@@ -145,6 +169,8 @@ The rest: nanoseconds for one call, the best of five runs over many arguments, o
 | `expn(3, x)` | 477 | 280 |
 | `hyp1f1` | 364 | 156 |
 | `hyp2f1` | 288 | 369 |
+| `hyperu` | 2,730 | 27,800 |
+| `pbdv` | 525 | 1,900 |
 | `lambertw` | 599 | 476 |
 | `eval_legendre(20, x)` | 68 | 47 |
 | `sph_harm_y(20, 5, ...)` | 174 | 1,026 |
@@ -164,6 +190,16 @@ Of the 66 timings the slowest against scipy are `hyp1f1` with 2.3 to 2.8 times i
 - `errstate`, `geterr`, `seterr`, `SpecialFunctionWarning` and `SpecialFunctionError`
 - `float32` as a type of its own.
 - The second names of `roots_*`: `p_roots`, `t_roots` and so on.
-- Full digits everywhere. `hyp1f1` with b between two negative whole numbers can lose them for large parameters, as scipy's does: `hyp1f1(-83, -43.4695, 16.694)`. `hyp2f1` with parameters beyond 40 can be wrong altogether, by any factor and without a warning: `hyp2f1(61.8, -79.22, -5.007, 0.816)`. That is rarer than in scipy, but not in the same places: of 9,200 calls that scipy gets right, 94 are off here. `obl_rad2` near x = 1.5 has 4 digits for some orders, such as m = 4, n = 6, c = 0.5.
+- Full digits everywhere. These gaps are known. In most of them scipy is wrong too:
+  - `hyp2f1` with parameters beyond 40 can be off by more than 1e-9, and gives `nan` where no way leaves four digits. scipy gives a number there, right or wrong. `hyp2f1(61.8, -79.22031297, -5.00717189, 0.8162524625233253)` is off by 2.6e-8. Of 9,200 calls with the true answers, 24 are off or `nan` here.
+  - `hyp1f1` for polynomials of a high degree with b below 0 can be `nan`: `hyp1f1(-180, -38.369, 7.022)`.
+  - `hyperu` is `nan` where a is so close to a whole number below 0 that the digits of a do not fix the answer: `hyperu(-22.000000000000913, 23, 0.1614)`. For a below 0 it is also `nan` beyond a = -1e6 and b = 1e6.
+  - `pbdv` and `pbvv` are `nan` for orders of 1e7 and more.
+  - `hyp0f1_complex` is `nan` for v above 171.
+  - `hyp2f1_complex` can be wrong for large parameters, see above. The complex `eval_` functions of a degree that is not whole use it.
+  - `eval_legendre` and `eval_gegenbauer` of a degree that is not whole can be infinite where the value is above 1e298.
+  - `binom(25286136.8, 29)` is off by 4e-8, in scipy too. The same goes for other large n that are not whole.
+  - `jv` of an order below 0 that is not whole can be `inf` where it should be `-inf`: `jv(-55.5438, 3.2388e-6)`. The Hankel functions of a tiny complex argument and an order above 60 are `nan` where they are infinite.
+  - `obl_rad2` near x = 1.5 has 4 digits for some orders, such as m = 4, n = 6, c = 0.5.
 
 The code follows scipy, and with it Cephes, AMOS, Boost.Math, the Faddeeva package and others. Their licences are in [`LICENSE`](LICENSE).

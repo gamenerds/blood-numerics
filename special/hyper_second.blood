@@ -1,0 +1,271 @@
+namespace special
+
+// The confluent hypergeometric function U(a, b, z) of real numbers, z > 0. For a > 0 by the integral dlmf.nist.gov/13.4.4, whose integrand is
+// never below 0; for a < 0 by the recurrences in a and b that start from there. Each way tells how far off it may be.
+
+/// A sum to be multiplied by e^log, and a bound of its relative error.
+priv struct Scaled { y: f64, log: f64, off: f64 }
+
+/// What the integrand is multiplied by, to get several integrals in one go.
+@derive(Copy) priv enum Weight {
+    /// 1
+    Plain,
+    /// z - p / (1 + t): one integration by parts, for a < 1 and p <= 0
+    Parts,
+    /// ((1 + t)^p - 1) / (t (1 + t)^p): without what gives z^-a, for a < 1 and p > 0
+    Rest,
+    /// For (a, b), (a + 1, b), (a, b + 1) and (a + 1, b + 1)
+    Four,
+}
+
+/// U(a, b, z) for z > 0.
+priv fn b_second(a: f64, b: f64, z: f64) -> f64 {
+    if z == std.f64.INFINITY { return if a > 0.0 { 0.0 } else if a == 0.0 { 1.0 } else { std.f64.INFINITY } }
+    if !(std.f64.abs(a) < 1e100 && std.f64.abs(b) < 1e100) { return std.f64.NAN }
+    let whole = b_is_pole(a) || b_is_pole(a - b + 1.0)
+    if z <= 6.0 && !whole && std.f64.abs(a) + std.f64.abs(b) < 60.0 {
+        let direct = b_second_series(a, b, z)
+        if direct.off < 1e-12 { return direct.y }
+    }
+    // dlmf.nist.gov/13.2.40
+    if b < 1.0 {
+        if b_is_pole(a) {
+            let w = b_second_polynomial(a, b, z)
+            if w.off < 1e-12 { return b_times_exp_far(w.y, w.log) }
+        }
+        return b_second_above(a - b + 1.0, 2.0 - b, z, (1.0 - b) * std.f64.ln(z))
+    }
+    b_second_above(a, b, z, 0.0)
+}
+/// e^front U(a, b, z) for b >= 1.
+priv fn b_second_above(a: f64, b: f64, z: f64, front: f64) -> f64 {
+    let log = front - a * std.f64.ln(z)
+    if std.f64.abs(a * (a - b + 1.0)) < 2.0 * z + 40.0 {
+        let far = b_second_far(a, b, z)
+        if far.off < 1e-14 { return b_times_exp_far(far.y, log) }
+    }
+    if a > -0.5 {
+        let w = b_second_integral(a, b, z)
+        // so small that no digit is left to be wrong
+        if w.log + front < -800.0 { return 0.0 }
+        return if w.off < 1e-9 { b_times_exp_far(w.y, w.log + front) } else { std.f64.NAN }
+    }
+    // each step costs time
+    if a < -1e6 || b > 1e6 { return std.f64.NAN }
+    if b_is_pole(a) {
+        let w = b_second_polynomial(a, b, z)
+        return b_times_exp_far(w.y, w.log + front)
+    }
+    let best = b_second_both(a, b, z)
+    if !(best.off < 1e-13) && b >= 2.0 {
+        let (one, next, _, _) = b_second_four(a, b, z)
+        let only = b_second_down(b_second_steps(a), a, b, z, one, next)
+        if !(only.off >= best.off) { best = only }
+    }
+    if best.off < 1e-4 { b_times_exp_far(best.y, best.log + front) } else { std.f64.NAN }
+}
+/// y e^log, where y may be so small or large that e^log leaves the range of numbers and the product does not.
+priv fn b_times_exp_far(y: f64, log: f64) -> f64 {
+    if std.f64.abs(log) < 700.0 || y == 0.0 { return y * std.f64.exp(log) }
+    std.f64.copysign(b_times_exp(1.0, log + std.f64.ln(std.f64.abs(y))), y)
+}
+
+/// The sum of two series around z = 0, dlmf.nist.gov/13.2.42: bad next to a whole b and where the two cancel.
+priv fn b_second_series(a: f64, b: f64, z: f64) -> Guess {
+    let apart = std.f64.abs(b - std.f64.round(b))
+    if apart < 1e-4 { return B_NO_GUESS.clone() }
+    let up = a - b + 1.0
+    let p = b_gamma(1.0 - b) * b_rgamma(up)
+    let q = b_gamma(b - 1.0) * b_rgamma(a) * std.f64.pow(z, 1.0 - b)
+    let y = p + q
+    // the largest term and the largest rounding of a - b + 1 in it
+    let size = std.f64.abs(p) + std.f64.abs(q)
+    let near = std.f64.abs(up - std.f64.round(up))
+    let blur = 1.0 / apart + if up < 0.5 && near > 0.0 { 1.0 / near } else { 0.0 }
+    // from there on no factor changes its sign
+    let past = std.f64.max(std.f64.abs(a), std.f64.abs(b)) + std.f64.abs(up)
+    for i in 0..200 {
+        let k = i.to_f64()
+        p *= (a + k) * z / ((b + k) * (k + 1.0))
+        q *= (up + k) * z / ((2.0 - b + k) * (k + 1.0))
+        y += p + q
+        let now = std.f64.abs(p) + std.f64.abs(q)
+        if now < 1e-17 * std.f64.abs(y) && k > past {
+            let scale = 1.0 + std.f64.abs(a) + std.f64.abs(b)
+            return Guess { y, off: 1e-16 * (4.0 + k + scale * blur) * size / std.f64.abs(y) }
+        }
+        size = std.f64.max(size, now)
+    }
+    B_NO_GUESS.clone()
+}
+/// z^a U(a, b, z) by the expansion for a large z, dlmf.nist.gov/13.7.3. For a whole a or a - b it ends and is exact.
+priv fn b_second_far(a: f64, b: f64, z: f64) -> Guess {
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let size: f64 = 1.0
+    for i in 0..200 {
+        let k = i.to_f64()
+        let next = -term * (a + k) * (a - b + 1.0 + k) / ((k + 1.0) * z)
+        let now = std.f64.abs(next)
+        if now < 1e-17 * std.f64.abs(sum) { return Guess { y: sum, off: 4e-16 * size / std.f64.abs(sum) } }
+        // from here on it only grows
+        if now > std.f64.abs(term) && k > -a && k > b - a { return B_NO_GUESS.clone() }
+        term = next
+        sum += term
+        size = std.f64.max(size, std.f64.max(now, std.f64.abs(sum)))
+    }
+    B_NO_GUESS.clone()
+}
+
+/// U(a, b, z) for a > -0.5 and b >= 1.
+priv fn b_second_integral(a: f64, b: f64, z: f64) -> Scaled {
+    if a >= 1.0 {
+        let (sums, log, off) = b_second_sum(a, b, z, .Plain)
+        return Scaled { y: sums[0], log: log - b_lgam(a), off }
+    }
+    let p = b - a - 1.0
+    let (sums, log, off) = b_second_sum(a + 1.0, b + 1.0, z, if p > 0.0 { .Rest } else { .Parts })
+    log -= b_lgam(a + 1.0)
+    if p <= 0.0 { return Scaled { y: sums[0], log, off } }
+    let front = -a * std.f64.ln(z)
+    let most = std.f64.max(front, log)
+    let (one, two) = (std.f64.exp(front - most), a * sums[0] * std.f64.exp(log - most))
+    Scaled { y: one + two, log: most, off: off * (one + std.f64.abs(two)) / std.f64.abs(one + two) }
+}
+/// The integrals over t of e^(-z t) t^(a - 1) (1 + t)^(b - a - 1), times the weights, without a factor e^log, and their error. The rule is the
+/// trapezoidal one in ln(t): each time the step is halved, the number of right digits doubles.
+priv fn b_second_sum(a: f64, b: f64, z: f64, weight: Weight) -> ([f64; 4], f64, f64) {
+    let p = b - a - 1.0
+    // the peak, where z t^2 + (z - b + 1) t = a
+    let half = z - b + 1.0
+    let root = std.f64.hypot(half, 2.0 * std.f64.sqrt(a) * std.f64.sqrt(z))
+    let t = if half > 0.0 { 2.0 * a / (half + root) } else { (root - half) / (2.0 * z) }
+    let peak = std.f64.ln(t)
+    let log = a * peak + p * std.f64.log1p(t) - z * t
+    let bend = a + p * (t / (1.0 + t)) * (t / (1.0 + t))
+    let step = std.f64.min(1.0 / std.f64.sqrt(bend), 1.0)
+    let sums: [f64; 4] = [0.0; 4]
+    let place = Peak { a, p, z, peak, log }
+    place.side(peak, step, weight, mut sums)
+    place.side(peak - step, -step, weight, mut sums)
+    let off: f64 = 1.0
+    for _ in 0..8 {
+        let old = sums
+        place.side(peak + 0.5 * step, step, weight, mut sums)
+        place.side(peak - 0.5 * step, -step, weight, mut sums)
+        step *= 0.5
+        off = 0.0
+        for i in 0u64..4 { if sums[i] > 0.0 { off = std.f64.max(off, std.f64.abs(2.0 * old[i] / sums[i] - 1.0)) } }
+        if off < 1e-9 { break }
+    }
+    for i in 0u64..4 { sums[i] *= step }
+    let lost = std.f64.abs(a * peak) + std.f64.abs(p * std.f64.log1p(t)) + z * t + std.f64.abs(b_lgam(a))
+    (sums, log, off * off + 2e-16 * (2.0 + lost))
+}
+priv struct Peak { a: f64, p: f64, z: f64, peak: f64, log: f64 }
+/// Adds the values from s on, one every step, until they no longer count.
+priv fn Peak.side(w: Peak, s: f64, step: f64, weight: Weight, mut sums: [f64; 4]) {
+    let s = s
+    for _ in 0..100000 {
+        let t = std.f64.exp(s)
+        let ln = std.f64.log1p(t)
+        let y = std.f64.exp(w.a * s + w.p * ln - w.z * t - w.log)
+        let main = y
+        match weight {
+            .Plain => { sums[0] += y }
+            .Parts => {
+                main = y * (w.z - w.p / (1.0 + t))
+                sums[0] += main
+            }
+            .Rest => {
+                main = -y * std.f64.expm1(-w.p * ln) / t
+                sums[0] += main
+            }
+            .Four => {
+                main = y * (1.0 + t)
+                sums[0] += y
+                sums[1] += y * t / (1.0 + t)
+                sums[2] += main
+                sums[3] += y * t
+            }
+        }
+        // the first of the four is the smallest next to the left end, the third the largest at the right one
+        if main < 1e-18 * sums[0] { return }
+        s += step
+    }
+}
+
+/// How many steps lead from a number in [1, 2) down to a.
+priv fn b_second_steps(a: f64) -> f64 { std.f64.floor(-a) + 2.0 }
+/// U at (c, b), (c + 1, b), (c, b + 1) and (c + 1, b + 1) for the c in [1, 2) that is a whole number above a. The last three come without the
+/// scale of the first.
+priv fn b_second_four(a: f64, b: f64, z: f64) -> (Scaled, f64, f64, f64) {
+    let c = a + b_second_steps(a)
+    let (sums, log, off) = b_second_sum(c, b, z, .Four)
+    (Scaled { y: sums[0], log: log - b_lgam(c), off }, sums[1] / c, sums[2], sums[3] / c)
+}
+/// U(a, b, z) from U(a + n, b, z) and U(a + n + 1, b, z), dlmf.nist.gov/13.3.7. An error runs along: each step adds its own rounding to it,
+/// with the sign that makes it worse.
+priv fn b_second_down(n: f64, a: f64, b: f64, z: f64, start: Scaled, next: f64) -> Scaled {
+    let (u, v, log) = (start.y, next, start.log)
+    let (e, f) = (u, -v)
+    for i in 0..n.to_i64() {
+        let c = a + (n - i.to_f64())
+        let p = 2.0 * c + z - b
+        let q = c * (c - b + 1.0)
+        let error = p * e - q * f
+        f = e
+        e = error + std.f64.copysign(p * u, error)
+        let value = p * u - q * v
+        v = u
+        u = value
+        let size = std.f64.max(std.f64.abs(u), std.f64.abs(v))
+        if size > 1e100 {
+            u /= size
+            v /= size
+            e /= size
+            f /= size
+            log += std.f64.ln(size)
+        }
+    }
+    Scaled { y: u, log, off: start.off + 4e-16 * std.f64.abs(e / u) }
+}
+/// U(a, b, z) for a whole a <= 0.
+priv fn b_second_polynomial(a: f64, b: f64, z: f64) -> Scaled {
+    // the factor of the second start is 0
+    b_second_down(-a, a, b, z, Scaled { y: 1.0, log: 0.0, off: 0.0 }, 0.0)
+}
+/// U(a, b, z) for a broken a < 0 and b >= 1: down in a at a b below 2, where neither solution of the recurrence outgrows the other by much, then
+/// up in b, dlmf.nist.gov/13.3.10.
+priv fn b_second_both(a: f64, b: f64, z: f64) -> Scaled {
+    let steps = std.f64.floor(b)
+    let low = b - steps
+    let n = b_second_steps(a)
+    let (one, one_next, two, two_next) = b_second_four(a, low, z)
+    let first = b_second_down(n, a, low, z, one, one_next)
+    let second = b_second_down(n, a, low + 1.0, z, Scaled { y: two, log: one.log, off: one.off }, two_next)
+    let log = first.log
+    let scale = std.f64.exp(second.log - log)
+    let (u, v) = (second.y * scale, first.y)
+    let (e, f) = (u * second.off, v * first.off)
+    for i in 1..steps.to_i64() {
+        let c = low + i.to_f64()
+        let p = (c - 1.0 + z) / z
+        let q = (c - a - 1.0) / z
+        let error = p * e - q * f
+        f = e
+        e = error + std.f64.copysign(4e-16 * p * u, error)
+        let value = p * u - q * v
+        v = u
+        u = value
+        let size = std.f64.max(std.f64.abs(u), std.f64.abs(v))
+        if size > 1e100 {
+            u /= size
+            v /= size
+            e /= size
+            f /= size
+            log += std.f64.ln(size)
+        }
+    }
+    Scaled { y: u, log, off: std.f64.abs(e / u) }
+}
