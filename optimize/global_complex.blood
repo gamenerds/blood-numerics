@@ -1,0 +1,389 @@
+namespace optimize
+
+// The graph of a box cut into simplices, refined by cutting it to 2^d boxes around the middle of each diagonal: S. C. Endres,
+// C. Sandrock and W. W. Focke, "A simplicial homology algorithm for Lipschitz optimisation", Journal of Global Optimization 72, 2018.
+
+/// What a refinement did to the graph, so that a part of it can be taken back and done again.
+priv enum Deed {
+    /// A new vertex.
+    New(Vec<f64>)
+    /// a and b became neighbours.
+    Join(u64, u64)
+    /// They stopped being so; with the places they had in each other's lists.
+    Part(u64, u64, u64, u64)
+    /// The edge was cut at its middle, which happens once only.
+    Cut(u64, u64, u64)
+    /// Here the refinement can wait.
+    Rest
+}
+/// Vertices with a value each, and who is next to whom.
+struct Complex {
+    n: u64
+    low: Vec<f64>
+    high: Vec<f64>
+    x: Vec<Vec<f64>> = []
+    near: Vec<Vec<u64>> = []
+    f: Vec<f64> = []
+    feasible: u64 = 0
+    /// Whether the vertex is below all its neighbours, and whether that has to be looked up again.
+    least: Vec<bool> = []
+    stale: Vec<bool> = []
+    known: std.Map<Vec<u64>, u64>
+    edges: std.Map<(u64, u64), bool>
+    middles: std.Map<(u64, u64), u64>
+    /// Boxes to be cut, as two opposite corners.
+    boxes: Vec<(u64, u64)> = []
+    begun: bool = false
+    deeds: Vec<Deed> = []
+    later: Vec<Deed> = []
+}
+fn Complex.new(low: [f64], high: [f64]) -> Complex {
+    Complex { n: low.len(), low: low.to_vec(), high: high.to_vec(), known: std.Map.new(), edges: std.Map.new(), middles: std.Map.new() }
+}
+priv fn place_key(x: [f64]) -> Vec<u64> { Vec.from_fn(x.len(), { i => std.f64.to_bits(x[i] + 0.0) }) }
+fn Complex.find(c: Complex, x: [f64]) -> Option<u64> {
+    let key = place_key(x)
+    if c.known.contains(key) { .Some(c.known.get(key) ?? 0) } else { .None }
+}
+/// The vertex at x, made when there is none.
+fn Complex.at(mut c: Complex, x: [f64]) -> u64 {
+    if c.find(x) is .Some(i) { return i }
+    c.make(x)
+    c.deeds.push(.New(x.to_vec()))
+    c.x.len() - 1
+}
+priv fn Complex.make(mut c: Complex, x: [f64]) {
+    c.known.insert(place_key(x), c.x.len())
+    c.x.push(x.to_vec())
+    c.near.push([])
+    c.f.push(std.f64.NAN)
+    c.least.push(false)
+    c.stale.push(true)
+}
+priv fn pair(a: u64, b: u64) -> (u64, u64) { if a < b { (a, b) } else { (b, a) } }
+fn Complex.join(mut c: Complex, a: u64, b: u64) {
+    if a == b || c.edges.contains(pair(a, b)) { return }
+    c.tie(a, b)
+    c.deeds.push(.Join(a, b))
+}
+priv fn Complex.tie(mut c: Complex, a: u64, b: u64) {
+    c.edges.insert(pair(a, b), true)
+    c.near[a].push(b)
+    c.near[b].push(a)
+}
+priv fn Complex.part(mut c: Complex, a: u64, b: u64) {
+    if a == b || !c.edges.contains(pair(a, b)) { return }
+    let (i, j) = c.untie(a, b)
+    c.deeds.push(.Part(a, b, i, j))
+}
+priv fn Complex.untie(mut c: Complex, a: u64, b: u64) -> (u64, u64) {
+    let _ = c.edges.remove(pair(a, b))
+    (forget(mut c.near[a], b), forget(mut c.near[b], a))
+}
+priv fn forget(mut list: Vec<u64>, what: u64) -> u64 {
+    let i: u64 = 0
+    while list[i] != what { i += 1 }
+    let _ = list.remove(i) ?? 0
+    i
+}
+priv fn put_back(mut list: Vec<u64>, at: u64, what: u64) {
+    list.push(what)
+    let i = list.len() - 1
+    while i > at {
+        list.swap(i, i - 1)
+        i -= 1
+    }
+}
+/// Cuts an edge, or what would be one, at its middle.
+priv fn Complex.middle(mut c: Complex, a: u64, b: u64) -> u64 {
+    if c.middles.contains((a, b)) { return c.middles.get((a, b)) ?? 0 }
+    c.part(a, b)
+    let x = Vec.from_fn(c.n, { i => (c.x[b][i] - c.x[a][i]) / 2.0 + c.x[a][i] })
+    let m = c.at(x)
+    c.join(m, a)
+    c.join(m, b)
+    c.middles.insert((a, b), m)
+    c.deeds.push(.Cut(a, b, m))
+    m
+}
+/// The vertex like `a` with its coordinate k that of `top`.
+priv fn Complex.lifted(mut c: Complex, a: u64, k: u64, top: [f64]) -> u64 {
+    let x = c.x[a].clone()
+    x[k] = top[k]
+    c.at(x)
+}
+priv fn Complex.rest(mut c: Complex) { c.deeds.push(.Rest) }
+
+/// Adds `more` vertices.
+fn Complex.refine(mut c: Complex, more: u64) {
+    let wanted = c.x.len() + more
+    while c.x.len() < wanted {
+        let had = c.x.len()
+        if c.later.len() > 0 {
+            for d in std.mem.replace(mut c.later, []) { c.again(d) }
+        } else if !c.begun {
+            c.first_simplices()
+        } else {
+            let (a, b) = c.boxes[0]
+            c.cut_box(a, b)
+        }
+        c.settle(had, wanted)
+    }
+}
+/// Cuts every box once.
+fn Complex.refine_all(mut c: Complex) {
+    if !c.begun { c.first_simplices() } else { for (a, b) in c.boxes.clone() { c.cut_box(a, b) } }
+    c.accept()
+}
+/// Keeps all that was done.
+fn Complex.accept(mut c: Complex) { c.settle(0, 18446744073709551615) }
+priv fn Complex.again(mut c: Complex, d: Deed) {
+    match d {
+        .New(x) => c.make(x),
+        .Join(a, b) => c.tie(a, b),
+        .Part(a, b, _, _) => { let _ = c.untie(a, b) }
+        .Cut(a, b, m) => { c.middles.insert((a, b), m) }
+        .Rest => {}
+    }
+    c.deeds.push(d.clone())
+}
+/// Keeps what was done up to the first rest with `wanted` vertices, and puts off what came after.
+priv fn Complex.settle(mut c: Complex, had: u64, wanted: u64) {
+    let (count, keep) = (had, c.deeds.len())
+    for i in 0..c.deeds.len() {
+        match c.deeds[i] {
+            .New(_) => count += 1,
+            .Rest => if count >= wanted {
+                keep = i + 1
+                break
+            },
+            _ => {}
+        }
+    }
+    let undone = Vec.new<Deed>()
+    while c.deeds.len() > keep {
+        let .Some(d) = c.deeds.try_pop() else { break }
+        c.undo(d)
+        undone.push(d)
+    }
+    while undone.try_pop() is .Some(d) { c.later.push(d) }
+    for d in c.deeds {
+        let (a, b) = match d {
+            .Join(a, b) => (a, b),
+            .Part(a, b, _, _) => (a, b),
+            _ => continue,
+        }
+        c.stale[a] = true
+        c.stale[b] = true
+    }
+    c.deeds = []
+}
+priv fn Complex.undo(mut c: Complex, d: Deed) {
+    match d {
+        .New(x) => {
+            let last = c.x.len() - 1
+            let _ = c.known.remove(place_key(x))
+            c.x.truncate(last)
+            c.near.truncate(last)
+            c.f.truncate(last)
+            c.least.truncate(last)
+            c.stale.truncate(last)
+        }
+        .Join(a, b) => { let _ = c.untie(a, b) }
+        .Part(a, b, i, j) => {
+            c.edges.insert(pair(a, b), true)
+            put_back(mut c.near[b], j, a)
+            put_back(mut c.near[a], i, b)
+        }
+        .Cut(a, b, _) => { let _ = c.middles.remove((a, b)) }
+        .Rest => {}
+    }
+}
+/// The whole box: its corners joined so that the edges make simplices, one variable after the other, and its middle.
+priv fn Complex.first_simplices(mut c: Complex) {
+    let (low, top) = (c.low.clone(), c.high.clone())
+    let first = c.at(low)
+    c.rest()
+    let last = c.at(top)
+    c.join(last, first)
+    c.rest()
+    let side = c.lifted(first, 0, top)
+    c.join(first, side)
+    c.rest()
+    let (down, up): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[first]], [[side]])
+    let slants: Vec<(u64, u64)> = []
+    for k in 1..c.n {
+        let (old_down, old_up) = (down.clone(), up.clone())
+        down.push([])
+        up.push([])
+        for j in 0..k {
+            for i in 0..old_down[j].len() {
+                let (l, u) = (old_down[j][i], old_up[j][i])
+                let al = c.lifted(l, k, top)
+                c.join(l, al)
+                c.rest()
+                let au = c.lifted(u, k, top)
+                c.join(u, au)
+                c.join(al, au)
+                c.join(l, au)
+                slants.push((l, au))
+                down[k].push(l)
+                down[k].push(u)
+                up[k].push(al)
+                up[k].push(au)
+                down[j].push(al)
+                up[j].push(au)
+                c.rest()
+            }
+        }
+        for (a, b) in slants.clone() {
+            let la = c.lifted(a, k, top)
+            let lb = c.lifted(b, k, top)
+            c.join(a, lb)
+            c.join(la, lb)
+            slants.push((a, lb))
+            slants.push((la, lb))
+        }
+    }
+    c.part(first, last)
+    let centre = c.middle(first, last)
+    for v in c.near[first].clone() { c.join(v, centre) }
+    c.rest()
+    c.begun = true
+    c.boxes.push((first, last))
+}
+/// The five corners of a slanted cut: its middle, and the lower and upper ends on both sides.
+@derive(Copy)
+priv struct Slant { middle: u64, l: u64, u: u64, al: u64, au: u64 }
+
+/// Cuts a box at the middles of all its edges, and joins what is new.
+priv fn Complex.cut_box(mut c: Complex, a: u64, b: u64) {
+    let low = Vec.from_fn(c.n, { i => std.num.min(c.x[a][i], c.x[b][i]) })
+    let top = Vec.from_fn(c.n, { i => std.num.max(c.x[a][i], c.x[b][i]) })
+    let first = c.at(low)
+    let last = c.at(top)
+    let centre = c.middle(first, last)
+    let corners = c.near[centre].clone()
+    let side = c.lifted(first, 0, top)
+    let half = c.middle(first, side)
+    c.join(half, centre)
+    c.rest()
+    let (down, mid, up): (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[first]], [[half]], [[side]])
+    let slants: Vec<Slant> = []
+    for k in 1..c.n {
+        let (old_down, old_mid, old_up) = (down.clone(), mid.clone(), up.clone())
+        down.push([])
+        mid.push([])
+        up.push([])
+        for s in slants.clone() { c.cut_slant(s, k, top, centre, mut slants) }
+        for j in 0..k {
+            for i in 0..old_down[j].len() {
+                let (l, m, u) = (old_down[j][i], old_mid[j][i], old_up[j][i])
+                let al = c.lifted(l, k, top)
+                let au = c.lifted(u, k, top)
+                let slant = c.middle(l, au)
+                c.middle(l, u)
+                for v in [centre, m, l, u, al, au] { c.join(slant, v) }
+                c.rest()
+                let ml = c.middle(l, al)
+                c.join(ml, centre)
+                c.join(slant, ml)
+                c.rest()
+                let mu = c.middle(u, au)
+                c.join(mu, centre)
+                c.join(slant, mu)
+                c.rest()
+                let am = c.middle(al, au)
+                c.join(am, centre)
+                c.join(am, slant)
+                slants.push(Slant { middle: slant, l, u, al, au })
+                for v in [l, m, u] { down[k].push(v) }
+                for v in [ml, slant, mu] { mid[k].push(v) }
+                for v in [al, am, au] { up[k].push(v) }
+                for v in [ml, al] { down[j].push(v) }
+                for v in [slant, am] { mid[j].push(v) }
+                for v in [mu, au] { up[j].push(v) }
+                c.rest()
+            }
+        }
+    }
+    for i in 0..c.boxes.len() {
+        if c.boxes[i] == (a, b) {
+            let _ = c.boxes.remove(i) ?? (0, 0)
+            break
+        }
+    }
+    for v in corners { c.boxes.push((centre, v)) }
+    let around = Vec.with_capacity<Vec<u64>>(corners.len())
+    for v in corners { around.push(c.inside(centre, v)) }
+    for i in 0..corners.len() {
+        let m = c.middle(centre, corners[i])
+        for v in around[i] { c.join(m, v) }
+        c.rest()
+    }
+    c.rest()
+}
+/// Repeats a slanted cut on the other side of variable k, and between the sides.
+priv fn Complex.cut_slant(mut c: Complex, s: Slant, k: u64, top: [f64], centre: u64, mut slants: Vec<Slant>) {
+    let over = c.lifted(s.middle, k, top)
+    c.join(over, centre)
+    c.rest()
+    let half = c.middle(s.middle, over)
+    for v in [over, s.l, s.u, s.al, s.au] { c.join(half, v) }
+    c.rest()
+    let raised: Vec<u64> = []
+    for v in [s.l, s.u, s.al, s.au] {
+        let r = c.lifted(v, k, top)
+        c.join(over, r)
+        c.join(half, r)
+        if raised.len() == 2 { c.middle(raised[1], r) }
+        if raised.len() == 3 {
+            c.middle(s.l, r)
+            c.middle(raised[0], r)
+            c.rest()
+            c.rest()
+        }
+        c.rest()
+        raised.push(r)
+    }
+    let r = Slant { middle: over, l: raised[0], u: raised[1], al: raised[2], au: raised[3] }
+    c.join(half, centre)
+    c.rest()
+    let halves: Vec<u64> = []
+    for (v, w) in [(s.l, r.l), (s.u, r.u), (s.al, r.al), (s.au, r.au)] {
+        let m = c.middle(v, w)
+        c.join(half, m)
+        c.rest()
+        halves.push(m)
+    }
+    let all = [s.l, s.u, s.al, s.au, r.l, r.u, r.al, r.au]
+    for i in 0u64..8 { for j in i + 1..8 { c.middle(all[i], all[j]) } }
+    slants.push(r)
+    slants.push(Slant { middle: half, l: halves[0], u: halves[1], al: halves[2], au: halves[3] })
+    slants.push(Slant { middle: half, l: s.l, u: r.l, al: s.au, au: r.au })
+    slants.push(Slant { middle: half, l: s.u, u: r.u, al: s.al, au: r.al })
+}
+/// The neighbours of a or b that are in the box between them.
+priv fn Complex.inside(c: Complex, a: u64, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for end in [a, b] {
+        for v in c.near[end] {
+            let there = true
+            for i in 0..c.n {
+                let (l, h) = (std.num.min(c.x[a][i], c.x[b][i]), std.num.max(c.x[a][i], c.x[b][i]))
+                there = there && l <= c.x[v][i] && c.x[v][i] <= h
+            }
+            if there && !out.contains(v) { out.push(v) }
+        }
+    }
+    out
+}
+/// Whether each vertex is below all its neighbours. One that has been searched from stays so until its neighbours change.
+fn Complex.judge(mut c: Complex, searched: [u64]) {
+    for i in 0..c.x.len() {
+        if !c.stale[i] { continue }
+        c.stale[i] = false
+        c.least[i] = !searched.any({ v => v == i })
+        for v in c.near[i] { if !(c.f[i] < c.f[v]) { c.least[i] = false } }
+    }
+}

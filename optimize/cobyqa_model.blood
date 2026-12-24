@@ -1,0 +1,170 @@
+namespace optimize
+
+// Quadratic models that agree with a function at a few places and whose second derivatives change as little as possible
+// from one to the next: M. J. D. Powell's "derivative-free symmetric Broyden update", as in COBYQA by T. M. Ragonneau and Z. Zhang.
+
+/// The places the models know, seen from `base`, one after the other.
+struct Nodes {
+    n: u64
+    count: u64
+    base: Vec<f64>
+    at: Vec<f64>
+    system: NodeSystem
+}
+/// The equations for a model through all places, taken apart: `inv` holds the inverses of the eigenvalues that are not too
+/// small, `rows` their vectors.
+struct NodeSystem { ready: bool = false, scaling: Vec<f64> = [], inv: Vec<f64> = [], rows: Vec<f64> = [], ill: bool = false }
+
+/// The start, moved so that steps of `radius` fit within the bounds, and one step to each side of it.
+fn nodes_around(x0: [f64], lb: [f64], ub: [f64], radius: f64) -> Nodes {
+    let n = x0.len()
+    let base = x0.to_vec()
+    let count = 2 * n + 1
+    let at = zeros(count * n)
+    for i in 0..n {
+        let low = base[i] <= lb[i] + 0.5 * radius
+        if low { base[i] = lb[i] }
+        if lb[i] + 0.5 * radius < base[i] && base[i] <= lb[i] + radius { base[i] = std.f64.min(lb[i] + radius, ub[i]) }
+        let high = base[i] >= ub[i] - 0.5 * radius
+        if high { base[i] = ub[i] }
+        if base[i] < ub[i] - 0.5 * radius && ub[i] - radius <= base[i] { base[i] = std.f64.max(ub[i] - radius, lb[i]) }
+        at[(i + 1) * n + i] = if high { -radius } else { radius }
+        at[(n + i + 1) * n + i] = if low { 2.0 * radius } else if high { -2.0 * radius } else { -radius }
+    }
+    Nodes { n, count, base, at, system: NodeSystem {} }
+}
+fn Nodes.row(s: Nodes, k: u64) -> [f64] from s { s.at[k * s.n..(k + 1) * s.n] }
+fn Nodes.point(s: Nodes, k: u64) -> Vec<f64> { plus(s.base, s.row(k)) }
+/// The products of every place with v.
+fn Nodes.along(s: Nodes, v: [f64]) -> Vec<f64> { linalg.matvec(s.at, v, s.count, s.n) }
+fn Nodes.put(mut s: Nodes, k: u64, x: [f64]) {
+    for i in 0..s.n { s.at[k * s.n + i] = x[i] - s.base[i] }
+    s.system.ready = false
+}
+fn Nodes.shift(mut s: Nodes, to: [f64]) {
+    let by = minus(to, s.base)
+    for i in 0..s.n { s.base[i] += by[i] }
+    for k in 0..s.count { for i in 0..s.n { s.at[k * s.n + i] -= by[i] } }
+    s.system.ready = false
+}
+fn Nodes.prepare(mut s: Nodes) fails { Error } {
+    if s.system.ready { return }
+    let (n, count) = (s.n, s.count)
+    let size = count + n + 1
+    let scale = EPS
+    for k in 0..count { scale = std.f64.maximum(scale, norm2(s.row(k))) }
+    let near = std.Vec.from_fn(s.at.len(), { i => s.at[i] / scale })
+    let a = zeros(size * size)
+    for i in 0..count {
+        for j in 0..i + 1 {
+            let t = dot(near[i * n..(i + 1) * n], near[j * n..(j + 1) * n])
+            a[i * size + j] = 0.5 * (t * t)
+        }
+        a[count * size + i] = 1.0
+        for j in 0..n { a[(count + 1 + j) * size + i] = near[i * n + j] }
+    }
+    if !all_finite(a) { fail .NotFinite }
+    let r = try { linalg.eigh(a, size)? }
+    if r is .Ok(e) {
+        let q = NodeSystem { ready: true }
+        for i in 0..size { q.scaling.push(if i < count { 1.0 / (scale * scale) } else if i == count { scale * scale } else { scale }) }
+        for i in 0..size {
+            if std.f64.abs(e.values[i]) > EPS {
+                q.inv.push(1.0 / e.values[i])
+                for v in e.rows[i * size..(i + 1) * size] { q.rows.push(v) }
+            } else {
+                q.ill = true
+            }
+        }
+        s.system = q
+    } else {
+        fail .NoConvergence
+    }
+}
+/// The solution for one right side.
+fn NodeSystem.solve(s: NodeSystem, b: [f64]) -> Vec<f64> fails { Error } {
+    let size = b.len()
+    let v = times(b, s.scaling)
+    if !all_finite(v) { fail .NotFinite }
+    let out = zeros(size)
+    for i in 0..s.inv.len() {
+        let row = s.rows[i * size..(i + 1) * size]
+        let by = dot(row, v) * s.inv[i]
+        for j in 0..size { out[j] += by * row[j] }
+    }
+    times(out, s.scaling)
+}
+/// How much the determinant of the equations grows when a place gives way to x, for each place.
+fn Nodes.determinants(mut s: Nodes, x: [f64]) -> Vec<f64> fails { Error } {
+    s.prepare()?
+    let by = minus(x, s.base)
+    let size = s.count + s.n + 1
+    let b = Vec.with_capacity<f64>(size)
+    for v in s.along(by) { b.push(0.5 * (v * v)) }
+    b.push(1.0)
+    for v in by { b.push(v) }
+    let r = s.system.solve(b)?
+    let long = dot(by, by)
+    let beta = 0.5 * (long * long) - dot(b, r)
+    std.Vec.from_fn(s.count, { k =>
+        let alpha: f64 = 0.0
+        for i in 0..s.system.inv.len() {
+            let v = s.system.rows[i * size + k]
+            alpha += v * v * s.system.inv[i]
+        }
+        alpha * s.system.scaling[k] * s.system.scaling[k] * beta + r[k] * r[k]
+    })
+}
+
+/// c + g' d + (d' H d + sum of w[k] (d' node k)^2) / 2 with d = x - base.
+struct Surrogate { c: f64, g: Vec<f64>, w: Vec<f64>, h: Vec<f64> }
+fn Nodes.fit(mut s: Nodes, values: [f64]) -> Surrogate fails { Error } {
+    s.prepare()?
+    let b = values.to_vec()
+    for _ in 0..s.n + 1 { b.push(0.0) }
+    let r = s.system.solve(b)?
+    Surrogate { c: r[s.count], g: r[s.count + 1..].to_vec(), w: r[0..s.count].to_vec(), h: zeros(s.n * s.n) }
+}
+fn Surrogate.value(q: Surrogate, s: Nodes, x: [f64]) -> f64 {
+    let d = minus(x, s.base)
+    q.c + dot(q.g, d) + 0.5 * q.curve(s, d)
+}
+fn Surrogate.curve(q: Surrogate, s: Nodes, d: [f64]) -> f64 {
+    let t = s.along(d)
+    dot(d, linalg.matvec(q.h, d, s.n, s.n)) + dot(q.w, times(t, t))
+}
+fn Surrogate.bend(q: Surrogate, s: Nodes, d: [f64]) -> Vec<f64> {
+    let t = times(q.w, s.along(d))
+    plus(linalg.matvec(q.h, d, s.n, s.n), rows_added(s.at, t, s.count, s.n))
+}
+fn Surrogate.slope(q: Surrogate, s: Nodes, x: [f64]) -> Vec<f64> { plus(q.g, q.bend(s, minus(x, s.base))) }
+/// Adds `by` times the second derivatives of the other.
+fn Surrogate.add_bend(mut q: Surrogate, by: f64, o: Surrogate) {
+    for i in 0..q.h.len() { q.h[i] += by * o.h[i] }
+    for i in 0..q.w.len() { q.w[i] += by * o.w[i] }
+}
+/// After node k moved away from `old`: the model that is off there by `off` is put right. Tells whether the equations were ill-conditioned.
+fn Surrogate.update(mut q: Surrogate, mut s: Nodes, k: u64, old: [f64], off: f64) -> bool fails { Error } {
+    for i in 0..s.n { for j in 0..s.n { q.h[i * s.n + j] += q.w[k] * (old[i] * old[j]) } }
+    q.w[k] = 0.0
+    let values = zeros(s.count)
+    values[k] = off
+    let more = s.fit(values)?
+    q.c += more.c
+    for i in 0..s.n { q.g[i] += more.g[i] }
+    for i in 0..s.count { q.w[i] += more.w[i] }
+    s.system.ill
+}
+/// The same model seen from another base; the nodes must still have the old one.
+fn Surrogate.shift(mut q: Surrogate, s: Nodes, to: [f64]) {
+    let c = q.value(s, to)
+    let g = q.slope(s, to)
+    let by = minus(to, s.base)
+    let v = rows_added(s.at, q.w, s.count, s.n)
+    let sum: f64 = 0.0
+    for w in q.w { sum += w }
+    for i in 0..s.n { v[i] -= 0.5 * by[i] * sum }
+    for i in 0..s.n { for j in 0..s.n { q.h[i * s.n + j] += by[i] * v[j] + by[j] * v[i] } }
+    q.c = c
+    q.g = g
+}

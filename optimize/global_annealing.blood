@@ -1,0 +1,270 @@
+namespace optimize
+
+pub struct DualAnnealing {
+    pub maxiter: u64 = 1000
+    /// The local search; without one L-BFGS-B within the bounds. One of your own has to bring its bounds.
+    pub minimizer: Option<Minimize> = .None
+    /// Above 0.01, at most 5e4.
+    pub initial_temp: f64 = 5230.0
+    /// The search starts from a new place when the temperature has fallen to this share.
+    pub restart_temp_ratio: f64 = 2e-5
+    /// Above 1, at most 3: the larger, the farther the jumps.
+    pub visit: f64 = 2.62
+    /// From -1e4 to -5: the lower, the less often a worse place is taken.
+    pub accept: f64 = -5.0
+    /// The search ends after the local search in which this many calls are reached.
+    pub maxfun: u64 = 10000000
+    pub no_local_search: bool = false
+    pub x0: Option<Vec<f64>> = .None
+}
+/// The place the search is at, the best one, and the best since the last local search.
+priv struct Annealing {
+    n: u64
+    low: Vec<f64>
+    range: Vec<f64>
+    x: Vec<f64>
+    fun: f64
+    best: Vec<f64>
+    best_fun: f64
+    low_x: Vec<f64>
+    low_fun: f64
+    since: u64 = 0
+    patience: u64 = 1000
+    improved: bool = false
+    /// Of the distribution that visits: what does not depend on the temperature.
+    shape: f64
+    spread: f64
+    calls: u64 = 0
+    njev: u64 = 0
+    nhev: u64 = 0
+}
+
+/// The least value of `f` in a box, by generalised simulated annealing with local searches (Y. Xiang and others, "Generalized simulated
+/// annealing for global optimization: the GenSA package", The R Journal 5, 2013). When `f` gives no finite value at 1000 places drawn at
+/// random, the search ends without success.
+pub fn dual_annealing(f: [f64] -> f64 from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DualAnnealing = DualAnnealing {}) -> OptimizeResult {
+    dual_annealing_ask({ (ask: Ask, x: [f64], mut out: Vec<f64>) -> f64 => f(x) }, { x, fun, found => false }, bounds, mut rng, o)
+}
+/// The same where `tell` answers what the local search asks, and `stop(x, fun, found)` sees every new best place and may end the search.
+/// `found` is 0 when a jump found it, 1 when the local search from the best place did, 2 when one from another place did.
+pub fn dual_annealing_ask(
+    tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, stop: ([f64], f64, u64) -> bool from {}, bounds: [(f64, f64)], mut rng: nprand.Generator, o: DualAnnealing = DualAnnealing {},
+) -> OptimizeResult {
+    let n = bounds.len()
+    assert n > 0 && o.restart_temp_ratio > 0.0 && o.restart_temp_ratio < 1.0
+    let (low, high) = split_box(bounds)
+    let (shape, spread) = visiting_shape(o.visit)
+    let a = Annealing {
+        n, range: Vec.from_fn(n, { i => high[i] - low[i] }), low, x: [], fun: std.f64.NAN, best: [], best_fun: std.f64.NAN, low_x: [], low_fun: std.f64.NAN,
+        shape, spread,
+    }
+    let local = o.minimizer ?? Minimize {
+        method: .Some(.LbfgsB(LbfgsB { maxiter: std.num.clamp(6 * n, 100u64, 1000u64) })), lb: a.low.clone(), ub: high.clone(),
+    }
+    if o.x0 is .Some(x) {
+        assert x.len() == n
+        a.x = x.clone()
+    } else { a.x = a.anywhere(high, mut rng) }
+    let trouble = "Stopping algorithm because function create NaN or (+/-) infinity values even with trying new random parameters"
+    if !a.settle(high, tell, mut rng) { return a.result(0, trouble, false) }
+    a.low_x = a.x.clone()
+    a.low_fun = a.fun
+    let nit: u64 = 0
+    let first = std.f64.exp((o.visit - 1.0) * std.f64.ln(2.0)) - 1.0
+    loop {
+        let restart = false
+        for i in 0..o.maxiter {
+            let temperature = o.initial_temp * first / (std.f64.exp((o.visit - 1.0) * std.f64.ln(i.to_f64() + 2.0)) - 1.0)
+            if nit >= o.maxiter { return a.result(nit, "Maximum number of iteration reached", true) }
+            if temperature < o.initial_temp * o.restart_temp_ratio {
+                a.x = a.anywhere(high, mut rng)
+                if !a.settle(high, tell, mut rng) { return a.result(nit, trouble, false) }
+                restart = true
+                break
+            }
+            let end = a.jumps(i, temperature, tell, stop, mut rng, o)
+            if end == "" && !o.no_local_search { end = a.descend(temperature / (i + 1).to_f64(), local, high, tell, stop, mut rng, o) }
+            if end != "" { return a.result(nit, end, false) }
+            nit += 1
+        }
+        if !restart && nit >= o.maxiter { return a.result(nit, "Maximum number of iteration reached", true) }
+    }
+}
+fn split_box(bounds: [(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
+    let (low, high): (Vec<f64>, Vec<f64>) = ([], [])
+    for (l, h) in bounds {
+        assert std.f64.is_finite(l) && std.f64.is_finite(h) && l < h
+        low.push(l)
+        high.push(h)
+    }
+    (low, high)
+}
+priv const CALLED_OFF: str = "Callback function requested to stop early by returning True"
+
+priv fn Annealing.result(a: Annealing, nit: u64, message: str, success: bool) -> OptimizeResult {
+    OptimizeResult {
+        x: a.best.clone(), fun: a.best_fun, nit, nfev: a.calls, njev: a.njev, nhev: a.nhev, success, status: if a.best.len() > 0 { 0 } else { 1 }, message: message.clone(),
+    }
+}
+priv fn Annealing.anywhere(a: Annealing, high: [f64], mut rng: nprand.Generator) -> Vec<f64> { Vec.from_fn(a.n, { i => rng.uniform(a.low[i], high[i]) }) }
+/// The value at x; places are drawn until one has a finite value.
+priv fn Annealing.settle(mut a: Annealing, high: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, mut rng: nprand.Generator) -> bool {
+    let none: Vec<f64> = []
+    for tries in 0u64..1001 {
+        if tries > 0 { a.x = a.anywhere(high, mut rng) }
+        a.fun = tell(.Value, a.x, mut none)
+        a.calls += 1
+        if a.best.len() == 0 {
+            a.best = a.x.clone()
+            a.best_fun = a.fun
+        }
+        if std.f64.is_finite(a.fun) { return true }
+    }
+    false
+}
+priv fn Annealing.take(mut a: Annealing, x: [f64], fun: f64) {
+    a.x = x.to_vec()
+    a.fun = fun
+}
+/// Notes a new best place; true when the search is to end.
+priv fn Annealing.note(mut a: Annealing, x: [f64], fun: f64, found: u64, stop: ([f64], f64, u64) -> bool from {}) -> bool {
+    a.best = x.to_vec()
+    a.best_fun = fun
+    stop(x, fun, found)
+}
+/// A chain of jumps at one temperature: n of all variables, then one of each. Gives why the search ends, or nothing.
+priv fn Annealing.jumps(
+    mut a: Annealing, step: u64, temperature: f64, tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, stop: ([f64], f64, u64) -> bool from {}, mut rng: nprand.Generator, o: DualAnnealing,
+) -> str {
+    let none: Vec<f64> = []
+    let cold = temperature / (step + 1).to_f64()
+    a.since += 1
+    a.improved = step == 0
+    for j in 0..2 * a.n {
+        let x = a.jump(j, temperature, o.visit, mut rng)
+        let fun = tell(.Value, x, mut none)
+        a.calls += 1
+        if fun < a.fun {
+            a.take(x, fun)
+            if fun < a.best_fun {
+                if a.note(x, fun, 0, stop) { return CALLED_OFF }
+                a.improved = true
+                a.since = 0
+            }
+        } else {
+            let r = rng.random()
+            let base = 1.0 - (1.0 - o.accept) * (fun - a.fun) / cold
+            let chance = if base <= 0.0 { 0.0 } else { std.f64.exp(std.f64.ln(base) / (1.0 - o.accept)) }
+            if r <= chance {
+                a.take(x, fun)
+                a.low_x = x
+            }
+            if a.since >= a.patience && (j == 0 || a.fun < a.low_fun) {
+                a.low_fun = a.fun
+                a.low_x = a.x.clone()
+            }
+        }
+        if a.calls >= o.maxfun { return "Maximum number of function call reached during annealing" }
+    }
+    ""
+}
+/// A place far or near from x by the distorted Cauchy-Lorentz distribution. What leaves the box comes in from the other side.
+priv fn Annealing.jump(a: Annealing, j: u64, temperature: f64, visit: f64, mut rng: nprand.Generator) -> Vec<f64> {
+    let far = 1e8
+    let x = a.x.clone()
+    if j >= a.n {
+        let i = j - a.n
+        let d = a.distance(temperature, visit, mut rng)
+        if d > far { d = far * rng.random() } else if d < -far { d = -far * rng.random() }
+        x[i] = a.wrapped(i, d + x[i])
+        return x
+    }
+    let d = Vec.from_fn(a.n, { i => a.distance(temperature, visit, mut rng) })
+    let up = rng.random()
+    let down = rng.random()
+    for i in 0..a.n { x[i] = a.wrapped(i, (if d[i] > far { far * up } else if d[i] < -far { -far * down } else { d[i] }) + x[i]) }
+    x
+}
+priv fn Annealing.wrapped(a: Annealing, i: u64, x: f64) -> f64 {
+    let (low, range) = (a.low[i], a.range[i])
+    let y = ((x - low) % range + range) % range + low
+    if std.f64.abs(y - low) < 1e-10 { y + 1e-10 } else { y }
+}
+/// Page 405 of C. Tsallis and D. A. Stariolo, "Generalized simulated annealing", Physica A 233, 1996.
+priv fn Annealing.distance(a: Annealing, temperature: f64, visit: f64, mut rng: nprand.Generator) -> f64 {
+    let x = rng.standard_normal()
+    let y = rng.standard_normal()
+    let warm = a.shape * std.f64.exp(std.f64.ln(temperature) / (visit - 1.0))
+    x = x * std.f64.exp(-(visit - 1.0) * std.f64.ln(a.spread / warm) / (3.0 - visit))
+    x / std.f64.exp((visit - 1.0) * std.f64.ln(std.f64.abs(y)) / (3.0 - visit))
+}
+priv fn visiting_shape(visit: f64) -> (f64, f64) {
+    assert visit > 1.0 && visit <= 3.0
+    let two = std.f64.exp((4.0 - visit) * std.f64.ln(visit - 1.0))
+    let three = std.f64.exp((2.0 - visit) * std.f64.ln(2.0) / (visit - 1.0))
+    let five = 1.0 / (visit - 1.0) - 0.5
+    let pi = std.f64.PI
+    let six = pi * (1.0 - five) / std.f64.sin(pi * (1.0 - five)) / std.f64.exp(log_gamma(2.0 - five))
+    (std.f64.sqrt(pi) * two / (three * (3.0 - visit)), six)
+}
+/// The logarithm of |gamma(x)| for x of 2 at most, as Cephes works it out: moved to between 2 and 3, where a quotient of polynomials holds.
+priv fn log_gamma(x: f64) -> f64 {
+    let z: f64 = 1.0
+    let p: f64 = 0.0
+    let u = x
+    while u < 2.0 {
+        if u == 0.0 { return std.f64.INFINITY }
+        z /= u
+        p += 1.0
+        u = x + p
+    }
+    z = std.f64.abs(z)
+    if u == 2.0 { return std.f64.ln(z) }
+    let y = x + (p - 2.0)
+    let top: f64 = 0.0
+    for c in [-1378.2515256912086f64, -38801.631513463784, -331612.9927388712, -1162370.974927623, -1721737.0082083966, -853555.6642457654] { top = std.f64.fma(top, y, c) }
+    let low: f64 = 1.0
+    for c in [-351.81570143652345f64, -17064.210665188115, -220528.59055385445, -1139334.4436798252, -2532523.0717758294, -2018891.4143353277] { low = std.f64.fma(low, y, c) }
+    std.f64.ln(z) + y * top / low
+}
+/// Local searches: from the best place when it has just been found, and now and then from the lowest one since. Gives why the search
+/// ends, or nothing.
+priv fn Annealing.descend(
+    mut a: Annealing, cold: f64, local: Minimize, high: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}, stop: ([f64], f64, u64) -> bool from {}, mut rng: nprand.Generator, o: DualAnnealing,
+) -> str {
+    if a.improved {
+        let (x, fun) = a.local_search(a.best.clone(), a.best_fun, local, high, tell)
+        if fun < a.best_fun {
+            a.since = 0
+            if a.note(x, fun, 1, stop) { return CALLED_OFF }
+            a.take(x, fun)
+        }
+        if a.calls >= o.maxfun { return "Maximum number of function call reached during local search" }
+    }
+    if a.since < a.patience { return "" }
+    let (x, fun) = a.local_search(a.low_x.clone(), a.low_fun, local, high, tell)
+    a.low_x = x.clone()
+    a.low_fun = fun
+    a.since = 0
+    a.patience = a.n
+    if fun < a.best_fun {
+        if a.note(x, fun, 2, stop) { return CALLED_OFF }
+        a.take(x, fun)
+    }
+    if a.calls >= o.maxfun { return "Maximum number of function call reached during dual annealing" }
+    ""
+}
+/// Where the local method ends, or the start when that is no better or outside the box.
+priv fn Annealing.local_search(mut a: Annealing, x: [f64], fun: f64, local: Minimize, high: [f64], tell: (Ask, [f64], mut Vec<f64>) -> f64 from {}) -> (Vec<f64>, f64) {
+    let calls: u64 = 0
+    let r = minimize_ask(x, { (ask: Ask, y: [f64], mut out: Vec<f64>) -> f64 =>
+        if ask == .Value { calls += 1 }
+        tell(ask, y, mut out)
+    }, local.clone())
+    a.calls += calls
+    a.njev += r.njev
+    a.nhev += r.nhev
+    let good = std.f64.is_finite(r.fun) && r.fun < fun
+    for i in 0..a.n { good = good && r.x[i] >= a.low[i] && r.x[i] <= high[i] }
+    if good { (r.x.clone(), r.fun) } else { (x.to_vec(), fun) }
+}

@@ -1,0 +1,554 @@
+namespace optimize
+
+// The steps of COBYQA inside a sphere, bounds and linear limits: truncated conjugate gradients along the limits that hold,
+// then an arc on the sphere when it was reached.
+
+const TINY: f64 = 2.2250738585072014e-308
+priv const SAMPLES: f64 = 20.0
+struct StepLimits {
+    lb: Vec<f64>
+    ub: Vec<f64>
+    /// a s <= b, a row for each
+    a: Vec<f64>
+    b: Vec<f64>
+    /// e s = d
+    e: Vec<f64>
+    d: Vec<f64>
+}
+/// The directions along which no limit that holds changes: orthogonal rows.
+struct FreeSpace { n: u64, rows: Vec<f64> }
+fn FreeSpace.held_back(s: FreeSpace) -> u64 { s.n - s.rows.len() / s.n }
+/// The part of v in the space.
+fn FreeSpace.part(s: FreeSpace, v: [f64]) -> Vec<f64> { rows_added(s.rows, linalg.matvec(s.rows, v, s.rows.len() / s.n, s.n), s.rows.len() / s.n, s.n) }
+/// The space at right angles to the given rows, by reflections with the longest row first.
+fn space_beside(move rows: Vec<f64>, n: u64) -> FreeSpace {
+    let m = rows.len() / n
+    let steps = std.num.min(m, n)
+    let q = linalg.identity(n)
+    let order = std.Vec.from_fn(m, { i => i })
+    let diag = Vec.new<f64>()
+    for k in 0..steps {
+        let best = k
+        let most: f64 = -1.0
+        for i in k..m {
+            let r = rows[order[i] * n + k..(order[i] + 1) * n]
+            let long = dot(r, r)
+            if long > most {
+                most = long
+                best = i
+            }
+        }
+        order.swap(k, best)
+        let to = order[k] * n
+        let v = rows[to + k..to + n].to_vec()
+        let long = norm2(v)
+        diag.push(long)
+        if long == 0.0 { continue }
+        let head = if v[0] > 0.0 { -long } else { long }
+        v[0] -= head
+        let half = 0.5 * dot(v, v)
+        for i in k + 1..m {
+            let at = order[i] * n + k
+            let by = dot(rows[at..at + v.len()], v) / half
+            for j in 0..v.len() { rows[at + j] -= by * v[j] }
+        }
+        rows[to + k] = head
+        // the columns of q turn, which are kept as rows
+        for i in 0..n {
+            let by: f64 = 0.0
+            for j in 0..v.len() { by += v[j] * q[(k + j) * n + i] }
+            v_turn(mut q, v, by / half, k, n, i)
+        }
+    }
+    let act: u64 = 0
+    for k in 0..steps {
+        let to = order[k] * n
+        if diag[k] >= 10.0 * EPS * n.to_f64() * norm2(rows[to..to + k + 1]) { act += 1 }
+    }
+    FreeSpace { n, rows: q[act * n..].to_vec() }
+}
+@inline priv fn v_turn(mut q: [f64], v: [f64], by: f64, k: u64, n: u64, i: u64) { for j in 0..v.len() { q[(k + j) * n + i] -= by * v[j] } }
+
+/// How far along `sd` until the length is `delta`.
+priv fn to_sphere(step: [f64], sd: [f64], delta: f64) -> Option<f64> {
+    let along_step = dot(step, sd)
+    let long = dot(sd, sd)
+    let left = delta * delta - dot(step, step)
+    let root = std.f64.sqrt(std.f64.max(along_step * along_step + long * left, 0.0))
+    if along_step <= 0.0 && long > TINY * std.f64.abs(root - along_step) { return .Some(std.f64.max((root - along_step) / long, 0.0)) }
+    if std.f64.abs(root + along_step) > TINY * left { return .Some(std.f64.max(left / (root + along_step), 0.0)) }
+    .None
+}
+/// How far along `sd` until each number, still `room` away, meets its limit; `side` is -1 for a lower one.
+priv fn line_shares(room: [f64], sd: [f64], side: f64, free: [bool]) -> Vec<f64> {
+    std.Vec.from_fn(room.len(), { i =>
+        let speed = side * sd[i]
+        if free[i] && std.f64.is_finite(room[i]) && speed > TINY * std.f64.abs(room[i]) { std.f64.max(room[i] / speed, 0.0) } else { std.f64.INFINITY }
+    })
+}
+/// The same along an arc that turns `part` into `sd`, as the tangent of half the angle, at most 1.
+priv fn arc_shares(room: [f64], part: [f64], sd: [f64], side: f64, free: [bool]) -> Vec<f64> {
+    std.Vec.from_fn(room.len(), { i =>
+        let out: f64 = 1.0
+        if free[i] {
+            let t = sd[i] * sd[i] - room[i] * (room[i] + 2.0 * side * part[i])
+            if t > 0.0 {
+                t = std.f64.sqrt(t) + side * sd[i]
+                if t > TINY * room[i] { out = std.f64.min(1.0, room[i] / t) }
+            }
+        }
+        out
+    })
+}
+priv fn least_of(a: [f64], start: f64) -> f64 {
+    let out = start
+    for v in a { out = std.f64.min(out, v) }
+    out
+}
+/// Where the least number is; everywhere it is, or only at the first place.
+priv fn places_of_least(a: [f64], only_first: bool) -> Vec<u64> {
+    let least = least_of(a, std.f64.INFINITY)
+    let out = Vec.new<u64>()
+    for i in 0..a.len() { if a[i] <= least && !(only_first && out.len() > 0) { out.push(i) } }
+    out
+}
+priv fn put_on(mut step: [f64], mut free: [bool], edge: [f64], which: [u64]) {
+    for i in which {
+        step[i] = edge[i]
+        free[i] = false
+    }
+}
+priv fn let_none(mut free: [bool], which: [u64]) { for i in which { free[i] = false } }
+priv fn clipped_along(step: [f64], by: f64, sd: [f64], l: StepLimits) -> Vec<f64> { std.Vec.from_fn(step.len(), { i => held(step[i] + by * sd[i], l.lb[i], l.ub[i]) }) }
+priv fn where_free(a: [f64], free: [bool]) -> Vec<f64> { std.Vec.from_fn(a.len(), { i => if free[i] { a[i] } else { 0.0 } }) }
+priv fn both(a: [bool], b: [bool]) -> Vec<bool> { std.Vec.from_fn(a.len(), { i => a[i] && b[i] }) }
+priv fn count_of(a: [bool]) -> u64 {
+    let out: u64 = 0
+    for v in a { if v { out += 1 } }
+    out
+}
+priv fn over_zero(a: [f64]) -> Vec<f64> { std.Vec.from_fn(a.len(), { i => std.f64.max(a[i], 0.0) }) }
+/// Tangents of half the angle, evenly up to `most`, more of them for a longer arc.
+priv fn arc_samples(most: f64) -> Vec<f64> {
+    let count = std.f64.trunc((SAMPLES - 3.0) * most + 3.0)
+    let from = most / count
+    let by = (most - from) / (count - 1.0)
+    let out = Vec.new<f64>()
+    let i: f64 = 0.0
+    while i < count - 1.0 {
+        out.push(from + i * by)
+        i += 1.0
+    }
+    out.push(most)
+    out
+}
+priv fn sine(t: f64) -> f64 { 2.0 * t / (1.0 + t * t) }
+priv fn cosine(t: f64) -> f64 { (1.0 - t * t) / (1.0 + t * t) }
+/// The place of the largest gain, none when no gain is above 0.
+priv fn best_gain(a: [f64]) -> Option<u64> {
+    let out: u64 = 0
+    let any = false
+    for i in 0..a.len() {
+        if !(a[i] <= 0.0) { any = true }
+        if a[i] > a[out] { out = i }
+    }
+    if any { .Some(out) } else { .None }
+}
+/// The direction in the plane of the step and the gradient at right angles to the step, as long as it; none when it would not help.
+priv fn arc_direction(part: [f64], grad_part: [f64], gained: f64) -> Option<(Vec<f64>, f64, f64)> {
+    let step_sq = dot(part, part)
+    let grad_step = dot(grad_part, part)
+    let fall = -std.f64.sqrt(std.f64.max(step_sq * dot(grad_part, grad_part) - grad_step * grad_step, 0.0))
+    let sd = std.Vec.from_fn(part.len(), { i => grad_step * part[i] - step_sq * grad_part[i] })
+    if fall >= -1e-8 * gained { return .None }
+    for v in sd { if fall >= -TINY * std.f64.abs(v) { return .None } }
+    .Some((scaled(sd, -1.0 / fall), grad_step, fall))
+}
+/// A step that makes g's + s'Hs/2 small within the bounds; `bend` gives H v.
+fn step_in_bounds(g: [f64], l: StepLimits, delta: f64, bend: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = g.len()
+    let grad = g.to_vec()
+    let free = std.Vec.from_fn(n, { i => (l.lb[i] < 0.0 || grad[i] < 0.0) && (l.ub[i] > 0.0 || grad[i] > 0.0) })
+    let step = zeros(n)
+    let sd = scaled(where_free(grad, free), -1.0)
+    let k = 0
+    let gained: f64 = 0.0
+    let on_sphere = false
+    while k < count_of(free) {
+        let fall = dot(grad, sd)
+        if fall >= -10.0 * EPS * n.to_f64() * std.f64.max(1.0, norm2(grad)) { break }
+        let far = to_sphere(step, sd, delta) ?? -1.0
+        if far < 0.0 || -far * fall <= 1e-8 * gained { break }
+        let turned = bend(sd)
+        let curve = dot(sd, turned)
+        let by = std.f64.min(far, if curve > TINY * std.f64.abs(fall) { std.f64.max(-fall / curve, 0.0) } else { std.f64.INFINITY })
+        if -by * (fall + 0.5 * by * curve) <= 1e-8 * gained { break }
+        let low = line_shares(minus(step, l.lb), sd, -1.0, free)
+        let high = line_shares(minus(l.ub, step), sd, 1.0, free)
+        let (to_low, to_high) = (least_of(low, std.f64.INFINITY), least_of(high, std.f64.INFINITY))
+        let wall = std.f64.min(to_low, to_high)
+        by = std.f64.min(by, wall)
+        if by > 0.0 {
+            step = clipped_along(step, by, sd, l)
+            grad = along(grad, by, turned)
+            gained -= by * (fall + 0.5 * by * curve)
+        }
+        if by < std.f64.min(far, wall) {
+            let rest = where_free(grad, free)
+            sd = along(scaled(rest, -1.0), dot(rest, turned) / curve, sd)
+            k += 1
+            continue
+        }
+        on_sphere = by >= far
+        if to_low <= by { put_on(mut step, mut free, l.lb, places_of_least(low, !on_sphere)) }
+        if to_high <= by && (on_sphere || to_low > by) { put_on(mut step, mut free, l.ub, places_of_least(high, !on_sphere)) }
+        if on_sphere { break }
+        sd = scaled(where_free(grad, free), -1.0)
+        k = 0
+    }
+    if !on_sphere { return step }
+    let before = step.clone()
+    while count_of(free) > 0 {
+        let part = where_free(step, free)
+        if arc_direction(part, where_free(grad, free), gained) is .Some(d) {
+            let (sd, grad_step, fall) = d
+            let low = arc_shares(over_zero(minus(step, l.lb)), part, sd, -1.0, free)
+            let high = arc_shares(over_zero(minus(l.ub, step)), part, sd, 1.0, free)
+            let (to_low, to_high) = (least_of(low, 1.0), least_of(high, 1.0))
+            let most = std.f64.min(to_low, to_high)
+            let turned_step = bend(step)
+            let turned = bend(sd)
+            let curve_step = dot(step, turned_step)
+            let curve = dot(sd, turned)
+            let mixed = dot(step, turned)
+            let t = arc_samples(most)
+            let gain = std.Vec.from_fn(t.len(), { i => sine(t[i]) * (grad_step * t[i] - fall - t[i] * curve_step + sine(t[i]) * (t[i] * mixed - 0.5 * (curve - curve_step))) })
+            let i = best_gain(gain) ?? t.len()
+            if i == t.len() { break }
+            for j in 0..n { if free[j] { step[j] = cosine(t[i]) * step[j] + sine(t[i]) * sd[j] } }
+            grad = along(along(grad, cosine(t[i]) - 1.0, turned_step), sine(t[i]), turned)
+            gained += gain[i]
+            if !(most < 1.0 && i == t.len() - 1) { break }
+            if to_low <= most { put_on(mut step, mut free, l.lb, places_of_least(low, false)) }
+            if to_high <= most { put_on(mut step, mut free, l.ub, places_of_least(high, false)) }
+        } else {
+            break
+        }
+    }
+    if dot(g, step) + 0.5 * dot(step, bend(step)) > dot(g, before) + 0.5 * dot(before, bend(before)) { return before }
+    step
+}
+/// The rows of the limits that hold; every bound is a row of the identity.
+priv fn StepLimits.holding(l: StepLimits, free_low: [bool], free_high: [bool], free_a: [bool]) -> Vec<f64> {
+    let n = l.lb.len()
+    let out = l.e.clone()
+    for i in 0..free_a.len() { if !free_a[i] { for v in l.a[i * n..(i + 1) * n] { out.push(v) } } }
+    for i in 0..n { if !free_low[i] { for j in 0..n { out.push(if i == j { -1.0 } else { 0.0 }) } } }
+    for i in 0..n { if !free_high[i] { for j in 0..n { out.push(if i == j { 1.0 } else { 0.0 }) } } }
+    out
+}
+fn StepLimits.space(l: StepLimits, free_low: [bool], free_high: [bool], free_a: [bool]) -> FreeSpace { space_beside(l.holding(free_low, free_high, free_a), l.lb.len()) }
+/// The same within linear limits too, which 0 must keep to.
+fn step_in_limits(g: [f64], l: StepLimits, delta: f64, bend: [f64] -> Vec<f64> from {}) -> Vec<f64> {
+    let n = g.len()
+    let m = l.b.len()
+    let grad = g.to_vec()
+    let free_low = std.Vec.from_fn(n, { i => l.lb[i] < 0.0 || grad[i] < 0.0 })
+    let free_high = std.Vec.from_fn(n, { i => l.ub[i] > 0.0 || grad[i] > 0.0 })
+    let slopes = linalg.matvec(l.a, grad, m, n)
+    let free_a = std.Vec.from_fn(m, { i => l.b[i] > 0.0 || slopes[i] > 0.0 })
+    let space = l.space(free_low, free_high, free_a)
+    let step = zeros(n)
+    let sd = scaled(space.part(grad), -1.0)
+    let room = l.b.clone()
+    let k = 0
+    let gained: f64 = 0.0
+    let on_sphere = false
+    while k < n - space.held_back() {
+        let fall = dot(grad, sd)
+        if fall >= -10.0 * EPS * n.to_f64() * std.f64.max(1.0, norm2(grad)) { break }
+        let far = to_sphere(step, sd, delta) ?? -1.0
+        if far < 0.0 || -far * fall <= 1e-8 * gained { break }
+        let turned = bend(sd)
+        let curve = dot(sd, turned)
+        let by = std.f64.min(far, if curve > TINY * std.f64.abs(fall) { std.f64.max(-fall / curve, 0.0) } else { std.f64.INFINITY })
+        if -by * (fall + 0.5 * by * curve) <= 1e-8 * gained { break }
+        let low = line_shares(minus(step, l.lb), sd, -1.0, free_low)
+        let high = line_shares(minus(l.ub, step), sd, 1.0, free_high)
+        let speed = linalg.matvec(l.a, sd, m, n)
+        let over = line_shares(room, speed, 1.0, free_a)
+        let (to_low, to_high, to_a) = (least_of(low, std.f64.INFINITY), least_of(high, std.f64.INFINITY), least_of(over, std.f64.INFINITY))
+        let wall = std.f64.min(std.f64.min(to_low, to_high), to_a)
+        by = std.f64.min(by, wall)
+        if by > 0.0 {
+            step = clipped_along(step, by, sd, l)
+            grad = along(grad, by, turned)
+            room = over_zero(along(room, -by, speed))
+            gained -= by * (fall + 0.5 * by * curve)
+        }
+        if by < std.f64.min(far, wall) {
+            let rest = space.part(grad)
+            sd = along(scaled(rest, -1.0), dot(rest, turned) / curve, sd)
+            k += 1
+            continue
+        }
+        on_sphere = by >= far
+        if to_low <= by { put_on(mut step, mut free_low, l.lb, places_of_least(low, !on_sphere)) }
+        if to_high <= by && (on_sphere || to_low > by) { put_on(mut step, mut free_high, l.ub, places_of_least(high, !on_sphere)) }
+        if to_a <= by && (on_sphere || to_low > by && to_high > by) { let_none(mut free_a, places_of_least(over, !on_sphere)) }
+        space = l.space(free_low, free_high, free_a)
+        if on_sphere { break }
+        sd = scaled(space.part(grad), -1.0)
+        k = 0
+    }
+    if !on_sphere { return step }
+    let before = step.clone()
+    while space.held_back() < n {
+        let part = space.part(step)
+        if arc_direction(part, space.part(grad), gained) is .Some(d) {
+            let (sd, grad_step, fall) = d
+            let low = arc_shares(over_zero(minus(step, l.lb)), part, sd, -1.0, free_low)
+            let high = arc_shares(over_zero(minus(l.ub, step)), part, sd, 1.0, free_high)
+            let speed_step = linalg.matvec(l.a, part, m, n)
+            let speed = linalg.matvec(l.a, sd, m, n)
+            let over = arc_shares(room, speed_step, speed, 1.0, free_a)
+            let (to_low, to_high, to_a) = (least_of(low, 1.0), least_of(high, 1.0), least_of(over, 1.0))
+            let most = std.f64.min(std.f64.min(to_low, to_high), to_a)
+            let turned_step = bend(part)
+            let turned = bend(sd)
+            let curve_step = dot(part, turned_step)
+            let curve = dot(sd, turned)
+            let mixed = dot(part, turned)
+            let t = arc_samples(most)
+            // the mixed term counts twice in COBYQA; that only moves the choice among the samples, as the better of the two steps is taken in the end
+            let gain = std.Vec.from_fn(t.len(), { i => sine(t[i]) * (grad_step * t[i] - fall - sine(t[i]) * (0.5 * (t[i] * t[i]) * curve_step - 2.0 * t[i] * mixed + 0.5 * curve)) })
+            let i = best_gain(gain) ?? t.len()
+            if i == t.len() { break }
+            let less = cosine(t[i]) - 1.0
+            step = clipped_along(along(step, less, part), sine(t[i]), sd, l)
+            grad = along(along(grad, less, turned_step), sine(t[i]), turned)
+            room = over_zero(along(along(room, -less, speed_step), -sine(t[i]), speed))
+            gained += gain[i]
+            if !(most < 1.0 && i == t.len() - 1) { break }
+            if to_low <= most { put_on(mut step, mut free_low, l.lb, places_of_least(low, false)) }
+            if to_high <= most { put_on(mut step, mut free_high, l.ub, places_of_least(high, false)) }
+            if to_a <= most { let_none(mut free_a, places_of_least(over, false)) }
+            space = l.space(free_low, free_high, free_a)
+        } else {
+            break
+        }
+    }
+    if dot(g, step) + 0.5 * dot(step, bend(step)) > dot(g, before) + 0.5 * dot(before, bend(before)) { return before }
+    step
+}
+/// The rows that hold for a step s and slacks v: a s - v <= b, v >= 0 and the bounds.
+priv fn StepLimits.slack_space(l: StepLimits, free_low: [bool], free_high: [bool], free_v: [bool], free_a: [bool]) -> FreeSpace {
+    let n = l.lb.len()
+    let m = l.b.len()
+    let out = Vec.new<f64>()
+    for i in 0..m {
+        if free_a[i] { continue }
+        for v in l.a[i * n..(i + 1) * n] { out.push(v) }
+        for j in 0..m { out.push(if i == j { -1.0 } else { 0.0 }) }
+    }
+    for i in 0..m { if !free_v[i] { for j in 0..n + m { out.push(if j == n + i { -1.0 } else { 0.0 }) } } }
+    for i in 0..n { if !free_low[i] { for j in 0..n + m { out.push(if i == j { -1.0 } else { 0.0 }) } } }
+    for i in 0..n { if !free_high[i] { for j in 0..n + m { out.push(if i == j { 1.0 } else { 0.0 }) } } }
+    space_beside(out, n + m)
+}
+/// What a step leaves broken: a s - b where it is above 0, then e s - d.
+fn StepLimits.broken(l: StepLimits, step: [f64]) -> Vec<f64> {
+    let n = step.len()
+    let out = over_zero(minus(linalg.matvec(l.a, step, l.b.len(), n), l.b))
+    for v in minus(linalg.matvec(l.e, step, l.d.len(), n), l.d) { out.push(v) }
+    out
+}
+priv fn StepLimits.broken_slope(l: StepLimits, step: [f64]) -> Vec<f64> {
+    let n = step.len()
+    let off = l.broken(step)
+    let m = l.b.len()
+    plus(rows_added(l.a, off[0..m], m, n), rows_added(l.e, off[m..], l.d.len(), n))
+}
+/// A step within the bounds that breaks the linear limits as little as it can.
+fn step_to_limits(l: StepLimits, delta: f64) -> Vec<f64> {
+    let n = l.lb.len()
+    let m = l.b.len()
+    let me = l.d.len()
+    let grad = scaled(rows_added(l.e, l.d, me, n), -1.0)
+    for v in l.b { grad.push(std.f64.max(0.0, -v)) }
+    let free_low = std.Vec.from_fn(n, { i => l.lb[i] < 0.0 || grad[i] < 0.0 })
+    let free_high = std.Vec.from_fn(n, { i => l.ub[i] > 0.0 || grad[i] > 0.0 })
+    let slopes = minus(linalg.matvec(l.a, grad[0..n], m, n), grad[n..])
+    let free_v = std.Vec.from_fn(m, { i => l.b[i] < 0.0 })
+    let free_a = std.Vec.from_fn(m, { i => l.b[i] > 0.0 || slopes[i] > 0.0 })
+    let space = l.slack_space(free_low, free_high, free_v, free_a)
+    let delta_v = std.f64.sqrt(dot(l.d, l.d) + dot(grad[n..], grad[n..]))
+    let step = zeros(n)
+    let sd = scaled(space.part(grad), -1.0)
+    let room = plus(l.b, grad[n..])
+    let k = 0
+    let gained: f64 = 0.0
+    let on_sphere = false
+    while k < n + m - space.held_back() {
+        let fall = dot(grad, sd)
+        if fall >= -10.0 * EPS * n.to_f64() * std.f64.max(1.0, norm2(grad)) { break }
+        let far = std.f64.min(to_sphere(step, sd[0..n], delta) ?? std.f64.INFINITY, to_sphere(grad[n..], sd[n..], delta_v) ?? std.f64.INFINITY)
+        if -far * fall <= 1e-8 * gained { break }
+        let turned = rows_added(l.e, linalg.matvec(l.e, sd[0..n], me, n), me, n)
+        for v in sd[n..] { turned.push(v) }
+        let curve = dot(sd, turned)
+        let by = std.f64.min(far, if curve > TINY * std.f64.abs(fall) { std.f64.max(-fall / curve, 0.0) } else { std.f64.INFINITY })
+        if -by * (fall + 0.5 * by * curve) <= 1e-8 * gained { break }
+        let low = line_shares(minus(step, l.lb), sd[0..n], -1.0, free_low)
+        let high = line_shares(minus(l.ub, step), sd[0..n], 1.0, free_high)
+        let slack = line_shares(grad[n..], sd[n..], -1.0, free_v)
+        let speed = minus(linalg.matvec(l.a, sd[0..n], m, n), sd[n..])
+        let over = line_shares(room, speed, 1.0, free_a)
+        let (to_low, to_high) = (least_of(low, std.f64.INFINITY), least_of(high, std.f64.INFINITY))
+        let (to_v, to_a) = (least_of(slack, std.f64.INFINITY), least_of(over, std.f64.INFINITY))
+        let wall = std.f64.min(std.f64.min(to_low, to_high), std.f64.min(to_v, to_a))
+        by = std.f64.min(by, wall)
+        if by > 0.0 {
+            step = clipped_along(step, by, sd, l)
+            grad = along(grad, by, turned)
+            room = over_zero(along(room, -by, speed))
+            gained -= by * (fall + 0.5 * by * curve)
+        }
+        if by < std.f64.min(far, wall) {
+            let rest = space.part(grad)
+            sd = along(scaled(rest, -1.0), dot(rest, turned) / curve, sd)
+            k += 1
+            continue
+        }
+        on_sphere = by >= far
+        if to_low <= by { put_on(mut step, mut free_low, l.lb, places_of_least(low, !on_sphere)) }
+        if to_high <= by && (on_sphere || to_low > by) { put_on(mut step, mut free_high, l.ub, places_of_least(high, !on_sphere)) }
+        if on_sphere { break }
+        if to_low > by && to_high > by {
+            if to_v <= by { let_none(mut free_v, places_of_least(slack, true)) } else { let_none(mut free_a, places_of_least(over, true)) }
+        }
+        space = l.slack_space(free_low, free_high, free_v, free_a)
+        sd = scaled(space.part(grad), -1.0)
+        k = 0
+    }
+    if !on_sphere { return step }
+    let before = step.clone()
+    let free = both(free_low, free_high)
+    while count_of(free) > 0 {
+        let part = where_free(step, free)
+        if arc_direction(part, where_free(l.broken_slope(step), free), gained) is .Some(d) {
+            let sd = d.0.clone()
+            let low = arc_shares(over_zero(minus(step, l.lb)), part, sd, -1.0, free)
+            let high = arc_shares(over_zero(minus(l.ub, step)), part, sd, 1.0, free)
+            let (to_low, to_high) = (least_of(low, 1.0), least_of(high, 1.0))
+            let most = std.f64.min(to_low, to_high)
+            let off = l.broken(step)
+            let off_sq = dot(off, off)
+            let t = arc_samples(most)
+            let gain = std.Vec.from_fn(t.len(), { i =>
+                let left = l.broken(clipped_along(step, sine(t[i]), along(sd, -t[i], part), l))
+                0.5 * (off_sq - dot(left, left))
+            })
+            let i = best_gain(gain) ?? t.len()
+            if i == t.len() { break }
+            for j in 0..n { if free[j] { step[j] = cosine(t[i]) * step[j] + sine(t[i]) * sd[j] } }
+            gained += gain[i]
+            if !(most < 1.0 && i == t.len() - 1) { break }
+            if to_low <= most { put_on(mut step, mut free, l.lb, places_of_least(low, false)) }
+            if to_high <= most { put_on(mut step, mut free, l.ub, places_of_least(high, false)) }
+        } else {
+            break
+        }
+    }
+    let off = l.broken(step)
+    let off_before = l.broken(before)
+    if dot(off, off) > dot(off_before, off_before) { before } else { step }
+}
+
+/// A step inside the sphere and the bounds that makes the size of g's + s'Hs/2 large, along the gradient; `curve` gives v'Hv.
+fn far_along_gradient(g: [f64], l: StepLimits, delta: f64, curve: [f64] -> f64 from {}) -> Vec<f64> {
+    let (up, up_value) = one_way(g, l, delta, 1.0, curve)
+    let (down, down_value) = one_way(g, l, delta, -1.0, curve)
+    if std.f64.abs(up_value) >= std.f64.abs(down_value) { up } else { down }
+}
+/// For the model times `sign`.
+priv fn one_way(g0: [f64], l: StepLimits, delta: f64, sign: f64, curve: [f64] -> f64 from {}) -> (Vec<f64>, f64) {
+    let n = g0.len()
+    let g = scaled(g0, sign)
+    let s = zeros(n)
+    let work = std.Vec.filled(n, false)
+    for i in 0..n {
+        if l.lb[i] < 0.0 && g[i] > 0.0 { s[i] = l.lb[i] } else if l.ub[i] > 0.0 && g[i] < 0.0 { s[i] = l.ub[i] } else { continue }
+        work[i] = true
+    }
+    if norm2(s) > delta {
+        loop {
+            let long = norm2(where_free(g, work))
+            let fixed = std.Vec.from_fn(n, { i => if work[i] { 0.0 } else { s[i] } })
+            let left = std.f64.sqrt(delta * delta - dot(fixed, fixed))
+            if !(long > TINY * std.f64.abs(left)) { break }
+            let mu = std.f64.max(left / long, 0.0)
+            let any = false
+            for i in 0..n {
+                if !work[i] { continue }
+                s[i] = mu * g[i]
+                if s[i] < l.lb[i] || s[i] > l.ub[i] {
+                    s[i] = held(s[i], l.lb[i], l.ub[i])
+                    work[i] = false
+                    any = true
+                }
+            }
+            if !any { break }
+        }
+    }
+    let slope = dot(g, s)
+    if !(slope >= 0.0) { return (zeros(n), 0.0) }
+    let long = norm2(s)
+    let by: f64 = if long > TINY * delta { std.f64.max(delta / long, 0.0) } else { 0.0 }
+    let bent = sign * curve(s)
+    if bent < -TINY * slope { by = std.f64.min(by, std.f64.max(-slope / bent, 0.0)) }
+    for i in 0..n {
+        if l.lb[i] > std.f64.NEG_INFINITY && s[i] < TINY * l.lb[i] { by = std.f64.min(by, l.lb[i] / s[i]) }
+        if l.ub[i] < std.f64.INFINITY && s[i] > TINY * l.ub[i] { by = std.f64.min(by, l.ub[i] / s[i]) }
+    }
+    (clipped_along(zeros(n), by, s, l), by * slope + 0.5 * (by * by) * bent)
+}
+/// The same along the lines to the given places. Towards a place the bounds only clip the step; away from it no line goes
+/// farther than the nearest bound of any.
+fn far_along_lines(g: [f64], l: StepLimits, delta: f64, places: [Vec<f64>], curve: [f64] -> f64 from {}) -> Vec<f64> {
+    let n = g.len()
+    let back = std.f64.NEG_INFINITY
+    for p in places {
+        for i in 0..n {
+            if l.lb[i] > std.f64.NEG_INFINITY && p[i] > -TINY * l.lb[i] { back = std.f64.max(back, l.lb[i] / p[i]) }
+            if l.ub[i] < std.f64.INFINITY && p[i] < -TINY * l.ub[i] { back = std.f64.max(back, l.ub[i] / p[i]) }
+        }
+    }
+    back = std.f64.min(back, 0.0)
+    let step = zeros(n)
+    let best: f64 = 0.0
+    for p in places {
+        let long = norm2(p)
+        if !(long > TINY * delta) { continue }
+        let slope = dot(g, p)
+        let bent = curve(p)
+        let turn_at = -slope / bent
+        for side in 0..2 {
+            let by = if side == 0 { delta / long } else { std.f64.max(-delta / long, back) }
+            let v = by * slope + 0.5 * (by * by) * bent
+            let inside = if side == 0 { turn_at >= 0.0 && turn_at < by } else { turn_at <= 0.0 && turn_at > by }
+            if inside {
+                let w = turn_at * slope + 0.5 * (turn_at * turn_at) * bent
+                if std.f64.abs(w) > std.f64.abs(v) {
+                    by = turn_at
+                    v = w
+                }
+            }
+            if std.f64.abs(v) > std.f64.abs(best) {
+                best = v
+                step = clipped_along(zeros(n), by, p, l)
+            }
+        }
+    }
+    step
+}
