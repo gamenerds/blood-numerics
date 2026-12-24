@@ -131,6 +131,15 @@ priv fn mip_search(p: LpModel, whole: [bool], rules: MipRules) -> MipAnswer {
     if !t.propagate(mut t.s.low0, mut t.s.high0) { return MipAnswer { end: .Infeasible } }
     let end = t.s.run()
     t.iterations = t.s.iterations
+    if end == .Unbounded {
+        // whether the values fall for ever hangs on there being a point at all
+        for c in mut t.p.cost { c = 0.0 }
+        let one = rules
+        one.gap = std.f64.INFINITY
+        one.below = std.f64.INFINITY
+        let any = mip_solve(t.p, whole, one)
+        return MipAnswer { end: if any.end == .Optimal { .Unbounded } else { any.end }, iterations: any.iterations }
+    }
     if end == .Time || end == .Iterations || end == .Infeasible || end == .Unbounded || end == .Trouble { return MipAnswer { end, iterations: t.iterations } }
     t.run()
 }
@@ -459,6 +468,39 @@ priv fn Mip.run(mut t: Mip) -> MipAnswer {
         }
     }
 }
+/// The values are whole but for a tolerance, and rounding them breaks a row: the variable farthest from whole takes that value, or
+/// one below or above.
+priv fn Mip.split_near(mut t: Mip, node: MipNode, value: f64) -> Vec<MipNode> {
+    let far: f64 = -1.0
+    let j = LP_NONE
+    for k in 0..t.p.a.cols {
+        if !t.whole[k] || node.low[k] == node.high[k] { continue }
+        let f = lp_fraction(t.s.x_of(k))
+        if f > far {
+            far = f
+            j = k
+        }
+    }
+    if j == LP_NONE {
+        t.lost = std.f64.min(t.lost, value)
+        return []
+    }
+    let x = std.f64.round(t.s.x_of(j))
+    let here = MipNode { bound: value, low: node.low.clone(), high: node.high.clone(), base: t.s.base.clone(), way: t.s.way.clone(), from: LP_NONE, up: false, share: 0.0, depth: node.depth + 1 }
+    let (below, above) = (here.clone(), here.clone())
+    here.low[j] = x
+    here.high[j] = x
+    let out: Vec<MipNode> = [here]
+    if x > below.low[j] {
+        below.high[j] = x - 1.0
+        out.push(below)
+    }
+    if x < above.high[j] {
+        above.low[j] = x + 1.0
+        out.push(above)
+    }
+    out
+}
 /// Solves a node; what is left of it are up to two, the one to dive into first.
 priv fn Mip.explore(mut t: Mip, move node: MipNode) -> Vec<MipNode> {
     let none: Vec<MipNode> = []
@@ -491,8 +533,8 @@ priv fn Mip.explore(mut t: Mip, move node: MipNode) -> Vec<MipNode> {
         let open = t.fractional()
         if open.len() == 0 {
             let x = t.point()
-            if !t.offer(x.clone()) && !t.offer_fixed(x) { t.lost = std.f64.min(t.lost, value) }
-            return none
+            if t.offer(x.clone()) || t.offer_fixed(x) || value >= t.cutoff() { return none }
+            return t.split_near(node, value)
         }
         let _ = t.round_safely()
         t.price_out(value, mut node.low, mut node.high)
