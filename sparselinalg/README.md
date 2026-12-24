@@ -30,7 +30,7 @@ What is here:
 - Options are fields of a struct, and words are enums: `Eigs { which: .LR }`, `Ilu { milu: .Smilu1 }`. `drop_rule` is the four fields `basic`, `quota`, `dynamic` and `interpolate`.
 - A singular matrix fails with `linalg.Error`; `spsolve` of scipy warns and gives nan. `splu` and `spsolve` call a matrix singular when a pivot is exactly 0, `inv` also when rounding leaves no digit of the answer. When `eigs`, `eigsh` or `svds` run out of rounds, they fail with `ArpackError.NoConvergence`, which holds what was found.
 - The solvers never fail: `info` or `istop` tells how they ended. `lobpcg` has the field `converged`.
-- `info` 0 is true: when a solver believes that it is done, b - A x is measured, and it goes on or ends with another `info` where that is too large. scipy's can say 0 for an x that is far off, above all when A is singular. For `maxiter` 0, `info` is 0 only if the start is good enough.
+- `info` 0 is true: when a solver believes that it is done, b - A x is measured, and it goes on or ends with another `info` where that is too large. scipy's can say 0 for an x that is far off, above all when A is singular. For `maxiter` 0, `info` is 0 only if the start is good enough. `minres` measures against |A| |x| and not against |b|, as in scipy, and for a singular A it gives the x of least squares with `info` 0.
 - With nan in b, x is nan and `info` is not 0.
 - `minres` ends with `info` -1 for a preconditioner with eigenvalues below 0, and with `check` -2 or -3 for a matrix that is not its own transposed conjugate, where scipy raises an error.
 - `tfqmr` puts the preconditioner to the right of A. scipy's order of the two solves another equation unless they commute.
