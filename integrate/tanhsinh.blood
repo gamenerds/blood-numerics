@@ -1,0 +1,214 @@
+namespace integrate
+
+@derive(Copy)
+pub struct TanhSinh {
+    /// `f` gives the logarithm of the integrand, and so are the results and the tolerances.
+    pub log: bool = false
+    pub maxlevel: u64 = 10
+    pub minlevel: u64 = 2
+    /// 0, or minus infinity with `log`
+    pub atol: Option<f64> = .None
+    /// 2.2e-16^0.75, or the logarithm of that
+    pub rtol: Option<f64> = .None
+}
+@derive(Copy, Eq)
+pub enum TanhSinhStatus { Converged, NotConverged, NotFinite }
+/// `maxlevel` is the last level that was used, or -1 when the ends are the same. `negative` tells the sign of an integral that is given
+/// as a logarithm: it is negative when b < a.
+@derive(Copy)
+pub struct TanhSinhResult { pub integral: f64, pub error: f64, pub status: TanhSinhStatus, pub nfev: u64, pub maxlevel: i64, pub negative: bool }
+/// The same for a complex integrand. With `log` the sign is in the imaginary part of the integral.
+@derive(Copy)
+pub struct ComplexTanhSinh { pub integral: fourier.Complex, pub error: f64, pub status: TanhSinhStatus, pub nfev: u64, pub maxlevel: i64 }
+
+/// The integral by a change of variables that makes the ends harmless, whatever the function does there: H. Takahasi and M. Mori, Publications
+/// of the Research Institute for Mathematical Sciences 9 (1974), 721-741. Every level has twice the points of the one before. The error is
+/// estimated as D. H. Bailey, K. Jeyabalan and X. S. Li do, Experimental Mathematics 14 (2005), 317-329.
+pub fn tanhsinh(f: f64 -> f64 from { f }, a: f64, b: f64, o: TanhSinh = TanhSinh {}) -> TanhSinhResult {
+    let r = levels({ x => fourier.complex(f(x), 0.0) }, a, b, o)
+    TanhSinhResult { integral: if b < a && !o.log { -r.integral.re } else { r.integral.re }, error: r.error, status: r.status, nfev: r.nfev, maxlevel: r.maxlevel, negative: b < a }
+}
+pub fn tanhsinh_complex(f: f64 -> fourier.Complex from { f }, a: f64, b: f64, o: TanhSinh = TanhSinh {}) -> ComplexTanhSinh {
+    let r = levels({ x => f(x) }, a, b, o)
+    if b < a { r.integral = if o.log { fourier.complex(r.integral.re, r.integral.im + std.f64.PI) } else { r.integral.scale(-1.0) } }
+    r
+}
+
+/// The largest t, a little below where the weights leave the range of numbers, is asinh(ln(2 / (4 TINY) - 1) / pi).
+priv const LAST: f64 = 6.110447118744217
+priv struct Levels { ends: Vec<u64>, gaps: Vec<f64>, weights: Vec<f64> }
+/// Adds the points of one more level: the distance of each to the end of [-1, 1], and its weight.
+priv fn Levels.next(mut p: Levels) {
+    let level = p.ends.len() - 1
+    let last = 8u64 << level
+    let h = LAST / 8.0 / (1u64 << level).to_f64()
+    let half = std.f64.PI / 2.0
+    let j: u64 = if level == 0 { 0 } else { 1 }
+    while j <= last {
+        let t = j.to_f64() * h
+        let u = half * std.f64.sinh(t)
+        let c = std.f64.cosh(u)
+        p.gaps.push(1.0 / (std.f64.exp(u) * c))
+        p.weights.push(half * std.f64.cosh(t) / (c * c) * (if j == 0 { 0.5 } else { 1.0 }))
+        j += if level == 0 { 1 } else { 2 }
+    }
+    p.ends.push(p.gaps.len())
+}
+fn size_of(z: fourier.Complex) -> f64 { if z.im == 0.0 { std.f64.abs(z.re) } else { std.f64.hypot(z.re, z.im) } }
+fn is_infinite(x: f64) -> bool { std.f64.abs(x) == std.f64.INFINITY }
+fn is_finite(z: fourier.Complex) -> bool { std.f64.is_finite(z.re) && std.f64.is_finite(z.im) }
+/// ln of the sum of e^z.
+fn log_sum_complex(z: [fourier.Complex]) -> fourier.Complex {
+    let top = -std.f64.INFINITY
+    for v in z { if !(v.re <= top) && !std.f64.is_nan(top) { top = v.re } }
+    if !std.f64.is_finite(top) { return fourier.complex(top, 0.0) }
+    let (re, im): (f64, f64) = (0.0, 0.0)
+    for v in z {
+        let r = std.f64.exp(v.re - top)
+        if v.im == 0.0 { re += r } else {
+            re += r * std.f64.cos(v.im)
+            im += r * std.f64.sin(v.im)
+        }
+    }
+    fourier.complex(std.f64.ln(std.f64.hypot(re, im)) + top, if im == 0.0 && re >= 0.0 { 0.0 } else { std.f64.atan2(im, re) })
+}
+/// The larger one, or nan if one of them is.
+fn most(a: f64, b: f64) -> f64 { if std.f64.is_nan(a) || a > b { a } else { b } }
+fn least(a: f64, b: f64) -> f64 { if std.f64.is_nan(a) || a < b { a } else { b } }
+
+/// The outermost point on one side where the integrand could be used.
+@derive(Copy)
+priv struct Outer { x: f64, f: fourier.Complex, w: f64 }
+/// The integral from the smaller to the larger end.
+priv fn levels(f: f64 -> fourier.Complex from { f }, a: f64, b: f64, o: TanhSinh) -> ComplexTanhSinh {
+    let log = o.log
+    let nan = std.f64.NAN
+    let atol = o.atol ?? (if log { -std.f64.INFINITY } else { 0.0 })
+    let rtol = o.rtol ?? (if log { 0.75 * std.f64.ln(EPS) } else { std.f64.pow(EPS, 0.75) })
+    let first = std.num.min(o.minlevel, o.maxlevel)
+    let (low, high) = if b < a { (b, a) } else { (a, b) }
+    let middle = if is_infinite(a) && is_infinite(b) { 0.0 } else if is_infinite(b) { a + 1.0 } else if is_infinite(a) { b - 1.0 } else { (a + b) / 2.0 }
+    let probe = f(middle)
+    let none = fourier.complex(if log { -std.f64.INFINITY } else { 0.0 }, 0.0)
+    let bad = std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(probe.re) || std.f64.is_nan(probe.im)
+    let r = ComplexTanhSinh { integral: none, error: nan, status: .NotFinite, nfev: 1, maxlevel: -1 }
+    if bad { r.integral = fourier.complex(nan, if probe.im == 0.0 { 0.0 } else { nan }) }
+    if a == b {
+        r.status = .Converged
+        r.error = if bad { nan } else { none.re }
+        return r
+    }
+    if bad { return r }
+    // an infinite side becomes (0, 1) by x = 1 / t - 1 + start, turned round if it is the lower one, and a whole line (-1, 1) by x = t / (1 - t^2)
+    let line = is_infinite(low) && is_infinite(high)
+    let turned = !line && is_infinite(low)
+    let side = !line && (is_infinite(low) || is_infinite(high))
+    let start = if turned { -high } else { low }
+    let (from, to): (f64, f64) = if line { (-1.0, 1.0) } else if side { (0.0, 1.0) } else { (low, high) }
+    let alpha = (to - from) / 2.0
+    let pairs = Levels { ends: [0], gaps: [], weights: [] }
+    for _ in 0..=first { pairs.next() }
+    let sums = Vec.new<fourier.Complex>()
+    let right = Outer { x: -std.f64.INFINITY, f: fourier.complex(nan, 0.0), w: 0.0 }
+    let left = Outer { x: std.f64.INFINITY, f: fourier.complex(nan, 0.0), w: 0.0 }
+    r.status = .NotConverged
+    for level in first..=o.maxlevel {
+        while pairs.ends.len() < level + 2 { pairs.next() }
+        let h = LAST / 8.0 / (1u64 << level).to_f64()
+        let skip = if level == first { 0 } else { pairs.ends[level] }
+        let count = pairs.ends[level + 1] - skip
+        // the points on the right, then those on the left
+        let terms = Vec.with_capacity<fourier.Complex>(2 * count)
+        let weights = Vec.with_capacity<f64>(2 * count)
+        let used = Vec.with_capacity<bool>(2 * count)
+        let (far_right, far_left) = (right, left)
+        for i in 0..2 * count {
+            let k = skip + (if i < count { i } else { i - count })
+            let t = if i < count { to - alpha * pairs.gaps[k] } else { from + alpha * pairs.gaps[k] }
+            let w = if t <= from || t >= to { 0.0 } else { pairs.weights[k] * alpha }
+            let x = if line { t / (1.0 - t * t) } else if side { 1.0 / t - 1.0 + start } else { t }
+            let y = f(if turned { -x } else { x })
+            if log {
+                if line { y.re += std.f64.ln(1.0 + t * t) - 2.0 * std.f64.ln(1.0 - t * t) } else if side { y.re -= 2.0 * std.f64.ln(t) }
+            } else if line {
+                y = y.scale((1.0 + t * t) / ((1.0 - t * t) * (1.0 - t * t)))
+            } else if side {
+                y = y.scale(1.0 / (t * t))
+            }
+            let good = is_finite(y) && w != 0.0
+            if good && i < count && t > far_right.x { far_right = Outer { x: t, f: y, w } }
+            if good && i >= count && t < far_left.x { far_left = Outer { x: t, f: y, w } }
+            terms.push(y)
+            weights.push(w)
+            used.push(good)
+        }
+        right = far_right
+        left = far_left
+        r.nfev += 2 * count
+        // where the integrand is not finite its last good value stands in
+        let d3 = -std.f64.INFINITY
+        for i in 0..2 * count {
+            let y = if used[i] { terms[i] } else if i < count { right.f } else { left.f }
+            terms[i] = if log { fourier.complex(y.re + std.f64.ln(weights[i]), y.im) } else { y.scale(weights[i]) }
+            d3 = most(d3, if log { terms[i].re } else { size_of(terms[i]) })
+        }
+        let sum = total(terms, h, log)
+        if sums.len() > 0 {
+            let before = sums[sums.len() - 1]
+            sum = if log { log_sum_complex([fourier.complex(before.re - std.f64.ln(2.0), before.im), sum]) } else { before.scale(0.5).add(sum) }
+        }
+        r.integral = sum
+        r.maxlevel = level.to_i64()
+        r.error = nan
+        if level > 0 && sums.len() == 0 {
+            // the first level that is used has the points of all levels below it
+            if level > 1 { sums.push(total(some(terms, count, pairs.ends[level - 1]), 4.0 * h, log)) }
+            sums.push(total(some(terms, count, pairs.ends[level]), 2.0 * h, log))
+        }
+        let relative = nan
+        if level > 1 {
+            let d4 = most(outer_size(left, log), outer_size(right, log))
+            let (s1, s2) = (sums[sums.len() - 1], sums[sums.len() - 2])
+            if log {
+                let d1 = log_sum_complex([sum, fourier.complex(s1.re, s1.im + std.f64.PI)]).re
+                let d2 = log_sum_complex([sum, fourier.complex(s2.re, s2.im + std.f64.PI)]).re
+                let e = most(most(most(if d1 > -std.f64.INFINITY { d1 * d1 / d2 } else { d1 }, 2.0 * d1), std.f64.ln(EPS) + d3), d4)
+                r.error = least(most(e, std.f64.ln(EPS) + sum.re), d1)
+                relative = r.error - sum.re
+            } else {
+                let d1 = size_of(sum.sub(s1))
+                let d2 = size_of(sum.sub(s2))
+                let e = most(most(most(if d1 > 0.0 { std.f64.pow(d1, std.f64.ln(d1) / std.f64.ln(d2)) } else { 0.0 }, d1 * d1), EPS * d3), d4)
+                r.error = least(most(e, EPS * size_of(sum)), d1)
+                relative = r.error / size_of(sum)
+            }
+        }
+        if relative < rtol || r.error < atol {
+            r.status = .Converged
+            return r
+        }
+        if if log { std.f64.is_nan(sum.re) || std.f64.is_nan(sum.im) || sum.re == std.f64.INFINITY } else { !is_finite(sum) } {
+            r.status = .NotFinite
+            return r
+        }
+        sums.push(sum)
+    }
+    r
+}
+priv fn total(terms: [fourier.Complex], h: f64, log: bool) -> fourier.Complex {
+    if log {
+        let s = log_sum_complex(terms)
+        return fourier.complex(s.re + std.f64.ln(h), s.im)
+    }
+    let s = fourier.complex(0.0, 0.0)
+    for t in terms { s = s.add(t) }
+    s.scale(h)
+}
+/// The first `n` points of both sides.
+priv fn some(terms: [fourier.Complex], count: u64, n: u64) -> Vec<fourier.Complex> {
+    let out = Vec.with_capacity<fourier.Complex>(2 * n)
+    for t in terms[0..n] { out.push(t) }
+    for t in terms[count..count + n] { out.push(t) }
+    out
+}
+priv fn outer_size(p: Outer, log: bool) -> f64 { if log { p.f.re + std.f64.ln(p.w) } else { size_of(p.f.scale(p.w)) } }
