@@ -17,7 +17,7 @@ let found = signal.find_peaks(smooth.data, height: .Some(signal.Range { least: .
 - Answers keep their axes of length 1, where `lsim` and `step` of scipy drop them.
 - `ZoomFFT` is `CZT.zoom`, `firwin_2d(circular=True)` is `firwin_circular`, `choose_conv_method(measure=True)` is `measure_conv_methods`, and `find_peaks_cwt` with a wavelet of your own is `find_peaks_by`.
 - A window of your own is `.Given(weights)`. The `_symmetric` names are `.Given(get_window(w, n, false).data)`.
-- `cspline1d` and `qspline1d` go through the numbers of a short signal too, and `cspline1d` smooths for every `lamb` above 1/144. scipy misses the first numbers of a signal shorter than about 15, and its answers for `lamb` below 1/24 have 31 digits before the point.
+- `cspline1d` and `qspline1d` go through the numbers of a short signal too, and `cspline1d` smooths for every `lamb` above 1/144. scipy misses the first numbers of a signal shorter than about 15, and its answers for `lamb` below 1/24 are of the size of 10³¹.
 - `kaiser` and `kaiser_bessel_derived` work for any `beta`. scipy gives `nan` from 710 on.
 - `whittaker_henderson` says in a field when lamb is too large for its equations.
 
