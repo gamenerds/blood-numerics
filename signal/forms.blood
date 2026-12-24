@@ -1,0 +1,221 @@
+namespace signal
+
+/// A filter as two polynomials: b over a, in powers of s for an analog filter, of 1 / z for a digital one. The highest power of s, or z^0, first.
+pub struct Ba { pub b: Vec<f64>, pub a: Vec<f64> }
+/// A filter by the zeros and the poles of those polynomials, and the gain.
+pub struct Zpk { pub z: Vec<fourier.Complex>, pub p: Vec<fourier.Complex>, pub k: f64, pub analog: bool = false }
+
+/// The two polynomials; complex zeros and poles have to come in pairs.
+pub fn Zpk.ba(f: Zpk) -> Ba {
+    assert in_pairs(f.z) && in_pairs(f.p)
+    let b = real_parts(poly_of(f.z))
+    for v in mut b { v = v * f.k }
+    Ba { b, a: real_parts(poly_of(f.p)) }
+}
+/// Second-order sections, as `zpk2sos` makes them when nothing else is asked for.
+pub fn Zpk.sos(f: Zpk) -> nd.Array<f64> { zpk2sos(f.z, f.p, f.k, pairing: if f.analog { .Minimal } else { .Nearest }, analog: f.analog) }
+
+pub fn zpk2tf(z: [fourier.Complex], p: [fourier.Complex], k: f64) -> Ba { Zpk { z: z.to_vec(), p: p.to_vec(), k }.ba() }
+/// The same for zeros and poles that do not come in pairs.
+pub fn zpk2tf_complex(z: [fourier.Complex], p: [fourier.Complex], k: fourier.Complex) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) { (poly_scaled(poly_of(z), k), poly_of(p)) }
+pub fn tf2zpk(b: [f64], a: [f64]) -> Zpk fails { linalg.Error } {
+    let f = normalize(b, a)
+    let k = f.b[0]
+    Zpk { z: roots_of(f.b)?, p: roots_of(f.a)?, k }
+}
+pub fn tf2zpk_complex(b: [fourier.Complex], a: [fourier.Complex]) -> (Vec<fourier.Complex>, Vec<fourier.Complex>, fourier.Complex) fails { linalg.Error } {
+    let (num, den) = normalized(b, a)
+    let k = num[0]
+    (roots_of(num)?, roots_of(den)?, k)
+}
+/// Divided by the first number of a that is not 0, and without what counts as 0 in front of b.
+pub fn normalize(b: [f64], a: [f64]) -> Ba {
+    let (num, den) = normalized(b, a)
+    Ba { b: num, a: den }
+}
+pub fn normalize_complex(b: [fourier.Complex], a: [fourier.Complex]) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) { normalized(b, a) }
+priv fn normalized<T: Sample + Copy>(b: [T], a: [T]) -> (Vec<T>, Vec<T>) {
+    let lead = no_lead(a)
+    let den = padded(lead, lead.len())
+    assert den.len() > 0
+    let num = over_first(b, den[0], b.len())
+    let from: u64 = 0
+    while from + 1 < num.len() && Sample.size(num[from]) <= 1e-14 { from += 1 }
+    (padded(num[from..num.len()], num.len() - from), over_first(den, den[0], den.len()))
+}
+pub fn sos2tf(sos: nd.Array<f64>) -> Ba {
+    let b: Vec<f64> = [1.0]
+    let a: Vec<f64> = [1.0]
+    for i in 0..sos.shape[0] {
+        b = poly_times(b, sos.data[6 * i..6 * i + 3])
+        a = poly_times(a, sos.data[6 * i + 3..6 * i + 6])
+        // leading zeros mean nothing in a product of polynomials
+        b = first_not_zero(b)
+        a = first_not_zero(a)
+    }
+    Ba { b, a }
+}
+priv fn first_not_zero(p: [f64]) -> Vec<f64> {
+    let q = no_lead(p)
+    if q.len() == 0 { [0.0] } else { q.to_vec() }
+}
+/// Every section gives two zeros and two poles; those that it lacks are 0.
+pub fn sos2zpk(sos: nd.Array<f64>) -> Zpk fails { linalg.Error } {
+    let z = Vec.new<fourier.Complex>()
+    let p = Vec.new<fourier.Complex>()
+    let k: f64 = 1.0
+    for i in 0..sos.shape[0] {
+        let f = tf2zpk(sos.data[6 * i..6 * i + 3], sos.data[6 * i + 3..6 * i + 6])?
+        for j in 0..2 {
+            z.push(if j < f.z.len() { f.z[j] } else { c(0.0, 0.0) })
+            p.push(if j < f.p.len() { f.p[j] } else { c(0.0, 0.0) })
+        }
+        k *= f.k
+    }
+    Zpk { z, p, k }
+}
+pub fn tf2sos(b: [f64], a: [f64], o: Sections = Sections {}) -> nd.Array<f64> fails { linalg.Error } {
+    let f = tf2zpk(b, a)?
+    zpk2sos(f.z, f.p, f.k, o)
+}
+
+/// Which zero goes with which pole.
+@derive(Copy, Eq) pub enum Pairing {
+    /// The nearest one.
+    Nearest
+    /// The nearest one, with a section of first order when the count is odd.
+    KeepOdd
+    /// As few sections as there can be; analog filters need this one.
+    Minimal
+}
+pub struct Sections { pub pairing: Pairing = .Nearest, pub analog: bool = false }
+
+/// The numbers with an imaginary part above 0, one of each pair, and the real ones, in order. Every complex number needs its partner.
+priv fn pairs_and_reals(z: [fourier.Complex]) -> (Vec<fourier.Complex>, Vec<f64>) {
+    let tol = 100.0 * std.f64.EPSILON
+    let x = z.to_vec()
+    x.sort_by { a, b => if a.re != b.re { a.re.cmp(b.re) } else { std.f64.abs(a.im).cmp(std.f64.abs(b.im)) } }
+    let up = Vec.new<fourier.Complex>()
+    let down = Vec.new<fourier.Complex>()
+    let real = Vec.new<f64>()
+    for v in x { if std.f64.abs(v.im) <= tol * nd.c_abs(v) { real.push(v.re) } else if v.im > 0.0 { up.push(v) } else { down.push(v) } }
+    assert up.len() == down.len()
+    // among almost equal real parts the imaginary part decides
+    let from: u64 = 0
+    while from < up.len() {
+        let to = from + 1
+        while to < up.len() && up[to].re - up[to - 1].re <= tol * nd.c_abs(up[to - 1]) { to += 1 }
+        sort_run(mut up, from, to)
+        sort_run(mut down, from, to)
+        from = to
+    }
+    for i in 0..up.len() {
+        assert std.f64.hypot(up[i].re - down[i].re, up[i].im + down[i].im) <= tol * nd.c_abs(down[i])
+        up[i] = up[i].add(conj(down[i])).scale(0.5)
+    }
+    (up, real)
+}
+priv fn sort_run(mut x: Vec<fourier.Complex>, from: u64, to: u64) {
+    let part = x[from..to].to_vec()
+    part.sort_by { a, b => std.f64.abs(a.im).cmp(std.f64.abs(b.im)) }
+    for i in 0..part.len() { x[from + i] = part[i] }
+}
+/// Complex numbers in pairs, the one below the real axis first, by their real parts; then the real ones.
+pub fn cplxpair(z: [fourier.Complex]) -> nd.Array<fourier.Complex> {
+    let (up, real) = pairs_and_reals(z)
+    let out = Vec.with_capacity<fourier.Complex>(z.len())
+    for v in up {
+        out.push(conj(v))
+        out.push(v)
+    }
+    for x in real { out.push(c(x, 0.0)) }
+    nd.list(out)
+}
+@derive(Copy, Eq) priv enum Side { Real, Complex, Any }
+/// Takes the number nearest to `to` out of the list.
+priv fn take_nearest(mut x: Vec<fourier.Complex>, to: fourier.Complex, which: Side) -> fourier.Complex {
+    let best: u64 = x.len()
+    let least = std.f64.INFINITY
+    for i in 0..x.len() {
+        if which == Side.Real && x[i].im != 0.0 || which == Side.Complex && x[i].im == 0.0 { continue }
+        let d = nd.c_abs(x[i].sub(to))
+        if best == x.len() || d < least { least = d; best = i }
+    }
+    x.remove_copy(best) ?? c(0.0, 0.0)
+}
+/// Takes out the pole nearest to the edge of what is stable.
+priv fn take_worst(mut p: Vec<fourier.Complex>, analog: bool, real_only: bool) -> fourier.Complex {
+    let best: u64 = p.len()
+    let least = std.f64.INFINITY
+    for i in 0..p.len() {
+        if real_only && p[i].im != 0.0 { continue }
+        let d = std.f64.abs(if analog { p[i].re } else { 1.0 - nd.c_abs(p[i]) })
+        if best == p.len() || d < least { least = d; best = i }
+    }
+    p.remove_copy(best) ?? c(0.0, 0.0)
+}
+priv fn count_real(x: [fourier.Complex]) -> u64 {
+    let n: u64 = 0
+    for z in x { if z.im == 0.0 { n += 1 } }
+    n
+}
+/// Second-order sections, each with the pole nearest to the unit circle that is left and the zeros nearest to it; the last section has the worst.
+pub fn zpk2sos(z: [fourier.Complex], p: [fourier.Complex], k: f64, o: Sections = Sections {}) -> nd.Array<f64> {
+    assert !o.analog || o.pairing == Pairing.Minimal
+    if z.len() == 0 && p.len() == 0 { return nd.array([1, 6], if o.analog { [0.0, 0.0, k, 0.0, 0.0, 1.0] } else { [k, 0.0, 0.0, 1.0, 0.0, 0.0] }) }
+    let zs = z.to_vec()
+    let ps = p.to_vec()
+    let minimal = o.pairing == Pairing.Minimal
+    if !minimal {
+        while ps.len() < zs.len() { ps.push(c(0.0, 0.0)) }
+        while zs.len() < ps.len() { zs.push(c(0.0, 0.0)) }
+    }
+    assert ps.len() >= zs.len()
+    let many = (ps.len() + 1) / 2
+    if ps.len() % 2 == 1 && o.pairing == Pairing.Nearest {
+        ps.push(c(0.0, 0.0))
+        zs.push(c(0.0, 0.0))
+    }
+    zs = pairs_first(zs)
+    ps = pairs_first(ps)
+    let out = nd.zeros([many, 6])
+    for back in 0..many {
+        let p1 = take_worst(mut ps, o.analog, false)
+        let own_z = Vec.new<fourier.Complex>()
+        let own_p: Vec<fourier.Complex> = [p1]
+        if p1.im == 0.0 && count_real(ps) == 0 {
+            // the last real pole, alone
+            if !minimal || zs.len() > 0 { own_z.push(take_nearest(mut zs, p1, .Real)) }
+            if !minimal {
+                own_z.push(c(0.0, 0.0))
+                own_p.push(c(0.0, 0.0))
+            }
+        } else if ps.len() + 1 == zs.len() && p1.im != 0.0 && count_real(ps) == 1 && count_real(zs) == 1 {
+            // one real pole and one real zero are left: a complex zero goes here, so that they come together
+            let z1 = take_nearest(mut zs, p1, .Complex)
+            own_z.push(z1)
+            own_z.push(conj(z1))
+            own_p.push(conj(p1))
+        } else {
+            own_p.push(if p1.im == 0.0 { take_worst(mut ps, o.analog, true) } else { conj(p1) })
+            if zs.len() > 0 {
+                let z1 = take_nearest(mut zs, p1, .Any)
+                own_z.push(z1)
+                if z1.im != 0.0 { own_z.push(conj(z1)) } else if zs.len() > 0 { own_z.push(take_nearest(mut zs, p1, .Real)) }
+            }
+        }
+        let f = zpk2tf(own_z, own_p, 1.0)
+        let row = 6 * (many - 1 - back)
+        for i in 0..f.b.len() { out.data[row + 3 - f.b.len() + i] = f.b[i] }
+        for i in 0..f.a.len() { out.data[row + 6 - f.a.len() + i] = f.a[i] }
+    }
+    assert ps.len() == 0 && zs.len() == 0
+    for i in 0..3 { out.data[i] *= k }
+    out
+}
+/// One of each pair, then the real numbers.
+priv fn pairs_first(x: [fourier.Complex]) -> Vec<fourier.Complex> {
+    let (up, real) = pairs_and_reals(x)
+    for v in real { up.push(c(v, 0.0)) }
+    up
+}

@@ -1,0 +1,100 @@
+namespace signal
+
+// Pieces of a signal, each under a window, and their transforms: what all spectra here are made of.
+
+/// How a signal goes on beyond its ends when a window hangs over them.
+@derive(Copy, Eq) pub enum Beyond {
+    Zeros
+    /// The number at the end again and again.
+    Edge
+    /// Mirrored.
+    Even
+    /// Mirrored, and turned round the number at the end.
+    Odd
+}
+/// Which frequencies: `Twosided` from 0 up and then the negative ones, `Centered` with 0 in the middle, `Onesided` those of a real signal from 0 up,
+/// and `Onesided2X` the same with the share of the missing half on top.
+@derive(Copy, Eq) pub enum FftMode { Twosided, Centered, Onesided, Onesided2X }
+priv fn is_half(mode: FftMode) -> bool { mode == FftMode.Onesided || mode == FftMode.Onesided2X }
+
+/// The number at place j of a row that goes on beyond both ends.
+priv fn at_place<T: Sample + Copy>(x: [T], j: i64, how: Beyond) -> T from {} {
+    let n = x.len().to_i64()
+    if j >= 0 && j < n { return Sample.same(x[j.to_u64()]) }
+    if how == Beyond.Zeros { return Sample.nil() }
+    if how == Beyond.Edge || n == 1 { return Sample.same(x[if j < 0 { 0 } else { x.len() - 1 }]) }
+    let round = 2 * (n - 1)
+    let r = remainder(j, round)
+    if how == Beyond.Even { return Sample.same(x[(if r < n { r } else { round - r }).to_u64()]) }
+    let last = x[x.len() - 1]
+    let base: T = if r < n { Sample.same(x[r.to_u64()]) } else { Sample.minus(Sample.grown(last, 2.0), x[(round - r).to_u64()]) }
+    Sample.plus(base, Sample.grown(Sample.minus(last, x[0]), 2.0 * ((j - r) / round).to_f64()))
+}
+/// `count` pieces of m numbers, `hop` apart, the first from place `from` on: one after the other for each row of x.
+priv fn pieces<T: Sample + Copy>(x: [T], n: u64, m: u64, hop: u64, from: i64, count: u64, how: Beyond) -> Vec<T> {
+    let rows = x.len() / n
+    // what hangs over counts from the ends of the part that is used
+    let first = std.num.max(from, 0).to_u64()
+    let last = std.num.min(from + (count * hop + m).to_i64(), n.to_i64()).to_u64()
+    let out = Vec.with_capacity<T>(rows * count * m)
+    for r in 0..rows {
+        let row = x[r * n + first..r * n + last]
+        for p in 0..count {
+            let k = from + (p * hop).to_i64() - first.to_i64()
+            if k >= 0 && k.to_u64() + m <= row.len() { for v in row[k.to_u64()..k.to_u64() + m] { out.push(Sample.same(v)) } } else { for i in 0..m { out.push(at_place(row, k + i.to_i64(), how)) } }
+        }
+    }
+    out
+}
+priv fn level_all<T: Sample + Copy>(mut parts: Vec<T>, m: u64, trend: Option<Trend>) {
+    let .Some(kind) = trend else { return }
+    for r in 0..parts.len() / m { level(mut parts[r * m..(r + 1) * m], kind) }
+}
+/// How the pieces are transformed: `m` numbers each times the window, moved round to the left by `turned` and with zeros up to `mfft`.
+priv struct Transform { mfft: u64, turned: u64, mode: FftMode, twice: f64 }
+/// The transforms of the pieces times the conjugate of the window, one after the other.
+priv fn transforms<T: Sample + Copy, W: Sample + Copy>(parts: [T], win: [W], how: Transform) -> Vec<fourier.Complex> {
+    let m = win.len()
+    let all = parts.len() / m
+    let n = how.mfft
+    let at = Vec.with_capacity<u64>(m)
+    for i in 0..m { at.push((i + n - how.turned) % n) }
+    let out = if Sample.is_complex<T>() || Sample.is_complex<W>() {
+        assert !is_half(how.mode)
+        let w = Vec.with_capacity<fourier.Complex>(m)
+        for v in win { w.push(conj(Sample.wide(v))) }
+        let x = std.Vec.filled(all * n, c(0.0, 0.0))
+        for r in 0..all { for i in 0..m { x[r * n + at[i]] = Sample.wide(parts[r * m + i]).mul(w[i]) } }
+        nd.fft(nd.of([all, n], x)).data.clone()
+    } else {
+        let w = Vec.with_capacity<f64>(m)
+        for v in win { w.push(Sample.wide(v).re) }
+        let x = std.Vec.filled(all * n, 0.0f64)
+        for r in 0..all {
+            let from = parts[r * m..(r + 1) * m]
+            for i in 0..m { x[r * n + at[i]] = Sample.wide(from[i]).re * w[i] }
+        }
+        let half = nd.rfft(nd.of([all, n], x))
+        if is_half(how.mode) { half.data.clone() } else { both_halves(half, n, -1).data.clone() }
+    }
+    if how.mode == FftMode.Onesided2X { twice_inside(mut out, n, how.twice) }
+    if how.mode == FftMode.Centered { nd.fftshift(nd.of([all, n], out), [-1]).data.clone() } else { out }
+}
+/// All frequencies of half spectra but 0, and the highest where n is even, times `by`: they stand for two each.
+priv fn twice_inside(mut s: [fourier.Complex], n: u64, by: f64) {
+    let f = n / 2 + 1
+    for r in 0..s.len() / f { for i in 1..f - if n % 2 == 0 { 1 } else { 0 } { s[r * f + i] = s[r * f + i].scale(by) } }
+}
+/// Spectra one after the other, `count` for each lane, put with the frequencies where the lanes were and the times last.
+priv fn stood<T: Copy>(l: Lanes<T>, s: [fourier.Complex], f: u64, count: u64, axis: i64) -> nd.Array<fourier.Complex> {
+    let shape = l.shape.clone()
+    let rank = shape.len()
+    shape[rank - 1] = f
+    shape.push(count)
+    let out = Vec.with_capacity<fourier.Complex>(s.len())
+    for r in 0..s.len() / std.num.max(f * count, 1) {
+        let part = s[r * f * count..(r + 1) * f * count]
+        for i in 0..f { for p in 0..count { out.push(part[p * f + i]) } }
+    }
+    nd.of(shape, out).moveaxis(-2, nd.axis_of(axis, rank).to_i64())
+}

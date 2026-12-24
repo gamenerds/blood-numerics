@@ -1,0 +1,177 @@
+namespace special
+
+// Three-term recurrences for the confluent hypergeometric function 1F1, after Boost.Math (John Maddock and others): a run along one of them,
+// and the ratio of two neighbours from its continued fraction (Gautschi, "Computational Aspects of Three-Term Recurrence Relations",
+// SIAM Review 9, 1967).
+
+/// Why a method gave up. The caller tries another one, or answers as SciPy does.
+priv enum Kummer {
+    Domain
+    Overflow
+    /// The sum did not converge, or lost its digits.
+    Evaluation
+    Range
+}
+priv const KUMMER_LARGE: f64 = 1.7976931348623157e308
+priv const KUMMER_SMALL: f64 = 2.2250738585072014e-308
+priv const KUMMER_TERMS: f64 = 1000000.0
+
+/// Which way a recurrence a(i) f(i - 1) + b(i) f(i) + c(i) f(i + 1) = 0 goes.
+priv enum Steps {
+    InA { a: f64, b: f64, z: f64 }
+    InB { a: f64, b: f64, z: f64 }
+    /// In b, counted from `n` below: exact where b is small.
+    InSmallB { a: f64, b: f64, z: f64, n: f64 }
+    InBoth { a: f64, b: f64, z: f64, n: f64 }
+    BesselJ { v: f64, x: f64 }
+    BesselI { v: f64, x: f64 }
+}
+priv fn b_steps_at(s: Steps, i: f64) -> (f64, f64, f64) {
+    match s {
+        .InA { a, b, z } => {
+            let ai = a + i
+            (b - ai, 2.0 * ai - b + z, -ai)
+        }
+        .InB { a, b, z } => {
+            let bi = b + i
+            (bi * (bi - 1.0), bi * (1.0 - bi - z), z * (bi - a))
+        }
+        .InSmallB { a, b, z, n } => {
+            let bi = b + (i + n)
+            let below = b + (i + n - 1.0)
+            (bi * below, bi * (-below - z), z * (bi - a))
+        }
+        .InBoth { a, b, z, n } => {
+            let bi = b + (n + i)
+            let below = b + (n + i - 1.0)
+            (bi * below, bi * (z - below), -(a + (n + i)) * z)
+        }
+        .BesselJ { v, x } => (1.0, -2.0 * (v + i) / x, 1.0),
+        .BesselI { v, x } => (1.0, -2.0 * (v + i) / x, -1.0),
+    }
+}
+
+/// f(0) / f(-1) for the solution that dies out upwards; with `down`, f(0) / f(1) for the one that dies out downwards. By the modified
+/// method of Lentz.
+priv fn b_steps_ratio(s: Steps, down: bool, from: f64, tol: f64) -> f64 fails { Kummer } {
+    let tiny = 16.0 * KUMMER_SMALL
+    let (p0, q0) = b_steps_pair(s, down, from, 0.0)
+    let f = if q0 == 0.0 { tiny } else { q0 }
+    let c = f
+    let d: f64 = 0.0
+    let k: f64 = 1.0
+    while k < KUMMER_TERMS {
+        let (p, q) = b_steps_pair(s, down, from, k)
+        d = q + p * d
+        if d == 0.0 { d = tiny }
+        c = q + p / c
+        if c == 0.0 { c = tiny }
+        d = 1.0 / d
+        let by = c * d
+        f *= by
+        if !(std.f64.abs(by - 1.0) > tol) { return p0 / f }
+        k += 1.0
+    }
+    fail .Evaluation
+}
+@inline priv fn b_steps_pair(s: Steps, down: bool, from: f64, k: f64) -> (f64, f64) {
+    let (a, b, c) = b_steps_at(s, if down { -(from + k) } else { from + k })
+    if down { (-c / a, b / a) } else { (-a / c, b / c) }
+}
+
+/// Values at two neighbours after a run; the last one is `second`.
+priv struct Pair { first: f64, second: f64 }
+/// Goes up `n` steps; whenever the values come near the limits, takes a power of e out of them into `log`.
+priv fn b_steps_up(s: Steps, n: f64, x: f64, y: f64, mut log: f64, scaled: bool = true) -> Pair fails { Kummer } {
+    let first = x
+    let second = y
+    for k in 0..n.to_u64() {
+        let (a, b, c) = b_steps_at(s, k.to_f64())
+        if scaled {
+            let over = std.f64.abs(KUMMER_LARGE * (c / (a * 2048.0))) < std.f64.abs(first) || std.f64.abs(KUMMER_LARGE * (c / (b * 2048.0))) < std.f64.abs(second)
+            let under = std.f64.abs(KUMMER_SMALL * (c * 2048.0 / a)) > std.f64.abs(first) || std.f64.abs(KUMMER_SMALL * (c * 2048.0 / b)) > std.f64.abs(second)
+            if over || under { b_steps_rescale(mut first, mut second, mut log)? }
+        }
+        let third = (a / -c) * first + (b / -c) * second
+        first = second
+        second = third
+    }
+    Pair { first, second }
+}
+priv fn b_steps_down(s: Steps, n: f64, x: f64, y: f64, mut log: f64, scaled: bool = true) -> Pair fails { Kummer } {
+    let first = x
+    let second = y
+    for k in 0..n.to_u64() {
+        let (a, b, c) = b_steps_at(s, -k.to_f64())
+        if scaled && second != 0.0 {
+            let over = std.f64.abs(KUMMER_LARGE * (a / b) / 2048.0) < std.f64.abs(second) || std.f64.abs(KUMMER_LARGE * (a / c) / 2048.0) < std.f64.abs(first)
+            let under = std.f64.abs(KUMMER_SMALL * (a / b) * 2048.0) > std.f64.abs(second) || std.f64.abs(KUMMER_SMALL * (a / c) * 2048.0) > std.f64.abs(first)
+            if over || under { b_steps_rescale(mut first, mut second, mut log)? }
+        }
+        let third = (b / -a) * second + (c / -a) * first
+        first = second
+        second = third
+    }
+    Pair { first, second }
+}
+priv fn b_steps_rescale(mut first: f64, mut second: f64, mut log: f64) fails { Kummer } {
+    let e = b_cut(std.f64.ln(std.f64.abs(second)))?
+    let by = std.f64.exp(-e)
+    second *= by
+    first *= by
+    log += e
+}
+/// The whole part of an exponent.
+priv fn b_cut(x: f64) -> f64 fails { Kummer } {
+    if !(std.f64.abs(x) < 9.2e18) { fail .Range }
+    std.f64.trunc(x)
+}
+/// The whole part of a count of steps.
+priv fn b_count(x: f64) -> f64 fails { Kummer } {
+    if !(std.f64.abs(x) < 2147483648.0) { fail .Range }
+    std.f64.trunc(x)
+}
+
+/// A run over the orders of a Bessel function, one at a time: `now` is the value at order v + k, `before` that of the order visited last.
+priv struct BesselRun { steps: Steps, before: f64, now: f64, k: f64 }
+/// Downwards from order v, where the function has the value `now`, or one proportional to it.
+priv fn b_run_down(s: Steps, now: f64) -> BesselRun fails { Kummer } {
+    let least: f64 = if s is .BesselJ { .. } { 0.0 } else { -1.0 }
+    match s {
+        .BesselJ { v, .. } | .BesselI { v, .. } => if v < least { fail .Domain },
+        _ => {}
+    }
+    BesselRun { steps: s.clone(), before: now * b_steps_ratio(s, false, 1.0, 4.440892098500626e-16)?, now, k: 0.0 }
+}
+priv fn b_run_next(mut r: BesselRun) {
+    let (a, b, c) = b_steps_at(r.steps, r.k)
+    let next = c * r.before / -a + b * r.now / -a
+    r.before = r.now
+    r.now = next
+    r.k -= 1.0
+}
+/// Upwards from order v, for the modified function I of an order below 0.
+priv fn b_run_up(v: f64, x: f64) -> BesselRun fails { Kummer } {
+    if v > 1.0 { fail .Domain }
+    let s = Steps.BesselI { v, x }
+    let now = b_bessel_i(v, x)?
+    BesselRun { steps: s.clone(), before: now * b_steps_ratio(s, true, 1.0, 4.440892098500626e-16)?, now, k: 0.0 }
+}
+priv fn b_run_next_up(mut r: BesselRun) {
+    let (a, b, c) = b_steps_at(r.steps, r.k)
+    let next = a * r.before / -c + b * r.now / -c
+    r.before = r.now
+    r.now = next
+    r.k += 1.0
+}
+priv fn b_bessel_j(v: f64, x: f64) -> f64 fails { Kummer } { b_or_overflow(jv(v, x))? }
+priv fn b_bessel_i(v: f64, x: f64) -> f64 fails { Kummer } { b_or_overflow(iv(v, x))? }
+/// Gamma where it is a number: a pole and an overflow end the method that asks.
+priv fn b_gamma_or(x: f64) -> f64 fails { Kummer } {
+    if b_is_pole(x) { fail .Domain }
+    b_or_overflow(b_gamma(x))?
+}
+priv fn b_or_overflow(y: f64) -> f64 fails { Kummer } {
+    if !std.f64.is_finite(y) { fail .Overflow }
+    y
+}

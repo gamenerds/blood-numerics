@@ -1,0 +1,256 @@
+namespace special
+
+// The confluent hypergeometric function 1F1 as a sum over Bessel functions, after Boost.Math. The functions come 64 at a time from one run
+// of their recurrence in its stable direction, tied to the last value of the batch before.
+
+priv const BESSELS: u64 = 64
+
+/// The terms of Abramowitz and Stegun 13.3.7, by Tricomi.
+priv struct Tricomi {
+    a2: f64, a1: f64, a0: f64
+    by: f64
+    term: f64
+    order: f64
+    arg: f64
+    slope: f64
+    n: f64
+    from: f64
+    log: f64
+    values: Vec<f64>
+}
+priv fn b_tricomi(a: f64, b: f64, z: f64) -> Tricomi fails { Kummer } {
+    let arg = (b / 2.0 - a) * z
+    let root = 2.0 * std.f64.sqrt(std.f64.abs(arg))
+    let term = 1.0 / std.f64.pow(std.f64.abs(arg), (b - 1.0) / 2.0)
+    let last = if arg > 0.0 { b_bessel_j(b - 2.0, root)? } else { b_bessel_i(b - 2.0, root)? }
+    // so near to the smallest number there are few digits left
+    if std.f64.abs(last) < KUMMER_SMALL / std.f64.EPSILON { fail .Evaluation }
+    let log: f64 = 0.0
+    if std.f64.abs(term * last) < KUMMER_SMALL / (std.f64.EPSILON * std.f64.EPSILON) || !std.f64.is_finite(term) {
+        term = -std.f64.ln(std.f64.abs(arg)) * (b - 1.0) / 2.0
+        log = b_cut(term)?
+        term = std.f64.exp(term - log)
+    }
+    let s = Tricomi {
+        a2: 1.0, a1: 0.0, a0: b / 2.0, by: z / 2.0 / std.f64.sqrt(std.f64.abs(arg)), term, order: b - 1.0, arg, slope: 2.0 * a - b, n: 2.0,
+        from: -64.0, log, values: Vec.filled(BESSELS, 0.0f64),
+    }
+    s.values[BESSELS - 1] = last
+    b_tricomi_fill(mut s)?
+    s
+}
+/// Two terms at once, as every other one can be next to nothing.
+priv fn b_tricomi_next(mut s: Tricomi) -> f64 fails { Kummer } {
+    if s.n - 2.0 - s.from >= 64.0 { b_tricomi_fill(mut s)? }
+    let y = s.a2 * s.term * s.values[(s.n - 2.0 - s.from).to_u64()]
+    b_tricomi_step(mut s)
+    if s.a2 != 0.0 {
+        if s.n - 2.0 - s.from >= 64.0 { b_tricomi_fill(mut s)? }
+        y += s.a2 * s.term * s.values[(s.n - 2.0 - s.from).to_u64()]
+    }
+    b_tricomi_step(mut s)
+    y
+}
+priv fn b_tricomi_step(mut s: Tricomi) {
+    s.term *= s.by
+    s.n += 1.0
+    let next = ((s.order + 2.0) * s.a1 + s.slope * s.a2) / s.n
+    s.order += 1.0
+    s.a2 = s.a1
+    s.a1 = s.a0
+    s.a0 = next
+}
+priv fn b_tricomi_fill(mut s: Tricomi) fails { Kummer } {
+    s.from += 64.0
+    let last = s.values[BESSELS - 1]
+    let x = 2.0 * std.f64.sqrt(std.f64.abs(s.arg))
+    let j = s.arg > 0.0
+    let v = s.order
+    let ratio: f64 = 1.0
+    if v > 0.0 {
+        ratio = last / b_bessel_batch(j, v, x, b_little(last), mut s.values)?
+    } else if j {
+        // Neither direction is stable for J of an order below 0: every other value on its own, those between by the recurrence.
+        let half = x / 2.0
+        s.values[1] = b_bessel_j(v + 1.0, x)?
+        s.values[0] = (last + s.values[1]) / (v / half)
+        let at: u64 = 2
+        while at < BESSELS - 1 && v + at.to_f64() < 0.0 {
+            s.values[at + 1] = b_bessel_j(v + at.to_f64() + 1.0, x)?
+            s.values[at] = (s.values[at - 1] + s.values[at + 1]) / ((v + at.to_f64()) / half)
+            at += 2
+        }
+        if at < BESSELS {
+            let run = b_run_down(.BesselJ { v: v + 63.0, x }, b_little(s.values[at - 1]))?
+            let k = BESSELS
+            while k > at {
+                k -= 1
+                s.values[k] = run.now
+                b_run_next(mut run)
+            }
+            let r = s.values[at - 1] / run.now
+            // next to a zero of the function that ratio means nothing
+            if std.f64.abs(s.values[at] * r / s.values[at - 1]) > 5.0 { r = b_bessel_j(v + at.to_f64(), x)? / s.values[at] }
+            for i in at..BESSELS { s.values[i] *= r }
+        }
+    } else {
+        let up = b_run_up(v, x)?
+        let at: u64 = 0
+        while at < BESSELS && v + at.to_f64() < 0.5 {
+            s.values[at] = up.now
+            b_run_next_up(mut up)
+            at += 1
+        }
+        if at < BESSELS {
+            let run = b_run_down(.BesselI { v: v + 63.0, x }, b_little(last))?
+            let k = BESSELS
+            while k > at {
+                k -= 1
+                s.values[k] = run.now
+                b_run_next(mut run)
+            }
+            let r = s.values[at - 1] / run.now
+            for i in at..BESSELS { s.values[i] *= r }
+        }
+    }
+    if ratio != 1.0 { for i in 0..BESSELS { s.values[i] *= ratio } }
+    if std.f64.abs(s.values[0] / last) > 5.0 {
+        let r = if j { b_bessel_j(v, x)? } else { b_bessel_i(v, x)? } / s.values[0]
+        if r != 1.0 { for i in 0..BESSELS { s.values[i] *= r } }
+    }
+}
+/// A number next to nothing to start a run with; not so small that its last digits are lost.
+@inline priv fn b_little(like: f64) -> f64 { KUMMER_SMALL / std.f64.EPSILON * if std.f64.abs(like) > 1.0 { like } else { 1.0 } }
+/// Fills `values` with numbers proportional to the Bessel functions of the orders v, v + 1, ... and gives that for the order v - 1.
+priv fn b_bessel_batch(j: bool, v: f64, x: f64, seed: f64, mut values: [f64]) -> f64 fails { Kummer } {
+    let top = v + 63.0
+    let run = b_run_down(if j { Steps.BesselJ { v: top, x } } else { Steps.BesselI { v: top, x } }, seed)?
+    let k = BESSELS
+    while k > 0 {
+        k -= 1
+        values[k] = run.now
+        if k < BESSELS - 2 && values[k + 1] != 0.0 {
+            let grows = std.f64.abs(values[k] / values[k + 1])
+            // about to overflow: the values so far are small beside those to come
+            if KUMMER_LARGE / (64.0 * grows) < std.f64.abs(values[k]) {
+                let by = std.f64.pow(grows, k.to_f64() + 1.0) * 2.0
+                if !std.f64.is_finite(by) { by = KUMMER_LARGE }
+                for i in k..BESSELS { values[i] /= by }
+                run.before /= by
+                run.now /= by
+            }
+        }
+        b_run_next(mut run)
+    }
+    run.now
+}
+
+/// 1F1 by Tricomi's sum, 13.3.7 of Abramowitz and Stegun.
+priv fn b_1f1_tricomi(a: f64, b: f64, z: f64, mut log: f64) -> f64 fails { Kummer } {
+    if b == 2.0 * a { return b_1f1_other(a, b, z, mut log)? }
+    match try { b_1f1_tricomi_sum(a, b, z)? } {
+        .Ok(s) => {
+            log += s.log
+            return s.sum
+        }
+        .Err(.Domain) => fail .Domain,
+        .Err(.Range) => fail .Range,
+        .Err(_) => {}
+    }
+    b_1f1_other(a, b, z, mut log)?
+}
+priv fn b_1f1_tricomi_sum(a: f64, b: f64, z: f64) -> Checked fails { Kummer } {
+    let front = b_gamma(b) * std.f64.exp(z / 2.0)
+    let by_log = front == 0.0 || !std.f64.is_finite(front)
+    let s = b_tricomi(a, b, z)?
+    let sum: f64 = 0.0
+    let size: f64 = 0.0
+    let k: f64 = 0.0
+    while true {
+        let t = b_tricomi_next(mut s)?
+        sum += t
+        size += std.f64.abs(t)
+        k += 1.0
+        if k >= KUMMER_TERMS || !(std.f64.abs(std.f64.EPSILON * sum) < std.f64.abs(t)) { break }
+    }
+    if k >= KUMMER_TERMS || !std.f64.is_finite(sum) || sum == 0.0 { fail .Evaluation }
+    if a < 0.0 && b < 0.0 && size / std.f64.abs(sum) > 67108864.0 { fail .Evaluation }
+    if by_log {
+        let e = b_lgam(b) + z / 2.0
+        let whole = b_cut(e)?
+        let sign = if sum < 0.0 { -b_gammasgn(b) } else { b_gammasgn(b) }
+        return Checked { sum: sign * std.f64.exp(e - whole + std.f64.ln(std.f64.abs(sum))), size, log: s.log + whole }
+    }
+    if std.f64.abs(sum) > 1.0 && std.f64.abs(front) > 1.0 && KUMMER_LARGE / std.f64.abs(sum) < std.f64.abs(front) {
+        return Checked { sum: sum / std.f64.exp(699.0) * front, size, log: s.log + 699.0 }
+    }
+    Checked { sum: sum * front, size, log: s.log }
+}
+
+/// 1F1 by 13.3.6 of Abramowitz and Stegun, for b near a; `d` is b - a, which the caller may know better.
+priv fn b_1f1_near(a: f64, b: f64, z: f64, d: f64, mut log: f64) -> f64 fails { Kummer } {
+    if d == 0.0 {
+        let e = b_cut(z)?
+        log += e
+        return std.f64.exp(z - e)
+    }
+    let half = z / 2.0
+    let values = Vec.filled(BESSELS, 0.0f64)
+    let scale: f64 = 0.0
+    let last = if half > 709.0 { b_large_i(d - 1.5, half, mut scale)? } else { b_bessel_i(d - 1.5, half)? }
+    let from: f64 = 0.0
+    b_near_fill(d - 0.5, half, last, mut values)?
+    let p1 = 2.0 * d - 1.0
+    let p2 = d - a
+    let under = b
+    let term: f64 = 1.0
+    let before: f64 = 1.0
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    while true {
+        if n - from >= 64.0 {
+            from += 64.0
+            let end = values[BESSELS - 1]
+            b_near_fill(d - 0.5 + from, half, end, mut values)?
+        }
+        let t = term * (d - 0.5 + n) * if n % 2.0 == 1.0 { -1.0 } else { 1.0 } * values[(n - from).to_u64()]
+        n += 1.0
+        term *= p1
+        p1 = if n == 1.0 { 2.0 * d } else { p1 + 1.0 }
+        term *= p2
+        p2 += 1.0
+        term = term / n / under
+        under += 1.0
+        // From there on the terms only grow again, and would spoil the sum.
+        if std.f64.abs(t) > std.f64.abs(before) && n > 100.0 { break }
+        before = t
+        sum += t
+        if n >= KUMMER_TERMS { fail .Evaluation }
+        if !(std.f64.abs(std.f64.EPSILON * sum) < std.f64.abs(t)) { break }
+    }
+    let e = b_cut(half)?
+    log += e + scale
+    sum * (b_gamma_or(d - 0.5)? * std.f64.pow(z / 4.0, 0.5 - d)) * std.f64.exp(half - e)
+}
+priv fn b_near_fill(v: f64, x: f64, last: f64, mut values: [f64]) fails { Kummer } {
+    let below = b_bessel_batch(false, v, x, b_little(last), mut values)?
+    let r = last / below
+    for i in 0..BESSELS { values[i] *= r }
+}
+/// The modified Bessel function I for an x whose exponential is beyond all numbers.
+priv fn b_large_i(v: f64, x: f64, mut log: f64) -> f64 fails { Kummer } {
+    let sum: f64 = 0.0
+    let term: f64 = 1.0
+    let k: f64 = 0.0
+    while true {
+        let t = term
+        k += 1.0
+        term *= -(4.0 * v * v - (2.0 * k - 1.0) * (2.0 * k - 1.0)) / (8.0 * k * x)
+        sum += t
+        if k >= KUMMER_TERMS { fail .Evaluation }
+        if !(std.f64.abs(std.f64.EPSILON * sum) < std.f64.abs(t)) { break }
+    }
+    let e = b_cut(x)?
+    log += e
+    sum * std.f64.exp(x - e) / std.f64.sqrt(2.0 * std.f64.PI * x)
+}

@@ -1,0 +1,382 @@
+namespace signal_check
+
+// Filter designs, their forms and their responses.
+
+fn text_in(t: str, names: [str]) -> bool { kind_in(t, names) }
+fn roots_list(x: [fourier.Complex]) -> replay.Val { vec_c(x) }
+fn zpk_list(f: signal.Zpk) -> replay.Val { .List([vec_c(f.z), vec_c(f.p), .Num(f.k)]) }
+/// With the roots in the order of the recorded ones: which of a pair comes first hangs on the sign of a zero.
+fn zpk_as(c: replay.Case, f: signal.Zpk) -> replay.Val fails { replay.Skip } { .List([vec_c(in_order_of(f.z, wanted(c, 0)?)), vec_c(in_order_of(f.p, wanted(c, 1)?)), .Num(f.k)]) }
+/// The one pole of the first order comes without a list.
+fn single_pole(c: replay.Case, f: signal.Zpk) -> replay.Val { if f.p.len() == 1 && is_single(c.want, 1) { .List([vec_c(f.z), replay.vc(nd.scalar(f.p[0])), .Num(f.k)]) } else { zpk_list(f) } }
+fn ba_list(f: signal.Ba) -> replay.Val { .List([vec_f(f.b), vec_f(f.a)]) }
+fn two_c(f: (Vec<fourier.Complex>, Vec<fourier.Complex>)) -> replay.Val { .List([vec_c(f.0), vec_c(f.1)]) }
+/// The same numbers in the order of `want`, each by the nearest one that is left: roots come in no order of their own.
+fn in_order_of(got: [fourier.Complex], want: [fourier.Complex]) -> Vec<fourier.Complex> {
+    if got.len() != want.len() { return got.to_vec() }
+    let left = got.to_vec()
+    let out = Vec.new<fourier.Complex>()
+    for w in want {
+        let best: u64 = 0
+        for i in 1..left.len() { if nd.c_abs(left[i].sub(w)) < nd.c_abs(left[best].sub(w)) { best = i } }
+        out.push(left[best])
+        let _ = left.remove_copy(best) ?? fourier.Complex { re: 0.0, im: 0.0 }
+    }
+    out
+}
+fn wanted(c: replay.Case, i: u64) -> Vec<fourier.Complex> fails { replay.Skip } {
+    let .List(l) = c.want else { fail .Skip }
+    l[i].c()?.data.clone()
+}
+fn design_of(c: replay.Case, usual: str) -> signal.Design fails { replay.Skip } {
+    let band: signal.Band = match c.text("btype", usual)? {
+        "lp" | "low" | "lowpass" | "l" => .Lowpass,
+        "hp" | "high" | "highpass" | "h" => .Highpass,
+        "bp" | "band" | "bandpass" | "pass" => .Bandpass,
+        "bs" | "stop" | "bandstop" => .Bandstop,
+        _ => fail .Skip,
+    }
+    signal.Design { btype: band, analog: c.flag("analog", false)?, fs: fs_of(c)? }
+}
+fn fs_of(c: replay.Case) -> Option<f64> fails { replay.Skip } { if c.has("fs") { .Some(c.get("fs")?.num()?) } else { .None } }
+fn shown(c: replay.Case, f: signal.Zpk) -> replay.Val fails { replay.Skip } {
+    match c.text("output", "ba")? {
+        "ba" => ba_list(f.ba()),
+        "zpk" => zpk_as(c, f)?,
+        "sos" => replay.vf(f.sos()),
+        _ => fail .Skip,
+    }
+}
+fn norm_of(c: replay.Case) -> signal.BesselNorm fails { replay.Skip } {
+    match c.text("norm", "phase")? {
+        "phase" => .Phase,
+        "delay" => .Delay,
+        "mag" => .Mag,
+        _ => fail .Skip,
+    }
+}
+fn design(c: replay.Case) -> signal.Zpk fails { replay.Skip, linalg.Error } {
+    let n = count(c, "N")?
+    if c.name == "iirfilter" {
+        let kind: signal.Iir = match c.text("ftype", "butter")? {
+            "butter" | "butterworth" => .Butter,
+            "cheby1" | "cheb1" | "chebyshev1" => .Cheby1(c.get("rp")?.num()?),
+            "cheby2" | "cheb2" | "chebyshev2" => .Cheby2(c.get("rs")?.num()?),
+            "ellip" | "ell" | "elliptic" | "cauer" => .Ellip(c.get("rp")?.num()?, c.get("rs")?.num()?),
+            "bessel" => .Bessel(.Phase),
+            "bessel_phase" => .Bessel(.Phase),
+            "bessel_delay" => .Bessel(.Delay),
+            "bessel_mag" => .Bessel(.Mag),
+            _ => fail replay.Skip.Skip,
+        }
+        return signal.iirfilter(n, row_f(c, "Wn")?, kind, design_of(c, "band")?)?
+    }
+    let o = design_of(c, "low")?
+    let w = row_f(c, "Wn")?
+    match c.name {
+        "butter" => signal.butter(n, w, o),
+        "cheby1" => signal.cheby1(n, c.get("rp")?.num()?, w, o),
+        "cheby2" => signal.cheby2(n, c.get("rs")?.num()?, w, o),
+        "ellip" => signal.ellip(n, c.get("rp")?.num()?, c.get("rs")?.num()?, w, o)?,
+        _ => signal.bessel(n, w, norm_of(c)?, o)?,
+    }
+}
+fn ordered_of(t: str) -> signal.Ordered fails { replay.Skip } {
+    match t {
+        "butter" => .Butter,
+        "cheby" | "cheby1" => .Cheby1,
+        "cheby2" => .Cheby2,
+        "ellip" => .Ellip,
+        _ => fail .Skip,
+    }
+}
+fn orders(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    let wp = row_f(c, "wp")?
+    let ws = row_f(c, "ws")?
+    let pass = c.get("gpass")?.num()?
+    let stop = c.get("gstop")?.num()?
+    let o = signal.Measure { analog: c.flag("analog", false)?, fs: fs_of(c)? }
+    if c.name == "iirdesign" { return shown(c, signal.iirdesign(wp, ws, pass, stop, ordered_of(c.text("ftype", "ellip")?)?, o)?)? }
+    let r = match c.name {
+        "buttord" => signal.buttord(wp, ws, pass, stop, o),
+        "cheb1ord" => signal.cheb1ord(wp, ws, pass, stop, o),
+        "cheb2ord" => signal.cheb2ord(wp, ws, pass, stop, o),
+        _ => signal.ellipord(wp, ws, pass, stop, o),
+    }
+    // one edge is one number there
+    .List([.Int(r.n.to_i64()), if r.wn.len() == 1 && is_single(c.want, 1) { .Num(r.wn[0]) } else { vec_f(r.wn) }])
+}
+fn sections_of(c: replay.Case) -> signal.Sections fails { replay.Skip } {
+    let analog = c.flag("analog", false)?
+    let pairing: signal.Pairing = match c.text("pairing", if analog { "minimal" } else { "nearest" })? {
+        "nearest" => .Nearest,
+        "keep_odd" => .KeepOdd,
+        "minimal" => .Minimal,
+        _ => fail .Skip,
+    }
+    signal.Sections { pairing, analog }
+}
+fn real_num(c: replay.Case, name: str) -> f64 fails { replay.Skip } {
+    let z = row_c(c, name)?
+    if z.len() != 1 || z[0].im != 0.0 { fail .Skip }
+    z[0].re
+}
+/// A complex gain is only a factor: the filter is moved with a gain of 1 and takes it back afterwards.
+fn moved_gain(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let f = moved_zpk(c, 1.0)?
+    .List([vec_c(in_order_of(f.z, wanted(c, 0)?)), vec_c(in_order_of(f.p, wanted(c, 1)?)), replay.vc(nd.scalar(row_c(c, "k")?[0].scale(f.k)))])
+}
+fn grown_response(r: signal.Response, k: fourier.Complex) -> replay.Val { response(signal.Response { w: r.w.clone(), h: r.h.map { z => z.mul(k) } }) }
+fn moved_zpk(c: replay.Case, k: f64) -> signal.Zpk fails { replay.Skip } {
+    let z = row_c(c, "z")?
+    let p = row_c(c, "p")?
+    match c.name {
+        "lp2lp_zpk" => signal.lp2lp_zpk(z, p, k, c.num("wo", 1.0)?),
+        "lp2hp_zpk" => signal.lp2hp_zpk(z, p, k, c.num("wo", 1.0)?),
+        "lp2bp_zpk" => signal.lp2bp_zpk(z, p, k, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "lp2bs_zpk" => signal.lp2bs_zpk(z, p, k, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "bilinear_zpk" => signal.bilinear_zpk(z, p, k, c.get("fs")?.num()?),
+        _ => fail .Skip,
+    }
+}
+fn moved_ba(c: replay.Case) -> signal.Ba fails { replay.Skip } {
+    let b = row_f(c, "b")?
+    let a = row_f(c, "a")?
+    match c.name {
+        "lp2lp" => signal.lp2lp(b, a, c.num("wo", 1.0)?),
+        "lp2hp" => signal.lp2hp(b, a, c.num("wo", 1.0)?),
+        "lp2bp" => signal.lp2bp(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "lp2bs" => signal.lp2bs(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "normalize" => signal.normalize(b, a),
+        _ => signal.bilinear(b, a, c.num("fs", 1.0)?),
+    }
+}
+fn moved_complex(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let b = row_c(c, "b")?
+    let a = row_c(c, "a")?
+    two_c(match c.name {
+        "lp2lp" => signal.lp2lp_complex(b, a, c.num("wo", 1.0)?),
+        "lp2hp" => signal.lp2hp_complex(b, a, c.num("wo", 1.0)?),
+        "lp2bp" => signal.lp2bp_complex(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "lp2bs" => signal.lp2bs_complex(b, a, c.num("wo", 1.0)?, c.num("bw", 1.0)?),
+        "normalize" => signal.normalize_complex(b, a),
+        _ => signal.bilinear_complex(b, a, c.num("fs", 1.0)?),
+    })
+}
+/// The matrix of sections, also from a plain row of six.
+fn sos_of(c: replay.Case) -> nd.Array<f64> fails { replay.Skip } {
+    let s = c.f("sos")?
+    if s.shape.len() == 1 { nd.of([1, 6], s.data.clone()) } else { s }
+}
+fn forms(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    match c.name {
+        "tf2zpk" => {
+            let (z, p, k) = if any_complex(c, ["b", "a"]) { signal.tf2zpk_complex(row_c(c, "b")?, row_c(c, "a")?)? } else {
+                let f = signal.tf2zpk(row_f(c, "b")?, row_f(c, "a")?)?
+                (f.z.clone(), f.p.clone(), fourier.complex(f.k, 0.0))
+            }
+            .List([vec_c(in_order_of(z, wanted(c, 0)?)), vec_c(in_order_of(p, wanted(c, 1)?)), replay.vc(nd.scalar(k))])
+        }
+        "zpk2tf" => {
+            let z = c.get("z")?.c()?
+            let p = row_c(c, "p")?
+            if z.shape.len() < 2 { return two_c(signal.zpk2tf_complex(z.data, p, row_c(c, "k")?[0])) }
+            // a row of zeros for each output of a system
+            let k = row_c(c, "k")?
+            let rows = Vec.new<nd.Array<fourier.Complex>>()
+            let a = Vec.new<fourier.Complex>()
+            for i in 0..z.shape[0] {
+                let f = signal.zpk2tf_complex(z.data[i * z.shape[1]..(i + 1) * z.shape[1]], p, if k.len() > i { k[i] } else { k[0] })
+                rows.push(nd.list(f.0))
+                a = f.1.clone()
+            }
+            .List([replay.vc(nd.stack(rows, 0)), vec_c(a)])
+        }
+        "sos2zpk" => {
+            let f = signal.sos2zpk(sos_of(c)?)?
+            .List([vec_c(in_order_of(f.z, wanted(c, 0)?)), vec_c(in_order_of(f.p, wanted(c, 1)?)), .Num(f.k)])
+        }
+        "sos2tf" => ba_list(signal.sos2tf(sos_of(c)?)),
+        "tf2sos" => {
+            let b = c.get("b")?.c()?
+            let a = c.get("a")?.c()?
+            for z in b.data { if z.im != 0.0 { fail replay.Skip.Skip } }
+            for z in a.data { if z.im != 0.0 { fail replay.Skip.Skip } }
+            replay.vf(signal.tf2sos(b.re().data, a.re().data, sections_of(c)?)?)
+        }
+        "zpk2sos" => replay.vf(signal.zpk2sos(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, sections_of(c)?)),
+        "cplxpair" => replay.vc(signal.cplxpair(row_c(c, "z")?)),
+        "lp2lp_zpk" | "lp2hp_zpk" | "lp2bp_zpk" | "lp2bs_zpk" | "bilinear_zpk" => if any_complex(c, ["k"]) { moved_gain(c)? } else { zpk_as(c, moved_zpk(c, real_num(c, "k")?)?)? },
+        "bilinear" | "lp2lp" | "lp2hp" | "lp2bp" | "lp2bs" | "normalize" => if any_complex(c, ["b", "a"]) { moved_complex(c)? } else { ba_list(moved_ba(c)?) },
+        "buttap" => zpk_list(signal.buttap(count(c, "N")?)),
+        "cheb1ap" => zpk_list(signal.cheb1ap(count(c, "N")?, c.get("rp")?.num()?)),
+        "cheb2ap" => zpk_list(signal.cheb2ap(count(c, "N")?, c.get("rs")?.num()?)),
+        "ellipap" => single_pole(c, signal.ellipap(count(c, "N")?, c.get("rp")?.num()?, c.get("rs")?.num()?)?),
+        "besselap" => zpk_list(signal.besselap(count(c, "N")?, norm_of(c)?)?),
+        "butter" | "cheby1" | "cheby2" | "ellip" | "bessel" | "iirfilter" => shown(c, design(c)?)?,
+        "buttord" | "cheb1ord" | "cheb2ord" | "ellipord" | "iirdesign" => orders(c)?,
+        "band_stop_obj" => .Num(signal.band_stop_obj(c.get("wp")?.num()?, count(c, "ind")?, row_f(c, "passb")?, row_f(c, "stopb")?, c.get("gpass")?.num()?, c.get("gstop")?.num()?, ordered_of(c.text("type", "")?)?)),
+        "iirnotch" => ba_list(signal.iirnotch(c.get("w0")?.num()?, c.get("Q")?.num()?, c.num("fs", 2.0)?)),
+        "iirpeak" => ba_list(signal.iirpeak(c.get("w0")?.num()?, c.get("Q")?.num()?, c.num("fs", 2.0)?)),
+        "iircomb" => ba_list(signal.iircomb(c.get("w0")?.num()?, c.get("Q")?.num()?, if c.text("ftype", "notch")? == "peak" { .Peak } else { .Notch }, c.num("fs", 2.0)?, c.flag("pass_zero", false)?)),
+        "gammatone" => {
+            let taps: Option<u64> = if c.has("numtaps") { .Some(count(c, "numtaps")?) } else { .None }
+            ba_list(signal.gammatone(c.get("freq")?.num()?, if c.text("ftype", "")? == "fir" { .Fir } else { .Iir }, count_or(c, "order", 4)?, taps, c.num("fs", 2.0)?))
+        }
+        _ => responses(c)?,
+    }
+}
+fn points_of(c: replay.Case, name: str, usual: u64) -> signal.Points fails { replay.Skip } {
+    if !c.has(name) { return .Count(usual) }
+    let v = c.get(name)?
+    if v is .Arr(.I64(x)) { if x.shape.len() == 0 { return .Count(x.data[0].to_u64()) } }
+    if v is .Int(i) { return .Count(i.to_u64()) }
+    if v is .None { return .Count(usual) }
+    let z = v.c()?
+    for x in z.data { if x.im != 0.0 { fail .Skip } }
+    if z.shape.len() > 1 { fail .Skip }
+    .At(z.re().data.clone())
+}
+fn response(r: signal.Response) -> replay.Val { .List([replay.vf(r.w), replay.vc(r.h)]) }
+/// Whether part i of an answer is one number and not a list of one.
+fn is_single(v: replay.Val, i: u64) -> bool {
+    let .List(l) = v else { return false }
+    match l[i] {
+        .Num(_) | .Int(_) => true,
+        .Arr(a) => a.shape().len() == 0,
+        _ => false,
+    }
+}
+/// Whether an argument has more than `rank` dimensions.
+fn has_shape(c: replay.Case, name: str, rank: u64) -> bool {
+    let v = c.get(name) ?? return false
+    let .Arr(a) = v else { return false }
+    a.shape().len() > rank
+}
+fn responded(c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let o = signal.Freqz { worN: if has_shape(c, "worN", 1) { .Count(1) } else { points_of(c, "worN", 512)? }, whole: c.flag("whole", false)?, fs: c.num("fs", 2.0 * std.f64.PI)?, include_nyquist: c.flag("include_nyquist", false)? }
+    match c.name {
+        "freqz_zpk" => if any_complex(c, ["k"]) { grown_response(signal.freqz_zpk(row_c(c, "z")?, row_c(c, "p")?, 1.0, o), row_c(c, "k")?[0]) } else { response(signal.freqz_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, o)) },
+        "freqz_sos" => response(signal.freqz_sos(sos_of(c)?, o)),
+        "sosfreqz" => {
+            let .List(l) = if c.has("*") { c.get("*")? } else { c.get("args")? } else { fail .Skip }
+            response(signal.sosfreqz(l[0].f()?, o))
+        }
+        "group_delay" => {
+            let .List(l) = c.get("system")? else {
+                let s = c.get("system")?.f()?
+                if s.shape != [2] { fail .Skip }
+                return delayed([s.data[0]], [s.data[1]], c)?
+            }
+            if is_complex(l[0]) || is_complex(l[1]) { delayed(l[0].c()?.data, l[1].c()?.data, c)? } else { delayed(l[0].f()?.data, l[1].f()?.data, c)? }
+        }
+        _ => {
+            if has_shape(c, "b", 1) || has_shape(c, "a", 1) || has_shape(c, "worN", 1) { return many_responses(c, o)? }
+            if any_complex(c, ["b", "a"]) { return response(signal.freqz(row_c(c, "b")?, if c.has("a") { row_c(c, "a")? } else { std.Vec.filled(1, fourier.complex(1.0, 0.0)) }, o)) }
+            response(signal.freqz(row_f(c, "b")?, if c.has("a") { row_f(c, "a")? } else { std.Vec.filled(1, 1.0f64) }, o))
+        }
+    }
+}
+fn delayed<T: signal.Sample + Copy>(b: [T], a: [T], c: replay.Case) -> replay.Val fails { replay.Skip } {
+    let r = signal.group_delay(b, a, worN: points_of(c, "w", 512)?, whole: c.flag("whole", false)?, fs: c.num("fs", 2.0 * std.f64.PI)?)
+    .List([replay.vf(r.w), replay.vf(r.gd)])
+}
+fn many_responses(c: replay.Case, o: signal.Freqz) -> replay.Val fails { replay.Skip } {
+    let one = nd.list([1.0f64])
+    let w = if has_shape(c, "worN", 1) { c.f("worN")? } else {
+        // the grid is that of any filter
+        signal.freqz([1.0f64], [1.0f64], o).w
+    }
+    if any_complex(c, ["b", "a"]) { return .List([replay.vf(w), replay.vc(signal.freqz_each(c.get("b")?.c()?, if c.has("a") { c.get("a")?.c()? } else { one.to_complex() }, w, o.fs))]) }
+    .List([replay.vf(w), replay.vc(signal.freqz_each(c.f("b")?, if c.has("a") { c.f("a")? } else { one }, w, o.fs))])
+}
+fn responses(c: replay.Case) -> replay.Val fails { replay.Skip, linalg.Error } {
+    match c.name {
+        "freqs" => {
+            let at = points_of(c, "worN", 200)?
+            if any_complex(c, ["b", "a"]) { response(signal.freqs(row_c(c, "b")?, row_c(c, "a")?, at)?) } else { response(signal.freqs(row_f(c, "b")?, row_f(c, "a")?, at)?) }
+        }
+        "freqs_zpk" => if any_complex(c, ["k"]) { grown_response(signal.freqs_zpk(row_c(c, "z")?, row_c(c, "p")?, 1.0, points_of(c, "worN", 200)?)?, row_c(c, "k")?[0]) } else { response(signal.freqs_zpk(row_c(c, "z")?, row_c(c, "p")?, real_num(c, "k")?, points_of(c, "worN", 200)?)?) },
+        "findfreqs" => replay.vf(signal.findfreqs(row_c(c, "num")?, row_c(c, "den")?, count(c, "N")?, if c.text("kind", "ba")? == "zp" { .Zp } else { .Ba })?),
+        "freqz" | "freqz_zpk" | "freqz_sos" | "sosfreqz" | "group_delay" => responded(c)?,
+        _ => fail replay.Skip.Skip,
+    }
+}
+/// The largest error that roundings of the coefficients make in a quotient of polynomials on the unit circle: there both add up to
+/// next to nothing in a deep stopband, and what is left is noise in any program.
+fn quotient_noise(num: [fourier.Complex], den: [fourier.Complex], w: [f64], h: [fourier.Complex]) -> f64 {
+    let most: f64 = 0.0
+    let sums: (f64, f64) = (0.0, 0.0)
+    for z in num { sums.0 += nd.c_abs(z) }
+    for z in den { sums.1 += nd.c_abs(z) }
+    for i in 0..w.len() {
+        let z = fourier.complex(std.f64.cos(w[i]), -std.f64.sin(w[i]))
+        let y = fourier.complex(0.0, 0.0)
+        for k in 0..den.len() { y = y.mul(z).add(den[den.len() - 1 - k]) }
+        let e = (sums.0 + nd.c_abs(h[i]) * sums.1) / nd.c_abs(y)
+        if std.f64.is_finite(e) { most = std.f64.max(most, e) }
+    }
+    most * std.f64.EPSILON
+}
+fn freqz_noise(c: replay.Case) -> f64 fails { replay.Skip } {
+    if !c.has("a") || has_shape(c, "b", 1) || has_shape(c, "a", 1) || has_shape(c, "worN", 1) { return 0.0 }
+    let .List(l) = c.want else { return 0.0 }
+    let by = 2.0 * std.f64.PI / c.num("fs", 2.0 * std.f64.PI)?
+    quotient_noise(row_c(c, "b")?, row_c(c, "a")?, l[0].f()?.data.map { x => x * by }, l[1].c()?.data)
+}
+/// The two polynomials that a group delay is a quotient of.
+fn delay_parts(c: replay.Case) -> (Vec<fourier.Complex>, Vec<fourier.Complex>) fails { replay.Skip } {
+    let s = c.get("system")?
+    let l: Vec<replay.Val> = if s is .List(l) { l.clone() } else {
+        let x = s.c()?
+        if x.data.len() != 2 { fail .Skip }
+        [vec_c([x.data[0]]), vec_c([x.data[1]])]
+    }
+    let b = l[0].c()?.data.clone()
+    let a = l[1].c()?.data.clone()
+    let whole = std.Vec.filled(a.len() + b.len() - 1, fourier.complex(0.0, 0.0))
+    for i in 0..b.len() { for j in 0..a.len() { whole[i + j] = whole[i + j].add(b[i].mul(fourier.complex(a[a.len() - 1 - j].re, -a[a.len() - 1 - j].im))) } }
+    let ramp = Vec.with_capacity<fourier.Complex>(whole.len())
+    for i in 0..whole.len() { ramp.push(whole[i].scale(i.to_f64())) }
+    (ramp, whole)
+}
+/// An answer of group_delay without the places where the filter lets nothing through: what remains there is a quotient of two roundings.
+fn known_delays(c: replay.Case, v: replay.Val) -> replay.Val fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    let (_, whole) = delay_parts(c)?
+    let by = 2.0 * std.f64.PI / c.num("fs", 2.0 * std.f64.PI)?
+    let w = l[0].c()?.re()
+    let gd = l[1].f()?.data.clone()
+    let sum: f64 = 0.0
+    for z in whole { sum += nd.c_abs(z) }
+    for i in 0..gd.len() {
+        let z = fourier.complex(std.f64.cos(w.data[i] * by), -std.f64.sin(w.data[i] * by))
+        let y = fourier.complex(0.0, 0.0)
+        for k in 0..whole.len() { y = y.mul(z).add(whole[whole.len() - 1 - k]) }
+        if nd.c_abs(y) < 10.0 * std.f64.EPSILON * sum { gd[i] = 0.0 }
+    }
+    .List([replay.vf(w), vec_f(gd)])
+}
+fn delay_noise(c: replay.Case) -> f64 fails { replay.Skip } {
+    let .List(l) = known_delays(c, c.want)? else { fail .Skip }
+    let (ramp, whole) = delay_parts(c)?
+    let by = 2.0 * std.f64.PI / c.num("fs", 2.0 * std.f64.PI)?
+    let w = Vec.new<f64>()
+    let h = Vec.new<fourier.Complex>()
+    let all = l[0].f()?
+    let gd = l[1].f()?
+    for i in 0..all.data.len() {
+        if gd.data[i] == 0.0 { continue }
+        w.push(all.data[i] * by)
+        h.push(fourier.complex(gd.data[i] + whole.len().to_f64(), 0.0))
+    }
+    quotient_noise(ramp, whole, w, h)
+}
+/// Zeros and poles as the polynomials they make: many close to one place are not known one by one, and together they are.
+fn rebuilt(v: replay.Val) -> replay.Val fails { replay.Skip } {
+    let .List(l) = v else { fail .Skip }
+    let f = signal.zpk2tf_complex(l[0].c()?.data, l[1].c()?.data, l[2].c()?.data[0])
+    two_c(f)
+}
+/// Sections as the polynomials they make: a zero that comes three times is known to five digits, and what is given with it follows.
+fn multiplied(v: replay.Val) -> replay.Val fails { replay.Skip } { ba_list(signal.sos2tf(v.f()?)) }

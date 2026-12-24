@@ -1,0 +1,65 @@
+namespace signal
+
+/// A transform along a spiral, ready to be run many times (Rabiner, Schafer and Rader 1969): X[k] is the sum of x[i] z_k^(-i) at the m points z_k = a w^(-k).
+pub struct CZT { pub n: u64, pub m: u64, pub w: fourier.Complex, pub a: fourier.Complex, before: Vec<fourier.Complex>, after: Vec<fourier.Complex>, middle: Vec<fourier.Complex> }
+/// `m` is how many points, n if it is not given; without `w` they lie at equal steps on the whole circle. `a` is the first point.
+pub struct Spiral { pub m: Option<u64> = .None, pub w: Option<fourier.Complex> = .None, pub a: fourier.Complex = fourier.Complex { re: 1.0, im: 0.0 }, pub axis: i64 = -1 }
+/// `m` as in `Spiral`, `fs` the sampling rate, `endpoint`: whether the last frequency is one of the points.
+pub struct Zoom { pub m: Option<u64> = .None, pub fs: f64 = 2.0, pub endpoint: bool = false, pub axis: i64 = -1 }
+
+pub fn czt_points(m: u64, o: Spiral = Spiral {}) -> nd.Array<fourier.Complex> requires m > 0 {
+    let out = Vec.with_capacity<fourier.Complex>(m)
+    for k in 0..m { out.push(o.a.mul(if o.w is .Some(w) { nd.c_pow(w, c(-k.to_f64(), 0.0)) } else { turn(2.0 * std.f64.PI * k.to_f64() / m.to_f64()) })) }
+    nd.list(out)
+}
+pub fn CZT.new(n: u64, o: Spiral = Spiral {}) -> CZT requires n > 0 {
+    let m = o.m ?? n
+    assert m > 0
+    // w^(k^2 / 2)
+    let half = Vec.with_capacity<fourier.Complex>(std.num.max(m, n))
+    for k in 0..std.num.max(m, n) { half.push(if o.w is .Some(w) { nd.c_pow(w, c((k * k).to_f64() / 2.0, 0.0)) } else { turn(-std.f64.PI * (k * k % (2 * m)).to_f64() / m.to_f64()) }) }
+    let start = Vec.with_capacity<fourier.Complex>(n)
+    for k in 0..n { start.push(nd.c_pow(o.a, c(-k.to_f64(), 0.0))) }
+    let w = o.w ?? turn(-2.0 * std.f64.PI / m.to_f64())
+    chirped(n, m, w, o.a, half, start)
+}
+/// The transform for m frequencies from f1 to f2.
+pub fn CZT.zoom(n: u64, f1: f64, f2: f64, o: Zoom = Zoom {}) -> CZT requires n > 0 {
+    let m = o.m ?? n
+    assert m > 0
+    let scale = if o.endpoint { (f2 - f1) * m.to_f64() / (o.fs * (m.to_f64() - 1.0)) } else { (f2 - f1) / o.fs }
+    let half = Vec.with_capacity<fourier.Complex>(std.num.max(m, n))
+    for k in 0..std.num.max(m, n) { half.push(turn(-std.f64.PI * scale * (k * k).to_f64() / m.to_f64())) }
+    let start = Vec.with_capacity<fourier.Complex>(n)
+    for k in 0..n { start.push(turn(-2.0 * std.f64.PI * f1 / o.fs * k.to_f64())) }
+    chirped(n, m, turn(-2.0 * std.f64.PI / m.to_f64() * scale), turn(2.0 * std.f64.PI * f1 / o.fs), half, start)
+}
+priv fn chirped(n: u64, m: u64, w: fourier.Complex, a: fourier.Complex, half: [fourier.Complex], start: [fourier.Complex]) -> CZT {
+    let before = Vec.with_capacity<fourier.Complex>(n)
+    for k in 0..n { before.push(start[k].mul(half[k])) }
+    let x = std.Vec.filled(fast_len(n + m - 1), c(0.0, 0.0))
+    for k in 0..n + m - 1 { x[k] = nd.c_div(c(1.0, 0.0), half[if k < n { n - 1 - k } else { k - (n - 1) }]) }
+    CZT { n, m, w, a, before, after: half[0..m].to_vec(), middle: nd.fft(nd.list(x)).data.clone() }
+}
+pub fn CZT.run<T: Sample + Copy>(t: CZT, x: nd.Array<T>, axis: i64 = -1) -> nd.Array<fourier.Complex> {
+    let l = lanes_of(x, axis)
+    assert l.cols == t.n
+    let size = t.middle.len()
+    let plan = fourier.Plan.new(size)
+    let out = Vec.with_capacity<fourier.Complex>(lane_count(l) * t.m)
+    let row = std.Vec.filled(size, c(0.0, 0.0))
+    let far = std.Vec.filled(size, c(0.0, 0.0))
+    for r in 0..lane_count(l) {
+        for i in 0..size { row[i] = if i < t.n { Sample.wide(l.rows[r * t.n + i]).mul(t.before[i]) } else { c(0.0, 0.0) } }
+        plan.run_batch(row, size, mut far, 1, false)
+        for i in 0..size { far[i] = far[i].mul(t.middle[i]) }
+        plan.run_batch(far, size, mut row, 1, true)
+        for i in 0..t.m { out.push(row[t.n - 1 + i].mul(t.after[i])) }
+    }
+    put_back(l, out, t.m, axis)
+}
+/// The points on the plane where the transform is read.
+pub fn CZT.points(t: CZT) -> nd.Array<fourier.Complex> { czt_points(t.m, w: .Some(t.w), a: t.a) }
+pub fn czt<T: Sample + Copy>(x: nd.Array<T>, o: Spiral = Spiral {}) -> nd.Array<fourier.Complex> { CZT.new(x.shape[nd.axis_of(o.axis, x.shape.len())], o).run(x, o.axis) }
+/// The spectrum at m frequencies from f1 to f2 only.
+pub fn zoom_fft<T: Sample + Copy>(x: nd.Array<T>, f1: f64, f2: f64, o: Zoom = Zoom {}) -> nd.Array<fourier.Complex> { CZT.zoom(x.shape[nd.axis_of(o.axis, x.shape.len())], f1, f2, o).run(x, o.axis) }
