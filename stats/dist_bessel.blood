@@ -55,10 +55,34 @@ fn genhyperbolic_four(ask: Ask, p: f64, a: f64, b: f64) -> f64 {
     ask.of_four(b * t * r1, v, third * std.f64.pow(v, -1.5), fourth / (v * v) - 3.0)
 }
 
+/// The logarithm of kve, also where kve is larger than any number.
+fn log_kve(p: f64, b: f64) -> f64 {
+    let k = special.kve(p, b)
+    if !std.f64.is_infinite(k) || b <= 0.0 { return std.f64.ln(k) }
+    let n = std.f64.abs(p)
+    if b * b < 4.0 * n {
+        // the series around 0; what it leaves out for an order that is not whole is far below its last digit
+        let (sum, term, j): (f64, f64, f64) = (1.0, 1.0, 1.0)
+        while j < n && std.f64.abs(term) > 1e-17 {
+            term *= -b * b / 4.0 / (j * (n - j))
+            sum += term
+            j += 1.0
+        }
+        return special.gammaln(n) - LN_2 + n * std.f64.ln(2.0 / b) + std.f64.ln(sum) + b
+    }
+    // Debye's expansion for large orders
+    let root = std.f64.hypot(n, b)
+    let t = n / root
+    let q = t * t
+    let u1 = t * (3.0 - 5.0 * q) / 24.0
+    let u2 = q * (81.0 - 462.0 * q + 385.0 * q * q) / 1152.0
+    let u3 = t * q * (30375.0 - 369603.0 * q + 765765.0 * q * q - 425425.0 * q * q * q) / 414720.0
+    let u4 = q * q * (4465125.0 - 94121676.0 * q + 349922430.0 * q * q - 446185740.0 * q * q * q + 185910725.0 * q * q * q * q) / 39813120.0
+    0.5 * std.f64.ln(std.f64.PI / 2.0 / root) - n * n / (root + b) + n * std.f64.ln((n + root) / b) + std.f64.log1p(((u4 / n - u3) / n + u2) / n / n - u1 / n)
+}
 fn geninvgauss_logpdf(x: f64, p: f64, b: f64, k: f64) -> f64 {
     if x <= 0.0 { return -std.f64.INFINITY }
-    if std.f64.is_infinite(k) { return std.f64.NAN }
-    -LN_2 - std.f64.ln(k) + b + (p - 1.0) * std.f64.ln(x) - b * (x + 1.0 / x) / 2.0
+    -LN_2 - k + b + (p - 1.0) * std.f64.ln(x) - b * (x + 1.0 / x) / 2.0
 }
 fn geninvgauss_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
     let p = s[0]
@@ -66,7 +90,7 @@ fn geninvgauss_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
     .Some(match ask {
         .Valid => truth(!std.f64.is_nan(p) && b > 0.0),
         .Low => 0.0,
-        .Logpdf => geninvgauss_logpdf(x, p, b, special.kve(p, b)),
+        .Logpdf => geninvgauss_logpdf(x, p, b, log_kve(p, b)),
         .Cdf => {
             let mode = geninvgauss_mode(p, b)
             if x > mode { 1.0 - geninvgauss_above(x, p, b) } else { geninvgauss_below(x, p, b) }
@@ -78,17 +102,23 @@ fn geninvgauss_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
         .Moment => {
             let over = special.kve(p + x, b)
             let under = special.kve(p, b)
-            if std.f64.is_infinite(over) || std.f64.is_infinite(under) { std.f64.NAN } else { over / under }
+            if std.f64.is_finite(over) && std.f64.is_finite(under) { over / under } else { std.f64.exp(log_kve(p + x, b) - log_kve(p, b)) }
         }
         _ => return .None,
     })
 }
 fn geninvgauss_below(x: f64, p: f64, b: f64) -> f64 {
-    let k = special.kve(p, b)
+    let k = log_kve(p, b)
     chance_between(0.0, x, { t => std.f64.exp(geninvgauss_logpdf(t, p, b, k)) })
 }
 fn geninvgauss_above(x: f64, p: f64, b: f64) -> f64 {
-    let k = special.kve(p, b)
+    let k = log_kve(p, b)
+    if b < 1e-4 {
+        // The density falls like a power up to about 1 / b, and only then like e^(-b x / 2).
+        let far = std.f64.max(x, 1.0 / b)
+        let near = if far > x { chance_between(0.0, std.f64.ln(far / x), { u => std.f64.exp(geninvgauss_logpdf(x * std.f64.exp(u), p, b, k) + u) * x }) } else { 0.0 }
+        return unit(near + chance_between(0.0, std.f64.INFINITY, { s => std.f64.exp(geninvgauss_logpdf(far * (1.0 + s), p, b, k)) * far }))
+    }
     chance_between(x, std.f64.INFINITY, { t => std.f64.exp(geninvgauss_logpdf(t, p, b, k)) })
 }
 /// Where the density is largest.
@@ -303,7 +333,14 @@ fn skewnorm_law(ask: Ask, s: [f64; 4], x: f64) -> Option<f64> {
 /// The formula with Owen's function cancels in the thin tail, where the integral of the density does not.
 fn skewnorm_cdf(x: f64, a: f64) -> f64 {
     let p = special.skewnorm_cdf(x, 0.0, 1.0, a)
-    if p < 1e-6 && a > 0.0 { return chance_between(-std.f64.INFINITY, x, { t => 2.0 * norm_pdf(t) * special.ndtr(a * t) }) }
+    if p < 1e-6 && a > 0.0 && x < 0.0 {
+        // each step of this length takes more than a factor of e from the density
+        let step = 1.0 / ((1.0 + a * a) * -x)
+        return chance_between(0.0, 45.0, { s =>
+            let t = x - s * step
+            2.0 * std.f64.exp(norm_logpdf(t) + special.log_ndtr(a * t)) * step
+        })
+    }
     unit(p)
 }
 
