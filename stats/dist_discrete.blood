@@ -35,11 +35,18 @@ fn Discrete.law(d: Discrete, ask: Ask, x: f64) -> f64 {
         .Pdf => if d.own(.Logpdf, x) is .Some(l) { std.f64.exp(l) } else { d.law(.Cdf, x) - d.law(.Cdf, x - 1.0) },
         .Logpdf => std.f64.ln(d.law(.Pdf, x)),
         .Cdf => sum_up({ k => d.law(.Pdf, k) }, d.low(), std.f64.floor(x)),
-        .Sf => if d.own(.Logsf, x) is .Some(l) { std.f64.exp(l) } else { 1.0 - d.law(.Cdf, x) },
-        .Logcdf => std.f64.ln(d.law(.Cdf, x)),
-        .Logsf => std.f64.ln(d.law(.Sf, x)),
-        .Ppf => d.search(x),
-        .Isf => d.law(.Ppf, 1.0 - x),
+        .Sf => if std.f64.is_finite(d.high()) { sum_up({ k => d.law(.Pdf, k) }, std.f64.floor(x) + 1.0, d.high()) } else { 1.0 - d.law(.Cdf, x) },
+        // A chance near 1 by what is missing.
+        .Logcdf => {
+            let p = d.law(.Cdf, x)
+            if p > 0.5 { std.f64.log1p(-d.law(.Sf, x)) } else { std.f64.ln(p) }
+        }
+        .Logsf => {
+            let p = d.law(.Sf, x)
+            if p > 0.5 { std.f64.log1p(-d.law(.Cdf, x)) } else { std.f64.ln(p) }
+        }
+        .Ppf => d.search(x, false),
+        .Isf => d.search(x, true),
         .Moment => d.sum_over(d.low(), d.high(), Expect { maxcount: 1000000 }, { k => std.f64.pow(k, x) }),
         .Entropy => d.entropy_by_sum(),
         .Mean | .Var | .Skew | .Kurtosis => from_moments(ask, { q => d.own(q, 0.0) }, { n => d.law(.Moment, n) }),
@@ -82,60 +89,39 @@ fn pairwise(v: [f64]) -> f64 {
     }
     sum
 }
-/// The least whole number whose cdf is at least q, by halving.
-fn Discrete.search(d: Discrete, q: f64) -> f64 {
+/// Whether k is far enough to the right: its cdf is at least q, or its sf at most q.
+fn Discrete.enough(d: Discrete, k: f64, q: f64, above: bool) -> bool { if above { !(d.held(.Sf, k) > q) } else { !(d.held(.Cdf, k) < q) } }
+/// The least whole number that is far enough to the right, by doubled steps and then by halving.
+fn Discrete.search(d: Discrete, q: f64, above: bool) -> f64 {
     let low = d.low()
     let high = d.high()
-    let a = low
-    let b = high
-    let qa: f64 = 0.0
-    let qb: f64 = 1.0
-    let step: f64 = 10.0
-    if b == std.f64.INFINITY {
-        b = std.f64.trunc(std.f64.max(100.0 * q, 10.0))
-        loop {
-            if b >= high {
-                qb = 1.0
-                break
-            }
-            qb = d.law(.Cdf, b)
-            if !(qb < q) { break }
-            b += step
+    // no is a place that is not far enough, yes one that is.
+    let no = low - 1.0
+    let yes = high
+    let step: f64 = 8.0
+    if low == -std.f64.INFINITY {
+        no = -1.0
+        while d.enough(no, q, above) {
+            yes = no
+            no -= step
             step *= 2.0
-            if b > 1e300 { return std.f64.NAN }
+            if no < -1e300 { return low }
         }
     }
-    step = 10.0
-    if a == -std.f64.INFINITY {
-        a = std.f64.trunc(std.f64.min(-100.0 * q, -10.0))
-        loop {
-            if a <= low {
-                qa = 0.0
-                break
-            }
-            qa = d.law(.Cdf, a)
-            if !(qa > q) { break }
-            a -= step
-            step *= 2.0
-            if a < -1e300 { return std.f64.NAN }
-        }
-    } else { qa = d.law(.Cdf, a) }
-    loop {
-        if qa == q { return a }
-        if qb == q { return b }
-        if b <= a + 1.0 { return if qa > q { a } else { b } }
-        let c = std.f64.trunc((a + b) / 2.0)
-        let qc = d.law(.Cdf, c)
-        if qc < q {
-            if a == c { return std.f64.NAN }
-            a = c
-            qa = qc
-        } else if qc > q {
-            if b == c { return std.f64.NAN }
-            b = c
-            qb = qc
-        } else { return if std.f64.is_nan(qc) { std.f64.NAN } else { c } }
+    step = 8.0
+    while yes == std.f64.INFINITY {
+        let at = no + step
+        if at > 1e300 { return high }
+        if d.enough(at, q, above) { yes = at } else { no = at }
+        step *= 2.0
     }
+    while yes > no + 1.0 {
+        let middle = std.f64.floor(no + (yes - no) / 2.0)
+        // Beyond 2^53 there is no whole number between two neighbours.
+        if middle <= no || middle >= yes { break }
+        if d.enough(middle, q, above) { yes = middle } else { no = middle }
+    }
+    yes
 }
 fn Discrete.entropy_by_sum(d: Discrete) -> f64 { walked(d.low(), d.high(), d.law(.Ppf, 0.5), Expect {}, { k => entr(d.law(.Pdf, k)) }) }
 /// The sum of f(k) times the chance of k, from the median outwards.
