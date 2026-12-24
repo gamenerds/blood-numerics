@@ -56,26 +56,14 @@ priv fn order_of(d: [f64]) -> Vec<u64> {
     out.sort_by({ a, b => if d[a] < d[b] { std.Ordering.Less } else if d[a] > d[b] { .Greater } else { .Equal } })
     out
 }
-/// All eigenvalues, from the smallest, and with `vectors` the vectors as rows.
+/// All eigenvalues, from the smallest, and with `vectors` the vectors as rows. For numbers that `far_by` leaves alone and that are not all below 0.5.
 priv fn tridiagonal_eigen(d: [f64], e: [f64], n: u64, vectors: bool) -> (Vec<f64>, Vec<f64>) fails { Error } {
-    let most: f64 = 0.0
-    for x in d { most = std.f64.max(most, std.f64.abs(x)) }
-    for i in 0..e.len() { most = std.f64.max(most, std.f64.abs(e[i])) }
-    let scale = if most > 1e140 || most < 1e-140 && most > 0.0 { 1.0 / most } else { 1.0 }
-    let x = Vec.with_capacity<f64>(n)
-    let y = Vec.with_capacity<f64>(n)
-    for v in d { x.push(v * scale) }
-    for v in e { y.push(v * scale) }
-    if !vectors {
-        let none = [0.0f64; 1]
-        ql(mut x, mut y, n, mut none, 0)?
-        x.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { .Greater } else { .Equal } })
-        for i in 0..n { x[i] /= scale }
-        return (x, Vec.new<f64>())
-    }
-    let (w, v) = halves_eigen(x, y, n)?
-    for i in 0..n { w[i] /= scale }
-    (w, v)
+    if vectors { return halves_eigen(d, e, n)? }
+    let x = d.to_vec()
+    let none = [0.0f64; 1]
+    ql(mut x, mut e.to_vec(), n, mut none, 0)?
+    x.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { .Greater } else { .Equal } })
+    (x, Vec.new<f64>())
 }
 /// Cuppen's method: the matrix is torn into two halves, whose eigenvalues are joined again. LAPACK's stedc.
 priv fn halves_eigen(d: [f64], e: [f64], n: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
@@ -336,7 +324,7 @@ priv fn bisect(d: [f64], squares: [f64], lo: u64, hi: u64, at: u64, from: f64, t
     let high = till
     while true {
         let mid = 0.5 * (low + high)
-        if high - low <= 2.0 * EPS * std.f64.max(std.f64.abs(low), std.f64.abs(high)) + 2.0 * TINY || mid <= low || mid >= high { break }
+        if !(high - low > 2.0 * EPS * std.f64.max(std.f64.abs(low), std.f64.abs(high)) + 2.0 * TINY && mid > low && mid < high) { break }
         if count_below(d, squares, lo, hi, mid) > at { high = mid } else { low = mid }
     }
     0.5 * (low + high)
@@ -350,11 +338,14 @@ pub enum Pick {
     /// Those above the first number and not above the last.
     Between(f64, f64)
 }
+/// The same of a matrix divided by 2^k.
+fn Pick.brought(p: Pick, k: f64) -> Pick { if p is .Between(a, b) { .Between(lifted(a, -k), lifted(b, -k)) } else { p } }
 /// The picked eigenvalues in order, each with the first and last row of the block it belongs to.
 priv fn picked_values(d: [f64], e: [f64], n: u64, pick: Pick) -> (Vec<f64>, Vec<(u64, u64)>) {
+    if n == 0 { return (Vec.new<f64>(), Vec.new<(u64, u64)>()) }
     let squares = Vec.with_capacity<f64>(n)
     let ends = Vec.new<u64>()
-    for i in 0..std.num.max(n, 1) - 1 {
+    for i in 0..n - 1 {
         let s = e[i] * e[i]
         // a link this small parts the matrix
         if s <= EPS * EPS * std.f64.abs(d[i]) * std.f64.abs(d[i + 1]) + TINY {
@@ -533,7 +524,7 @@ pub fn eigh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .All) -
         let y = s.part(e, 1, i)
         finite(x)?
         finite(y)?
-        let (values, rows) = tridiagonal_picked(x, y, n, pick)?
+        let (values, rows) = tridiagonal_picked(x, y, n, pick, true)?
         assert i == 0 || values.len() == many
         many = values.len()
         w.append_move(move values)
@@ -541,18 +532,26 @@ pub fn eigh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .All) -
     }
     Eigh { w: nd.of(s.shape([many]), w), v: nd.of(s.shape([n, many]), v) }
 }
-priv fn tridiagonal_picked(d: [f64], e: [f64], n: u64, pick: Pick) -> (Vec<f64>, Vec<f64>) fails { Error } {
-    if pick is .Index(a, b) { assert a <= b && b < n }
-    if pick is .All { return tridiagonal_eigen(d, e, n, true)? }
-    let (values, blocks) = picked_values(d, e, n, pick)
-    let rows = vectors_of(d, e, n, values, blocks)?
+/// The picked eigenvalues and with `vectors` the vectors as rows.
+priv fn tridiagonal_picked(d: [f64], e: [f64], n: u64, pick: Pick, vectors: bool) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    if pick is .Index(a, b) { assert n == 0 || a <= b && b < n }
+    // `join` measures by the size of a vector, so nothing may be far below 1
+    let most = std.f64.max(largest_part(d), largest_part(e))
+    let k = if most < 0.5 && most > 0.0 { std.f64.floor(std.f64.log2(most)) } else { far_by(most) }
+    let (x, y) = (d.to_vec(), e.to_vec())
+    lift(mut x, -k)
+    lift(mut y, -k)
+    let (values, rows) = if pick is .All { tridiagonal_eigen(x, y, n, vectors)? } else {
+        let (w, blocks) = picked_values(x, y, n, pick.brought(k))
+        (w, if vectors { vectors_of(x, y, n, w, blocks)? } else { Vec.new<f64>() })
+    }
+    lift(mut values, k)
     (values, rows)
 }
 /// Only the values.
 pub fn eigvalsh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .All) -> nd.Array<f64> fails { Error } {
     let n = d.shape[d.shape.len() - 1]
     assert n > 0 && e.shape[e.shape.len() - 1] + 1 == n
-    if pick is .Index(a, b) { assert a <= b && b < n }
     let s = stack_of(d.shape, 1).with(e.shape, 1)
     let w = Vec.new<f64>()
     let many = n
@@ -561,7 +560,7 @@ pub fn eigvalsh_tridiagonal(d: nd.Array<f64>, e: nd.Array<f64>, pick: Pick = .Al
         let y = s.part(e, 1, i)
         finite(x)?
         finite(y)?
-        let values = if pick is .All { tridiagonal_eigen(x, y, n, false)?.0 } else { picked_values(x, y, n, pick).0 }
+        let values = tridiagonal_picked(x, y, n, pick, false)?.0
         assert i == 0 || values.len() == many
         many = values.len()
         w.append_move(move values)

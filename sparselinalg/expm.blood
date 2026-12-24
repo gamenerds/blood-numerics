@@ -18,43 +18,106 @@ priv fn mixed<T: Number + Copy>(p: [sparse.Csr<T>], w: [f64], from: u64) -> spar
     for k in 0..p.len() { if from + 2 * k + 2 < w.len() { out = sum_of(out, Number.of(1.0), p[k], Number.of(w[from + 2 * k + 2])) } }
     out
 }
-/// e to the power of a square matrix. The answer has few zeros unless the matrix falls apart.
+/// e to the power of a square matrix. The answer has few zeros unless the matrix falls apart; a number beyond the range is infinite. Squaring loses
+/// about as many digits as |A| has, so it fails with `NotConverged` when none is left: for |A| beyond about 4e15, unless A is a triangle or the answer 0.
 pub fn expm<T: Number + Copy>(a: sparse.Csr<T>) -> sparse.Csr<T> fails { linalg.Error } {
     let n = a.rows
     assert a.cols == n
     if n == 0 { return a.clone() }
     let a = tidy(a)
     if n == 1 { return from_full([if a.data.len() > 0 { a.data[0].exp() } else { Number.of(1.0) }], 1, 1) }
-    let (below, _) = spbandwidth(nonzero(a))
+    let size = norm(a, .One)
+    if !std.f64.is_finite(size) { fail linalg.Error.NotConverged }
+    // numbers of very different size on the two sides of the diagonal make A larger than its eigenvalues are
+    let shift: Vec<f64> = if size > 1e3 { balance(a) } else { [] }
+    if shift.len() > 0 {
+        let near = stretched(a, shift, -1.0)
+        if norm(near, .One) < size / 16.0 { return stretched(expm_near(near, shift)?, shift, 1.0) }
+    }
+    expm_near(a, [])?
+}
+/// a[i][j] 2^(by * (shift[i] - shift[j]))
+priv fn stretched<T: Number + Copy>(a: sparse.Csr<T>, shift: [f64], by: f64) -> sparse.Csr<T> {
+    let out = a.clone()
+    for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { out.data[k] = lifted_all(a.data[k..k + 1], by * (shift[i] - shift[a.indices[k]]))[0].own() } }
+    out
+}
+/// The powers of 2 that make the rows of A about as large as its columns.
+priv fn balance<T: Number + Copy>(a: sparse.Csr<T>) -> Vec<f64> {
+    let n = a.rows
+    let columns = turned(a)
+    let shift = std.Vec.filled(n, 0.0f64)
+    for _ in 0u64..50 {
+        let moved = false
+        for i in 0..n {
+            let (row, col): (f64, f64) = (0.0, 0.0)
+            for k in a.indptr[i]..a.indptr[i + 1] { if a.indices[k] != i { row += lifted(a.data[k].size(), shift[a.indices[k]] - shift[i]) } }
+            for k in columns.indptr[i]..columns.indptr[i + 1] { if columns.indices[k] != i { col += lifted(columns.data[k].size(), shift[i] - shift[columns.indices[k]]) } }
+            if row == 0.0 || col == 0.0 || !std.f64.is_finite(row) || !std.f64.is_finite(col) { continue }
+            let by = std.f64.round_ties_even(0.5 * (std.f64.log2(row) - std.f64.log2(col)))
+            if by != 0.0 {
+                shift[i] += by
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    shift
+}
+/// The numbers times 2^k
+priv fn raised<T: Number + Copy>(a: sparse.Csr<T>, k: f64) -> sparse.Csr<T> { if k == 0.0 { a.clone() } else { sparse.Csr { rows: a.rows, cols: a.cols, indptr: a.indptr.clone(), indices: a.indices.clone(), data: lifted_all(a.data, k) } } }
+priv fn expm_near<T: Number + Copy>(a: sparse.Csr<T>, shift: [f64]) -> sparse.Csr<T> fails { linalg.Error } {
+    let n = a.rows
+    let (below, above) = spbandwidth(nonzero(a))
+    // the diagonal of an upper triangle is put right after each squaring
+    if below > 0 && above == 0 { return turned(expm_near(turned(a), [])?) }
     // sizes of powers are measured for a small matrix and estimated for a large one
     let exact = n < 200
-    let a2 = product_of(a, a)
+    // the powers are those of b = a / 2^k
+    let size = norm(a, .One)
+    let k = if size > 1e30 { std.f64.floor(std.f64.log2(size)) } else { 0.0 }
+    let b = raised(a, -k)
+    let a2 = product_of(b, b)
     let d6: f64 = 0.0
     if !exact {
-        d6 = root(power_size(a2, 3), 6.0)
-        if std.f64.max(root(power_size(a2, 2), 4.0), d6) < 0.01495585217958292 && extra_steps(a, 3) == 0 { return approximant(a, [a2], 3)? }
+        d6 = lifted(root(power_size(a2, 3), 6.0), k)
+        if std.f64.max(lifted(root(power_size(a2, 2), 4.0), k), d6) < 0.01495585217958292 && extra_steps(b, k, 3) == 0 { return approximant(a, [raised(a2, 2.0 * k)], 3)? }
     }
     let a4 = product_of(a2, a2)
-    let d4 = root(norm(a4, .One), 4.0)
-    if !exact && std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(a, 5) == 0 { return approximant(a, [a2, a4], 5)? }
+    let d4 = lifted(root(norm(a4, .One), 4.0), k)
+    if !exact && std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(b, k, 5) == 0 { return approximant(a, [raised(a2, 2.0 * k), raised(a4, 4.0 * k)], 5)? }
     let a6 = product_of(a4, a2)
-    d6 = root(norm(a6, .One), 6.0)
+    d6 = lifted(root(norm(a6, .One), 6.0), k)
     if exact {
-        if std.f64.max(d4, d6) < 0.01495585217958292 && extra_steps(a, 3) == 0 { return approximant(a, [a2], 3)? }
-        if std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(a, 5) == 0 { return approximant(a, [a2, a4], 5)? }
+        if std.f64.max(d4, d6) < 0.01495585217958292 && extra_steps(b, k, 3) == 0 { return approximant(a, [raised(a2, 2.0 * k)], 3)? }
+        if std.f64.max(d4, d6) < 0.253939833006323 && extra_steps(b, k, 5) == 0 { return approximant(a, [raised(a2, 2.0 * k), raised(a4, 4.0 * k)], 5)? }
     }
-    let d8 = root(if exact { norm(product_of(a6, a2), .One) } else { power_size(a4, 2) }, 8.0)
+    let d8 = lifted(root(if exact { norm(product_of(a6, a2), .One) } else { power_size(a4, 2) }, 8.0), k)
     let eta3 = std.f64.max(d6, d8)
-    if eta3 < 0.9504178996162932 && extra_steps(a, 7) == 0 { return approximant(a, [a2, a4, a6], 7)? }
-    if eta3 < 2.097847961257068 && extra_steps(a, 9) == 0 { return approximant(a, [a2, a4, a6, product_of(a6, a2)], 9)? }
-    let d10 = root(if exact { norm(product_of(a4, a6), .One) } else { onenormest_with<T>(n, { x => times(a4, times(a6, x)) }, { x => times_h(a6, times_h(a4, x)) }).est }, 10.0)
+    if k == 0.0 {
+        if eta3 < 0.9504178996162932 && extra_steps(b, k, 7) == 0 { return approximant(a, [a2, a4, a6], 7)? }
+        if eta3 < 2.097847961257068 && extra_steps(b, k, 9) == 0 { return approximant(a, [a2, a4, a6, product_of(a6, a2)], 9)? }
+    }
+    let d10 = lifted(root(if exact { norm(product_of(a4, a6), .One) } else { onenormest_with<T>(n, { x => times(a4, times(a6, x)) }, { x => times_h(a6, times_h(a4, x)) }).est }, 10.0), k)
     let eta5 = std.f64.min(eta3, std.f64.max(d8, d10))
     let s: u64 = if eta5 == 0.0 { 0 } else { std.f64.max(std.f64.ceil(std.f64.log2(eta5 / 4.25)), 0.0).to_u64() }
-    s += extra_steps(scaled(a, Number.of(half_to(s))), 13)
-    let h = half_to(s)
-    let x = approximant(scaled(a, Number.of(h)), [scaled(a2, Number.of(std.f64.pow(h, 2.0))), scaled(a4, Number.of(std.f64.pow(h, 4.0))), scaled(a6, Number.of(std.f64.pow(h, 6.0)))], 13)?
-    if below == 0 { return squared_triangle(x, a, s) }
-    for _ in 0..s { x = product_of(x, x) }
+    s += extra_steps(b, k - s.to_f64(), 13)
+    let by = k - s.to_f64()
+    let x = approximant(raised(b, by), [raised(a2, 2.0 * by), raised(a4, 4.0 * by), raised(a6, 6.0 * by)], 13)?
+    if s > 50 && below > 0 {
+        // 40 squarings leave four digits, enough to see that the rest of them make 0 of it
+        let most: f64 = 0.0
+        for _ in 0u64..40 {
+            x = product_of(x, x)
+            most = std.f64.max(most, norm(x, .One))
+        }
+        let spread: f64 = 0.0
+        for v in shift { spread = std.f64.max(spread, std.f64.abs(v)) }
+        if most < 1e3 && std.f64.log2(norm(x, .One)) * std.f64.pow(2.0, s.to_f64() - 40.0) + 2.0 * spread < -1100.0 { return sparse.Csr { rows: n, cols: n, indptr: std.Vec.filled(n + 1, 0u64), indices: [], data: [] } }
+        fail linalg.Error.NotConverged
+    }
+    if below == 0 { x = squared_triangle(x, a, s) } else { for _ in 0..s { x = product_of(x, x) } }
+    for v in x.data { if std.f64.is_nan(v.size()) { fail linalg.Error.NotConverged } }
     x
 }
 priv fn half_to(s: u64) -> f64 { std.f64.pow(2.0, -s.to_f64()) }
@@ -84,9 +147,9 @@ priv fn over_and_over<T: Number + Copy>(a: sparse.Csr<T>, x: [T], p: u64, turned
     for _ in 0..p { out = if turned { times_h(a, out) } else { times(a, out) } }
     out
 }
-/// How many more halvings the rounding of the approximant of degree m asks for.
+/// How many more halvings the rounding of the approximant of degree m for a 2^k asks for.
 @overflow(wrap)
-priv fn extra_steps<T: Number + Copy>(a: sparse.Csr<T>, m: u64) -> u64 {
+priv fn extra_steps<T: Number + Copy>(a: sparse.Csr<T>, k: f64, m: u64) -> u64 {
     let c = match m {
         3 => 100800.0,
         5 => 10059033600.0,
@@ -95,15 +158,24 @@ priv fn extra_steps<T: Number + Copy>(a: sparse.Csr<T>, m: u64) -> u64 {
         _ => 113250775606021113483283660800000000.0,
     }
     let v = std.Vec.filled(a.rows, 1.0f64)
+    // v is what it should be over 2^far
+    let far = k * (2 * m + 1).to_f64()
+    let size: f64 = 1.0
     for _ in 0..2 * m + 1 {
         let next = std.Vec.filled(a.rows, 0.0f64)
         for i in 0..a.rows { for k in a.indptr[i]..a.indptr[i + 1] { next[a.indices[k]] += a.data[k].size() * v[i] } }
         v = next
+        size = most_of(v)
+        if size == 0.0 { return 0 }
+        if size > 1e100 || size < 1e-100 {
+            let by = std.f64.floor(std.f64.log2(size))
+            v = lifted_all(v, -by)
+            size = lifted(size, -by)
+            far += by
+        }
     }
-    let size = most_of(v)
-    if size == 0.0 { return 0 }
     let alpha = size / (norm(a, .One) * c)
-    std.f64.max(std.f64.ceil(std.f64.log2(alpha * 9007199254740992.0) / (2.0 * m.to_f64())), 0.0).to_u64()
+    std.f64.max(std.f64.ceil((std.f64.log2(alpha * 9007199254740992.0) + (far - k)) / (2.0 * m.to_f64())), 0.0).to_u64()
 }
 /// w[from] a^8 + w[from + 2] a^10 + w[from + 4] a^12 from the second, fourth and sixth power.
 priv fn high_part<T: Number + Copy>(p: [sparse.Csr<T>], w: [f64], from: u64) -> sparse.Csr<T> {

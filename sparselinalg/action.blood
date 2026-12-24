@@ -7,32 +7,63 @@ priv const ROUNDING: f64 = 1.1102230246251565e-16
 
 /// Points in time from `start` to `stop`, `num` of them, the last one `stop` itself when `endpoint`.
 pub struct Times { pub start: f64, pub stop: f64, pub num: u64 = 50, pub endpoint: bool = true }
+priv fn Times.step(t: Times) -> f64 { (t.stop - t.start) / (if t.endpoint { t.num - 1 } else { t.num }).to_f64() }
 
-/// exp(A) b without the exponential itself.
-pub fn expm_multiply<T: Number + Copy>(a: sparse.Csr<T>, b: [T]) -> Vec<T> { expm_multiply_all(a, nd.of([b.len()], owned(b))).data }
+/// exp(A) b without the exponential itself. The number of products with A grows with |A|. Where they are more than a hundred thousand and A has at
+/// most 500 rows, it goes by `expm` after all; it fails with `NotConverged` when that does, and for a larger A beyond ten million products.
+pub fn expm_multiply<T: Number + Copy>(a: sparse.Csr<T>, b: [T]) -> Vec<T> fails { linalg.Error } { expm_multiply_all(a, nd.of([b.len()], owned(b)))?.data }
 /// exp(A) B for the columns of B.
-pub fn expm_multiply_all<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>) -> nd.Array<T> {
+pub fn expm_multiply_all<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>) -> nd.Array<T> fails { linalg.Error } {
     let (s, mu) = centred(a)
-    action<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b)
+    if action<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b, most_products(a)) is Some(out) { return known_only(out, b)? }
+    if a.rows > SMALL { fail linalg.Error.NotConverged }
+    let out = zeros_of<T>(b.data.len())
+    write_at(mut out, 0, by_whole(a, 1.0, block_of(b, a.rows))?)
+    known_only(nd.of(b.shape, out), b)?
 }
 /// exp(t A) B for each t; the first dimension of the answer is that of the times.
-pub fn expm_multiply_times<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>, at: Times) -> nd.Array<T> {
+pub fn expm_multiply_times<T: Number + Copy>(a: sparse.Csr<T>, b: nd.Array<T>, at: Times) -> nd.Array<T> fails { linalg.Error } {
     let (s, mu) = centred(a)
-    actions<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b, at)
+    if actions<T>({ x => times(s, x) }, { x => times_h(s, x) }, a.rows, mu, norm(s, .One), b, at, most_products(a)) is Some(out) { return known_only(out, b)? }
+    if a.rows > SMALL { fail linalg.Error.NotConverged }
+    let f = block_of(b, a.rows)
+    let each = b.data.len()
+    let out = zeros_of<T>(at.num * each)
+    for k in 0..at.num { write_at(mut out, k * each, by_whole(a, at.start + k.to_f64() * at.step(), f)?) }
+    known_only(nd.of(shape_of(at.num, b.shape), out), b)?
 }
 /// exp(A) B for an n by n matrix that is known by its products `a` and those of its transposed conjugate, `a_h`. `trace` is the sum of its
 /// diagonal; a wrong one costs time but not digits. `trace_of` estimates it.
-pub fn expm_multiply_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T) -> nd.Array<T> {
+pub fn expm_multiply_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T) -> nd.Array<T> fails { linalg.Error } {
     let n = b.shape[0]
     let mu = trace.grow(1.0 / n.to_f64())
     let size = onenormest_with<T>(n, { x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }).est
-    action<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b)
+    known_only(action<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b, MOST) ?? fail linalg.Error.NotConverged, b)?
 }
-pub fn expm_multiply_times_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T, at: Times) -> nd.Array<T> {
+pub fn expm_multiply_times_with<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, b: nd.Array<T>, trace: T, at: Times) -> nd.Array<T> fails { linalg.Error } {
     let n = b.shape[0]
     let mu = trace.grow(1.0 / n.to_f64())
     let size = onenormest_with<T>(n, { x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }).est
-    actions<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b, at)
+    known_only(actions<T>({ x => less(a(x), mu, x) }, { x => less(a_h(x), mu.conj(), x) }, n, mu, size, b, at, MOST) ?? fail linalg.Error.NotConverged, b)?
+}
+/// How many products are tried at most, and up to which size `expm` is the way out.
+priv const MOST: f64 = 1e7
+priv const SMALL: u64 = 500
+priv fn most_products<T: Number + Copy>(a: sparse.Csr<T>) -> f64 { if a.rows <= SMALL { 1e5 } else { MOST } }
+/// exp(t A) times these columns.
+priv fn by_whole<T: Number + Copy>(a: sparse.Csr<T>, t: f64, b: Block<T>) -> Block<T> fails { linalg.Error } {
+    let e = expm(scaled(a, Number.of(t)))?
+    step<T>({ x => times(e, x) }, b, 1.0)
+}
+/// `out`, unless something in it is no number though B has nothing but numbers: it went beyond the range on the way.
+priv fn known_only<T: Number + Copy>(move out: nd.Array<T>, b: nd.Array<T>) -> nd.Array<T> fails { linalg.Error } {
+    let lost = false
+    for x in out.data { if std.f64.is_nan(x.size()) { lost = true } }
+    if lost {
+        for x in b.data { if !std.f64.is_finite(x.size()) { return out } }
+        fail linalg.Error.NotConverged
+    }
+    out
 }
 /// An estimate of the trace of an n by n matrix from 3 m products (Hutch++, R. A. Meyer, C. Musco, C. Musco and D. P. Woodruff, 2021).
 pub fn trace_of<T: Number + nd.Field + nd.Num + Copy>(n: u64, a: [T] -> Vec<T> from { a }, m: u64, seed: u64) -> T {
@@ -115,7 +146,7 @@ priv fn degrees() -> Vec<(u64, f64)> {
 /// |t^p A^p| ^ (1/p) for p from 0 on, estimated when asked for; `known` holds them, or -1.
 priv struct Growth { size: f64, t: f64, known: Vec<f64> }
 /// The degree and the number of steps that need the fewest products for `cols` columns (code fragment 3.1). `share` is the part of t that counts.
-priv fn plan<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mut g: Growth, share: f64, cols: u64) -> (u64, u64) {
+priv fn plan<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mut g: Growth, share: f64, cols: u64) -> (u64, f64) {
     let table = degrees()
     let size = share * g.size
     let most: u64 = 55
@@ -127,7 +158,7 @@ priv fn plan<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> f
             let s = std.f64.ceil(size / theta)
             if best.0 == 0 || m.to_f64() * s < best.0.to_f64() * best.1 { best = (m, s) }
         }
-        return (best.0, best.1.to_u64())
+        return best
     }
     for p in 2..p_max + 1 {
         for q in p..p + 2 {
@@ -144,7 +175,7 @@ priv fn plan<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> f
             if best.0 == 0 || m.to_f64() * s < best.0.to_f64() * best.1 { best = (m, s) }
         }
     }
-    (best.0, std.f64.max(best.1, 1.0).to_u64())
+    (best.0, std.f64.max(best.1, 1.0))
 }
 priv fn again<T: Number + Copy>(a: [T] -> Vec<T> from { a }, x: [T], times: u64, by: f64) -> Vec<T> {
     let out = owned(x)
@@ -173,28 +204,31 @@ priv fn taylor<T: Number + Copy>(a: [T] -> Vec<T> from { a }, b: Block<T>, t: f6
     }
     f
 }
-priv fn action<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>) -> nd.Array<T> {
+priv fn action<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>, most: f64) -> Option<nd.Array<T>> {
+    if !std.f64.is_finite(size) { return .None }
     let f = block_of(b, n)
     let (m, s): (u64, u64) = (0, 1)
     if size != 0.0 {
         let g = Growth { size, t: 1.0, known: std.Vec.filled(10, -1.0f64) }
         let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0, f.cols)
+        if !(m2.to_f64() * s2 * f.cols.to_f64() <= most) { return .None }
         m = m2
-        s = s2
+        s = s2.to_u64()
     }
     let out = zeros_of<T>(b.data.len())
     write_at(mut out, 0, taylor<T>({ x => a(x) }, f, 1.0, mu, m, s))
-    nd.of(b.shape, out)
+    .Some(nd.of(b.shape, out))
 }
 /// Writes columns as rows of `out` from `at` on.
 @overflow(wrap)
 priv fn write_at<T: Number + Copy>(mut out: [T], at: u64, b: Block<T>) { for j in 0..b.cols { for i in 0..b.n { out[at + i * b.cols + j] = b.x[j * b.n + i].own() } } }
 
 @overflow(wrap)
-priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>, at: Times) -> nd.Array<T> {
+priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, n: u64, mu: T, size: f64, b: nd.Array<T>, at: Times, most: f64) -> Option<nd.Array<T>> {
     assert at.num >= 2 && at.stop >= at.start
     let q = at.num - 1
-    let h = (at.stop - at.start) / (if at.endpoint { q } else { at.num }).to_f64()
+    if !std.f64.is_finite(size) { return .None }
+    let h = at.step()
     let end = if at.endpoint { at.stop } else { at.start + q.to_f64() * h }
     let t = end - at.start
     let f = block_of(b, n)
@@ -202,12 +236,26 @@ priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
     let (m, s): (u64, u64) = (0, 1)
     if t * size != 0.0 {
         let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0, f.cols)
+        if !(m2.to_f64() * s2 * f.cols.to_f64() <= most) { return .None }
         m = m2
-        s = s2
+        s = s2.to_u64()
     }
     let each = b.data.len()
     let out = zeros_of<T>(at.num * each)
-    let x = taylor<T>({ v => a(v) }, f, at.start, mu, m, s)
+    let x = f.duplicate()
+    if at.start != 0.0 {
+        // the way to the first time is as long as it is, not as those between the times
+        let (m0, s0): (u64, f64) = (0, 1.0)
+        if size != 0.0 {
+            let before = std.f64.abs(at.start)
+            let g0 = Growth { size: before * size, t: before, known: std.Vec.filled(10, -1.0f64) }
+            let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g0, 1.0, f.cols)
+            m0 = m2
+            s0 = s2
+        }
+        if !(m0.to_f64() * s0 * f.cols.to_f64() <= most) { return .None }
+        x = taylor<T>({ v => a(v) }, f, at.start, mu, m0, s0.to_u64())
+    }
     write_at(mut out, 0, x)
     if q <= s {
         // more steps than times: each time is a problem of its own
@@ -216,14 +264,15 @@ priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
             s = 1
         } else {
             let (m2, s2) = plan<T>({ x => a(x) }, { x => a_h(x) }, n, mut g, 1.0 / q.to_f64(), f.cols)
+            if !(m2.to_f64() * s2 * (q * f.cols).to_f64() <= most) { return .None }
             m = m2
-            s = s2
+            s = s2.to_u64()
         }
         for k in 1..q + 1 {
             x = taylor<T>({ v => a(v) }, x, h, mu, m, s)
             write_at(mut out, k * each, x)
         }
-        return nd.of(shape_of(at.num, b.shape), out)
+        return .Some(nd.of(shape_of(at.num, b.shape), out))
     }
     // d times share the terms of one series
     let d = q / s
@@ -250,7 +299,7 @@ priv fn actions<T: Number + Copy>(a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T
         x = last.duplicate()
         done += few
     }
-    nd.of(shape_of(at.num, b.shape), out)
+    .Some(nd.of(shape_of(at.num, b.shape), out))
 }
 priv fn shape_of(first: u64, rest: [u64]) -> Vec<u64> {
     let out: Vec<u64> = [first]
@@ -327,10 +376,10 @@ test "exponential times vector" {
     let a = from_full([1.0f64, 2.0, 0.0, 0.5, -1.0, 1.0, 0.0, 3.0, 0.25], 3, 3)
     let b = [1.0f64, -1.0, 2.0]
     let want = times(expm(a)?, b)
-    assert length(minus_all(expm_multiply(a, b), want)) < 1e-13
-    let all = expm_multiply_times(a, nd.list(b), Times { start: 0.0, stop: 1.0, num: 11 })
+    assert length(minus_all(expm_multiply(a, b)?, want)) < 1e-13
+    let all = expm_multiply_times(a, nd.list(b), Times { start: 0.0, stop: 1.0, num: 11 })?
     assert length(minus_all(all.data[30..33], want)) < 1e-13
-    let by_f = expm_multiply_with<f64>({ x => times(a, x) }, { x => times_t(a, x) }, nd.list(b), 0.25)
+    let by_f = expm_multiply_with<f64>({ x => times(a, x) }, { x => times_t(a, x) }, nd.list(b), 0.25)?
     assert length(minus_all(by_f.data, want)) < 1e-13
     let y = funm_multiply_krylov<f64>({ h => nd.of(h.shape, full(expm(from_full(h.data, h.shape[0], h.shape[0])) ?? eye(h.shape[0]))) }, a, b)
     assert length(minus_all(y, want)) < 1e-13

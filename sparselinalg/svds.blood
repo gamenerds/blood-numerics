@@ -25,11 +25,40 @@ pub struct SvdsAnswer<T> { pub u: nd.Array<T>, pub s: Vec<f64>, pub vh: nd.Array
 
 /// Some singular values and vectors of a sparse matrix.
 pub fn svds<T: Number + nd.Field + nd.Num + Copy>(a: sparse.Csr<T>, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
-    let back = turned_h(a)
-    svds_with(a.rows, a.cols, { x => times(a, x) }, { x => times(back, x) }, o)?
+    let most: f64 = 0.0
+    for x in a.data { most = std.f64.max(most, Number.size(x)) }
+    let by = svd_far(most, o.solver)
+    let near = if by == 0.0 { a.clone() } else { sparse.Csr { data: lifted_all(a.data, -by), ..a.clone() } }
+    let back = turned_h(near)
+    svds_lifted(a.rows, a.cols, { x => times(near, x) }, { x => times(back, x) }, by, o)?
+}
+/// The k for which A / 2^k may be squared. `lobpcg` has a fixed limit for what may be left, so there A always goes next to 1.
+fn svd_far(size: f64, solver: SvdSolver) -> f64 {
+    if size == 0.0 || !std.f64.is_finite(size) { return 0.0 }
+    let k = std.f64.floor(std.f64.log2(size))
+    if solver is .Lobpcg || k > 200.0 || k < -100.0 { k } else { 0.0 }
 }
 /// The same for functions that give A x and A^H y, of a matrix with `m` rows and `n` columns.
 pub fn svds_with<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
+    let chance = Signs { state: o.seed }
+    let probe = Signs.list<T>(mut chance, n)
+    let by = svd_far(length(a(probe)) / length(probe), o.solver)
+    if by == 0.0 { return svds_lifted(m, n, { x => a(x) }, { x => a_h(x) }, 0.0, o)? }
+    svds_lifted(m, n, { x => lifted_all(a(x), -by) }, { x => lifted_all(a_h(x), -by) }, by, o)?
+}
+/// Of A / 2^by, with the values of A.
+fn svds_lifted<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, by: f64, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
+    let e = try { svds_near(m, n, { x => a(x) }, { x => a_h(x) }, Svds { tol: if o.solver is .Lobpcg && by > 0.0 { lifted(o.tol, -by) } else { o.tol }, ..o.clone() })? } catch {
+        ArpackError.NoConvergence { rounds, values, vectors } => {
+            for i in 0..values.len() { values[i] = lifted_c(values[i], by) }
+            fail ArpackError.NoConvergence { rounds, values, vectors }
+        }
+        _ => ?
+    }
+    if by != 0.0 { e.s = lifted_all(e.s, by) }
+    e
+}
+fn svds_near<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] -> Vec<T> from { a }, a_h: [T] -> Vec<T> from { a_h }, o: Svds<T>) -> SvdsAnswer<T> fails { ArpackError, linalg.Error } {
     let k = o.k
     let short = std.num.min(m, n)
     assert o.which is .LM | .SM && k > 0 && k <= short && (o.solver is .Propack || k < short)
@@ -68,6 +97,39 @@ pub fn svds_with<T: Number + nd.Field + nd.Num + Copy>(m: u64, n: u64, a: [T] ->
     let (u, v) = if tall { (near, far_side) } else { (far_side, near) }
     SvdsAnswer { u: if left { u } else { no_block<T>([m, 0]) }, s, vh: if right { nd.turn_h(v) } else { no_block<T>([0, n]) } }
 }
+/// `lobpcg` for a C of A^H A with A next to 1, some rounds at a time, until the residuals are down to `tol` or to rounding. It fails when they are
+/// not and a value may be off by more than 1e-7 of |A|.
+fn by_blocks<T: Number + nd.Field + nd.Num + Copy>(x: nd.Array<T>, c: [T] -> Vec<T> from { c }, tol: f64, maxiter: Option<u64>, largest: bool) -> nd.Array<T> fails { ArpackError, linalg.Error } {
+    let n = x.shape[0]
+    let tol = std.f64.max(tol, 16.0 * std.f64.EPSILON * std.f64.sqrt(n.to_f64()))
+    let most = maxiter ?? 2000
+    let (done, before): (u64, f64) = (0, std.f64.INFINITY)
+    let at = x.clone()
+    while true {
+        let rounds = std.num.min(200, most - done)
+        let e = lobpcg_with<T>(at, { b => each_column(b, n) { x => c(x) } }, { b => copied(b) }, { b => copied(b) }, false, Lobpcg { tol: .Some(tol), maxiter: rounds, largest })?
+        if e.converged { return e.v }
+        done += rounds
+        let left = lengths(residual(each_column(e.v, n) { x => c(x) }, e.v, e.w))
+        let (worst, off): (f64, f64) = (0.0, 0.0)
+        for j in 0..left.len() {
+            let (rho, w) = (left[j], e.w[j])
+            worst = std.f64.max(worst, rho)
+            // the root of a value that is off by rho
+            off = std.f64.max(off, std.f64.min(std.f64.sqrt(rho), rho / std.f64.sqrt(std.f64.max(w, 0.0))))
+        }
+        // slow is not done, so only what does not fall at all ends it
+        if done >= most || !(worst < 0.9 * before) {
+            if off <= 1e-7 { return e.v }
+            let values = Vec.with_capacity<fourier.Complex>(e.w.len())
+            for w in e.w { values.push(fourier.complex(std.f64.sqrt(std.f64.max(w, 0.0)), 0.0)) }
+            fail ArpackError.NoConvergence { rounds: done, values, vectors: nd.of([n, 0], Vec.new<fourier.Complex>()) }
+        }
+        before = worst
+        at = e.v
+    }
+    x.clone()
+}
 /// Columns that span the eigenvectors wanted of the square matrix `c`.
 fn near_null<T: Number + nd.Field + nd.Num + Copy>(n: u64, c: [T] -> Vec<T> from { c }, move v0: Option<Vec<T>>, o: Svds<T>) -> nd.Array<T> fails { ArpackError, linalg.Error } {
     let k = o.k
@@ -79,9 +141,16 @@ fn near_null<T: Number + nd.Field + nd.Num + Copy>(n: u64, c: [T] -> Vec<T> from
             let chance = Signs { state: o.seed }
             x = Signs.list<T>(mut chance, n * k)
         }
-        return lobpcg_with<T>(nd.of([n, k], x), { b => each_column(b, n) { x => c(x) } }, { b => copied(b) }, { b => copied(b) }, false, Lobpcg { tol: .Some(tol), maxiter: o.maxiter ?? 20, largest: o.which is .LM })?.v
+        return by_blocks<T>(nd.of([n, k], x), { v => c(v) }, tol, o.maxiter, o.which is .LM)?
     }
-    let e = eigsh_with<T>(n, { x => c(x) }, { x => owned(x) }, { x => owned(x) }, false, Eigsh { k, which: o.which, v0, ncv: o.ncv, maxiter: o.maxiter, tol, seed: o.seed })?
+    let e = try { eigsh_with<T>(n, { x => c(x) }, { x => owned(x) }, { x => owned(x) }, false, Eigsh { k, which: o.which, v0, ncv: o.ncv, maxiter: o.maxiter, tol, seed: o.seed })? } catch {
+        ArpackError.NoConvergence { rounds, values, vectors } => {
+            // these are squares
+            for i in 0..values.len() { values[i] = fourier.complex(std.f64.sqrt(std.f64.max(values[i].re, 0.0)), 0.0) }
+            fail ArpackError.NoConvergence { rounds, values, vectors }
+        }
+        _ => ?
+    }
     let (q, _) = nd.qr(e.v)
     q
 }

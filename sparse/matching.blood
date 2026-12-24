@@ -102,11 +102,15 @@ pub struct Matching {
 /// fewer of those. Zeros and infinity count as no edge.
 pub fn min_weight_full_bipartite_matching(biadjacency: Csr<f64>, maximize: bool) -> Matching fails { NoFullMatching } {
     let g = biadjacency.clone()
+    let large = false
     for k in 0..g.data.len() {
         if maximize { g.data[k] = -g.data[k] }
         if g.data[k] == std.f64.INFINITY { g.data[k] = 0.0 }
+        if std.f64.abs(g.data[k]) > 1e290 { large = true }
     }
     g.eliminate_zeros()
+    // the prices are sums and differences of weights and must not leave the range
+    if large { for k in 0..g.data.len() { g.data[k] = g.data[k] * 1e-20 } }
     let turned = g.cols < g.rows
     if turned { g = g.t() }
     let (x, _) = pairs_of(g)
@@ -191,6 +195,8 @@ priv fn reduced(g: Csr<f64>, mut p: Prices) -> Vec<u64> fails { NoFullMatching }
         }
         p.v[own] = cost - least
     }
+    // Rows that outbid each other in small steps would take as many turns as the weights are large, so what is left then goes to the searches.
+    let turns = 16 * (n + g.data.len())
     for _ in 0..2 {
         // a row that lost its column goes back in front of those that wait
         let waiting = Vec.with_capacity<u64>(free.len())
@@ -217,13 +223,17 @@ priv fn reduced(g: Csr<f64>, mut p: Prices) -> Vec<u64> fails { NoFullMatching }
             }
             if first == NOWHERE { fail .NoFullMatching }
             let had = p.y[first]
-            if low < next { p.v[first] = p.v[first] + (low - next) } else if had >= 0 {
+            // a step that rounding swallows is none
+            let price = p.v[first] + (low - next)
+            let cheaper = low < next && !(price == p.v[first])
+            if cheaper { p.v[first] = price } else if had >= 0 {
                 first = second
                 had = p.y[first]
             }
             p.x[i] = first.to_i64()
             p.y[first] = i.to_i64()
-            if had >= 0 { if low < next { waiting.push(had.to_u64()) } else { free.push(had.to_u64()) } }
+            if had >= 0 { if cheaper && turns > 0 { waiting.push(had.to_u64()) } else { free.push(had.to_u64()) } }
+            if turns > 0 { turns -= 1 }
         }
     }
     free
@@ -331,4 +341,31 @@ test "three workers and three jobs" {
     assert m.col_ind == [1, 0, 2]
     assert maximum_bipartite_matching(g, .Column).len() == 3
     assert structural_rank(g) == 3
+}
+test "weights at the end of the range" {
+    // steps between prices of this size are lost to rounding, or leave the range
+    let all: [[u64; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+    let state: u64 = 1
+    for (base, step) in [(0.0f64, 1.0f64), (1.0, 1e-300), (1e17, 1.0), (1e17, 16.0), (1e300, 1.7e307), (0.0, 1e307), (-1e308, 1e307), (1e-300, 1e-308), (1.0, 1.5e307)] {
+        for _ in 0u64..200 {
+            let w = Vec.with_capacity<f64>(9)
+            for _ in 0u64..9 {
+                state = (state * 1103515245 + 12345) % 2147483648
+                w.push(base + step * (state / 65536 % 10).to_f64() + step * 0.5)
+            }
+            for maximize in [false, true] {
+                let m = min_weight_full_bipartite_matching(csr<f64>(3, 3, [0, 3, 6, 9], [0, 1, 2, 0, 1, 2, 0, 1, 2], w.clone()), maximize)?
+                assert m.row_ind == [0, 1, 2]
+                let least = std.f64.INFINITY
+                for p in all { least = std.f64.min(least, sum_at(w, p, maximize)) }
+                assert std.f64.abs(sum_at(w, m.col_ind, maximize) - least) <= 1e-15 * std.f64.abs(least)
+            }
+        }
+    }
+}
+priv fn sum_at(w: [f64], to: [u64], maximize: bool) -> f64 {
+    let sum: f64 = 0.0
+    // a quarter each, for the sum of three of the largest is beyond the range
+    for i in 0u64..3 { sum += w[3 * i + to[i]] / 4.0 }
+    if maximize { -sum } else { sum }
 }

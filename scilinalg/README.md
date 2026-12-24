@@ -24,6 +24,15 @@ What is here: every function of `scipy.linalg` and of `scipy.linalg.interpolativ
 - `interpolative.svd` is `interp_svd`. The functions that end in `_by` take the products with a matrix instead of the matrix. `pascal_exact` and `invpascal_exact` give whole numbers.
 - `overwrite_a`, `check_finite`, `lwork`, the choice of a LAPACK driver, and arguments that only leave out part of an answer do not exist. Matrices with nan or infinity fail where scipy checks for them.
 
+## The range of numbers
+
+Eigenvalues, Schur forms, singular values, `eigh`, roots, logarithms, powers, signs, `lstsq`, Sylvester and Lyapunov equations bring a matrix near 1 by a power of 2 first, so they hold from 1e-300 to 1e300. Every function ends for every finite matrix.
+
+What is not right:
+
+- `expm` loses about as many digits as the norm of the matrix has, unless it is a triangle or the answer is 0: `expm(-1e15 * ones(3, 3))` is off by 5 %, as scipy's is by more. Where no digit is left, beyond a norm of about 4e15, the answer is nan, and `sinhm`, `coshm`, `tanhm`, `cosm`, `sinm` and `expm_frechet` fail. scipy raises an error or never comes back.
+- `solve_sylvester` and the Lyapunov equations do not notice when there is no answer, as when A and -B share an eigenvalue: they give large numbers, as scipy does.
+
 ## How it was checked
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and every function got cases of its own: one element, no elements, zeros, equal eigenvalues, missing rank, scales of 1e120 and 1e-120, and sizes on both sides of the borders where the algorithms change.

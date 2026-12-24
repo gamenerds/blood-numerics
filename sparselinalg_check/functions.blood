@@ -9,6 +9,12 @@ fn both<T: sparselinalg.Number + Copy>(v: replay.Val) -> (sparse.Csr<T>, sparse.
 }
 fn apply<T: sparselinalg.Number + Copy>(a: sparse.Csr<T>, x: [T]) -> Vec<T> { sparselinalg.times(a, x) }
 
+/// The largest difference of two lists.
+fn widest<T: sparselinalg.Number + Copy>(x: [T], y: [T]) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..x.len() { most = std.f64.max(most, x[i].minus(y[i]).size()) }
+    most
+}
 fn axis_from(i: i64, rank: u64) -> sparselinalg.Axis { if nd.axis_of(i, rank) == 0 { .Columns } else { .Rows } }
 fn size_of<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l: replay.Loose) -> replay.Verdict fails { replay.Skip } {
     let v = c.get("x")?
@@ -29,7 +35,16 @@ fn size_of<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, l:
         let x = sparselinalg.norm_axis(a, axis, ord)
         // the size of a sparse list comes as a number or as a list of one
         let one = shape.len() == 1 && c.want.f()?.shape.len() == 0
-        return replay.verdict(c, .Ok(if one { .Num(x[0]) } else { replay.vl(x) }), l)
+        let v = replay.verdict(c, .Ok(if one { .Num(x[0]) } else { replay.vl(x) }), l)
+        if v is .Agrees || ord <= 1.0 || std.f64.is_infinite(ord) { return v }
+        // powers beyond the range make scipy's inf or 0, where the size lies between the largest number and their sum
+        let (most, sum) = (sparselinalg.norm_axis(a, axis, std.f64.INFINITY), sparselinalg.norm_axis(a, axis, 1.0))
+        let theirs = list<f64>(c.want)?
+        for i in 0..x.len() {
+            let near = std.f64.abs(x[i] - theirs[i]) <= 1e-9 * x[i]
+            if !near && !((std.f64.is_infinite(theirs[i]) || theirs[i] < 1e-150) && x[i] >= most[i] && x[i] <= sum[i]) { return v }
+        }
+        return .Theirs("overflow of squares")
     }
     if word != "" {
         // scipy's sum of squares is infinite for numbers beyond 1e154 and 0 for those below 1e-162, where the root of the sum is neither
@@ -81,7 +96,16 @@ fn functions<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, 
             let x = sparselinalg.expm(a) ?? return .Differs("singular", "")
             // rounding of numbers as large as |A| on the way: a matrix with 3e14 in it (Burkardt's) has seven digits in its exponential
             let near = replay.Loose { rel: std.f64.max(l.rel, 1e-20 * (if a.rows > 0 { sparselinalg.norm(a, .One) } else { 0.0 })) }
-            replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(dense(x))), near)
+            let want = replay.Case { want: full_val(c.want)?, ..c.clone() }
+            let ours = replay.verdict(want, .Ok(from_array(dense(x))), near)
+            if !(ours is .Differs(_, _)) { return ours }
+            // how far the last digits of A move the answer
+            let (mine, far): (Vec<T>, f64) = (dense(x).data, 0.0)
+            for turn in 1u64..9 {
+                let moved = sparselinalg.expm(sparse.Csr { data: shaken<T>(a.data, turn), ..a.clone() }) ?? return ours
+                far = std.f64.max(far, widest(mine, dense(moved).data))
+            }
+            if widest(mine, list<T>(want.want)?) <= 10.0 * far { .Theirs("rounding decides") } else { ours }
         }
         "matrix_power" => replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(dense(sparselinalg.matrix_power(csr<T>(c.get("A")?)?, c.int("power", 0)?.to_u64())))), l),
         "onenormest" => {
@@ -106,11 +130,37 @@ fn functions<T: sparselinalg.Number + nd.Field + nd.Num + Copy>(c: replay.Case, 
             let one = !c.has("start") && !c.has("stop") && !c.has("num") && !c.has("endpoint")
             let x = if is_operator(c.get("A")?) || c.has("traceA") {
                 let trace = if c.has("traceA") { list<T>(c.get("traceA")?)?[0].own() } else { sparselinalg.trace_of<T>(a.rows, { x => apply(a, x) }, 1, 0) }
-                if one { sparselinalg.expm_multiply_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace) } else { sparselinalg.expm_multiply_times_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace, times) }
-            } else if one { sparselinalg.expm_multiply_all(a, b) } else { sparselinalg.expm_multiply_times(a, b, times) }
+                if one { sparselinalg.expm_multiply_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace) ?? return .Differs("failed", "") } else { sparselinalg.expm_multiply_times_with<T>({ x => apply(a, x) }, { x => apply(h, x) }, b, trace, times) ?? return .Differs("failed", "") }
+            } else if one { sparselinalg.expm_multiply_all(a, b) ?? return .Differs("failed", "") } else { sparselinalg.expm_multiply_times(a, b, times) ?? return .Differs("failed", "") }
             // with a trace that is not that of A the series cancels, and both answers lose digits
             let near = if c.has("traceA") { replay.Loose { rel: 1e-7 } } else { l }
-            replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(x)), near)
+            let ours = replay.verdict(replay.Case { want: full_val(c.want)?, ..c.clone() }, .Ok(from_array(x)), near)
+            // Each time has an answer of its own, by exp(t A). Scipy goes to a start other than 0 in the steps that fit the way from there to
+            // the end, and over a time where the answer is much larger than at others both lose digits.
+            if ours is .Differs(_, _) && times.start != 0.0 && times.num > 1 {
+                let theirs = list<T>(full_val(c.want)?)?
+                let step = (times.stop - times.start) / (if times.endpoint { times.num - 1 } else { times.num }).to_f64()
+                let each = b.data.len()
+                let cols = each / a.rows
+                let alike = false
+                for k in 0..times.num {
+                    let e = sparselinalg.expm(sparselinalg.scaled(a, sparselinalg.Number.of(times.start + k.to_f64() * step))) ?? return ours
+                    let right = std.Vec.filled(each, sparselinalg.Number.of<T>(0.0))
+                    for j in 0..cols {
+                        let column = Vec.with_capacity<T>(a.rows)
+                        for i in 0..a.rows { column.push(b.data[i * cols + j].own()) }
+                        let y = apply(e, column)
+                        for i in 0..a.rows { right[i * cols + j] = y[i].own() }
+                    }
+                    let (own, far) = (widest(right, x.data[k * each..(k + 1) * each]), widest(right, theirs[k * each..(k + 1) * each]))
+                    if own > 1e-12 * widest(right, std.Vec.filled(each, sparselinalg.Number.of<T>(0.0))) && own > far {
+                        if own > 2.0 * far { return .Differs("time $k: off by $own, scipy by $far", "") }
+                        alike = true
+                    }
+                }
+                return .Theirs(if alike { "rounding decides" } else { "ours is nearer to exp(t A) B" })
+            }
+            ours
         }
         "funm_multiply_krylov" => {
             let name = c.text("f", "")?

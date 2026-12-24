@@ -7,7 +7,7 @@ let a = sparse.csr<f64>(3, 3, [0, 2, 3, 4], [0, 2, 1, 0], [1.0, 2.0, 3.0, 4.0])
 let b = a.matmul(a.t()).add(sparse.eye_csr(3))                           // a @ a.T + eye_array(3)
 let c = sparse.coo<f64>([3, 3], [[0, 1, 1], [1, 2, 2]], [1.0, 2.0, 0.5]).to_csr()
 let part = a.slice(.All, .From(1))                                // a[:, 1:]
-let way = sparse.dijkstra(c, sparse.Search { indices: .Some([0]), return_predecessors: true })
+let way = sparse.dijkstra(c, sparse.Search { indices: .Some([0]), return_predecessors: true })?
 sparse.connected_components(c, true).n_components                        // 3
 ```
 
@@ -21,6 +21,8 @@ What is here: seven formats of `f64`, `i64`, `bool` and `fourier.Complex` number
 - `Csr` and `Csc` are kept in order without doubles, and assigning 0 stores nothing. A transposed or converted array is a copy.
 - Places are `u64`. In lists of predecessors, `NO_NODE` (-9999) stands for none.
 - Graphs are always `Csr`; `csgraph_from_dense` makes one from a full array. `dijkstra` with `min_only` is `dijkstra_min_only`. The Laplacian with `form="function"` or `"lo"` is `laplacian_operator`.
+- `dijkstra` fails with `NegativeCycle` when a start leads to a negative cycle, an edge below 0 from a node to itself among them; SciPy never comes back. With weights below 0 but no such cycle its answer is right.
+- `min_weight_full_bipartite_matching` holds for weights up to the end of the range. Near 1e308 SciPy's can be wrong or never come back.
 - `reverse_cuthill_mckee` takes nodes of the same degree by their numbers. SciPy's order among them depends on the machine.
 - Shapes that do not fit stop the program. A negative cycle, a missing full matching and a broken file are failures to catch.
 
