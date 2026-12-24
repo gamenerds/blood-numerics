@@ -1,0 +1,375 @@
+namespace spatial
+
+// Which facet a point belongs to, and what becomes of the points.
+
+/// The facet a point is farthest above, how far, and whether that is far enough to be outside.
+@derive(Copy)
+struct Best { facet: u64, dist: f64, outside: bool }
+
+/// After many merges the neighbours of a facet say less, so that searches go on for longer.
+priv fn Hull.patience(h: Hull) -> f64 { if h.num_merges > 50 { 2.0 } else { 1.0 } }
+
+/// Walks from `start` to neighbours that are farther below the point. With `farthest` false the first facet will do that has the point outside.
+fn Hull.find_best(mut h: Hull, p: u64, start: u64, farthest: bool, only_new: bool, no_upper: bool) -> Best fails { QhullError } {
+    h.visit_id += 1
+    let visit = h.visit_id
+    let best: u64 = 0
+    let most = -FAR
+    if !h.facets[start].flipped {
+        let x = h.distance(p, start)
+        let up = h.facets[start].upper
+        if !farthest && x >= h.min_outside && !(up && no_upper) { return Best { facet: start, dist: x, outside: true } }
+        most = x
+        if !up { best = start }
+    }
+    h.facets[start].visit = visit
+    let f = start
+    let last = start
+    while f != 0 {
+        last = f
+        let next: u64 = 0
+        for i in 0..h.facets[f].neighbors.len() {
+            let g = h.facets[f].neighbors[i]
+            if (only_new && !h.facets[g].newfacet) || h.facets[g].visit == visit { continue }
+            h.facets[g].visit = visit
+            if h.facets[g].flipped { continue }
+            let x = h.distance(p, g)
+            if x > most {
+                let up = h.facets[g].upper
+                if !farthest && x >= h.min_outside && !(up && no_upper) { return Best { facet: g, dist: x, outside: true } }
+                if !up {
+                    best = g
+                    most = x
+                    next = g
+                    break
+                }
+                if best == 0 {
+                    most = x
+                    next = g
+                    break
+                }
+            }
+        }
+        f = next
+    }
+    let horizon = true
+    if only_new {
+        if best == 0 {
+            let r = h.find_best_new(p, h.newfacet_list, farthest)?
+            best = r.facet
+            most = r.dist
+            horizon = false
+        } else if !h.not_sharp && most < -h.dist_round {
+            if h.sharp() {
+                let r = h.find_best_new(p, best, farthest)?
+                best = r.facet
+                most = r.dist
+                horizon = false
+                h.find_best_new = true
+            } else { h.not_sharp = true }
+        }
+    }
+    if best == 0 {
+        let (g, x) = h.find_best_lower(last, p)
+        best = g
+        most = x
+    }
+    if horizon {
+        let (g, x) = h.find_best_horizon(false, p, best, no_upper, most)
+        best = g
+        most = x
+    }
+    Best { facet: best, dist: most, outside: most >= h.min_outside }
+}
+/// Looks on from `start` over facets that are nearly as good; for the final check over a wider ring, noting how far points are above each.
+fn Hull.find_best_horizon(mut h: Hull, final: bool, p: u64, start: u64, no_upper: bool, dist: f64) -> (u64, f64) {
+    h.visit_id += 1
+    let visit = h.visit_id
+    let best = start
+    let most = dist
+    if final && most > h.facets[start].maxoutside { h.facets[start].maxoutside = most }
+    let reach = h.patience() * (h.max_outside + 2.0 * h.dist_round + std.f64.max(h.min_visible, h.max_coplanar))
+    let least = most - reach
+    if final { least = std.f64.min(least, -reach) }
+    let wait = Vec.new<u64>()
+    h.facets[start].visit = visit
+    let f = start
+    while f != 0 {
+        let next: u64 = 0
+        let large = final && h.facets[f].merges > 10 && h.facets[f].neighbors.len() > 100
+        for i in 0..h.facets[f].neighbors.len() {
+            let g = h.facets[f].neighbors[i]
+            if h.facets[g].visit == visit { continue }
+            h.facets[g].visit = visit
+            if !h.facets[g].flipped {
+                let x = h.distance(p, g)
+                if x > most {
+                    if !h.facets[g].upper || final || (!no_upper && x >= h.min_outside) {
+                        if !final {
+                            least = x - reach
+                            if x > most + reach { wait.clear() }
+                        }
+                        best = g
+                        most = x
+                    }
+                } else if x < if large { 5.0 * least } else { least } { continue }
+                if final && x > h.facets[g].maxoutside { h.facets[g].maxoutside = x }
+            }
+            if next != 0 { wait.push(next) }
+            next = g
+        }
+        f = next
+        if f == 0 && wait.len() > 0 {
+            f = wait[wait.len() - 1]
+            wait.truncate(wait.len() - 1)
+        }
+    }
+    (best, most)
+}
+/// Tries all new facets, those from `start` on first.
+fn Hull.find_best_new(mut h: Hull, p: u64, start: u64, farthest: bool) -> Best fails { QhullError } {
+    if h.facets[start].next == 0 { fail if h.merging { QhullError.Topology } else { QhullError.Broken } }
+    h.visit_id += 1
+    let visit = h.visit_id
+    let enough = if h.o.best_outside || farthest { std.f64.INFINITY } else {
+        h.patience() * std.f64.max(if h.merging { 2.0 } else { 1.0 } * h.min_outside, h.max_outside)
+    }
+    let best: u64 = 0
+    let most = -FAR
+    for turn in 0..2 {
+        let f = if turn == 0 { start } else { h.newfacet_list }
+        while h.facets[f].next != 0 {
+            if turn == 1 && f == start { break }
+            h.facets[f].visit = visit
+            if !h.facets[f].flipped {
+                let x = h.distance(p, f)
+                if x > most && (!h.facets[f].upper || x >= h.min_outside) {
+                    best = f
+                    if x >= enough { return Best { facet: f, dist: x, outside: true } }
+                    most = x
+                }
+            }
+            f = h.facets[f].next
+        }
+    }
+    let (g, x) = h.find_best_horizon(false, p, if best != 0 { best } else { start }, false, most)
+    Best { facet: g, dist: x, outside: x >= h.min_outside }
+}
+/// The best facet of the lower hull, near one of the upper hull.
+priv fn Hull.find_best_lower(mut h: Hull, f: u64, p: u64) -> (u64, f64) {
+    let (best, most) = h.best_lower_of(h.facets[f].neighbors.clone(), p)
+    if best != 0 { return (best, most) }
+    let v = h.near_vertex(f, p)
+    h.find_vertex_neighbors()
+    let (g, x) = h.best_lower_of(h.vertices[v].neighbors.clone(), p)
+    if g != 0 { return (g, x) }
+    let r = h.find_in_all(p, true)
+    (r.facet, r.dist)
+}
+priv fn Hull.best_lower_of(h: Hull, facets: [u64], p: u64) -> (u64, f64) {
+    let best: u64 = 0
+    let most = -FAR
+    for g in facets {
+        if h.facets[g].upper || h.facets[g].flipped { continue }
+        let x = h.distance(p, g)
+        if x > most {
+            best = g
+            most = x
+        }
+    }
+    (best, most)
+}
+priv fn Hull.find_in_all(h: Hull, p: u64, no_upper: bool) -> Best {
+    let r = Best { facet: 0, dist: -std.f64.MAX, outside: false }
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        let at = f
+        f = h.facets[f].next
+        if h.facets[at].flipped || !h.facets[at].has_plane || h.facets[at].visible || (no_upper && h.facets[at].upper) { continue }
+        let x = h.distance(p, at)
+        if x > r.dist {
+            r = Best { facet: at, dist: x, outside: x > h.min_outside }
+            if r.outside { return r }
+        }
+    }
+    r
+}
+/// The facet for a point that was not there when the hull was built.
+fn Hull.find_facet(mut h: Hull, p: u64) -> Best fails { QhullError } {
+    let r = h.find_best(p, h.facet_list, false, false, false)?
+    if r.dist >= -h.dist_round { return r }
+    r = h.find_in_all(p, false)
+    if !r.outside && h.facets[r.facet].upper { r = h.find_best(p, r.facet, false, false, false)? }
+    r
+}
+/// The corner of a facet nearest to a point. Simplices that share a plane count as one facet.
+fn Hull.near_vertex(h: Hull, f: u64, p: u64) -> u64 {
+    let dim = if h.o.delaunay { h.dim - 1 } else { h.dim }
+    let best: u64 = 0
+    let least = std.f64.MAX
+    let center = h.facets[f].center
+    let shared = h.facets[f].tricoplanar && center != 0 && h.vertex_neighbors
+    let count = if shared { h.vertices[h.facets[f].vertices[0]].neighbors.len() } else { 1 }
+    for i in 0..count {
+        let g = if shared { h.vertices[h.facets[f].vertices[0]].neighbors[i] } else { f }
+        if h.facets[g].center != center { continue }
+        for v in h.facets[g].vertices {
+            let x = h.square_apart(h.vertices[v].point, p, dim)
+            if x < least {
+                least = x
+                best = v
+            }
+        }
+    }
+    best
+}
+
+/// Gives each point to the first facet that has it outside; the others are near the hull or inside.
+fn Hull.partition_all(mut h: Hull, vertices: [u64]) fails { QhullError } {
+    let taken = std.Vec.filled(h.numpoints, false)
+    for v in vertices { taken[h.vertices[v].point] = true }
+    if h.good_point != NOWHERE { taken[h.good_point] = true }
+    let rest = Vec.with_capacity<u64>(h.numpoints)
+    for p in 0..h.numpoints { if !taken[p] { rest.push(p) } }
+    h.num_outside = 0
+    if !h.o.best_outside {
+        let enough = h.patience() * std.f64.max(if h.merging { 2.0 } else { 1.0 } * h.min_outside, h.max_outside)
+        for f in h.from_facet(h.facet_list) {
+            let best = NOWHERE
+            let most: f64 = 0.0
+            let end: u64 = 0
+            for i in 0..rest.len() {
+                let p = rest[i]
+                let x = h.distance(p, f)
+                if x < enough {
+                    rest[end] = p
+                    end += 1
+                    continue
+                }
+                h.num_outside += 1
+                if best == NOWHERE {
+                    best = p
+                    most = x
+                } else if x > most {
+                    h.facets[f].outside.push(best)
+                    best = p
+                    most = x
+                } else { h.facets[f].outside.push(p) }
+            }
+            if best != NOWHERE {
+                h.facets[f].outside.push(best)
+                h.facets[f].furthest = most
+            }
+            rest.truncate(end)
+        }
+    }
+    if h.o.best_outside || h.merging || h.o.keep_coplanar || h.o.keep_inside || h.keep_near_inside {
+        h.find_best_new = true
+        for p in rest { h.partition_point(p, h.facet_list)? }
+        h.find_best_new = false
+    }
+}
+/// Gives a point to the best facet near `f`.
+fn Hull.partition_point(mut h: Hull, p: u64, f: u64) fails { QhullError } {
+    let r = if h.find_best_new { h.find_best_new(p, f, h.o.best_outside)? } else { h.find_best(p, f, h.o.best_outside, true, false)? }
+    let best = r.facet
+    if best == 0 || h.facets[best].visible { fail .Broken }
+    let outside = r.outside
+    if h.narrow {
+        if h.o.delaunay && !outside && r.dist >= -h.max_coplanar { h.imprecise(.Precision)? }
+        if r.dist >= -(if h.keep_near_inside { h.near_inside } else { h.max_coplanar }) { outside = true }
+    }
+    if outside {
+        let fresh = false
+        if h.facets[best].outside.len() == 0 {
+            h.facets[best].outside.push(p)
+            fresh = !h.narrow || r.dist > h.min_outside
+            h.facets[best].furthest = r.dist
+        } else {
+            let before = h.facets[best].furthest
+            if before < r.dist {
+                h.facets[best].outside.push(p)
+                h.facets[best].furthest = r.dist
+                fresh = h.narrow && before < h.min_outside && r.dist >= h.min_outside
+            } else { put_before_last(mut h.facets[best].outside, p) }
+        }
+        if fresh && h.facet_next != best {
+            if h.facets[best].newfacet { if h.facets[h.facet_next].newfacet { h.facet_next = h.newfacet_list } } else {
+                h.facet_to_end(best)
+                if h.newfacet_list != 0 { h.facets[best].newfacet = true }
+            }
+        }
+        h.num_outside += 1
+        return
+    }
+    if h.o.delaunay || r.dist >= -h.max_coplanar {
+        if h.o.delaunay { h.imprecise(.Precision)? }
+        if h.o.keep_coplanar || h.keep_near_inside || r.dist > h.max_outside { h.partition_coplanar(p, best, .Some(r.dist), h.find_best_new)? }
+    } else if h.o.keep_inside || (h.keep_near_inside && r.dist >= -h.near_inside) { h.partition_coplanar(p, best, .Some(r.dist), h.find_best_new)? }
+}
+/// Notes a point that is not outside with its facet, whose distance is given or has to be found.
+fn Hull.partition_coplanar(mut h: Hull, p: u64, f: u64, dist: Option<f64>, all_new: bool) fails { QhullError } {
+    h.was_coplanar = true
+    let best = f
+    let x: f64 = 0.0
+    if dist is .Some(d) { x = d } else {
+        let r = if all_new { h.find_best_new(p, f, true)? } else { h.find_best(p, f, true, false, h.o.delaunay)? }
+        best = r.facet
+        x = r.dist
+        if !h.o.delaunay && !h.o.keep_inside && x < -(if h.keep_near_inside { h.near_inside } else { h.max_coplanar }) {
+            h.repart = 0
+            return
+        }
+    }
+    if best == 0 || h.facets[best].visible { fail .Broken }
+    if x > h.max_outside {
+        let again = dist is .None && f != best && h.angle(f, best) < 0.0
+        if !again && x > h.outer * 30.0 {
+            if f == best {
+                if h.facets[f].id == h.repart { fail .Broken }
+                h.repart = h.facets[f].id
+            }
+            if p == h.coplanar_apex { fail .Topology }
+            again = true
+        }
+        if again {
+            let old = h.find_best_new
+            h.find_best_new = false
+            h.partition_point(p, best)?
+            h.find_best_new = old
+            h.repart = 0
+            return
+        }
+        h.repart = 0
+        h.max_outside = x
+    }
+    if h.o.keep_coplanar || h.o.keep_inside || h.keep_near_inside {
+        let n = h.facets[best].coplanar.len()
+        if n == 0 || h.distance(h.facets[best].coplanar[n - 1], best) < x { h.facets[best].coplanar.push(p) } else { put_before_last(mut h.facets[best].coplanar, p) }
+    }
+}
+/// Gives the points of the visible facets and the lost vertices to the new facets.
+fn Hull.partition_visible(mut h: Hull) fails { QhullError } {
+    if h.o.only_max { h.min_outside = std.f64.max(h.min_outside, h.max_vertex) }
+    let f = h.visible_list
+    while h.facets[f].visible {
+        let at = f
+        f = h.facets[f].next
+        if h.facets[at].outside.len() == 0 && h.facets[at].coplanar.len() == 0 { continue }
+        let new = h.replacement(at)
+        if new == 0 { new = h.newfacet_list }
+        if h.facets[new].next == 0 { fail .Topology }
+        h.num_outside -= h.facets[at].outside.len()
+        for i in 0..h.facets[at].outside.len() { h.partition_point(h.facets[at].outside[i], new)? }
+        if h.o.keep_coplanar || h.o.keep_inside || h.keep_near_inside {
+            for i in 0..h.facets[at].coplanar.len() { h.partition_coplanar(h.facets[at].coplanar[i], new, .None, h.find_best_new)? }
+        }
+    }
+    for i in 0..h.del_vertices.len() {
+        let v = h.del_vertices[i]
+        if h.vertices[v].partitioned { continue }
+        if h.newfacet_list == 0 || h.newfacet_list == h.facet_tail { fail .Broken }
+        h.partition_coplanar(h.vertices[v].point, h.newfacet_list, .None, true)?
+        h.vertices[v].partitioned = true
+    }
+}

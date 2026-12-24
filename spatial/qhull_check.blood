@@ -1,0 +1,137 @@
+namespace spatial
+
+// What is left to do when the last point is in: how far points really lie outside, and which facets are asked for.
+
+/// The facet that has each point, as a corner or in its lists; 0 for points that are inside.
+priv fn Hull.facet_of_points(mut h: Hull) -> Vec<u64> {
+    let r = std.Vec.filled(h.total, 0u64)
+    h.vertex_visit += 1
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        for i in 0..h.facets[f].vertices.len() {
+            let v = h.facets[f].vertices[i]
+            if h.vertices[v].visit == h.vertex_visit { continue }
+            h.vertices[v].visit = h.vertex_visit
+            r[h.vertices[v].point] = f
+        }
+        for p in h.facets[f].coplanar { r[p] = f }
+        for p in h.facets[f].outside { r[p] = f }
+        f = h.facets[f].next
+    }
+    r
+}
+/// Measures how far any point lies above its facet, so that every facet with its thickness has all points below.
+fn Hull.check_max_outside(mut h: Hull) fails { QhullError } {
+    let usual = h.one_merge + h.dist_round
+    let usual_least = std.f64.min(h.min_vertex, -usual)
+    let hull_only = !h.o.delaunay && !h.o.halfspaces
+    if h.vertex_neighbors && (!hull_only || h.o.keep_inside || h.o.keep_coplanar) {
+        let least: f64 = 0.0
+        let v = h.vertex_list
+        while h.vertices[v].next != 0 {
+            for f in h.vertices[v].neighbors { least = std.f64.min(least, h.vertex_distance(v, f)) }
+            v = h.vertices[v].next
+        }
+        h.min_vertex = least
+    }
+    let usual_most = std.f64.max(h.max_outside, usual)
+    let most: f64 = 0.0
+    let facets = h.facet_of_points()
+    for p in 0..facets.len() {
+        if facets[p] == 0 || p == h.good_point { continue }
+        let (_, x) = h.find_best_horizon(true, p, facets[p], false, h.distance(p, facets[p]))
+        if x >= most { most = x }
+    }
+    let approximate = h.o.outside >= 0.0
+    if !approximate && !h.o.keep_coplanar && most > h.dist_round {
+        let f = h.facet_list
+        while h.facets[f].next != 0 {
+            most = std.f64.max(most, h.facets[f].maxoutside)
+            f = h.facets[f].next
+        }
+    }
+    h.max_outside = most
+    h.near_coplanar()
+    h.maxoutdone = true
+    if h.o.allow_wide { return }
+    let far = h.one_merge * 1000.0
+    let wide = if most / usual_most > 100.0 { true } else if !approximate && usual_most > far { most > far } else if h.min_vertex / usual_least > 100.0 { true } else { usual_least < -far && h.min_vertex < -far }
+    if wide { fail .Wide }
+}
+/// Drops the points near facets or below them that were not asked for.
+fn Hull.near_coplanar(mut h: Hull) {
+    if h.o.keep_coplanar && h.o.keep_inside { return }
+    let inner = h.min_vertex - h.dist_round
+    if h.o.joggled { inner -= 2.0 * h.joggle * std.f64.sqrt(h.dim.to_f64()) }
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        for p in std.mem.take(mut h.facets[f].coplanar) {
+            let keep = if h.distance(p, f) < inner { h.o.keep_inside } else { h.o.keep_coplanar }
+            if keep { h.facets[f].coplanar.push(p) }
+        }
+        f = h.facets[f].next
+    }
+}
+/// Fails if a facet is not convex to a neighbour. The first simplex, which is flat then, is checked with `first`.
+fn Hull.check_convex(mut h: Hull, first: bool) fails { QhullError } {
+    let wrong = false
+    for f in h.from_facet(h.facet_list) {
+        if h.facets[f].flipped {
+            h.imprecise(.Precision)?
+            wrong = true
+            continue
+        }
+        if h.facets[f].tricoplanar { continue }
+        let by_corners = !(h.merging && (!h.zero_centrum || !h.facets[f].simplicial))
+        let done = by_corners
+        if by_corners {
+            for i in 0..h.facets[f].neighbors.len() {
+                let g = h.facets[f].neighbors[i]
+                if h.facets[g].tricoplanar { continue }
+                if !h.facets[g].simplicial {
+                    done = false
+                    continue
+                }
+                let x = h.vertex_distance(h.facets[f].vertices[i], g)
+                if x < -h.dist_round { continue }
+                if first {
+                    h.imprecise(.Flat)?
+                    fail .Flat
+                }
+                if x > h.dist_round || !h.zero_centrum || x > 0.0 { h.imprecise(.Precision)? }
+                if x > h.dist_round || (h.zero_centrum && x > 0.0) { wrong = true }
+            }
+        }
+        if done { continue }
+        let c = h.centrum(f)
+        for i in 0..h.facets[f].neighbors.len() {
+            let g = h.facets[f].neighbors[i]
+            if (h.facets[g].simplicial && by_corners) || h.facets[g].tricoplanar { continue }
+            if h.center_distance(c, g) >= 0.0 {
+                h.imprecise(.Precision)?
+                wrong = true
+            }
+        }
+        h.free_centers.push(c)
+    }
+    if wrong { fail .Precision }
+}
+/// From now on the centre of a facet is that of its Voronoi cell.
+fn Hull.use_voronoi_centers(mut h: Hull) {
+    if h.voronoi_centers { return }
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        if h.facets[f].tricoplanar && !h.facets[f].keepcentrum { h.facets[f].center = 0 } else { h.forget_center(f) }
+        f = h.facets[f].next
+    }
+    h.voronoi_centers = true
+}
+/// A facet is good if the point asked for sees it, or for a negative number if it does not.
+fn Hull.find_good(mut h: Hull) {
+    if h.good_point == NOWHERE { return }
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        if h.facets[f].good && (h.o.good > 0) != (h.distance(h.good_point, f) > 0.0) { h.facets[f].good = false }
+        f = h.facets[f].next
+    }
+}

@@ -1,0 +1,396 @@
+namespace spatial
+
+/// What can be wrong with numbers that should be a rotation: a quaternion of length 0, a matrix that mirrors or flattens space, a
+/// vector of length 0 that others are to be turned to, or numbers that are not finite.
+pub enum RotationError { ZeroQuaternion, NotARotation, ZeroVector, NotFinite }
+
+/// One rotation of space, or an array of them of any shape: `quat` is a row x, y, z, w for each. The quaternions q and -q are the same
+/// rotation. Where two arrays meet they are stretched to each other as arrays of `nd` are.
+pub struct Rotation { pub quat: nd.Array<f64> }
+
+const PI: f64 = std.f64.PI
+const HALF: f64 = std.f64.PI / 2.0
+
+/// The shape without its last `n` lengths.
+fn lead(shape: [u64], n: u64) -> Vec<u64> {
+    assert shape.len() >= n
+    shape[0..shape.len() - n].to_vec()
+}
+fn joined(shape: [u64], tail: [u64]) -> Vec<u64> {
+    let r = shape.to_vec()
+    for x in tail { r.push(x) }
+    r
+}
+/// An array and how far to go in it from one of `both` to the next, where the last `n` lengths belong to one: 0 when one serves for all.
+fn fit(a: nd.Array<f64>, n: u64, both: [u64]) -> (nd.Array<f64>, u64) {
+    let front = a.shape.len() - n
+    let own = nd.count(a.shape[front..a.shape.len()])
+    if a.data.len() == own { return (a.clone(), 0) }
+    if a.shape[0..front] == both { return (a.clone(), own) }
+    (a.broadcast_to(joined(both, a.shape[front..a.shape.len()])), own)
+}
+const DEGREES: f64 = 180.0 / std.f64.PI
+const RADIANS: f64 = std.f64.PI / 180.0
+fn to_radians(a: nd.Array<f64>, degrees: bool) -> nd.Array<f64> { if degrees { a.with(.Mul, RADIANS) } else { a.clone() } }
+fn to_degrees(a: nd.Array<f64>, degrees: bool) -> nd.Array<f64> { if degrees { a.with(.Mul, DEGREES) } else { a.clone() } }
+
+@inline
+fn dot3(a: [f64], b: [f64]) -> f64 { std.f64.fma(a[2], b[2], std.f64.fma(a[0], b[0], a[1] * b[1])) }
+fn norm3(a: [f64]) -> f64 { std.f64.sqrt(dot3(a, a)) }
+fn cross3(a: [f64], b: [f64]) -> Vec<f64> {
+    [std.f64.fma(a[1], b[2], -(a[2] * b[1])), std.f64.fma(a[2], b[0], -(a[0] * b[2])), std.f64.fma(a[0], b[1], -(a[1] * b[0]))]
+}
+/// The product of two quaternions at `at`: the turn q and then the turn p.
+@inline
+fn put_product(mut r: Vec<f64>, at: u64, p: [f64], q: [f64]) {
+    let x = std.f64.fma(p[1], q[2], -(p[2] * q[1]))
+    let y = std.f64.fma(p[2], q[0], -(p[0] * q[2]))
+    let z = std.f64.fma(p[0], q[1], -(p[1] * q[0]))
+    r[at] = std.f64.fma(p[3], q[0], q[3] * p[0]) + x
+    r[at + 1] = std.f64.fma(p[3], q[1], q[3] * p[1]) + y
+    r[at + 2] = std.f64.fma(p[3], q[2], q[3] * p[2]) + z
+    r[at + 3] = std.f64.fma(-p[2], q[2], std.f64.fma(-p[1], q[1], std.f64.fma(p[3], q[3], -(p[0] * q[0]))))
+}
+/// Brings the quaternion at `at` to length 1. False when it has no length.
+@inline
+fn unit4(mut r: Vec<f64>, at: u64) -> bool {
+    let s = std.f64.sqrt(std.f64.fma(r[at + 3], r[at + 3], std.f64.fma(r[at + 2], r[at + 2], std.f64.fma(r[at], r[at], r[at + 1] * r[at + 1]))))
+    if !(s > 0.0) { return false }
+    for i in at..at + 4 { r[i] /= s }
+    true
+}
+/// The products of the quaternions of two arrays, not brought to length 1.
+fn products(p: nd.Array<f64>, q: nd.Array<f64>) -> nd.Array<f64> {
+    let both = nd.broadcast_shapes(lead(p.shape, 1), lead(q.shape, 1))
+    let (a, na) = fit(p, 1, both)
+    let (b, nb) = fit(q, 1, both)
+    let n = nd.count(both)
+    let r = std.Vec.filled(4 * n, 0.0f64)
+    for i in 0..n { put_product(mut r, 4 * i, a.data[na * i..na * i + 4], b.data[nb * i..nb * i + 4]) }
+    nd.of(joined(both, [4]), r)
+}
+
+/// From quaternions x, y, z, w, or w, x, y, z with `scalar_first`. They are brought to length 1 unless `normalize` is off.
+pub fn Rotation.from_quat(quat: nd.Array<f64>, scalar_first: bool = false, normalize: bool = true) -> Rotation fails { RotationError } {
+    assert quat.shape.len() > 0
+    assert quat.shape[quat.shape.len() - 1] == 4
+    let q = if scalar_first { quat.roll(-1, -1) } else { quat.clone() }
+    if normalize { for i in 0..q.data.len() / 4 { if !unit4(mut q.data, 4 * i) { fail .ZeroQuaternion } } }
+    Rotation { quat: q }
+}
+/// From matrices of 3 by 3. One that is not quite a rotation is replaced by the nearest that is, unless the caller vouches for them
+/// with `assume_valid`.
+pub fn Rotation.from_matrix(matrix: nd.Array<f64>, assume_valid: bool = false) -> Rotation fails { RotationError } {
+    let n = matrix.shape.len()
+    assert n >= 2 && matrix.shape[n - 1] == 3 && matrix.shape[n - 2] == 3
+    if assume_valid { return Rotation { quat: quats_of(matrix) } }
+    let m = matrix.clone()
+    for i in 0..m.data.len() / 9 {
+        let d = determinant(m.data[9 * i..9 * i + 9])
+        if std.f64.is_nan(d) { fail .NotFinite }
+        if d <= 0.0 { fail .NotARotation }
+        straighten(mut m.data, 9 * i)
+    }
+    Rotation { quat: quats_of(m) }
+}
+/// The determinant, by elimination with the largest of each column first.
+fn determinant(m: [f64]) -> f64 {
+    let a = m.to_vec()
+    let d: f64 = 1.0
+    for c in 0..3 {
+        let p = c
+        for r in c + 1..3 { if std.f64.abs(a[3 * r + c]) > std.f64.abs(a[3 * p + c]) { p = r } }
+        if p != c {
+            for k in 0..3 { a.swap(3 * p + k, 3 * c + k) }
+            d = -d
+        }
+        let h = a[4 * c]
+        d *= h
+        if h == 0.0 { return 0.0 }
+        for r in c + 1..3 {
+            let f = a[3 * r + c] / h
+            for k in c + 1..3 { a[3 * r + k] = std.f64.fma(-f, a[3 * c + k], a[3 * r + k]) }
+        }
+    }
+    d
+}
+/// Replaces the matrix at `at` by the nearest rotation when it is not one: U V^T of its singular vectors. The bounds are those of
+/// numpy's `isclose`.
+fn straighten(mut m: Vec<f64>, at: u64) {
+    let fine = true
+    for i in 0..3 {
+        for j in i..3 {
+            let g = dot3(m[at + 3 * i..at + 3 * i + 3], m[at + 3 * j..at + 3 * j + 3])
+            fine = fine && if i == j { std.f64.abs(g - 1.0) <= 1.0000001e-5 } else { std.f64.abs(g) <= 1e-12 }
+        }
+    }
+    if fine { return }
+    let s = linalg.svd(m[at..at + 9], 3, 3) catch { _ => return }
+    for i in 0..3 {
+        for j in 0..3 {
+            let x: f64 = 0.0
+            for k in 0..3 { x += s.u[3 * k + i] * s.v[3 * k + j] }
+            m[at + 3 * i + j] = x
+        }
+    }
+}
+/// The quaternions of matrices that are rotations, starting from the largest of the four numbers so that nothing small is divided by.
+/// F. L. Markley, "Unit quaternion from rotation matrix", Journal of Guidance, Control, and Dynamics 31 (2008).
+fn quats_of(matrix: nd.Array<f64>) -> nd.Array<f64> {
+    let n = matrix.data.len() / 9
+    let q = std.Vec.filled(4 * n, 0.0f64)
+    for at in 0..n {
+        let m = matrix.data[9 * at..9 * at + 9]
+        let o = 4 * at
+        let trace = m[0] + m[4] + m[8]
+        let best: u64 = 0
+        let most = m[0]
+        if m[4] > most {
+            best = 1
+            most = m[4]
+        }
+        if m[8] > most {
+            best = 2
+            most = m[8]
+        }
+        if trace > most {
+            q[o] = m[7] - m[5]
+            q[o + 1] = m[2] - m[6]
+            q[o + 2] = m[3] - m[1]
+            q[o + 3] = 1.0 + trace
+        } else {
+            let i = best
+            let j = (i + 1) % 3
+            let k = (j + 1) % 3
+            q[o + i] = std.f64.fma(2.0, m[4 * i], 1.0 - trace)
+            q[o + j] = m[3 * j + i] + m[3 * i + j]
+            q[o + k] = m[3 * k + i] + m[3 * i + k]
+            q[o + 3] = m[3 * k + j] - m[3 * j + k]
+        }
+        unit4(mut q, o)
+    }
+    nd.of(joined(matrix.shape[0..matrix.shape.len() - 2], [4]), q)
+}
+/// From vectors along the axis whose length is the angle.
+pub fn Rotation.from_rotvec(rotvec: nd.Array<f64>, degrees: bool = false) -> Rotation {
+    assert rotvec.shape.len() > 0
+    assert rotvec.shape[rotvec.shape.len() - 1] == 3
+    let v = to_radians(rotvec, degrees)
+    let n = v.data.len() / 3
+    let q = std.Vec.filled(4 * n, 0.0f64)
+    for i in 0..n { put_turn(mut q, 4 * i, v.data[3 * i..3 * i + 3]) }
+    Rotation { quat: nd.of(joined(v.shape[0..v.shape.len() - 1], [4]), q) }
+}
+@inline
+fn put_turn(mut q: Vec<f64>, at: u64, v: [f64]) {
+    let angle = norm3(v)
+    let a2 = angle * angle
+    // the series where sin(x) / x would lose digits
+    let scale = if angle <= 1e-3 { 0.5 - a2 / 48.0 + a2 * a2 / 3840.0 } else { std.f64.sin(angle / 2.0) / angle }
+    for k in 0..3 { q[at + k] = scale * v[k] }
+    q[at + 3] = std.f64.cos(angle / 2.0)
+}
+/// From modified Rodrigues parameters: vectors along the axis as long as the tangent of a quarter of the angle.
+pub fn Rotation.from_mrp(mrp: nd.Array<f64>) -> Rotation {
+    assert mrp.shape.len() > 0
+    assert mrp.shape[mrp.shape.len() - 1] == 3
+    let q = Vec.with_capacity<f64>(mrp.data.len() / 3 * 4)
+    for i in 0..mrp.data.len() / 3 {
+        let v = mrp.data[3 * i..3 * i + 3]
+        let s = 1.0 + dot3(v, v)
+        for k in 0..3 { q.push(2.0 * v[k] / s) }
+        q.push((2.0 - s) / s)
+    }
+    Rotation { quat: nd.of(joined(mrp.shape[0..mrp.shape.len() - 1], [4]), q) }
+}
+/// Rotations that turn nothing; one by default.
+pub fn Rotation.identity(shape: Vec<u64> = []) -> Rotation {
+    let q = nd.zeros(joined(shape, [4]))
+    for i in 0..q.data.len() / 4 { q.data[4 * i + 3] = 1.0 }
+    Rotation { quat: q }
+}
+/// Rotations drawn evenly from all there are.
+pub fn Rotation.random(mut rng: nprand.Generator, shape: Vec<u64> = []) -> Rotation {
+    let q = nd.zeros(joined(shape, [4]))
+    for i in 0..q.data.len() { q.data[i] = rng.standard_normal() }
+    for i in 0..q.data.len() / 4 { unit4(mut q.data, 4 * i) }
+    Rotation { quat: q }
+}
+/// Puts rotations, or arrays of them, one after the other.
+pub fn Rotation.concatenate(rotations: [Rotation]) -> Rotation requires rotations.len() > 0 {
+    let parts = Vec.new<nd.Array<f64>>()
+    for r in rotations { parts.push(if r.single() { r.quat.expand_dims(0) } else { r.quat.clone() }) }
+    Rotation { quat: nd.concat(parts, 0) }
+}
+
+/// Whether this is one rotation and not an array.
+pub fn Rotation.single(r: Rotation) -> bool { r.quat.shape.len() == 1 }
+pub fn Rotation.shape(r: Rotation) -> Vec<u64> { lead(r.quat.shape, 1) }
+/// The first length of the array.
+pub fn Rotation.len(r: Rotation) -> u64 {
+    assert !r.single()
+    r.quat.shape[0]
+}
+/// A part of the array: `r.slice([.At(-1)])` is its last rotation.
+pub fn Rotation.slice(r: Rotation, cuts: [nd.Cut]) -> Rotation {
+    assert cuts.len() < r.quat.shape.len()
+    Rotation { quat: r.quat.slice(cuts) }
+}
+/// The rotations with these numbers along the first length.
+pub fn Rotation.take(r: Rotation, at: [i64]) -> Rotation {
+    assert !r.single()
+    Rotation { quat: r.quat.take(at, 0) }
+}
+/// The rotations where `mask` is true. It covers the array or its first lengths.
+pub fn Rotation.compress(r: Rotation, mask: nd.Array<bool>) -> Rotation {
+    assert mask.shape.len() < r.quat.shape.len()
+    Rotation { quat: masked(r.quat, mask) }
+}
+/// The parts of an array where `mask`, which covers its first lengths, is true, one after the other.
+fn masked(a: nd.Array<f64>, mask: nd.Array<bool>) -> nd.Array<f64> {
+    let k = mask.shape.len()
+    assert mask.shape[0..k] == a.shape[0..k]
+    let rest = a.shape[k..a.shape.len()]
+    let each = nd.count(rest)
+    let r = Vec.new<f64>()
+    let many: u64 = 0
+    for i in 0..mask.data.len() {
+        if !mask.data[i] { continue }
+        many += 1
+        for x in a.data[each * i..each * i + each] { r.push(x) }
+    }
+    nd.of(joined([many], rest), r)
+}
+/// Writes rotations over a part of the array.
+pub fn Rotation.put(mut r: Rotation, cuts: [nd.Cut], value: Rotation) {
+    assert cuts.len() < r.quat.shape.len()
+    r.quat.put(cuts, value.quat)
+}
+
+/// Whether q is the one of q and -q that `canonical` leaves out.
+@inline
+fn turned_over(q: [f64]) -> bool {
+    for k in [3u64, 0, 1, 2] { if q[k] != 0.0 { return q[k] < 0.0 } }
+    false
+}
+/// The quaternions; with `canonical` the one of q and -q whose w, or else x, y or z, is above 0.
+pub fn Rotation.as_quat(r: Rotation, canonical: bool = false, scalar_first: bool = false) -> nd.Array<f64> {
+    let q = r.quat.clone()
+    if canonical { for i in 0..q.data.len() / 4 { if turned_over(q.data[4 * i..4 * i + 4]) { for k in 4 * i..4 * i + 4 { q.data[k] = -q.data[k] } } } }
+    if scalar_first { q.roll(1, -1) } else { q }
+}
+pub fn Rotation.as_matrix(r: Rotation) -> nd.Array<f64> {
+    let n = r.quat.data.len() / 4
+    let m = std.Vec.filled(9 * n, 0.0f64)
+    for i in 0..n { put_matrix(mut m, 9 * i, r.quat.data[4 * i..4 * i + 4]) }
+    nd.of(joined(r.quat.shape[0..r.quat.shape.len() - 1], [3, 3]), m)
+}
+@inline
+fn put_matrix(mut m: Vec<f64>, at: u64, q: [f64]) {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let xx = x * x
+    let yy = y * y
+    let zz = z * z
+    let ww = w * w
+    let xy = x * y
+    let zw = z * w
+    let xz = x * z
+    let yw = y * w
+    let yz = y * z
+    let xw = x * w
+    m[at] = xx - yy - zz + ww
+    m[at + 1] = 2.0 * (xy - zw)
+    m[at + 2] = 2.0 * (xz + yw)
+    m[at + 3] = 2.0 * (xy + zw)
+    m[at + 4] = yy - xx - zz + ww
+    m[at + 5] = 2.0 * (yz - xw)
+    m[at + 6] = 2.0 * (xz - yw)
+    m[at + 7] = 2.0 * (yz + xw)
+    m[at + 8] = zz - xx - yy + ww
+}
+/// Vectors along the axes as long as the angles, which are from 0 to pi.
+pub fn Rotation.as_rotvec(r: Rotation, degrees: bool = false) -> nd.Array<f64> {
+    let n = r.quat.data.len() / 4
+    let v = std.Vec.filled(3 * n, 0.0f64)
+    for i in 0..n {
+        let q = r.quat.data[4 * i..4 * i + 4]
+        let side = if turned_over(q) { -1.0 } else { 1.0 }
+        let angle = 2.0 * std.f64.atan2(norm3(q), side * q[3])
+        let a2 = angle * angle
+        let scale = side * if angle <= 1e-3 { 2.0 + a2 / 12.0 + 7.0 * a2 * a2 / 2880.0 } else { angle / std.f64.sin(angle / 2.0) }
+        for k in 0..3 { v[3 * i + k] = scale * q[k] }
+    }
+    to_degrees(nd.of(joined(r.quat.shape[0..r.quat.shape.len() - 1], [3]), v), degrees)
+}
+/// Modified Rodrigues parameters, those of the turn of at most half a circle.
+pub fn Rotation.as_mrp(r: Rotation) -> nd.Array<f64> {
+    let v = Vec.with_capacity<f64>(r.quat.data.len() / 4 * 3)
+    for i in 0..r.quat.data.len() / 4 {
+        let q = r.quat.data[4 * i..4 * i + 4]
+        let side = if q[3] < 0.0 { -1.0 } else { 1.0 }
+        for k in 0..3 { v.push(side * q[k] / std.f64.fma(side, q[3], 1.0)) }
+    }
+    nd.of(joined(r.quat.shape[0..r.quat.shape.len() - 1], [3]), v)
+}
+
+/// Turns vectors, or turns them back with `inverse`.
+pub fn Rotation.apply(r: Rotation, vectors: nd.Array<f64>, inverse: bool = false) -> nd.Array<f64> {
+    assert vectors.shape.len() > 0
+    assert vectors.shape[vectors.shape.len() - 1] == 3
+    turned(if inverse { r.as_matrix().swapaxes(-1, -2) } else { r.as_matrix() }, vectors)
+}
+/// The products of matrices of 3 by 3 and vectors.
+fn turned(matrix: nd.Array<f64>, vectors: nd.Array<f64>) -> nd.Array<f64> {
+    let both = nd.broadcast_shapes(lead(matrix.shape, 2), lead(vectors.shape, 1))
+    let (ms, nm) = fit(matrix, 2, both)
+    let (vs, nv) = fit(vectors, 1, both)
+    let n = nd.count(both)
+    let r = std.Vec.filled(3 * n, 0.0f64)
+    for i in 0..n {
+        let m = ms.data[nm * i..nm * i + 9]
+        let v = vs.data[nv * i..nv * i + 3]
+        for k in 0..3 { r[3 * i + k] = m[3 * k] * v[0] + m[3 * k + 1] * v[1] + m[3 * k + 2] * v[2] }
+    }
+    nd.of(joined(both, [3]), r)
+}
+/// The turn `q` and after it the turn `p`.
+pub fn Rotation.mul(p: Rotation, q: Rotation) -> Rotation {
+    let r = products(p.quat, q.quat)
+    for i in 0..r.data.len() / 4 { unit4(mut r.data, 4 * i) }
+    Rotation { quat: r }
+}
+/// The turn made `n` times, where `n` may be any number.
+pub fn Rotation.pow(r: Rotation, n: f64) -> Rotation {
+    if n == 0.0 { return Rotation.identity(r.shape()) }
+    if n == -1.0 { return r.inv() }
+    if n == 1.0 { return r.clone() }
+    Rotation.from_rotvec(r.as_rotvec().with(.Mul, n))
+}
+pub fn Rotation.inv(r: Rotation) -> Rotation {
+    let q = r.quat.clone()
+    for i in 0..q.data.len() { if i % 4 != 3 { q.data[i] = -q.data[i] } }
+    Rotation { quat: q }
+}
+/// The angles, from 0 to pi.
+pub fn Rotation.magnitude(r: Rotation) -> nd.Array<f64> { magnitudes(r.quat) }
+fn magnitudes(quat: nd.Array<f64>) -> nd.Array<f64> {
+    let a = Vec.with_capacity<f64>(quat.data.len() / 4)
+    for i in 0..quat.data.len() / 4 { a.push(2.0 * std.f64.atan2(norm3(quat.data[4 * i..4 * i + 3]), std.f64.abs(quat.data[4 * i + 3]))) }
+    nd.of(quat.shape[0..quat.shape.len() - 1], a)
+}
+/// Whether the rotations are less than `atol` apart, an angle in radians unless `degrees` is set.
+pub fn Rotation.approx_equal(p: Rotation, q: Rotation, atol: f64 = 1e-8, degrees: bool = false) -> nd.Array<bool> {
+    let most = if degrees { atol * RADIANS } else { atol }
+    magnitudes(products(q.quat, p.inv().quat)).map { x => x < most }
+}
+
+test "a quarter turn, and the move after it" {
+    let r = Rotation.from_euler("z", nd.scalar(90.0), true)
+    let v = r.apply(nd.list([1.0, 0.0, 0.0]))
+    assert std.f64.abs(v.data[1] - 1.0) < 1e-15
+    let t = RigidTransform.from_components(nd.list([0.0, 0.0, 2.0]), r)
+    assert t.inv().mul(t).apply(nd.ones([3])).sub(nd.ones([3])).abs().max() < 1e-15
+}

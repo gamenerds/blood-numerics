@@ -1,0 +1,163 @@
+namespace spatial
+
+// Splits merged facets into simplices: the cone from the first corner over the ridges of the facet, as when a point is added.
+
+/// Splits all facets that are no simplices. The simplices of one facet share its plane, and one of them owns it.
+fn Hull.triangulate(mut h: Hull) fails { QhullError } {
+    if h.split_done || h.dim == 2 { return }
+    if h.o.voronoi {
+        h.use_voronoi_centers()
+        h.find_vertex_neighbors()
+    }
+    h.visit_id += 1
+    h.newvertex_list = h.vertex_tail
+    let first: u64 = 0
+    let first_vertex: u64 = 0
+    let f = h.facet_list
+    while h.facets[f].next != 0 {
+        let next = h.facets[f].next
+        if !h.facets[f].visible && !h.facets[f].simplicial {
+            if first == 0 { first = f }
+            let v = h.split_facet(f)?
+            if first_vertex == 0 { first_vertex = v }
+        }
+        f = next
+    }
+    f = first
+    while h.facets[f].next != 0 {
+        let next = h.facets[f].next
+        if !h.facets[f].visible {
+            if h.facets[f].ridges.len() > 0 { fail .Broken }
+            // a ridge with the first corner in it gives a facet without width
+            if h.facets[f].vertices[0] == h.facets[f].vertices[1] {
+                h.link_split(f, h.facets[f].neighbors[0], f, h.facets[f].neighbors[1])?
+                h.will_delete(f, 0)?
+            }
+        }
+        f = next
+    }
+    h.visible_list = h.facet_tail
+    while take_last(mut h.degen_mergeset) is .Some(m) { if m.kind == .Mirror { h.drop_mirror(m.facet1, m.facet2)? } }
+    h.newvertex_list = first_vertex
+    h.visible_list = 0
+    h.update_vertex_neighbors()
+    h.reset_lists(false)
+    h.mark_folded(first)
+    h.choose_owners(first)?
+    h.split_done = true
+}
+/// Gives the first vertex of the list of those that changed.
+priv fn Hull.split_facet(mut h: Hull, f: u64) -> u64 fails { QhullError } {
+    let d = h.dim
+    h.first_newfacet = h.facet_id
+    for i in 0..h.facets[f].neighbors.len() {
+        let g = h.facets[f].neighbors[i]
+        h.facets[g].seen = false
+        h.facets[g].coplanarhorizon = false
+    }
+    if h.voronoi_centers && h.facets[f].center == 0 && std.f64.abs(h.planes[f * (d + 1) + d - 1]) >= h.angle_round * 2.0 { h.facets[f].center = h.voronoi_center(h.facets[f].vertices.view_of().to_vec())? }
+    h.visible_list = h.facet_tail
+    h.newfacet_list = h.facet_tail
+    h.facets[f].visit = h.visit_id
+    let _ = h.cone_of_ridges(f, h.facets[f].vertices[0])?
+    h.will_delete(f, 0)?
+    let center = h.facets[f].center
+    let g = h.newfacet_list
+    while h.facets[g].next != 0 {
+        h.facets[g].tricoplanar = true
+        h.facets[g].link = f
+        h.facets[g].degenerate = false
+        h.facets[g].upper = h.facets[f].upper
+        h.facets[g].good = h.facets[f].good
+        h.facets[g].maxoutside = h.facets[f].maxoutside
+        h.facets[g].has_plane = true
+        h.facets[g].keepcentrum = h.o.own_normals
+        for k in 0..d + 1 { h.planes[g * (d + 1) + k] = h.planes[f * (d + 1) + k] }
+        if !h.o.own_normals { h.facets[g].center = center } else if !h.voronoi_centers {
+            h.facets[g].center = h.centrum(g)
+        } else if center != 0 {
+            let c = h.new_center()
+            for k in 0..d { h.centers[c * d + k] = h.centers[center * d + k] }
+            h.facets[g].center = c
+        }
+        g = h.facets[g].next
+    }
+    let _ = h.match_new_facets()?
+    let changed = h.newvertex_list
+    h.newvertex_list = 0
+    h.visible_list = 0
+    h.update_vertex_neighbors()
+    h.reset_lists(false)
+    changed
+}
+/// Makes f and g neighbours in the place of old_f and old_g. If they are neighbours already they are two sides of the same simplex.
+priv fn Hull.link_split(mut h: Hull, old_f: u64, f: u64, old_g: u64, g: u64) fails { QhullError } {
+    let there = is_in(h.facets[f].neighbors, g)
+    if there != is_in(h.facets[g].neighbors, f) { fail .Broken }
+    if there && !(h.facets[f].redundant && h.facets[g].redundant && h.is_mirror(f, g)) { h.append_merge(f, g, .Mirror, 0.0, 1.0)? }
+    replace_one(mut h.facets[g].neighbors, old_g, f)?
+    replace_one(mut h.facets[f].neighbors, old_f, g)?
+}
+priv fn Hull.is_mirror(h: Hull, f: u64, g: u64) -> bool {
+    for m in h.degen_mergeset { if m.kind == .Mirror && ((m.facet1 == f && m.facet2 == g) || (m.facet1 == g && m.facet2 == f)) { return true } }
+    false
+}
+/// Takes out two facets with the same corners and joins their neighbours.
+priv fn Hull.drop_mirror(mut h: Hull, f: u64, g: u64) fails { QhullError } {
+    for i in 0..h.facets[f].neighbors.len() {
+        let a = h.facets[f].neighbors[i]
+        let b = h.facets[g].neighbors[i]
+        if (a == g && b == f) || (h.facets[a].redundant && h.facets[b].redundant && h.is_mirror(a, b)) || (h.facets[a].visible && h.facets[b].visible) { continue }
+        h.link_split(f, a, g, b)?
+    }
+    h.will_delete(f, 0)?
+    h.will_delete(g, 0)?
+}
+/// The facet that a simplex stands for.
+priv fn Hull.owner(h: Hull, f: u64) -> u64 { if h.facets[f].tricoplanar { h.facets[f].link } else { f } }
+/// Marks simplices whose first neighbour is part of the same facet as another neighbour; these do not own a plane.
+priv fn Hull.mark_folded(mut h: Hull, first: u64) {
+    let f = first
+    while h.facets[f].next != 0 {
+        if h.facets[f].tricoplanar && !h.facets[f].visible {
+            let own = h.owner(h.facets[f].neighbors[0])
+            for i in 1..h.facets[f].neighbors.len() { if h.owner(h.facets[f].neighbors[i]) == own { h.facets[f].degenerate = true } }
+        }
+        f = h.facets[f].next
+    }
+}
+/// Deletes the facets that were split; the first good simplex of each takes over its points.
+priv fn Hull.choose_owners(mut h: Hull, first: u64) fails { QhullError } {
+    let owner: u64 = 0
+    let old: u64 = 0
+    let f = first
+    while h.facets[f].next != 0 {
+        let next = h.facets[f].next
+        if h.facets[f].visible {
+            if h.facets[f].tricoplanar { h.drop_visible(f) } else {
+                if old != 0 && owner == 0 { h.drop_visible(old) }
+                old = f
+                owner = 0
+            }
+        } else if h.facets[f].tricoplanar {
+            if old == 0 || h.facets[f].link != old { fail .Broken }
+            if owner != 0 { h.facets[f].link = owner } else if !h.facets[f].degenerate {
+                owner = f
+                // back to the first one, as those that were passed over have to learn the owner, too
+                next = h.facets[old].next
+                h.facets[f].keepcentrum = true
+                h.facets[f].coplanar = std.mem.take(mut h.facets[old].coplanar)
+                h.facets[f].outside = std.mem.take(mut h.facets[old].outside)
+                if !h.o.own_normals { h.facets[old].center = 0 }
+                h.drop_visible(old)
+            }
+        }
+        h.facets[f].degenerate = false
+        f = next
+    }
+    if old != 0 && owner == 0 { h.drop_visible(old) }
+}
+priv fn Hull.drop_visible(mut h: Hull, f: u64) {
+    h.free_facet(f)
+    h.num_visible -= 1
+}
