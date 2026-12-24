@@ -1,0 +1,354 @@
+namespace signal
+
+@derive(Copy, Eq) pub enum Mode {
+    /// Every place where the two touch.
+    Full
+    /// As large as the first one, from the middle.
+    Same
+    /// Only where one lies whole inside the other.
+    Valid
+}
+@derive(Copy, Eq) pub enum Method { Auto, Direct, Fft }
+pub struct Conv { pub mode: Mode = .Full, pub method: Method = .Auto }
+/// Without `axes` all dimensions; along the others the arrays spread to one shape.
+pub struct ConvAxes { pub mode: Mode = .Full, pub axes: Option<Vec<i64>> = .None }
+
+/// The smallest length from n on that has no prime factor above 5 and is even: the transforms are fastest there.
+priv fn fast_len(n: u64) -> u64 {
+    if n <= 2 { return 2 }
+    let best: u64 = 2
+    while best < n { best *= 2 }
+    let five: u64 = 1
+    while five < best {
+        let three = five
+        while three < best {
+            let x = 2 * three
+            while x < n { x *= 2 }
+            best = std.num.min(best, x)
+            three *= 3
+        }
+        five *= 5
+    }
+    best
+}
+/// Whether "valid" has to change the two: one of them must be at least as large in every dimension.
+priv fn swaps(mode: Mode, a: [u64], b: [u64], axes: [u64]) -> bool {
+    if mode != Mode.Valid { return false }
+    let first = true
+    let second = true
+    for d in axes {
+        if a[d] < b[d] { first = false }
+        if b[d] < a[d] { second = false }
+    }
+    assert first || second
+    !first
+}
+/// The first place and the count that a mode keeps of the n + m - 1 of the full answer.
+priv fn kept(mode: Mode, n: u64, m: u64) -> (u64, u64) {
+    match mode {
+        .Full => (0, n + m - 1),
+        .Same => ((m - 1) / 2, n),
+        .Valid => (m - 1, n + 1 - m),
+    }
+}
+priv fn all_dims(rank: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(rank)
+    for d in 0..rank { out.push(d) }
+    out
+}
+priv fn cut_mode<T: Copy>(full: nd.Array<T>, a: [u64], b: [u64], mode: Mode, axes: [u64]) -> nd.Array<T> {
+    let cuts = std.Vec.filled(full.shape.len(), nd.Cut.All)
+    for d in axes {
+        let (from, many) = kept(mode, a[d], b[d])
+        cuts[d] = .Span(from.to_i64(), (from + many).to_i64())
+    }
+    full.slice(cuts)
+}
+
+pub fn convolve<T: Sample + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Conv = Conv {}) -> nd.Array<T> {
+    let rank = a.shape.len()
+    assert rank == b.shape.len()
+    if rank == 0 { return a.mul(b) }
+    if swaps(o.mode, a.shape, b.shape, all_dims(rank)) { return convolve(b, a, o) }
+    let how = if o.method == Method.Auto { choose_conv_method(a, b, o.mode) } else { o.method }
+    if how == Method.Fft { fftconvolve(a, b, mode: o.mode) } else { direct(a, b, o.mode) }
+}
+/// Sums a[i + k] times the conjugate of b[i] for every shift k.
+pub fn correlate<T: Sample + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Conv = Conv {}) -> nd.Array<T> { convolve(a, turned(b), o) }
+priv fn turned<T: Sample + Copy>(b: nd.Array<T>) -> nd.Array<T> {
+    let x = reversed(b.data)
+    for i in 0..x.len() { x[i] = Sample.mirror(x[i]) }
+    nd.of(b.shape, x)
+}
+/// The shift that each place of a correlation of two lists stands for.
+pub fn correlation_lags(n: u64, m: u64, mode: Mode = .Full) -> nd.Array<i64> {
+    let a = n.to_i64()
+    let b = m.to_i64()
+    match mode {
+        .Full => nd.range(1 - b, a, 1),
+        .Same => {
+            let mid = (a + b - 1) / 2 + 1 - b
+            nd.range(mid - a / 2, mid + a / 2 + a % 2, 1)
+        }
+        .Valid => if a >= b { nd.range(0, a - b + 1, 1) } else { nd.range(a - b, 1, 1) },
+    }
+}
+/// Row after row of the last dimension.
+priv fn direct<T: Sample + Copy>(a: nd.Array<T>, b: nd.Array<T>, mode: Mode) -> nd.Array<T> {
+    let rank = a.shape.len()
+    let last = rank - 1
+    let shape = Vec.with_capacity<u64>(rank)
+    let from = Vec.with_capacity<u64>(rank)
+    for d in 0..rank {
+        let (f, many): (u64, u64) = if a.shape[d] == 0 || b.shape[d] == 0 { (0, 0) } else { kept(mode, a.shape[d], b.shape[d]) }
+        shape.push(many)
+        from.push(f)
+    }
+    let out = nd.full(shape, Sample.nil<T>())
+    if out.data.len() == 0 { return out }
+    // the shorter rows turned round, the longer ones with zeros on both sides
+    let flip = b.shape[last] > a.shape[last]
+    let long = if flip { b.shape[last] } else { a.shape[last] }
+    let short = if flip { a.shape[last] } else { b.shape[last] }
+    let many = shape[last]
+    let wide = std.Vec.filled(long + 2 * (short - 1), Sample.nil<T>())
+    let steps = nd.strides(shape)
+    let rows_a = row_places(a.shape)
+    let rows_b = row_places(b.shape)
+    let turn_short = Vec.with_capacity<Vec<T>>(0)
+    let shorts = if flip { rows_a.len() } else { rows_b.len() }
+    for r in 0..shorts { turn_short.push(reversed(if flip { a.data[r * short..(r + 1) * short] } else { b.data[r * short..(r + 1) * short] })) }
+    for r in 0..if flip { rows_b.len() } else { rows_a.len() } {
+        for i in 0..long { wide[short - 1 + i] = if flip { b.data[r * long + i] } else { a.data[r * long + i] } }
+        for s in 0..shorts {
+            let to: u64 = 0
+            let inside = true
+            for d in 0..last {
+                let at = if flip { rows_b[r][d] + rows_a[s][d] } else { rows_a[r][d] + rows_b[s][d] }
+                if at < from[d] || at >= from[d] + shape[d] { inside = false; break }
+                to += (at - from[d]) * steps[d]
+            }
+            if inside { Sample.slide(mut out.data[to..to + many], wide[from[last]..wide.len()], turn_short[s]) }
+        }
+    }
+    out
+}
+/// Where every row stands in the dimensions before the last.
+priv fn row_places(shape: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [Vec.new<u64>()]
+    for d in 0..shape.len() - 1 {
+        let next = Vec.with_capacity<Vec<u64>>(out.len() * shape[d])
+        for p in out {
+            for i in 0..shape[d] {
+                let q = p.clone()
+                q.push(i)
+                next.push(q)
+            }
+        }
+        out = next
+    }
+    out
+}
+
+/// Which way `.Auto` takes, by times measured once for scipy's own loops.
+pub fn choose_conv_method<T: Sample + Copy>(a: nd.Array<T>, b: nd.Array<T>, mode: Mode = .Full) -> Method {
+    let rank = a.shape.len()
+    assert rank == b.shape.len()
+    let na = nd.count(a.shape).to_f64()
+    let nb = nd.count(b.shape).to_f64()
+    let whole: f64 = 1.0
+    let valid: f64 = 1.0
+    for d in 0..rank {
+        whole *= a.shape[d].to_f64() + b.shape[d].to_f64() - 1.0
+        valid *= std.f64.abs(a.shape[d].to_f64() - b.shape[d].to_f64()) + 1.0
+    }
+    let few = std.f64.min(na, nb)
+    let one = rank == 1
+    let (by_fft, by_hand, start): (f64, f64, f64) = match mode {
+        .Full => if one { (1.764907e-09, 2.1414831e-10, -1e-3) } else { (1.99817e-09, 1.66174e-08, -1e-4) },
+        .Valid => if one { (1.89095737e-09, 2.1364985e-10, -1e-3) } else { (1.85927e-09, 2.11242e-08, -1e-4) },
+        .Same => if !one { (2.04735e-09, 1.55367e-08, -1e-4) } else if nb <= na { (3.2646654e-09, 2.8478277e-10, -1e-3) } else { (3.21635404e-09, 1.1773253e-08, -1e-5) },
+    }
+    let steps = match mode {
+        .Full => if one { na * nb } else { few * whole },
+        .Valid => few * valid,
+        .Same => if one && na >= nb { na * nb - std.f64.floor(nb / 2.0) * std.f64.floor((nb + 1.0) / 2.0) } else { na * nb },
+    }
+    if by_fft * 3.0 * whole * std.f64.ln(whole) < by_hand * steps + start { .Fft } else { .Direct }
+}
+/// Runs both ways and tells the faster one and the seconds each took: with `.Fft`, then `.Direct`.
+pub fn measure_conv_methods<T: Sample + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, mode: Mode = .Full) -> (Method, f64, f64) {
+    let took: Vec<f64> = []
+    for m in [Method.Fft, Method.Direct] {
+        let best = std.f64.INFINITY
+        for _ in 0..3 {
+            let t = std.perf.now_ns()
+            convolve(a, b, mode: mode, method: m).data.len().black_box()
+            best = std.f64.min(best, (std.perf.now_ns() - t).to_f64() * 1e-9)
+        }
+        took.push(best)
+    }
+    (if took[0] < took[1] { .Fft } else { .Direct }, took[0], took[1])
+}
+
+/// The dimensions to transform: those of `axes` where neither array has length 1.
+priv fn conv_axes(a: [u64], b: [u64], o: ConvAxes) -> Vec<u64> {
+    let rank = a.len()
+    assert rank == b.len()
+    let out = Vec.new<u64>()
+    let want = if o.axes is .Some(l) {
+        assert l.len() > 0
+        l.clone()
+    } else { nd.range(0, rank.to_i64(), 1).data.clone() }
+    for x in want {
+        let d = nd.axis_of(x, rank)
+        assert !out.contains(d)
+        if a[d] != 1 && b[d] != 1 { out.push(d) }
+    }
+    for d in 0..rank { assert out.contains(d) || a[d] == b[d] || a[d] == 1 || b[d] == 1 }
+    out
+}
+priv fn signed(x: [u64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(x.len())
+    for d in x { out.push(d.to_i64()) }
+    out
+}
+/// By the product of the transforms: fast when both are large.
+pub fn fftconvolve<T: Sample + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: ConvAxes = ConvAxes {}) -> nd.Array<T> {
+    if a.shape.len() == 0 && b.shape.len() == 0 { return a.mul(b) }
+    assert a.shape.len() == b.shape.len()
+    if a.data.len() == 0 || b.data.len() == 0 { return nd.of([0], Vec.new<T>()) }
+    let axes = conv_axes(a.shape, b.shape, o)
+    if swaps(o.mode, a.shape, b.shape, axes) { return fftconvolve(b, a, o) }
+    if axes.len() == 0 { return a.mul(b) }
+    let sizes = Vec.new<u64>()
+    for d in axes { sizes.push(fast_len(a.shape[d] + b.shape[d] - 1)) }
+    // a real transform wants an even length in its last dimension, which fast_len gives
+    cut_mode(Sample.by_spectra(a, b, sizes, signed(axes)), a.shape, b.shape, o.mode, axes)
+}
+/// The block length that needs the fewest steps for a number: the b that makes b log2(b) / (b - overlap) least.
+priv fn block_len(n: u64, m: u64) -> u64 {
+    let over = (m - 1).to_f64()
+    // b = over * t, where t - 1 = ln(t) + ln(e over): what the derivative asks for
+    let t = 2.0 + std.f64.ln(1.0 + over)
+    for _ in 0..30 { t = 1.0 + std.f64.ln(t) + 1.0 + std.f64.ln(over) }
+    fast_len(std.num.max(std.f64.ceil(over * t).to_u64(), 2 * m))
+}
+/// The longer one in blocks, whose answers are added where they overlap: the way for a long signal and a short filter.
+/// Blocks are cut along the dimension where the lengths differ most.
+pub fn oaconvolve<T: Sample + nd.Num + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: ConvAxes = ConvAxes {}) -> nd.Array<T> {
+    if a.shape.len() == 0 || a.data.len() == 0 || b.data.len() == 0 { return fftconvolve(a, b, o) }
+    let axes = conv_axes(a.shape, b.shape, o)
+    if swaps(o.mode, a.shape, b.shape, axes) { return oaconvolve(b, a, o) }
+    if axes.len() == 0 { return fftconvolve(a, b, o) }
+    let d = axes[0]
+    let most: f64 = 0.0
+    for x in axes {
+        let r = a.shape[x].to_f64() / b.shape[x].to_f64()
+        let far = std.f64.max(r, 1.0 / r)
+        if far > most { most = far; d = x }
+    }
+    let first_long = a.shape[d] >= b.shape[d]
+    let n = std.num.max(a.shape[d], b.shape[d])
+    let m = std.num.min(a.shape[d], b.shape[d])
+    let size = block_len(n, m)
+    if 2 * m >= n || size >= n { return fftconvolve(a, b, o) }
+    let full = if first_long { in_blocks(a, b, d, axes, size) } else { in_blocks(b, a, d, axes, size) }
+    cut_mode(full, a.shape, b.shape, o.mode, axes)
+}
+priv fn in_blocks<T: Sample + nd.Num + Copy>(long: nd.Array<T>, short: nd.Array<T>, d: u64, axes: [u64], size: u64) -> nd.Array<T> {
+    let n = long.shape[d]
+    let m = short.shape[d]
+    let step = size + 1 - m
+    let blocks = (n + step - 1) / step
+    let axis = d.to_i64()
+    if long.shape.len() == 1 {
+        let x = padded(long.data, blocks * step)
+        let parts = Sample.round(x, step, short.data, size)
+        let out = std.Vec.filled(blocks * step + m - 1, Sample.nil<T>())
+        for k in 0..blocks { for i in 0..size { out[k * step + i] = Sample.plus(out[k * step + i], parts[k * size + i]) } }
+        out.truncate(n + m - 1)
+        return nd.list(out)
+    }
+    let shape = nd.broadcast_shapes(long.shape, short.shape)
+    let cuts = std.Vec.filled(shape.len(), nd.Cut.All)
+    for x in axes { shape[x] = long.shape[x] + short.shape[x] - 1 }
+    let out = nd.full(shape, Sample.nil<T>())
+    let o: Vec<i64> = signed(axes)
+    for k in 0..blocks {
+        let from = k * step
+        let to = std.num.min(n, from + step)
+        let part = fftconvolve(span(long, from, to, axis), short, mode: .Full, axes: .Some(o.clone()))
+        add_layers(mut out, part, d, from)
+    }
+    out
+}
+/// Adds `part` to `out` from layer `from` of dimension d on.
+priv fn add_layers<T: Sample + Copy>(mut out: nd.Array<T>, part: nd.Array<T>, d: u64, from: u64) {
+    let after = nd.count(out.shape[d + 1..out.shape.len()])
+    let run = part.shape[d] * after
+    for b in 0..nd.count(out.shape[0..d]) {
+        let to = (b * out.shape[d] + from) * after
+        for i in 0..run { out.data[to + i] = Sample.plus(out.data[to + i], part.data[b * run + i]) }
+    }
+}
+
+/// What a filter sees outside a picture.
+@derive(Copy, Eq) pub enum Boundary { Fill, Wrap, Symm }
+pub struct Conv2d { pub mode: Mode = .Full, pub boundary: Boundary = .Fill, pub fillvalue: f64 = 0.0 }
+
+pub fn convolve2d<T: Sample + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Conv2d = Conv2d {}) -> nd.Array<T> {
+    assert a.shape.len() == 2 && b.shape.len() == 2
+    if swaps(o.mode, a.shape, b.shape, [0, 1]) { return convolve2d(b, a, o) }
+    // an even filter turned round has its middle one place further on
+    over_picture(a, nd.of(b.shape, reversed(b.data)), [b.shape[0] / 2, b.shape[1] / 2], o)
+}
+pub fn correlate2d<T: Sample + Copy>(a: nd.Array<T>, b: nd.Array<T>, o: Conv2d = Conv2d {}) -> nd.Array<T> {
+    assert a.shape.len() == 2 && b.shape.len() == 2
+    if swaps(o.mode, a.shape, b.shape, [0, 1]) { return turned(correlate2d(b, a, o)) }
+    let h = b.data.clone()
+    for i in 0..h.len() { h[i] = Sample.mirror(h[i]) }
+    over_picture(a, nd.of(b.shape, h), [(b.shape[0] - 1) / 2, (b.shape[1] - 1) / 2], o)
+}
+/// Sums h over the picture from `middle` places before each point on.
+priv fn over_picture<T: Sample + Copy>(a: nd.Array<T>, h: nd.Array<T>, middle: [u64], o: Conv2d) -> nd.Array<T> {
+    let lead = std.Vec.filled(2, 0u64)
+    let shape = std.Vec.filled(2, 0u64)
+    for d in 0..2 {
+        let n = a.shape[d]
+        let m = h.shape[d]
+        let (l, s): (u64, u64) = match o.mode {
+            .Full => (m - 1, n + m - 1),
+            .Same => (middle[d], n),
+            .Valid => (0, n + 1 - m),
+        }
+        lead[d] = l
+        shape[d] = s
+    }
+    let (rows, cols) = (shape[0] + h.shape[0] - 1, shape[1] + h.shape[1] - 1)
+    let wide = std.Vec.filled(rows * cols, Sample.real<T>(o.fillvalue))
+    let from = Vec.with_capacity<Option<u64>>(cols)
+    for j in 0..cols { from.push(o.boundary.place(j.to_i64() - lead[1].to_i64(), a.shape[1])) }
+    for i in 0..rows {
+        let .Some(r) = o.boundary.place(i.to_i64() - lead[0].to_i64(), a.shape[0]) else { continue }
+        for j in 0..cols { if from[j] is .Some(k) { wide[i * cols + j] = a.data[r * a.shape[1] + k] } }
+    }
+    let out = std.Vec.filled(shape[0] * shape[1], Sample.nil<T>())
+    let m = h.shape[1]
+    for i in 0..shape[0] {
+        for k in 0..h.shape[0] { Sample.slide(mut out[i * shape[1]..(i + 1) * shape[1]], wide[(i + k) * cols..(i + k + 1) * cols], h.data[k * m..(k + 1) * m]) }
+    }
+    nd.of(shape, out)
+}
+priv fn Boundary.place(b: Boundary, i: i64, n: u64) -> Option<u64> {
+    let m = n.to_i64()
+    if i >= 0 && i < m { return .Some(i.to_u64()) }
+    match b {
+        .Fill => .None,
+        .Wrap => .Some(remainder(i, m).to_u64()),
+        .Symm => {
+            let k = remainder(i, 2 * m)
+            .Some((if k >= m { 2 * m - k - 1 } else { k }).to_u64())
+        }
+    }
+}
