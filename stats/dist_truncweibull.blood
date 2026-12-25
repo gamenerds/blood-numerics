@@ -1,0 +1,107 @@
+namespace stats
+
+// Moments of truncweibull_min, for every power and every range. With x = X e^t the density over t is e^(c t - X^c (e^(c t) - 1)) times a constant,
+// smooth from end to end; nothing in it cancels where the range is narrow, and X^c may be less than any number.
+
+struct Truncweibull {
+    c: f64
+    /// X, the place in [a, b] nearest to 1: close to where the density is largest
+    unit: f64
+    /// X^c
+    power: f64
+    /// the ends of t
+    low: f64
+    high: f64
+    /// where to cut the range for the moments up to some order
+    cuts: Vec<f64>
+    nodes: Vec<f64>
+    weights: Vec<f64>
+}
+/// ln of the density over t, but for a constant.
+fn Truncweibull.weight(w: Truncweibull, t: f64) -> f64 { w.c * t - if w.power > 0.0 { w.power * std.f64.expm1(w.c * t) } else { 0.0 } }
+
+fn truncweibull_ranges(s: [f64; 4], order: f64) -> Option<Truncweibull> {
+    let (c, a, b) = (s[0], s[1], s[2])
+    let unit = std.f64.max(a, std.f64.min(b, 1.0))
+    let power = std.f64.pow(unit, c)
+    if !std.f64.is_finite(c) || !std.f64.is_finite(c * power) { return .None }
+    let low = if unit == a { 0.0 } else { std.f64.ln(a) - std.f64.ln(unit) }
+    let high = if unit == b { 0.0 } else if unit == a && b < 2.0 * a { std.f64.log1p((b - a) / a) } else { std.f64.ln(b) - std.f64.ln(unit) }
+    if unit == b && a > 0.5 * b { low = -std.f64.log1p((b - a) / a) }
+    let roots = special.roots_legendre(20)
+    let w = Truncweibull { c, unit, power, low, high, cuts: [], nodes: roots.x, weights: roots.w }
+    let cuts: Vec<f64> = []
+    let k: f64 = 0.0
+    // Every power of e^t up to the order has its own peak. From there the pieces grow, until what lies beyond is nothing.
+    while k <= order {
+        let top = std.f64.max(low, std.f64.min(high, std.f64.ln((1.0 + k / c) / power) / c))
+        let bend = c * power * std.f64.exp(c * top)
+        let step = 1.0 / std.f64.max(std.f64.abs(c + k - bend), std.f64.sqrt(c) * std.f64.sqrt(bend))
+        if !(step > 0.0) { return .None }
+        let most = w.weight(top) + k * top
+        cuts.push(top)
+        for side in [-1.0f64, 1.0] {
+            let far = step
+            loop {
+                let t = std.f64.max(low, std.f64.min(high, top + side * far))
+                cuts.push(t)
+                if t == low || t == high || !(w.weight(t) + k * t > most - 60.0) { break }
+                far *= 2.0
+            }
+        }
+        k += 1.0
+    }
+    cuts.sort_by({ (x: f64, y: f64) -> Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    w.cuts = move cuts
+    .Some(w)
+}
+/// The integral of e^(ln of the density) times what `part` gives, a sign and a logarithm, as a sign and a logarithm.
+fn Truncweibull.sum(w: Truncweibull, part: f64 -> (f64, f64) from { part }) -> (f64, f64) {
+    let logs: Vec<(f64, f64)> = []
+    let most = -std.f64.INFINITY
+    for i in 1..w.cuts.len() {
+        let (from, to) = (w.cuts[i - 1], w.cuts[i])
+        if !(to > from) { continue }
+        for j in 0..w.nodes.len() {
+            let t = from + (to - from) * (w.nodes[j] + 1.0) / 2.0
+            let (sign, l) = part(t)
+            let all = l + w.weight(t) + std.f64.ln((to - from) / 2.0 * w.weights[j])
+            most = std.f64.max(most, all)
+            logs.push((sign, all))
+        }
+    }
+    let sum: f64 = 0.0
+    for (sign, l) in logs { sum += sign * std.f64.exp(l - most) }
+    (if sum < 0.0 { -1.0 } else { 1.0 }, most + std.f64.ln(std.f64.abs(sum)))
+}
+/// The mean of x^n.
+fn truncweibull_raw(s: [f64; 4], n: f64) -> Option<f64> {
+    let w = truncweibull_ranges(s, n) ?? return .None
+    let l = w.sum({ t => (1.0, n * t) }).1 - w.sum({ _ => (1.0, 0.0) }).1
+    let whole = std.f64.pow(w.unit, n)
+    .Some(if whole > 0.0 && std.f64.is_finite(whole) { whole * std.f64.exp(l) } else { std.f64.exp(n * std.f64.ln(w.unit) + l) })
+}
+/// The integral over (x / X - 1 - m)^n. Of the power only the logarithm is taken: it can be larger than any number.
+fn Truncweibull.about(w: Truncweibull, m: f64, n: f64) -> (f64, f64) {
+    w.sum({ t =>
+        let far = t > 600.0
+        let y = if far { 1.0 - (1.0 + m) * std.f64.exp(-t) } else { std.f64.expm1(t) - m }
+        (if y < 0.0 && n % 2.0 != 0.0 { -1.0 } else { 1.0 }, n * (std.f64.ln(std.f64.abs(y)) + if far { t } else { 0.0 }))
+    })
+}
+fn truncweibull_shape(ask: Ask, s: [f64; 4]) -> Option<f64> {
+    let w = truncweibull_ranges(s, if ask == .Var { 2.0 } else if ask == .Skew { 3.0 } else { 4.0 }) ?? return .None
+    let all = w.sum({ _ => (1.0, 0.0) }).1
+    let (side, l) = w.about(0.0, 1.0)
+    let mean = side * std.f64.exp(l - all)
+    if !std.f64.is_finite(mean) { return .None }
+    let var = w.about(mean, 2.0).1 - all
+    if ask == .Var {
+        let root = w.unit * std.f64.exp(var / 2.0)
+        return .Some(root * root)
+    }
+    let n = if ask == .Skew { 3.0 } else { 4.0 }
+    let (sign, l) = w.about(mean, n)
+    let y = sign * std.f64.exp(l - all - n / 2.0 * var)
+    .Some(if ask == .Skew { y } else { y - 3.0 })
+}
