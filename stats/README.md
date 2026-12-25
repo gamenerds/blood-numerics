@@ -34,7 +34,7 @@ All 110 continuous and 21 discrete distributions of scipy are there, under its n
 - `rvs` needs a generator. With the same seed the numbers are those of scipy.
 - `fit` belongs to the family. The first shapes are fixed with `f0` to `f3`, and the search is one of four, `optimizer: .Powell`, not a function of your own. Data that cannot be fitted fail with a `FitError`.
 - `levy_stable(alpha, beta, .S0)` chooses the parameterization, and there is one way to compute it, the integral of Nolan. With `alpha` 1 the scale moves all methods alike.
-- `expect` takes `Expect { lb, ub, conditional, epsrel, limit }`. The error it aims at is 1e-12 of the mean. The other options of `quad`, and `maxcount`, `tolerance` and `chunksize` of the discrete distributions, are not there.
+- `expect` takes `Expect { lb, ub, conditional, epsrel, limit }`. The error it aims at is 1e-12 of the mean. It is nan where the density has no digits left, such as `gamma(1e15)`, whose logarithm is a difference of numbers near 1e16. The other options of `quad`, and `maxcount`, `tolerance` and `chunksize` of the discrete distributions, are not there.
 - `expect` of a function that itself leaves the range of `f64` where the distribution still has weight, such as x^5 of `lognorm(6)`, is `inf`. `moment` has the formula.
 - A mean or moment without an end is `inf` or `-inf`, and one that does not exist is nan. For most of these scipy has a finite number or nan.
 - `irwinhall.fit` and the conditional `expect` of `poisson_binom` run, where scipy raises an error. So does `truncnorm.fit_censored` where scipy runs out of stack, but the end of that search can leave data outside of the support.
@@ -52,7 +52,7 @@ scipy 1.18.1's own tests ran with a recorder around the methods. The own cases a
 | | Calls | Same | scipy is wrong | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 20,722 | 20,475 | 247 | 0 | 0 |
-| Own cases | 33,493 | 30,801 | 2,692 | 0 | 0 |
+| Own cases | 33,493 | 30,770 | 2,723 | 0 | 0 |
 
 An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
@@ -68,11 +68,11 @@ What scipy has wrong:
 | | Calls | |
 | --- | --- | --- |
 | `moment`, `expect` | 1,690 | Numbers or nan for moments without an end; an infinite density or a heavy tail that `quad` misses; `rv_histogram`; sums that stop after 1000 terms |
-| `mean`, `var`, `skew`, `kurtosis` | 206 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
+| `mean`, `var`, `skew`, `kurtosis` | 210 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
 | `entropy` | 43 | The same integrals and sums |
-| `ppf`, `isf` | 393 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
-| `pdf`, `cdf`, `sf` and their logarithms | 592 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
-| `fit`, `rvs` | 15 | They follow from the ones above |
+| `ppf`, `isf` | 400 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
+| `pdf`, `cdf`, `sf` and their logarithms | 605 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
+| `fit`, `nnlf`, `rvs` | 22 | They follow from the ones above |
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
 
@@ -80,7 +80,7 @@ The tolerance is 1e-9, or 1e-8 between this package and the second way of a mean
 
 | | |
 | --- | --- |
-| `cdf` or `sf` that is 1 minus the other | 16 roundings of 1; 64 for `argus`, 5e-13 for `truncnorm`, 1e-12 for `betabinom`, `betanbinom`, `nhypergeom`, `skewnorm`, 1e-11 for `gausshyper` |
+| `cdf` or `sf` that is 1 minus the other | 16 roundings of 1; 64 for `argus`, 5e-13 for `truncnorm`, 1e-12 for `betabinom`, `betanbinom`, `nhypergeom`, 1e-11 for `gausshyper` |
 | Means and moments whose parts cancel | 1e-11 of the mean of the absolute value |
 | Skewness and kurtosis out of moments about 0 | the same, times (mean / std)³ or ⁴ |
 | `kstwo.pdf`, in scipy a quotient of differences | 1e-7 |
@@ -95,7 +95,12 @@ The tolerance is 1e-9, or 1e-8 between this package and the second way of a mean
 
 Known to be less exact:
 
-- Where a small `cdf` or `sf` is 1 minus the other, as in scipy, it has the rounding of 1 in it, and below 1e-16 it is 0: `alpha`, `argus`, `foldcauchy`, `foldnorm`, `loguniform`, `rel_breitwigner`, `truncnorm`, `truncpareto`, `vonmises`.
+- Where a small `cdf` or `sf` is 1 minus the other, as in scipy, it has the rounding of 1 in it, and below 1e-16 it is 0: `argus`, `foldcauchy`, `foldnorm`, `loguniform`, `rel_breitwigner`, `truncnorm`, `truncpareto`, `vonmises`.
+- `expect` of a function that differs from 0 only on a short stretch, or that has thousands of waves, can miss it: most stretches of a fiftieth of the standard deviation are not seen, and the answer is then 0 or a part of the right one. Give such a stretch as `lb` and `ub`.
+- `expect` of a function that leaves the range of `f64` just outside of the weight lacks what lies there: `lognorm(25).expect(x)` is 6e-4 too large.
+- Skewness and kurtosis out of moments lose digits where the standard deviation is small beside the mean. The families that become narrow with a large parameter have a series for it; the others, such as `exponweib`, do not.
+- `pareto(b).cdf` for `b` below 1e-6 and `exponweib.sf` near 1 have the rounding of 1 in them.
+- A chance can be one rounding above 1: `irwinhall`, `kappa3`.
 - `boltzmann.var`, `skew` and `kurtosis` are scipy's formulas, which cancel for small `lambda`. `moment` is exact.
 - `tukeylambda.mean()` is 0 also for `lambda` of -1 and below, as in scipy, where the mean does not exist. `moment(1)` is nan.
 - `kstwo` for more than 1000 numbers is an approximation, as in scipy.
