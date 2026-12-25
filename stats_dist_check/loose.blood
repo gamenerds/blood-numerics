@@ -75,6 +75,12 @@ fn weigh_likelihood(e: Either, name: str, x: [f64], g: f64, w: f64) -> Mark {
         }
         return if near(g, sum, NEAR, 0.0) { .Better } else { .Off }
     }
+    // SciPy takes the spread as known from 100000 degrees of freedom on.
+    if name == "studentized_range" && e is .Smooth(d) && d.shapes[1] >= 100000.0 {
+        let sum: f64 = 0.0
+        for v in x { sum -= std.f64.ln(range_share(d.shapes[0], d.shapes[1], (v - d.loc) / d.scale, "pdf") / d.scale) }
+        return if near(g, sum, NEAR, 0.0) { .Better } else { .Off }
+    }
     if name == "kstwobign" && e is .Smooth(d) {
         let sum: f64 = 0.0
         for v in x { sum -= std.f64.ln(kolmogorov_series((v - d.loc) / d.scale) / d.scale) }
@@ -84,6 +90,16 @@ fn weigh_likelihood(e: Either, name: str, x: [f64], g: f64, w: f64) -> Mark {
 }
 fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> Mark {
     if near(g, w, NEAR, 0.0) { return .Same }
+    // SciPy subtracts powers and exponentials that lie close to each other.
+    if name == "truncweibull_min" && e is .Smooth(d) && among("cdf sf logcdf logsf", method) && std.f64.is_finite(x) {
+        let z = (x - d.loc) / d.scale
+        let (c, a, b) = (d.shapes[0], d.shapes[1], d.shapes[2])
+        if z > a && z < b {
+            let (below, rest) = (weibull_sum(a, z, c), weibull_sum(z, b, c))
+            let truth = (if method.ends_with("sf") { rest } else { below }) / (below + rest)
+            return same_as(truth, if method.starts_with("log") { std.f64.exp(g) } else { g })
+        }
+    }
     if e is .Whole(d) {
         // SciPy hands a place between two whole numbers on as it is, which makes a cdf without steps, or a nan.
         if among("cdf sf logcdf logsf", method) && among("hypergeom logser yulesimon", name) && x != std.f64.floor(x) { return same_as(asked(e, method, std.f64.floor(x)) ?? std.f64.NAN, g) }
@@ -134,9 +150,15 @@ fn weigh(e: Either, name: str, method: str, x: f64, i: u64, g: f64, w: f64) -> M
         // From 140 numbers on SciPy has an approximation, which is off by up to 2e-6.
         let z = (x - d.loc) / d.scale
         let n = d.shapes[0]
-        if n > 140.0 && n <= 1000.0 && n * z * z < 3.05 && z * n > 0.5 { return same_as_kolmogorov(method, n.to_u64(), z, if method == "pdf" { g * d.scale } else if method == "logpdf" { g + std.f64.ln(d.scale) } else { g }) }
+        if n > 140.0 && n <= 1000.0 && n * z * z < 4.0 && z * n > 0.5 { return same_as_kolmogorov(method, n.to_u64(), z, if method == "pdf" { g * d.scale } else if method == "logpdf" { g + std.f64.ln(d.scale) } else { g }) }
         // For more numbers both tails at once are 2 exp(-8 n z^2), which SciPy leaves out from n z^2 = 2.2 on.
         if n > 1000.0 && method.ends_with("sf") && n * z * z > 2.1 && n * z * z < 3.05 { return if near(if method == "sf" { g } else { std.f64.exp(g) }, 2.0 * special.smirnov(n, z) - 2.0 * std.f64.exp(-8.0 * n * z * z), 0.0, 1e-9 + 0.05 / (n * n)) { .Better } else { .Off } }
+        // Far out SciPy's differences of a cdf near 1 have no digits left; those of the two sides have.
+        if n > 140.0 && n * z * z >= 3.0 && z < 1.0 && method.ends_with("pdf") {
+            let h = std.f64.min(z, 1.0 - z) / 65536.0
+            let slope = (8.0 * (special.smirnov(n, z - h) - special.smirnov(n, z + h)) - special.smirnov(n, z - 2.0 * h) + special.smirnov(n, z + 2.0 * h)) / (6.0 * h) - 32.0 * n * z * std.f64.exp(-8.0 * n * z * z)
+            if near((if method == "pdf" { g } else { std.f64.exp(g) }) * d.scale, slope, 1e-7, 1e-300) { return .Better }
+        }
         // The derivative is a quotient of differences.
         if method.ends_with("pdf") { return same_if(near(g, w, 1e-7, 0.0)) }
     }
@@ -276,6 +298,13 @@ fn stable_waves(a: f64, b: f64, z: f64, density: bool) -> f64 {
         std.f64.exp(-u) / (a * u) * (if density { std.f64.cos(angle) * t } else { std.f64.sin(angle) })
     }, 0.0, 45.0, integrate.Quad { epsabs: 1e-15, epsrel: 1e-12, limit: 2000 }).value / std.f64.PI
     if density { sum } else { 0.5 + sum }
+}
+/// The density of weibull_min from one place to another.
+fn weibull_sum(from: f64, to: f64, c: f64) -> f64 {
+    let sum: f64 = 0.0
+    let step = (to - from) / 40.0
+    for i in 0..40u64 { sum += integrate.fixed_quad({ z => c * std.f64.pow(z, c - 1.0) * std.f64.exp(-std.f64.pow(z, c)) }, from + step * i.to_f64(), from + step * (i + 1).to_f64(), 16) }
+    sum
 }
 /// The chance of geninvgauss below z, or above it, over ln x by 20 points of Gauss in every twentieth.
 fn gig_share(z: f64, p: f64, b: f64, above: bool) -> f64 {
@@ -481,8 +510,10 @@ fn by_chance(e: Either, g: f64, w: f64, q: f64, above: bool, one: f64) -> Mark {
         }
         .Whole(d) => {
             // Beyond 2^53 whole numbers have gaps between them.
-            let before = std.f64.min(g - 1.0, g - 1e-9 * std.f64.abs(g))
-            let right = if above { d.sf(g) <= q && d.sf(before) > q } else { d.cdf(g) >= q && d.cdf(before) < q }
+            let before = if g == std.f64.INFINITY { std.f64.MAX } else { std.f64.min(g - 1.0, g - 1e-9 * std.f64.abs(g)) }
+            // The sf of geom is a power, and at a step it is q but for the last digits.
+            let step = if d.family.name() == "geom" { 1e-13 * q } else { 0.0 }
+            let right = if above { d.sf(g) <= q + step && d.sf(before) > q } else { d.cdf(g) >= q && d.cdf(before) < q }
             if d.family.name() != "rv_discrete" && g - d.loc != std.f64.floor(g - d.loc) { return .Off }
             if right { .Better } else { .Off }
         }

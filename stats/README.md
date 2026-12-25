@@ -51,10 +51,10 @@ scipy 1.18.1's own tests ran with a recorder around the methods. The own cases a
 
 | | Calls | Same | Differs, judged for this package | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
-| scipy's tests | 20,722 | 20,475 | 247 | 0 | 0 |
-| Own cases | 33,493 | 30,770 | 2,723 | 0 | 0 |
+| scipy's tests | 20,722 | 20,469 | 253 | 0 | 0 |
+| Own cases | 33,493 | 30,743 | 2,750 | 0 | 0 |
 
-A call that differs is judged for this package only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
+A call that differs is judged for this package only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. That is not proof: a mistake that both ways share goes unseen. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
 Four kinds of answer are judged with the package's own functions:
 
@@ -63,29 +63,18 @@ Four kinds of answer are judged with the package's own functions:
 - `hypergeom`, `logser` and `yulesimon` between two whole numbers by the answer at the lower one.
 - `logsf` of a discrete distribution where scipy has nan, by the logarithm of `sf`.
 
-A difference is not always a mistake of scipy. The 2,970 calls are of these kinds, each call by its largest difference:
+A difference is not always a mistake of scipy. Another AI model, Gemini, checked the 2,970 calls that differed in v0.3.0 against references of its own in mpmath, without the code of this package:
 
 | | Calls |
 | --- | --- |
-| Infinity here and nan in scipy, mostly for moments without an end: a matter of convention | 637 |
-| nan here for a moment that does not exist, a number or infinity in scipy | 81 |
-| Less than 1e-6 of the value: a matter of precision | 417 |
-| 1e-6 to 1e-2 of the value | 337 |
-| More than 1e-2 of the value | 756 |
-| A number on one side, and infinity, or for scipy nan, on the other | 685 |
-| Infinity with the other sign | 42 |
-| Fits and draws | 15 |
+| scipy is clearly wrong | 1,618 |
+| scipy is right to fewer digits | 582 |
+| A matter of convention or of the recording, mostly infinity here and nan in scipy | 658 |
+| This package was wrong and scipy right | 10 |
+| Both were wrong | 27 |
+| Not decided | 75 |
 
-Most are from cases at extreme parameters, many ask the same thing several times, and no one outside of this project has checked them yet. By method:
-
-| | Calls | |
-| --- | --- | --- |
-| `moment`, `expect` | 1,690 | Numbers or nan for moments without an end; an infinite density or a heavy tail that `quad` misses; `rv_histogram`; sums that stop after 1000 terms |
-| `mean`, `var`, `skew`, `kurtosis` | 210 | Formulas that cancel, `kstwo` and `ksone`, moments without an end |
-| `entropy` | 43 | The same integrals and sums |
-| `ppf`, `isf` | 400 | Found to an absolute error of 1e-14; `isf(q)` as `ppf(1 - q)` |
-| `pdf`, `cdf`, `sf` and their logarithms | 605 | `levy_stable`, `tukeylambda`, `nchypergeom_wallenius`, `kstwo` from 141 numbers on, `geninvgauss`, `norminvgauss`: tails with an absolute error, or an approximation |
-| `fit`, `nnlf`, `rvs` | 22 | They follow from the ones above |
+806 of the calls repeat another one, and 266 of the 1,618 are quantiles at chances of 1e-20 and less. The 37 mistakes of this package are repaired in v0.3.1 and have tests. The repairs also made a few more calls differ, which are judged as above.
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
 
