@@ -33,12 +33,12 @@ They are not numpy, scipy, scikit-image or OpenCV, and have no link with those p
 
 ## Install
 
-Blood 0.0.22 or newer is needed. If yours is older by default, write `toolchain: "0.0.22"` in your `package.blood`.
+Blood 0.0.22 or newer is needed. If yours is older by default, write `toolchain: "0.0.23"` in your `package.blood`.
 
 `linalg`, `nprand`, `curves`, `mcubes` and `constants`:
 
 ```sh
-blood pkg add github:gamenerds/blood-numerics@v0.3.1 --path linalg --name linalg
+blood pkg add github:gamenerds/blood-numerics@v0.3.2 --path linalg --name linalg
 blood pkg lock
 ```
 
@@ -48,7 +48,7 @@ The others stand on packages here that use many cores, and Blood asks you to all
 
 ```blood
 deps: [
-    Dep { name: "nd", source: .Git { url: "https://github.com/gamenerds/blood-numerics.git", tag: "v0.3.1", path: "nd" }, caps: [.Scheduler] }
+    Dep { name: "nd", source: .Git { url: "https://github.com/gamenerds/blood-numerics.git", tag: "v0.3.2", path: "nd" }, caps: [.Scheduler] }
 ]
 grants: [
     Grant { via: ["nd", "fourier"], caps: [.Scheduler] }
@@ -80,7 +80,7 @@ For `cluster`, "`fourier` through `nd`" is `via: ["cluster", "nd", "fourier"]`. 
 
 If your own `package.blood` has a `caps:` line, it needs `.Scheduler` too, or `blood pkg lock` refuses.
 
-Tested with Blood 0.0.22 on macOS (Apple Silicon).
+Tested with Blood 0.0.23 on macOS (Apple Silicon).
 
 ## Tests
 
