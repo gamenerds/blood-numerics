@@ -52,7 +52,7 @@ scipy 1.18.1's own tests ran with a recorder around the methods. The own cases a
 | | Calls | Same | Differs, judged for this package | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 20,722 | 20,469 | 253 | 0 | 0 |
-| Own cases | 33,493 | 30,743 | 2,750 | 0 | 0 |
+| Own cases | 33,493 | 30,739 | 2,754 | 0 | 0 |
 
 A call that differs is judged for this package only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. That is not proof: a mistake that both ways share goes unseen. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
@@ -67,14 +67,14 @@ A difference is not always a mistake of scipy. Another AI model, Gemini, checked
 
 | | Calls |
 | --- | --- |
-| scipy is clearly wrong | 1,618 |
+| scipy is clearly wrong | 1,619 |
 | scipy is right to fewer digits | 582 |
 | A matter of convention or of the recording, mostly infinity here and nan in scipy | 658 |
 | This package was wrong and scipy right | 10 |
 | Both were wrong | 27 |
-| Not decided | 75 |
+| Not decided | 74 |
 
-806 of the calls repeat another one, and 266 of the 1,618 are quantiles at chances of 1e-20 and less. The 37 mistakes of this package are repaired in v0.3.1 and have tests. The repairs also made a few more calls differ, which are judged as above.
+806 of the calls repeat another one, and 266 of the 1,619 are quantiles at chances of 1e-20 and less. The 37 mistakes of this package are repaired in v0.3.1 and have tests. The repairs also made a few more calls differ, which are judged as above.
 
 The recorder left out calls that raise an error, arrays of parameters in `rvs`, calls of `expect` with a function that it could not write down, fits with all parameters fixed or with an optimizer as a function, subclasses, and the `fft` method.
 
