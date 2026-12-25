@@ -53,7 +53,7 @@ What is here, 339 functions of scipy's list:
 - Poles of `lqn` and `lqmn` are infinite, where scipy writes 1e300. What `riccati_jn` and `riccati_yn` do not reach is nan, where scipy returns memory that nobody wrote.
 - `n = 0` in a `roots_` function, `nt = 0` zeros and a parameter outside the family's range are mistakes of the caller and stop the program. Arguments outside the domain of a function give nan.
 
-In these places scipy is wrong and this package is not:
+In these places the two differ, and a computation with more digits agrees with this package:
 
 - `pro_rad2`, `obl_rad2` and the modified Mathieu functions of high order. The check is their Wronskian.
 - `hyp1f1`, `hyp0f1`, `hyp2f1`, `hyperu`, `besselpoly`, the parabolic cylinder functions, `gammaln` next to 1 and 2, and the `eval_` functions of a degree that is not whole. The table below tells how often.
@@ -91,7 +91,7 @@ Random calls, many of them with large parameters, against mpmath with 70 digits 
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and all functions got more cases, many at the edges of their domains. All the calls were made again here:
 
-| | Calls | Same answer | scipy's own answer is wrong or left open | Not offered here | Different |
+| | Calls | Same answer | Differs, judged for this package or left open | Not offered here | Different |
 | --- | --- | --- | --- | --- | --- |
 | From scipy's tests | 5,515 | 5,474 | 28 | 13 | 0 |
 | Cases of our own | 7,184 | 6,654 | 530 | 0 | 0 |
@@ -115,7 +115,7 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | --- | --- | --- |
 | recorded | 9,019 | 20,443 |
 | same | 7,114 | 20,104 |
-| scipy is wrong | 11 | 339 |
+| differs, judged for this package | 11 | 339 |
 | functions of the part above | 1,894 | 0 |
 | different | 0 | 0 |
 
@@ -126,7 +126,7 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | `jn` `jv` `yv` `jvp` `yvp` `hankel2` `hankel2e`, `mathieu_modcem1` `modcem2` `modsem1` `modsem2`, `eval_chebyt` `eval_sh_chebyt` `eval_chebyc` `eval_chebys` | 2e-15 absolute | next to a zero |
 | `pro_rad1`, `pro_rad1_cv` | 1e-5 | scipy's C++ moves by 8.4e-6 with the compiler's fused multiply-add |
 
-Where scipy is wrong the check compares with the right answer in [`truth.blood`](../special_b_check/truth.blood) and [`truth_more.blood`](../special_b_check/truth_more.blood): sums with 400 digits, Wronskians, Taylor series at the ends. [`mpmath.txt`](../special_b_check/mpmath.txt) holds 900 more calls with mpmath's answers. 1,589 of the calls are kept as tests in [`special_b_check`](../special_b_check).
+Where they differ the check compares with the right answer in [`truth.blood`](../special_b_check/truth.blood) and [`truth_more.blood`](../special_b_check/truth_more.blood): sums with 400 digits, Wronskians, Taylor series at the ends. [`mpmath.txt`](../special_b_check/mpmath.txt) holds 900 more calls with mpmath's answers. 1,589 of the calls are kept as tests in [`special_b_check`](../special_b_check).
 
 ## Speed
 

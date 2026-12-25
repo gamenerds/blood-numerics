@@ -49,7 +49,7 @@ let r = integrate.solve_bvp({ _, y, _, out =>
 
 The problems of scipy 1.18.1's own tests, and more, were written down by name on both sides, and the answers compared: values, errors, counts, states and messages.
 
-| | Calls | Same | scipy's answer is wrong |
+| | Calls | Same | Differs, judged for this package |
 | --- | --- | --- | --- |
 | From scipy's tests | 2,384 | 2,358 | 26 |
 | More cases | 4,303 | 4,119 | 184 |

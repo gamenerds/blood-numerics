@@ -14,7 +14,7 @@ Results are `f64`. Where scipy keeps whole numbers and lets them wrap round, `ce
 
 ## How it was checked
 
-scipy 1.18.1's own tests ran with a recorder around the functions. Of the 6,188 recorded calls, 6,167 give the same answer. For the other 21 scipy's own answer is wrong or left open:
+scipy 1.18.1's own tests ran with a recorder around the functions. Of the 6,188 recorded calls, 6,167 give the same answer. The other 21 differ, and were judged for this package or left open:
 
 - `distance_transform_cdt` with a metric of your own (10 calls). scipy reads its bytes as if they were `bool` or `int8`, so any other type gives wrong distances.
 - `median_filter` of numbers with `nan` among them (9). The answer changes from call to call.

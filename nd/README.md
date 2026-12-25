@@ -24,7 +24,7 @@ What is here: broadcasting, slices, reductions, elementwise maths, sorting and s
 
 numpy 2.5.5's own tests ran with a recorder around its functions, and its functions that those tests do not call by name got cases of their own. All the calls were made again here:
 
-| | Calls | Same answer | numpy's own answer is wrong | Not offered here |
+| | Calls | Same answer | Differs, judged for this package | Not offered here |
 | --- | --- | --- | --- | --- |
 | From numpy's tests | 49,420 | 49,343 | 2 | 75 |
 | Cases of their own | 17,109 | 17,109 | 0 | 0 |

@@ -49,12 +49,12 @@ All 110 continuous and 21 discrete distributions of scipy are there, under its n
 
 scipy 1.18.1's own tests ran with a recorder around the methods. The own cases ask every method of every distribution, with at least 6 sets of parameters, in the body, far in both tails, at the ends and past them, and the mean and the moments up to the fifth also for extreme shapes. Small chances are compared by their own size.
 
-| | Calls | Same | scipy is wrong | Not offered | Different |
+| | Calls | Same | Differs, judged for this package | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 20,722 | 20,475 | 247 | 0 | 0 |
 | Own cases | 33,493 | 30,770 | 2,723 | 0 | 0 |
 
-An answer counts as scipy's error only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
+A call that differs is judged for this package only when a second way of computing it agrees with this package: an integral over the chances, over the density in other steps or over the steps of the cdf, a series, a sum by ratios, or a formula. Where both are wrong the check fails. The second ways of means and moments were themselves compared with [mpmath](https://mpmath.org), and 416 of its numbers, of 120 distributions, are kept as a test of the package and of them.
 
 Four kinds of answer are judged with the package's own functions:
 
@@ -63,7 +63,20 @@ Four kinds of answer are judged with the package's own functions:
 - `hypergeom`, `logser` and `yulesimon` between two whole numbers by the answer at the lower one.
 - `logsf` of a discrete distribution where scipy has nan, by the logarithm of `sf`.
 
-What scipy has wrong:
+A difference is not always a mistake of scipy. The 2,970 calls are of these kinds, each call by its largest difference:
+
+| | Calls |
+| --- | --- |
+| Infinity here and nan in scipy, mostly for moments without an end: a matter of convention | 637 |
+| nan here for a moment that does not exist, a number or infinity in scipy | 81 |
+| Less than 1e-6 of the value: a matter of precision | 417 |
+| 1e-6 to 1e-2 of the value | 337 |
+| More than 1e-2 of the value | 756 |
+| A number on one side, and infinity, or for scipy nan, on the other | 685 |
+| Infinity with the other sign | 42 |
+| Fits and draws | 15 |
+
+Most are from cases at extreme parameters, many ask the same thing several times, and no one outside of this project has checked them yet. By method:
 
 | | Calls | |
 | --- | --- | --- |
@@ -87,8 +100,8 @@ The tolerance is 1e-9, or 1e-8 between this package and the second way of a mean
 | `kstwo.sf` for more than 1000 numbers, where both sides count | 1e-9 + 0.05 / n², absolute |
 | `studentized_range` | 1e-11, absolute |
 | `beta.ppf` with parameters from 1e8 | 1e-8 |
-| Gamma functions with a parameter from 1e5 on, where scipy is wrong | 1e-6 |
-| Chances of `nchypergeom_fisher` and `nchypergeom_wallenius`, where scipy is wrong | 1e-7 |
+| Gamma functions with a parameter from 1e5 on, where they differ | 1e-6 |
+| Chances of `nchypergeom_fisher` and `nchypergeom_wallenius`, where they differ | 1e-7 |
 | Fits by a search | the likelihood to 1e-3; `stats.fit` to 1e-6 |
 
 4,349 of the calls are kept as tests in [`stats_dist_check`](../stats_dist_check).

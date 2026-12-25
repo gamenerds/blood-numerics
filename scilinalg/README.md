@@ -37,7 +37,7 @@ What is not right:
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and every function got cases of its own: one element, no elements, zeros, equal eigenvalues, missing rank, scales of 1e120 and 1e-120, and sizes on both sides of the borders where the algorithms change.
 
-| | Calls | Same answer | scipy's own answer is wrong | Not offered here |
+| | Calls | Same answer | Differs, judged for this package | Not offered here |
 | --- | --- | --- | --- | --- |
 | From scipy's tests | 12,946 | 12,835 | 94 | 17 |
 | Cases of their own | 10,379 | 10,320 | 59 | 0 |

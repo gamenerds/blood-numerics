@@ -29,7 +29,7 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and more call
 | --- | --- | --- |
 | recorded | 10,815 | 21,812 |
 | same | 10,607 | 21,520 |
-| scipy is wrong or leaves it open | 14 | 281 |
+| differs, judged for this package or left open | 14 | 281 |
 | not offered | 194 | 11 |
 
 "Same" is 9 digits. Where rounding alone moves scipy's answer by more, the check allows that much, and [`main.blood`](../signal_check/main.blood) gives the reason beside each number. 1,858 of the calls are kept as tests in [`signal_check`](../signal_check).

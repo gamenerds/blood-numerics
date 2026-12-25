@@ -80,7 +80,7 @@ Global searches:
 
 SciPy 1.18.1's own tests ran with a recorder, and 29,125 cases of our own were given to SciPy: the problems of Moré, Garbow and Hillstrom, of Hock and Schittkowski, fits of NIST's set, and random ones. The functions are written down as lists of steps, so both sides work with the same numbers. Compared are the point, the value, the derivatives, the numbers of rounds and calls, the status and the message.
 
-| | Calls | Same | SciPy is wrong or leaves it open | Different |
+| | Calls | Same | Differs, judged for this package or left open | Different |
 | --- | --- | --- | --- | --- |
 | SciPy's tests | 3,370 | 3,360 | 8 | 2 |
 | `minimize` | 15,488 | 15,205 | 259 | 24 |
@@ -94,7 +94,7 @@ A search repeats every rounding error, so the tolerance comes from SciPy itself:
 
 That room was needed often. Of the 32,495 recorded calls 24,402 agree without it and 7,793 with it: 4,666 of these with room below 10⁻⁶, 1,239 below 10⁻³ and 1,888 above. So the end values were compared on their own, for all 11,651 accepted calls with any difference at all, step counts included: 10,601 end at the same value to 10⁻⁶, 554 end lower than SciPy and 496 higher. Where the room of the value is known, 407 of 426 that end higher do so by no more than 3 times what SciPy itself moves.
 
-The 267 calls where SciPy is wrong or leaves it open: `return_all` of Newton-CG, the value after `ABNORMAL` in L-BFGS-B, two faults of trust-krylov, a violation that COBYQA takes at another point, and counts that the bracketing methods never write.
+The 267 calls judged for this package or left open: `return_all` of Newton-CG, the value after `ABNORMAL` in L-BFGS-B, two faults of trust-krylov, a violation that COBYQA takes at another point, and counts that the bracketing methods never write.
 
 The 31 different ones of our own cases are 17 of BFGS and L-BFGS-B, 3 of SLSQP, 2 of TNC, 2 of the trust regions, 4 of `least_squares`, and one each of `lsq_linear`, `fsolve` and `curve_fit`. Most stop a few steps earlier or later. In one a fit from a start with two equal parts stays in the saddle between two solutions, which SciPy leaves by rounding. The two of SciPy's tests are fits with another `ier`, 3 for 1.
 
@@ -104,7 +104,7 @@ The 31 different ones of our own cases are 17 of BFGS and L-BFGS-B, 3 of SLSQP, 
 
 SciPy 1.18.1's own tests ran with a recorder around the functions, and more cases were made: every option, empty and fixed variables, `nan` and `inf`, and random programs that are degenerate, infeasible, unbounded or badly scaled.
 
-| | Calls | Same | SciPy is wrong | Not offered | Different |
+| | Calls | Same | Differs, judged for this package | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | SciPy's tests | 1,032 | 1,024 | 2 | 5 | 1 |
 | Random linear programs | 20,000 | 19,984 | 16 | 0 | 0 |
@@ -114,7 +114,7 @@ SciPy 1.18.1's own tests ran with a recorder around the functions, and more case
 
 A linear program can have many best points. So the value and the status are compared with SciPy's, and the point and the multipliers are checked by themselves: limits hold, signs are right, and both sides give the same value. The global searches are compared step for step: the point, the value and the number of rounds and calls, with a tolerance that comes from how far SciPy's own answer moves when the last digit of the function does.
 
-Where SciPy is wrong it calls a program infeasible that has a point, leaves a program open that is settled here, drops small entries, or runs out of room in `direct`. The check asks for a proof: a point that satisfies everything, or the bound. Three of the linear programs that SciPy leaves open were looked at again: they are infeasible here, and SciPy's `highs-ipm` says the same.
+In the calls judged for this package SciPy calls a program infeasible that has a point, leaves a program open that is settled here, drops small entries, or runs out of room in `direct`. The check asks for a proof: a point that satisfies everything, or the bound. Three of the linear programs that SciPy leaves open were looked at again: they are infeasible here, and SciPy's `highs-ipm` says the same.
 
 The two different ones, one through `dual_annealing` and one through `shgo`, use COBYQA as the local method and need a few calls more or less than SciPy. The points agree to 10⁻⁶.
 

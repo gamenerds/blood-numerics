@@ -73,7 +73,7 @@ What to know:
 
 scipy 1.18.1's own tests ran with a recorder around the functions. More cases cover each function with at least 10 calls and each option: edges, nan, infinities, singular matrices, both kinds of generator, every way of the new distributions.
 
-| | Calls | Same | scipy is wrong | No seed | Not offered | Different |
+| | Calls | Same | Differs, judged for this package | No seed | Not offered | Different |
 | --- | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 12,894 | 12,610 | 1 | 153 | 130 | 0 |
 | Own cases | 12,463 | 12,312 | 151 | 0 | 0 | 0 |

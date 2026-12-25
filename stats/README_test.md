@@ -39,12 +39,12 @@ Here `t.pvalue.data[0]` is 0.0241, `range` goes from 0.78 to 9.24 and `u.pvalue.
 
 scipy 1.18.1's own tests ran with a recorder around the functions. More cases cover each function with at least 10 calls and its options: edges, nan, ties, random numbers with seeds, larger sizes.
 
-| | Calls | Same | scipy is wrong | Not offered | Different |
+| | Calls | Same | Differs, judged for this package | Not offered | Different |
 | --- | --- | --- | --- | --- | --- |
 | scipy's tests | 17,166 | 16,697 | 35 | 434 | 0 |
 | Own cases | 5,558 | 5,552 | 6 | 0 | 0 |
 
-scipy's answer is wrong for `weightedtau` of nothing but nans (32), `spearmanr` with a correlation just above 1 (2), `skew` of equal numbers (1), `tvar`, `tstd` and `tsem` with an infinity (3) and the Box-Cox power of two numbers (3).
+Judged for this package are `weightedtau` of nothing but nans (32), `spearmanr` with a correlation just above 1 (2), `skew` of equal numbers (1), `tvar`, `tstd` and `tsem` with an infinity (3) and the Box-Cox power of two numbers (3).
 
 About 250 of the calls that are not offered are `float32`. Most others are complex numbers, or functions that the recorder could not name.
 

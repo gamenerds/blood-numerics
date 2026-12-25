@@ -30,7 +30,7 @@ What is here: seven formats of `f64`, `i64`, `bool` and `fourier.Complex` number
 
 SciPy 1.18.1's own tests ran with a recorder around its functions, methods and operators; cases of their own cover every method in every format and every graph function, with empty, full, badly scaled, `nan` and infinite input. All the calls were made again here:
 
-| | Calls | Same answer | SciPy's own answer is wrong | Not offered here |
+| | Calls | Same answer | Differs, judged for this package | Not offered here |
 | --- | --- | --- | --- | --- |
 | From SciPy's tests | 19,597 | 18,834 | 0 | 763 |
 | Cases of their own | 46,252 | 45,775 | 459 | 18 |

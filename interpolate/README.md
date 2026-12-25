@@ -43,7 +43,7 @@ Values may be `f64` or `fourier.Complex` where scipy takes both.
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and cases of our own were recorded the same way. All the calls were made again here:
 
-| | Calls | Same answer | scipy's own answer is wrong or left open | Not offered here |
+| | Calls | Same answer | Differs, judged for this package or left open | Not offered here |
 | --- | --- | --- | --- | --- |
 | From scipy's tests | 8,863 | 8,824 | 28 | 11 |
 | Cases of our own | 20,361 | 20,211 | 150 | 0 |
@@ -56,7 +56,7 @@ scipy 1.18.1's own tests ran with a recorder around the functions, and cases of 
 - Numbers close to 0 on a curve: 14 digits of the largest one.
 - 323 calls for splines on a grid are compared with what scipy answers with its direct solver.
 
-Where scipy is wrong or the answer is open:
+Where they differ:
 
 - 67 derivatives outside of the points with `ext=3`, which run on where `derivative()` gives 0.
 - 47 fractions of `AAA`, where several choices of points are within the tolerance.

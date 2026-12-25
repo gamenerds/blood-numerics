@@ -55,7 +55,7 @@ What is not right:
 
 scipy 1.18.1's own tests ran with a recorder around the functions, and all functions but three, which those tests call often enough, got cases of their own: real and complex, one row, no numbers, zeros on the diagonal, equal eigenvalues, missing rank, bad scales, and the options. All the calls were made again here:
 
-| | Calls | Same answer | scipy's own answer is wrong | Rounding decides | Not offered here |
+| | Calls | Same answer | Differs, judged for this package | Rounding decides | Not offered here |
 | --- | --- | --- | --- | --- | --- |
 | From scipy's tests | 4,829 | 4,619 | 19 | 4 | 187 |
 | Cases of their own | 13,024 | 12,240 | 597 | 187 | 0 |

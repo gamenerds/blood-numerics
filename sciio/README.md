@@ -48,7 +48,7 @@ Not here: memory maps, packed `.gz` and `.bz2` files, Fortran records of mixed t
 
 scipy 1.18.1's own tests ran with a recorder around the functions. What a file holds is compared to the last bit, and written files byte by byte; packed ones after unpacking.
 
-| | Calls | Same answer | scipy's own answer is wrong | Not offered here |
+| | Calls | Same answer | Differs, judged for this package | Not offered here |
 | --- | --- | --- | --- | --- |
 | From scipy's tests | 1,515 | 1,514 | 0 | 1 |
 | Own cases | 29,645 | 29,505 | 140 | 0 |
